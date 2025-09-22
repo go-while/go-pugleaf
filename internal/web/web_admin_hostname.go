@@ -32,23 +32,22 @@ func (s *WebServer) adminSetHostname(c *gin.Context) {
 
 	// Get the hostname from form
 	hostname := strings.TrimSpace(c.PostForm("hostname"))
-
+	if hostname == "" {
+		session.SetError("NNTP hostname can not be empty!")
+		c.Redirect(http.StatusSeeOther, "/admin?tab=settings")
+		return
+	}
 	// Use SetHostname function to validate and save the hostname
 	// This will handle validation and database persistence
 	err = processor.SetHostname(hostname, s.DB)
 	if err != nil {
 		session.SetError("Failed to set hostname: " + err.Error())
-		c.Redirect(http.StatusSeeOther, "/admin")
+		c.Redirect(http.StatusSeeOther, "/admin?tab=settings")
 		return
 	}
 
-	// Set success message based on whether hostname was set or cleared
-	if hostname == "" {
-		session.SetSuccess("NNTP hostname cleared successfully")
-	} else {
-		session.SetSuccess("NNTP hostname set to: " + hostname)
-	}
+	session.SetSuccess("NNTP hostname set to: " + hostname)
 
-	// Redirect back to admin page
-	c.Redirect(http.StatusSeeOther, "/admin")
+	// Redirect back to admin settings tab
+	c.Redirect(http.StatusSeeOther, "/admin?tab=settings")
 }
