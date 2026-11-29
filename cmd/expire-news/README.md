@@ -48,7 +48,7 @@ The `expire-news` tool manages article lifecycle in newsgroups by providing two 
 | `-dry-run` | Preview mode - show what would be deleted | false |
 | `-force` | Required for actual deletions | false |
 | `-batch-size` | Articles to process per batch (1-10000) | 1000 |
-| `-trim-history` | Also remove deleted articles from the message-id history index | false |
+| `-trim-history` | Trim history locations at least 24 hours after article deletion | false |
 | `-data` | Data directory | `./data` |
 | `-help` | Show usage examples and exit | false |
 
@@ -102,19 +102,23 @@ By default expired or pruned articles **stay in the message-id history index**
 (`<data>/history`), INN-style "remember": the server keeps rejecting them as duplicates
 when a peer or fetcher offers them again.
 
-With `-trim-history` (live mode only, ignored with `-dry-run`) the message-ids of the
-deleted articles are read inside the delete transaction and, after the commit, this
-group's ID is removed from their history entries. An entry without any group left is
-deleted. Crossposts stay in the index for their other groups.
-The article numbers of the deleted rows are read too and passed with the removal; the
-group's token is removed whatever number it held (also an old plain `groupID` token), and the
-`groupID:articleNum` tokens of the other groups (local `Xref:`) stay as they are.
+With `-trim-history` (live mode only), each deletion schedules a history trim
+in the same group database transaction. A later `-trim-history` run for that
+group removes the deleted location once it has been kept for 24 hours. Run the
+command on a schedule to process due trims, including on days when there are
+no new deletions. An entry without any group left is deleted. Crossposts keep
+their other locations, and an article restored to the group keeps its history.
+A later deletion without `-trim-history` cancels any older scheduled trim
+for that location. Run large trim backlogs off-peak. The command holds the
+group write transaction while each batch of history removals commits, so
+writers for that group may wait.
 
 ```bash
 ./expire-news -group '$all' -days 30 -force -trim-history
 ```
 
-The whole index can also be trimmed later with `history-rebuild -trim`.
+A manual `history-rebuild -trim` reconciles the whole index immediately and can
+remove history still within the one-day window.
 
 ### Articles without date_sent
 
@@ -147,10 +151,14 @@ CREATE TABLE newsgroups (
 4. **Transaction Safety**: Each batch is deleted in one group database transaction (articles,
    threads and the thread caches `tree_stats`, `cached_trees`, `thread_cache`); the spam flags of the
    deleted articles in the main database are removed afterwards
-5. **Counter Updates**: Automatically updates the newsgroup's `message_count`, `last_article` and the
-   water marks `LIST ACTIVE` prints (`high_water` = `last_article`, `low_water` = lowest remaining
-   article; an emptied group keeps its place: `low_water` = next article number = `last_article` + 1).
-   The count and the marks include hidden articles; `LIST ACTIVE` prints `last_article` and `low_water`
+5. **Counter Updates**: After each committed batch, expiry subtracts the number of rows
+   actually deleted from `message_count`. It raises `low_water` to the first surviving
+   article number, or to the next article number if the group is empty. The batch
+   writer normally publishes `last_article` and `high_water`. Expiry raises them to
+   at least the last assigned number so deleting a row before the writer reads
+   back its number cannot leave the high marks behind. The group delete and
+   catalog update commit separately. Catalogs with existing counter drift or a
+   failure between those commits may need a one-time catalog repair.
 6. **Progress Logging**: Detailed logging of operations and progress
 
 ## Performance Considerations
