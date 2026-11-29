@@ -8,6 +8,7 @@ package database
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -609,5 +610,81 @@ func TestPageSizeGroupPragmaOrder(t *testing.T) {
 	}
 	if len(idx) != 3 || idx["page_size"] >= idx["journal_mode"] || idx["journal_mode"] >= idx["cache_size"] {
 		t.Fatalf("group pragma order %v (list %q), want page_size < journal_mode < cache_size", idx, list)
+	}
+}
+
+// A waiter on a FAILED entry gets errGroupDBInitFailed with the creator's cause: temporary when
+// the cause is busy/locked, not otherwise. With the file held exclusively, every concurrent
+// open of the group fails with an error IsGroupDBTemporary accepts.
+func TestPageSizeInitFailedKeepsCause(t *testing.T) {
+	busy := &GroupDB{state: stateFAILED, initErr: fmt.Errorf("migrate: %w", sqlite3.Error{Code: sqlite3.ErrBusy})}
+	if err := busy.initFailedErr("g"); !errors.Is(err, errGroupDBInitFailed) || !IsGroupDBTemporary(err) {
+		t.Fatalf("busy cause: %v, want errGroupDBInitFailed and temporary", err)
+	}
+	other := &GroupDB{state: stateFAILED, initErr: errors.New("disk I/O error")}
+	if err := other.initFailedErr("g"); !errors.Is(err, errGroupDBInitFailed) || IsGroupDBTemporary(err) {
+		t.Fatalf("other cause: %v, want errGroupDBInitFailed and not temporary", err)
+	}
+
+	db := psFreshDB(t, false, 0)
+	group := w0Name("pagesize.waiters")
+	path := psSeed(t, db, group)
+	saved := groupConnPragmas.Load()
+	short := make([]string, 0, len(*saved))
+	for _, p := range *saved {
+		if strings.HasPrefix(p, "PRAGMA busy_timeout") {
+			p = "PRAGMA busy_timeout = 200"
+		}
+		short = append(short, p)
+	}
+	groupConnPragmas.Store(&short)
+	t.Cleanup(func() { groupConnPragmas.Store(saved) })
+
+	holder, err := sql.Open("sqlite3", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer holder.Close()
+	hc, err := holder.Conn(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer hc.Close()
+	var mode string
+	if err := hc.QueryRowContext(context.Background(), "PRAGMA journal_mode = DELETE").Scan(&mode); err != nil || mode != "delete" {
+		t.Fatalf("holder journal_mode DELETE: %q %v", mode, err)
+	}
+	if _, err := hc.ExecContext(context.Background(), "BEGIN EXCLUSIVE"); err != nil {
+		t.Fatal(err)
+	}
+
+	const openers = 4
+	errs := make(chan error, openers)
+	start := make(chan struct{})
+	for i := 0; i < openers; i++ {
+		go func() {
+			<-start
+			g, err := db.GetGroupDB(group)
+			if err == nil {
+				g.Return()
+			}
+			errs <- err
+		}()
+	}
+	close(start)
+	for i := 0; i < openers; i++ {
+		if err := <-errs; !IsGroupDBTemporary(err) {
+			t.Errorf("open %d while the file is held: %v, want a temporary error", i, err)
+		}
+	}
+	if _, err := hc.ExecContext(context.Background(), "ROLLBACK"); err != nil {
+		t.Fatal(err)
+	}
+	g, err := db.GetGroupDB(group)
+	if err != nil {
+		t.Fatalf("GetGroupDB after the lock was released: %v", err)
+	}
+	if err := db.ForceCloseGroupDB(g); err != nil {
+		t.Fatal(err)
 	}
 }

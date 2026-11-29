@@ -53,6 +53,19 @@ type GroupDB struct {
 	Idle         time.Time // Last time this group was used
 	Workers      int64     // how many are working with this DB
 	DB           *sql.DB   // Single database containing articles, overview, threads, etc.
+	initErr      error     // why the initialization failed (state FAILED; guarded by mux)
+}
+
+// initFailedErr is the error a waiter on a FAILED entry returns: errGroupDBInitFailed with the
+// creator's init error, so IsGroupDBTemporary sees a busy/locked cause.
+func (dbs *GroupDB) initFailedErr(groupName string) error {
+	dbs.mux.RLock()
+	cause := dbs.initErr
+	dbs.mux.RUnlock()
+	if cause == nil {
+		return fmt.Errorf("failed to get group database %s: %w", groupName, errGroupDBInitFailed)
+	}
+	return fmt.Errorf("failed to get group database %s: %w: %w", groupName, errGroupDBInitFailed, cause)
 }
 
 // NewsgroupDBsIDcache cache maps newsgroup IDs to names
@@ -138,7 +151,7 @@ func (db *Database) GetGroupDB(groupName string) (*GroupDB, error) {
 			failed := waitingOn.state == stateFAILED
 			waitingOn.mux.RUnlock()
 			if failed {
-				return nil, fmt.Errorf("failed to get group database %s: %w", groupName, errGroupDBInitFailed)
+				return nil, waitingOn.initFailedErr(groupName)
 			}
 			waitingOn = nil
 		}
@@ -183,7 +196,7 @@ func (db *Database) GetGroupDB(groupName string) (*GroupDB, error) {
 			return groupDB, nil
 		}
 		if state == stateFAILED {
-			return nil, fmt.Errorf("failed to get group database %s: %w", groupName, errGroupDBInitFailed)
+			return nil, groupDB.initFailedErr(groupName)
 		}
 		// init (or, defensively, CLOSED): wait and look it up again
 		if time.Now().After(deadline) {
@@ -208,6 +221,7 @@ func (db *Database) initGroupDB(groupDB *GroupDB) error {
 		groupDB.mux.Lock()
 		if groupDB.state == 0 {
 			groupDB.state = stateFAILED
+			groupDB.initErr = err
 		}
 		groupDB.DB = nil
 		if db.groupDB[groupName] == groupDB {
