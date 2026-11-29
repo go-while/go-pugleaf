@@ -318,9 +318,12 @@ the hand-over goroutine is at and the one the reader is queueing; the articles t
 are among them), on top of what the batch writer holds (`-max-queue`). Each one is a whole
 article, up to `-max-article-size` (1 MiB by default; with `-max-article-size 0` there is no
 limit per article). This multiplies with `-parallel`: `-workers 64` can hold 258 articles per
-input, several hundred MiB with large articles, and `-parallel 4` four times that. `-parallel` splits the work across inputs, `-workers` within
-one; on a large single archive (a gmane `.tar.gz`) `-workers` is the one that helps. `-workers 1`
-reads, parses and hands over in one goroutine.
+input, several hundred MiB with large articles, and `-parallel 4` four times that.
+
+`-parallel` splits the work across inputs, `-workers` within one; on a large single archive (a
+gmane `.tar.gz`) `-workers` is the one that helps. `-workers 1` reads, parses and hands over in
+one goroutine. The default counts the CPUs the machine has (Go's `runtime.NumCPU`), not a
+container's CPU quota: in a container with a quota, set `-workers` to the CPUs it may use.
 
 The batch writer can start a group as soon as `-max-batch` articles are queued for it. Smaller
 groups flush on a timer that runs sooner as the backlog grows. The writer brakes the readers

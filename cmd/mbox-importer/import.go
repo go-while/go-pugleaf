@@ -298,6 +298,9 @@ func readMbox(src *source, opts *runOptions, sink inputSink, stop <-chan struct{
 			return c, errStopped
 		default:
 		}
+		if admissionStopped(c, sink) {
+			return c, errStopped // the sink refused an article because of the stop
+		}
 		msg, err := src.Stream.ReadMessage()
 		if err == io.EOF {
 			return c, nil
@@ -342,12 +345,16 @@ func handleMessage(c *counters, rawHead []string, bodyReader io.Reader, opts *ru
 	}
 	body, isBinary, tooBig := readBody(bodyReader, opts.keepBinary, maxBody)
 	if tooBig {
-		unlock := lockCounters(sink)
+		msgid, _ := headerField(rawHead, "Message-ID")
+		line := fmt.Sprintf("[MBOX-IMPORT] skipped msgid=%q: article over -max-article-size %d bytes", msgid, opts.maxArticleSize)
+		if p, ok := sink.(*pipeline); ok {
+			// counted by the submitter in its place in the file, like the parsed articles
+			p.skip(c, skipTooBig, listsOwnGroup(rawHead, opts), line)
+			return
+		}
 		c.Skipped[skipTooBig]++
 		c.noteOwn(rawHead, opts)
-		unlock()
-		msgid, _ := headerField(rawHead, "Message-ID")
-		log.Printf("[MBOX-IMPORT] skipped msgid=%q: article over -max-article-size %d bytes", msgid, opts.maxArticleSize)
+		log.Print(line)
 		return
 	}
 	if isMboxrdQuoted(rawHead) {
