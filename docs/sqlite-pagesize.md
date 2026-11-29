@@ -70,7 +70,9 @@ skipped and the run exits 1.
 ## Notes
 
 - Small databases grow: every table and index takes at least one page, so an empty group
-  database is about 2 MiB with 64 KiB pages instead of about 150 KiB (lz4 compresses the empty
-  space on ZFS).
+  database is about 2.2 MB with 64 KiB pages instead of about 150 KB, and an empty history index
+  (16 files with 256 tables and 256 indexes each) about 540 MB instead of 35 MB (lz4 compresses
+  the empty space on ZFS). Use `-sqlite-page-size 4096` for small installations on other
+  filesystems.
 - `wal_autocheckpoint` is still a page count (2000 for group databases and history files, 1000
   for the main database), so a WAL file grows to more bytes before a checkpoint with larger pages.
