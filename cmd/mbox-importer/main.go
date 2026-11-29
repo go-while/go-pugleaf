@@ -63,6 +63,9 @@ func runWith(args []string, stopChan <-chan struct{}) (code int) {
 		useHistory      = fs.Bool("history", true, "maintain and use the message-id history index (<data>/history)")
 		histCacheMB     = fs.Int("history-cache-mb", 0, fmt.Sprintf("SQLite page cache of the history index, private to each connection, in MiB (0 = default 8000 KiB; sensible: a few tens; the total can reach 128 x the value: 8 connections per file, 16 files; at most %d, larger values are clamped)", history.MaxPageCacheMB))
 		histMmapMB      = fs.Int("history-mmap-mb", 0, fmt.Sprintf("SQLite mmap size of the history index per connection in MiB, the setting that shares memory: mapped pages are the kernel page cache (0 = default 16; at most %d, SQLite's own limit, larger values are clamped). On ZFS the mapped pages are held on top of the ARC, so the ARC size matters more there; a disk I/O error on a mapped page ends the process with SIGBUS", history.MaxMmapMB))
+		pageSize        = fs.Int("sqlite-page-size", database.DefaultSQLitePageSize, "SQLite page size of databases created by this run (main, group and history files; a power of two, 4096-65536; 65536 suits a ZFS recordsize of 64K) and the target of -convert-pagesize; existing files keep theirs")
+		convertPS       = fs.Bool("convert-pagesize", false, "rewrite a group database whose page size differs from -sqlite-page-size when the run first opens it (VACUUM, as large again on disk while it runs; only when no other process has the file open, else it is skipped, logged once and tried again on a later open; a failure leaves the database as it was and the import goes on)")
+		convertPSMaxMB  = fs.Int("convert-pagesize-max-mb", 0, "with -convert-pagesize: leave group databases larger than this many MiB as they are (0 = no limit); the writer of a group waits while its file is converted")
 		forceGroup      = fs.String("group", "", "file every article into this group (default: the input's own group when the article lists it, else the first group of its Newsgroups header, see -foreign)")
 		groupFromName   = fs.Bool("group-from-name", false, "file every article of an input into the group named by its file name (de.comm.foo.mbox.gz -> de.comm.foo); not with -group")
 		foreignFlag     = fs.String("foreign", foreignSkip, "an article in an input whose file name names a group or hierarchy (alt.test.20141010.mbox.gz, free.pt.mbox.7z) that lists neither that group nor a group below it: skip (counted as skipped foreign) or file (into the first group of its Newsgroups header); no effect with -group, -group-from-name or a name without a dot")
@@ -195,6 +198,14 @@ func runWith(args []string, stopChan <-chan struct{}) (code int) {
 		fmt.Fprintf(fs.Output(), "mbox-importer: -commit-timeout %v is negative\n", *commitTimeout)
 		return 2
 	}
+	if !database.ValidSQLitePageSize(*pageSize) {
+		fmt.Fprintf(fs.Output(), "mbox-importer: -sqlite-page-size %d is not a power of two in %d-%d\n", *pageSize, database.MinSQLitePageSize, database.MaxSQLitePageSize)
+		return 2
+	}
+	if *convertPSMaxMB < 0 {
+		fmt.Fprintf(fs.Output(), "mbox-importer: -convert-pagesize-max-mb %d is negative\n", *convertPSMaxMB)
+		return 2
+	}
 	if *parallel < 1 || *parallel > maxParallel {
 		fmt.Fprintf(fs.Output(), "mbox-importer: -parallel %d is not in 1-%d\n", *parallel, maxParallel)
 		return 2
@@ -252,6 +263,7 @@ func runWith(args []string, stopChan <-chan struct{}) (code int) {
 	// SQLite memory of the history index, read by processor.NewProcessorE (0 = default)
 	processor.HistoryPageCacheMB = *histCacheMB
 	processor.HistoryMmapMB = *histMmapMB
+	history.NewShardPageSize = *pageSize // page size of history files this run creates
 	database.GlobalDateParser = processor.ParseNNTPDate
 
 	stop := stopChan
@@ -345,6 +357,12 @@ func runWith(args []string, stopChan <-chan struct{}) (code int) {
 	cfg.MaxDBbatch = *maxBatch // articles per group database transaction (db_batch.go)
 	cfg.MaxQueued = queueSize  // queued over all groups before the batch divider brakes (db_batch.go)
 	cfg.DisableThreading = *noThreading
+	cfg.PageSize = *pageSize
+	cfg.ConvertPageSize = *convertPS
+	cfg.ConvertPageSizeMaxMB = *convertPSMaxMB
+	if *convertPS {
+		log.Printf("[MBOX-IMPORT] -convert-pagesize: group databases are rewritten with %d byte pages when first opened (max %d MiB, 0 = no limit)", *pageSize, *convertPSMaxMB)
+	}
 	if *noThreading {
 		log.Printf("[MBOX-IMPORT] -no-threading: articles are stored without threads; run recover-db -rebuild-threads for each imported group afterwards")
 	}
@@ -546,6 +564,7 @@ func usage(fs *flag.FlagSet) {
 	fmt.Fprintln(out, "  mbox-importer -data ./data-test-mbox -parallel 4 -max-batch 500 /archive/usenet/")
 	fmt.Fprintln(out, "  mbox-importer -data ./data-test-mbox -group-from-name -parallel 4 /archive/uat-mbox/   # de.comm.foo.mbox.gz -> de.comm.foo")
 	fmt.Fprintln(out, "  mbox-importer -data ./data-test-mbox -status                                         # what the tracking database knows")
+	fmt.Fprintln(out, "  mbox-importer -data ./data-test-mbox -convert-pagesize -convert-pagesize-max-mb 2048 /archive/usenet/   # 64 KiB pages for the touched groups")
 	fmt.Fprintln(out, "  mbox-importer -data ./data-test-mbox -dry-run -drop-empty-groups empty.txt          # then again without -dry-run")
 	fmt.Fprintln(out, "  mbox-importer -data ./data-test-mbox -from-iafetch /archive.org/.iafetch/iafetch.sqlite -group-from-name -parallel 4 -follow 10m")
 	fmt.Fprintln(out, "Exit codes: 0 ok, 1 input, article, commit or database error, 2 bad command line, 130 stopped by a signal")

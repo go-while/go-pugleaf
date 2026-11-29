@@ -24,7 +24,9 @@ var ENABLE_ARTICLE_CACHE = true
 var NNTP_AUTH_CACHE_TIME = 15 * time.Minute
 var NO_CACHE_BOOT = false // set true in fetcher/main.go
 
-var SQLITE_cache_size = 2000 // 2000 pages or -2000 = 2 MB
+// SQLITE_cache_size is the page cache of a group DB connection; negative = KiB, so the memory
+// does not depend on the page size: -8000 is the 2000 pages of 4 KiB used before 64 KiB pages.
+var SQLITE_cache_size = -8000
 var SQLITE_busy_timeout = 30000
 var SQLITE_foreign_keys = "ON"
 var SQLITE_temp_store = "MEMORY"
@@ -67,6 +69,12 @@ type Database struct {
 	bgStop        chan struct{}
 	bgStopOnce    sync.Once
 	initResetOnce sync.Once // Shutdown resets INIT at most once per Database
+
+	// pageSizeSkip holds the group databases DBConfig.ConvertPageSize did not convert in this
+	// run (convertGroupDBOnOpen): busy ones are logged once and tried again on a later open,
+	// failed and too large ones are not tried again. Created on first use.
+	pageSizeSkipMu sync.Mutex
+	pageSizeSkip   map[string]ConvertStatus
 }
 
 // Config represents database configuration
@@ -83,7 +91,8 @@ type DBConfig struct {
 	// Performance settings
 	WALMode      bool   // Write-Ahead Logging
 	SyncMode     string // OFF, NORMAL, FULL
-	CacheSize    int    // KB
+	CacheSize    int    // negative = KiB (PRAGMA cache_size), independent of the page size
+	PageSize     int    // page size of new databases (0 or invalid = DefaultSQLitePageSize); existing files keep theirs
 	TempStore    string // MEMORY, FILE
 	MaxDBbatch   int    // maximum number of DB operations in a batch
 	MaxDBthreads int    // maximum number of concurrent DB batch threads
@@ -95,6 +104,13 @@ type DBConfig struct {
 	// -no-threading). recover-db -rebuild-threads builds the threads later, reply_count
 	// included (RebuildThreadsFromScratch step 6).
 	DisableThreading bool
+
+	// ConvertPageSize rewrites a group database whose page size differs from PageSize the first
+	// time this process opens it (VACUUM on a connection of its own, only when no other
+	// connection has the file open; see convertGroupDBOnOpen). ConvertPageSizeMaxMB > 0 leaves
+	// larger files alone.
+	ConvertPageSize      bool
+	ConvertPageSizeMaxMB int
 
 	// Backup settings
 	BackupEnabled  bool
@@ -117,6 +133,7 @@ func DefaultDBConfig() (dbconfig *DBConfig) {
 		WALMode:            true,
 		SyncMode:           "NORMAL",
 		CacheSize:          -16384, // -16384 == 1024 KB * 16384 = 16MB cache
+		PageSize:           DefaultSQLitePageSize,
 		TempStore:          "MEMORY",
 		BackupEnabled:      SQLITE_BACKUP_ENABLED,
 		BackupInterval:     SQLITE_BACKUP_INTERVAL,
@@ -423,6 +440,8 @@ func (db *Database) buildMainConnPragmas() []string {
 		fmt.Sprintf("PRAGMA cache_size = %d", db.dbconfig.CacheSize),
 		fmt.Sprintf("PRAGMA temp_store = %s", db.dbconfig.TempStore),
 		"PRAGMA mmap_size = 0",
+		// before journal_mode: a new file gets its page size when WAL mode writes page 1
+		fmt.Sprintf("PRAGMA page_size = %d", effectivePageSize(db.dbconfig.PageSize)),
 	}
 
 	if db.dbconfig.WALMode {
@@ -454,6 +473,9 @@ func (db *Database) ensureGroupConnPragmas() {
 			fmt.Sprintf("PRAGMA synchronous = %s", SQLITE_sync_mode),
 			fmt.Sprintf("PRAGMA cache_size = %d", SQLITE_cache_size),
 			fmt.Sprintf("PRAGMA temp_store = %s", SQLITE_temp_store),
+			// before journal_mode: a new file gets its page size when WAL mode writes page 1
+			// (no effect on an existing file, see ConvertPageSize)
+			fmt.Sprintf("PRAGMA page_size = %d", effectivePageSize(db.dbconfig.PageSize)),
 		}
 
 		if db.dbconfig.WALMode {
