@@ -43,7 +43,7 @@ func readAllMessages(t *testing.T, src *source) []testMessage {
 		if err != nil {
 			t.Fatalf("ReadMessage: %v", err)
 		}
-		body, _, _ := readBody(msg.BodyReader(), true, -1)
+		body, _, _, _ := readBody(msg.BodyReader(), true, -1)
 		out = append(out, testMessage{head: msg.Headers(), body: body})
 	}
 }

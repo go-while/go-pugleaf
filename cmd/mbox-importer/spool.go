@@ -125,10 +125,9 @@ type spoolWalker struct {
 // its name: the walk carries on, the input is still marked done and the exit code is
 // unchanged (a re-walk of a read-only image would only read the same bad blocks again).
 // A one-article file is read whole before it is handed over, so a read error never stores a
-// truncated article; an mbox file and an A-news batch are streamed, so a read error in one
-// of them is recorded in FileErrors, but the message it cut short is handed over as if the
-// file had ended there. StoppedEarly is only set by a stuck mbox parser inside the spool, as
-// it is for an mbox input.
+// truncated article. An mbox file and an A-news batch are streamed; a file read error
+// counts in FileErrors and the article interrupted by it is discarded. StoppedEarly
+// records a stuck mbox parser inside the spool.
 func readSpool(fsys fs.FS, label string, opts *runOptions, sink inputSink, stop <-chan struct{}) (*counters, error) {
 	w := newSpoolWalker(fsys, label, opts, sink, stop)
 	if w.stopped() {
@@ -332,7 +331,9 @@ func (w *spoolWalker) readArticleFile(name string, peek []byte, f io.Reader) {
 	}
 	w.body.Reset(body)
 	w.c.Read++
-	handleMessage(w.c, head, &w.body, w.opts, w.sink)
+	if err := handleMessage(w.c, head, &w.body, w.opts, w.sink); err != nil {
+		w.fileError(name, "read", err)
+	}
 	w.progress()
 }
 
@@ -406,7 +407,12 @@ func (w *spoolWalker) readMboxMessages(name string, stream *mbox.MboxStream) err
 		}
 		lastErr = ""
 		w.c.Read++
-		handleMessage(w.c, msg.Headers(), msg.BodyReader(), w.opts, w.sink)
+		if err := handleMessage(w.c, msg.Headers(), msg.BodyReader(), w.opts, w.sink); err != nil {
+			if w.rest.err != nil {
+				return nil // countReadError records the damaged spool file once.
+			}
+			countBodyError(w.c, w.sink, fmt.Sprintf("[MBOX-IMPORT] spool file=%q: mbox %q: %v", w.label, name, err))
+		}
 		w.progress()
 	}
 	if misses, samples := stream.NearMisses(); misses > 0 {
@@ -439,7 +445,9 @@ func (w *spoolWalker) readANewsFile(name string, peek []byte, f io.Reader) error
 		}
 		emitted++
 		w.c.Read++
-		handleMessage(w.c, head, body, w.opts, w.sink)
+		if err := handleMessage(w.c, head, body, w.opts, w.sink); err != nil && w.rest.err == nil {
+			w.fileError(name, "read", err)
+		}
 		w.progress()
 	})
 	if err != nil {

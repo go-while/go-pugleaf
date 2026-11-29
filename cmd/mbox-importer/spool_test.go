@@ -500,11 +500,8 @@ func TestMboxSpoolReadErrorMbox(t *testing.T) {
 	if c.Files != 1 || c.FileErrors != 1 || c.Errors != 0 {
 		t.Errorf("files=%d file-errors=%d errors=%d, want 1 1 0", c.Files, c.FileErrors, c.Errors)
 	}
-	// the mbox parser turns the read error into io.EOF, so the message it was in the
-	// middle of is handed over as if the file ended there; FileErrors is what says the
-	// file was damaged (an mbox file is streamed, not read whole like a one-article file)
-	if c.Read != 1 {
-		t.Errorf("read=%d, want the message the error cut short", c.Read)
+	if c.Read != 1 || len(sink.ids) != 0 {
+		t.Errorf("read=%d stored=%q, want one failed read and no stored article", c.Read, sink.ids)
 	}
 }
 
