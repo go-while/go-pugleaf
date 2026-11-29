@@ -53,7 +53,7 @@ func adfExpireCount(t *testing.T, g *database.GroupDB, query string) int {
 // cached_trees and tree_stats rows (INT-5); other threads keep theirs.
 func TestAdfExpireDeletesDerivedThreadRows(t *testing.T) {
 	g := adfExpireGroupDB(t)
-	if err := deleteArticles(g, []int64{1, 2, 3}, historyTrim{}); err != nil {
+	if _, err := deleteArticles(g, []int64{1, 2, 3}, 0); err != nil {
 		t.Fatalf("deleteArticles: %v", err)
 	}
 	for _, table := range []string{"thread_cache", "cached_trees", "tree_stats"} {
@@ -79,7 +79,7 @@ func TestAdfExpireDeletesDerivedThreadRows(t *testing.T) {
 // minimal schema) still deletes its articles.
 func TestAdfExpireDerivedRowsMissingTables(t *testing.T) {
 	g := toolsTestGroupDB(t)
-	if err := deleteArticles(g, []int64{1}, historyTrim{}); err != nil {
+	if _, err := deleteArticles(g, []int64{1}, 0); err != nil {
 		t.Fatalf("deleteArticles without derived tables: %v", err)
 	}
 	if n := adfExpireCount(t, g, "SELECT COUNT(*) FROM articles"); n != 4 {
