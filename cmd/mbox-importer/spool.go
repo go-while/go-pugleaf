@@ -355,7 +355,13 @@ func (w *spoolWalker) readMboxFile(name string, peek []byte, f io.Reader) error 
 	}
 	// the counts before this file: an mbox named after a group whose importable articles
 	// were all skipped as foreign fails the spool input (markAllForeign); with -workers N
-	// the articles before and in the file are counted first (flushCounters)
+	// the articles before and in the file are counted first (flushCounters). Only a file
+	// whose articles targetGroup can skip as foreign (no -group, -foreign skip and a group
+	// in its name) can fail that way: for every other file the check, and the two flushes
+	// that make the pipeline wait, are left out.
+	if w.opts.group != "" || !foreignSkips(w.opts) {
+		return w.readMboxMessages(name, stream)
+	}
 	flushCounters(w.sink)
 	since := w.c.mark()
 	defer func() {
@@ -368,6 +374,11 @@ func (w *spoolWalker) readMboxFile(name string, peek []byte, f io.Reader) error 
 				w.c.Skipped[skipForeign]-since.foreign)
 		}
 	}()
+	return w.readMboxMessages(name, stream)
+}
+
+// readMboxMessages runs the per-message loop of readMboxFile over the opened mbox file.
+func (w *spoolWalker) readMboxMessages(name string, stream *mbox.MboxStream) error {
 	lastErr := ""
 	for {
 		if w.stopped() {

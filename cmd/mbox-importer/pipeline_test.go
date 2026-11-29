@@ -200,9 +200,18 @@ func (s ppCheckedSink) handleChecked(msgid string, _ *models.Article, checkErr e
 // ppSummary is the counts of a run that must not depend on -workers.
 func ppSummary(r *runSummary) string {
 	c := r.Total
-	return fmt.Sprintf("inputs=%d input-errors=%d stopped=%t marked-done=%d read=%d stored=%d present=%d rejected=%d errors=%d skipped=%s routed=%d own=%d parser-skipped=%d files=%d not-article=%d all-foreign=%d",
+	return fmt.Sprintf("all-foreign=%d ", ppAllForeign(r)) + fmt.Sprintf("inputs=%d input-errors=%d stopped=%t marked-done=%d read=%d stored=%d present=%d rejected=%d errors=%d skipped=%s routed=%d own=%d parser-skipped=%d files=%d not-article=%d all-foreign=%d",
 		r.Inputs, r.InputErrors, r.Stopped, r.MarkedDone, c.Read, c.Stored, c.Present, c.Rejected, c.Errors,
 		c.skippedDetail(), c.routed, c.own, c.ParserSkipped, c.Files, c.NotArticle, c.AllForeign)
+}
+
+// ppAllForeign is the all-foreign files of every input (counters.add does not sum them).
+func ppAllForeign(r *runSummary) int {
+	n := 0
+	for _, c := range r.PerInput {
+		n += c.AllForeign
+	}
+	return n
 }
 
 // ppNoPipelineLeft fails the test when a pipeline goroutine is still running. finish waits
@@ -335,7 +344,51 @@ func TestMboxPipelineSpoolDirectories(t *testing.T) {
 	}
 }
 
-// TestMboxPipelineStop: a stop in the middle of an input ends it right after the article
+// ppMboxGroups is an mbox of articles from..to-1, each listing groups.
+func ppMboxGroups(from, to int, groups string) string {
+	var b strings.Builder
+	for i := from; i < to; i++ {
+		b.WriteString("From nobody Thu Dec  8 13:43:59 2016\n")
+		b.WriteString(ppText(i, groups))
+		b.WriteString("\n")
+	}
+	return b.String()
+}
+
+// TestMboxPipelineSpoolMboxForeign: the all-foreign check of the mbox files in a spool gives
+// the same result with -workers 8 as with -workers 1: with -foreign skip the mbox named after
+// a group none of its articles lists fails the input, with -foreign file nothing does. The
+// mbox without a group in its name and the one-article files around them take no part in it.
+func TestMboxPipelineSpoolMboxForeign(t *testing.T) {
+	root := t.TempDir()
+	spoolWrite(t, root, "DOUG.PRO", ppMboxGroups(0, 40, ppOther))
+	spoolWrite(t, root, ppAlpha+".mbox", ppMboxGroups(100, 160, ppOther)) // all foreign
+	spoolWrite(t, root, "t.pp.beta.mbox", ppMboxGroups(200, 260, "t.pp.beta"))
+	for n := range 40 {
+		spoolWrite(t, root, fmt.Sprintf("t/pp/gamma/%d", n+1), ppText(300+n, "t.pp.gamma"))
+	}
+	for _, foreignFile := range []bool{false, true} {
+		opts := runOptions{spool: true, foreignFile: foreignFile}
+		r1, got1 := ppRun(t, []string{root}, opts, 1, true, nil, nil)
+		r8, got8 := ppRun(t, []string{root}, opts, 8, true, nil, nil)
+		if s1, s8 := ppSummary(r1), ppSummary(r8); s1 != s8 {
+			t.Errorf("-foreign file=%t: counts differ:\n-workers 1: %s\n-workers 8: %s", foreignFile, s1, s8)
+		}
+		if strings.Join(got1, "\n") != strings.Join(got8, "\n") {
+			t.Errorf("-foreign file=%t: articles differ", foreignFile)
+		}
+		wantAllForeign, wantInputErrors := 1, 1
+		if foreignFile {
+			wantAllForeign, wantInputErrors = 0, 0
+		}
+		if ppAllForeign(r8) != wantAllForeign || r8.InputErrors != wantInputErrors {
+			t.Errorf("-foreign file=%t: %s, want all-foreign=%d input-errors=%d",
+				foreignFile, ppSummary(r8), wantAllForeign, wantInputErrors)
+		}
+	}
+}
+
+// TestMboxPipelineStop:a stop in the middle of an input ends it right after the article
 // that saw the stop, with -workers 8 as with -workers 1: the same counts, the articles read
 // ahead are not counted, the input is not marked done, and no pipeline goroutine is left.
 // The small input fits in the queue, so the reader is at its end before the stop.
