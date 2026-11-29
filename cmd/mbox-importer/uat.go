@@ -134,6 +134,7 @@ func importUAT(path string, opts *runOptions, sink articleSink, stop <-chan stru
 		if isBinary {
 			body = nil
 		}
+		noteReaderTooBig(feed, p.TooBig) // Each counts them on this goroutine, before this call
 		handleLines(c, head, body, isBinary, opts, feed)
 		unlock := lockCounters(feed)
 		defer unlock()
@@ -166,12 +167,13 @@ func importUAT(path string, opts *runOptions, sink articleSink, stop <-chan stru
 		// with -workers N the stop can reach the sink after the last message was read
 		stopped = true
 	}
-	if p.TooBig > 0 {
-		// messages over uat.MaxMessageSize (-max-article-size): read past by Each
-		c.Read += p.TooBig
-		c.Skipped[skipTooBig] += p.TooBig
-		c.noteUnknown(p.TooBig, opts) // no header: they may be the package's own articles
-		log.Printf("[MBOX-IMPORT] uat file=%q skipped %d message(s) over -max-article-size", path, p.TooBig)
+	// messages over uat.MaxMessageSize (-max-article-size): read past by Each; with -workers N
+	// and a stop, only those before the article the input stopped at, as with -workers 1
+	if tooBig := readerTooBigAtCut(feed, p.TooBig); tooBig > 0 {
+		c.Read += tooBig
+		c.Skipped[skipTooBig] += tooBig
+		c.noteUnknown(tooBig, opts) // no header: they may be the package's own articles
+		log.Printf("[MBOX-IMPORT] uat file=%q skipped %d message(s) over -max-article-size", path, tooBig)
 	}
 	closeErr := p.Close()
 	if closeErr != nil {
