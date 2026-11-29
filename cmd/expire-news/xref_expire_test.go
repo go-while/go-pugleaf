@@ -121,6 +121,38 @@ func TestExpiryHistoryTrimRetriesFailedFlush(t *testing.T) {
 	}
 }
 
+func TestExpiryHistoryTrimRestartsDelayForRestoredArticle(t *testing.T) {
+	g := toolsTestGroupDB(t)
+	if _, err := deleteArticles(g, []int64{1}, 7); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now()
+	if _, err := g.DB.Exec("UPDATE expire_history_pending SET trim_at = ?", now.UnixNano()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := g.DB.Exec("INSERT INTO articles (article_num, message_id) VALUES (6, '<1@test>')"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := deleteArticles(g, []int64{6}, 7); err != nil {
+		t.Fatal(err)
+	}
+
+	rec := &xrefRecordingRemover{}
+	if err := trimDueHistory(g, rec, now, nil); err != nil {
+		t.Fatal(err)
+	}
+	if len(rec.calls) != 0 {
+		t.Fatalf("old deadline removed a re-expired article: %v", rec.calls)
+	}
+	if err := trimDueHistory(g, rec, time.Now().Add(historyRetentionAfterExpiry), nil); err != nil {
+		t.Fatal(err)
+	}
+	want := []xrefRemoveCall{{"<1@test>", 7, 6}}
+	if !reflect.DeepEqual(rec.calls, want) {
+		t.Fatalf("removals at the new deadline = %v, want %v", rec.calls, want)
+	}
+}
+
 // TestXrefExpireTrimKeepsOtherGroupToken: against the real index, the deleted article's token
 // goes and the crosspost's token of the other group stays (with its number once the writer
 // stores numbers).
