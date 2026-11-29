@@ -46,6 +46,17 @@ func psOpenShards(t *testing.T, dir string, pageSize int) {
 	if mode != "wal" {
 		t.Errorf("journal_mode %q, want wal", mode)
 	}
+	// the checkpoint follows the page size of the opened file
+	var ps, walPages int64
+	if err := s.DBPools[0].DB.QueryRow("PRAGMA page_size").Scan(&ps); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.DBPools[0].DB.QueryRow("PRAGMA wal_autocheckpoint").Scan(&walPages); err != nil {
+		t.Fatal(err)
+	}
+	if want := WALCheckpointPages(WALAutoCheckpointBytes, int(ps)); walPages != want {
+		t.Errorf("wal_autocheckpoint %d with page size %d, want %d", walPages, ps, want)
+	}
 	if err := s.Close(); err != nil {
 		t.Fatal(err)
 	}

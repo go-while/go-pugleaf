@@ -66,6 +66,7 @@ func runWith(args []string, stopChan <-chan struct{}) (code int) {
 		pageSize        = fs.Int("sqlite-page-size", database.DefaultSQLitePageSize, "SQLite page size of main and group databases created by this run (a power of two, 4096-65536; best equal to the ZFS recordsize of the dataset) and the target of -convert-pagesize; existing files keep theirs")
 		histPageSize    = fs.Int("history-page-size", history.DefaultShardPageSize, "SQLite page size of history index files created by this run (a power of two, 4096-65536); existing files keep theirs (history-rebuild -convert-pagesize)")
 		convertPS       = fs.Bool("convert-pagesize", false, "rewrite a group database whose page size differs from -sqlite-page-size when the run first opens it (VACUUM, as large again on disk while it runs; only when no other process has the file open, else it is skipped, logged once and tried again on a later open; a failure leaves the database as it was and the import goes on)")
+		convertPSMinMB  = fs.Int("convert-pagesize-min-mb", database.DefaultConvertPageSizeMinMB, "with -convert-pagesize: leave group databases smaller than this many MiB as they are, only counted in the log (0 = no minimum): every table and index takes at least one page, so a small database grows (an empty one from about 151 KB to 2.2 MB with 64 KiB pages)")
 		convertPSMaxMB  = fs.Int("convert-pagesize-max-mb", 0, "with -convert-pagesize: leave group databases larger than this many MiB as they are (0 = no limit); the writer of a group waits while its file is converted")
 		forceGroup      = fs.String("group", "", "file every article into this group (default: the input's own group when the article lists it, else the first group of its Newsgroups header, see -foreign)")
 		groupFromName   = fs.Bool("group-from-name", false, "file every article of an input into the group named by its file name (de.comm.foo.mbox.gz -> de.comm.foo); not with -group")
@@ -203,8 +204,8 @@ func runWith(args []string, stopChan <-chan struct{}) (code int) {
 		fmt.Fprintf(fs.Output(), "mbox-importer: -sqlite-page-size %d / -history-page-size %d: not a power of two in %d-%d\n", *pageSize, *histPageSize, database.MinSQLitePageSize, database.MaxSQLitePageSize)
 		return 2
 	}
-	if *convertPSMaxMB < 0 {
-		fmt.Fprintf(fs.Output(), "mbox-importer: -convert-pagesize-max-mb %d is negative\n", *convertPSMaxMB)
+	if *convertPSMaxMB < 0 || *convertPSMinMB < 0 {
+		fmt.Fprintf(fs.Output(), "mbox-importer: -convert-pagesize-min-mb %d / -convert-pagesize-max-mb %d: negative\n", *convertPSMinMB, *convertPSMaxMB)
 		return 2
 	}
 	if *parallel < 1 || *parallel > maxParallel {
@@ -361,8 +362,9 @@ func runWith(args []string, stopChan <-chan struct{}) (code int) {
 	cfg.PageSize = *pageSize
 	cfg.ConvertPageSize = *convertPS
 	cfg.ConvertPageSizeMaxMB = *convertPSMaxMB
+	cfg.ConvertPageSizeMinMB = *convertPSMinMB
 	if *convertPS {
-		log.Printf("[MBOX-IMPORT] -convert-pagesize: group databases are rewritten with %d byte pages when first opened (max %d MiB, 0 = no limit)", *pageSize, *convertPSMaxMB)
+		log.Printf("[MBOX-IMPORT] -convert-pagesize: group databases are rewritten with %d byte pages when first opened (min %d MiB, max %d MiB, 0 = no limit)", *pageSize, *convertPSMinMB, *convertPSMaxMB)
 	}
 	if *noThreading {
 		log.Printf("[MBOX-IMPORT] -no-threading: articles are stored without threads; run recover-db -rebuild-threads for each imported group afterwards")

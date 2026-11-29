@@ -42,7 +42,15 @@ func TestConvertGroupsPageSize(t *testing.T) {
 	}
 
 	groups := []*models.Newsgroup{{Name: missing}, {Name: group}}
-	tot := convertGroupsPageSize(context.Background(), dataDir, groups, database.DefaultSQLitePageSize, 0, true)
+	// -convert-pagesize-min-mb: the small file is only counted
+	tot := convertGroupsPageSize(context.Background(), dataDir, groups, database.DefaultSQLitePageSize, 1, 0, true)
+	if tot.TooSmall != 1 || tot.Converted != 0 || tot.Missing != 1 {
+		t.Fatalf("min 1 MiB: totals %+v, want 1 too small and 1 missing", tot)
+	}
+	if ps, _, _ := database.ReadSQLitePageSize(path); ps != old {
+		t.Fatalf("min 1 MiB: page size %d, want %d (unchanged)", ps, old)
+	}
+	tot = convertGroupsPageSize(context.Background(), dataDir, groups, database.DefaultSQLitePageSize, 0, 0, true)
 	if tot.Converted != 1 || tot.Missing != 1 || tot.Failed != 0 || tot.Busy != 0 {
 		t.Fatalf("totals %+v, want 1 converted and 1 missing", tot)
 	}
@@ -76,7 +84,7 @@ func TestConvertGroupsPageSize(t *testing.T) {
 	}
 
 	// a second run has nothing to do
-	tot = convertGroupsPageSize(context.Background(), dataDir, groups[1:], database.DefaultSQLitePageSize, 0, false)
+	tot = convertGroupsPageSize(context.Background(), dataDir, groups[1:], database.DefaultSQLitePageSize, 0, 0, false)
 	if tot.Converted != 0 || tot.Unchanged != 1 {
 		t.Fatalf("second run totals %+v", tot)
 	}

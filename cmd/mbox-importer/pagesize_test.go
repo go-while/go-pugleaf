@@ -63,6 +63,7 @@ func TestMboxCmdPageSizeFlags(t *testing.T) {
 		{"page size too large", []string{"-sqlite-page-size", "131072", "x.mbox"}},
 		{"history page size", []string{"-history-page-size", "1000", "x.mbox"}},
 		{"negative max mb", []string{"-convert-pagesize", "-convert-pagesize-max-mb", "-1", "x.mbox"}},
+		{"negative min mb", []string{"-convert-pagesize", "-convert-pagesize-min-mb", "-1", "x.mbox"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if code, _ := miRun(t, tc.args...); code != 2 {
@@ -102,7 +103,7 @@ func TestMboxCmdConvertPageSize(t *testing.T) {
 		miArticle(id4, miAlpha, "fourth")+miArticle(id5, miBeta, "fifth"))
 	logs := &psLogBuffer{}
 	log.SetOutput(logs)
-	code, sum := miRun(t, "-data", data, "-convert-pagesize", in2)
+	code, sum := miRun(t, "-data", data, "-convert-pagesize", "-convert-pagesize-min-mb", "0", in2)
 	log.SetOutput(os.Stderr)
 	if code != 0 {
 		t.Fatalf("second run: exit %d", code)

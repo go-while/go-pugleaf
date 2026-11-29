@@ -169,6 +169,7 @@ func main() {
 		convertPageSize     = flag.Bool("convert-pagesize", false, "Rewrite the group databases of -group with the page size -sqlite-page-size (VACUUM; needs up to twice the file size on disk while it runs) and exit; a database another process has open is skipped (stop the web, NNTP server, fetcher and importers first)")
 		pageSize            = flag.Int("sqlite-page-size", database.DefaultSQLitePageSize, "SQLite page size for -convert-pagesize and for databases created by this run (a power of two, 4096-65536)")
 		convertMaxMB        = flag.Int("convert-pagesize-max-mb", 0, "With -convert-pagesize: leave group databases larger than this many MiB as they are (0 = no limit)")
+		convertMinMB        = flag.Int("convert-pagesize-min-mb", database.DefaultConvertPageSizeMinMB, "With -convert-pagesize: leave group databases smaller than this many MiB as they are, only counted (0 = no minimum): a small database grows with large pages")
 		convertLargestFirst = flag.Bool("convert-largest-first", false, "With -convert-pagesize: convert the largest group databases first")
 	)
 	flag.Parse()
@@ -206,9 +207,9 @@ func main() {
 		log.SetFlags(log.LstdFlags | log.Lshortfile)
 	}
 
-	if !database.ValidSQLitePageSize(*pageSize) || *convertMaxMB < 0 {
-		fmt.Fprintf(os.Stderr, "Error: -sqlite-page-size %d must be a power of two in %d-%d, -convert-pagesize-max-mb %d must not be negative\n",
-			*pageSize, database.MinSQLitePageSize, database.MaxSQLitePageSize, *convertMaxMB)
+	if !database.ValidSQLitePageSize(*pageSize) || *convertMaxMB < 0 || *convertMinMB < 0 {
+		fmt.Fprintf(os.Stderr, "Error: -sqlite-page-size %d must be a power of two in %d-%d, -convert-pagesize-min-mb %d / -max-mb %d must not be negative\n",
+			*pageSize, database.MinSQLitePageSize, database.MaxSQLitePageSize, *convertMinMB, *convertMaxMB)
 		os.Exit(2)
 	}
 
@@ -284,7 +285,7 @@ func main() {
 	// before the next group and interrupts a running VACUUM, which leaves that file as it was)
 	if *convertPageSize {
 		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-		tot := convertGroupsPageSize(ctx, resolvedDataDir, newsgroups, *pageSize, *convertMaxMB, *convertLargestFirst)
+		tot := convertGroupsPageSize(ctx, resolvedDataDir, newsgroups, *pageSize, *convertMinMB, *convertMaxMB, *convertLargestFirst)
 		interrupted := ctx.Err() != nil
 		stop()
 		code := 0
