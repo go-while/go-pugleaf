@@ -36,7 +36,7 @@ func TestConvertGroupsPageSize(t *testing.T) {
 	if database.DefaultSQLitePageSize == 4096 {
 		old = 65536
 	}
-	res, err := database.ConvertPageSize(context.Background(), path, database.ConvertOptions{PageSize: old, JournalMode: "WAL", TempDir: t.TempDir()})
+	res, err := database.ConvertPageSize(context.Background(), path, database.ConvertOptions{PageSize: old, JournalMode: "WAL"})
 	if err != nil || res.Status != database.ConvertDone {
 		t.Fatalf("seed: convert to %d: %v %v", old, res.Status, err)
 	}

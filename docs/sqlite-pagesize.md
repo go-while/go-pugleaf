@@ -1,7 +1,8 @@
 # SQLite page size
 
-go-pugleaf creates new main and group databases with **64 KiB pages** and new history files
-with **16 KiB pages**. Before, every file used SQLite's default of 4 KiB. On ZFS a page smaller
+go-pugleaf creates new group databases with **64 KiB pages** and new history files with
+**16 KiB pages**; a new main database (`cfg/pugleaf.sq3`, many small writes) keeps 4 KiB.
+Before, every file used SQLite's default of 4 KiB. On ZFS a page smaller
 than the dataset's recordsize turns every page write into a read-modify-write of a whole record.
 
 Measured on a ZFS file pool (mbox-mo1 VM, 2026-11-29):
@@ -14,12 +15,12 @@ pages 129 s / 12.9 GiB.)
 
 ## What changes on its own
 
-- New main and group databases get the page size of `-sqlite-page-size` (default
+- New group databases get the page size of `-sqlite-page-size` (default
   `database.DefaultSQLitePageSize`, 65536), new history files that of `-history-page-size`
   (default `history.DefaultShardPageSize`, 16384); both a power of two from 4096 to 65536, in
   `mbox-importer`, `pugleaf-fetcher` and `history-rebuild` (`recover-db` has
   `-sqlite-page-size`); every other tool uses the defaults. Set 4096 to keep the old size for
-  new files.
+  new files. A new main database always gets 4096 (`database.DefaultMainDBPageSize`).
 - Existing files keep their page size (SQLite changes it only with `VACUUM`, and never in WAL
   mode). Nothing is converted unless asked for.
 - The page caches are set in KiB, so the memory per connection does not grow with the page
@@ -32,17 +33,22 @@ pages 129 s / 12.9 GiB.)
 
 ## Converting existing databases
 
-A conversion is a `VACUUM` with the new page size on a connection of its own:
+Stop or update every go-pugleaf process on the data directory before using `-convert-pagesize`.
+
+A conversion is a `VACUUM` with the new page size on a connection of its own (one at a time
+per process):
 
 1. switch the file from WAL to DELETE mode. This needs exclusive access: when another
    connection (web, NNTP server, fetcher, another importer) has the file open, the switch fails
    at once and the file is **skipped** as busy, unchanged;
 2. `temp_store = FILE` with SQLite's temp directory on the data filesystem (`<data>/db` for
-   group databases, `<data>/history` for history files): the copy VACUUM builds is never held in
-   memory. SQLite deletes its temp file as soon as it opens it, so nothing is left behind, even
-   after a crash;
-3. `VACUUM`, check the new page size and `PRAGMA quick_check`;
-4. switch back to WAL mode (on every path once step 1 succeeded).
+   group databases, `<data>/history` for history files; set once at program start, before the
+   first SQLite connection, when `-convert-pagesize` is given): the copy VACUUM builds is never
+   held in memory. SQLite deletes its temp file as soon as it opens it, so nothing is left
+   behind, even after a crash;
+3. `VACUUM` and check the new page size;
+4. switch back to WAL mode (on every path once step 1 succeeded), then `PRAGMA quick_check` on
+   the WAL-mode file, without the exclusive lock.
 
 While it runs the file needs up to **twice its size** on disk (temp copy plus rollback
 journal). VACUUM is atomic: a failure (disk full, I/O error, an interrupt at shutdown) leaves
@@ -63,13 +69,16 @@ listed. `0` converts every size.
     pugleaf-fetcher -data DIR -convert-pagesize [-convert-pagesize-min-mb N] [-convert-pagesize-max-mb N]
 
 A group database is converted the first time the run opens it, before its writer uses it. The
-writer of that group waits meanwhile (other groups go on); `-convert-pagesize-max-mb N` leaves
-files over N MiB alone (logged once) so a writer is not held up for long. A busy file is logged
-once per run and tried again the next time the run opens it; a failed, too large or too small
-one is not tried again in that run. At shutdown one line counts the groups left as they were.
-The batch that opened the database is never lost: after a skip or a failure the database opens
-as it is and the import goes on. While a group is converted, another process that opens the
-same group waits up to its busy timeout (30 s) and may fail that open.
+writer of that group waits meanwhile (other groups go on; while one group converts, another
+group's file opens as it is and is converted on a later open). `-convert-pagesize-max-mb N`
+(default 1024; `0` = no limit) leaves larger files alone (logged once) so a writer is not held
+up for long; convert those offline with `recover-db`. A busy file is logged once per run and
+tried again the next time the run opens it; a failed, too large or too small one is not tried
+again in that run. At shutdown one line counts the groups left as they were. The batch that
+opened the database is not lost: after a skip or a failure the database opens as it is and the
+import goes on. A batch writer in another process that opens the group while it is converted
+gets a busy error and retries every second until the conversion is done (it drops the batch
+only at shutdown); a reader (web, NNTP) gets an error for that request.
 
 ### Group databases offline
 

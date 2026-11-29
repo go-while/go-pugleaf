@@ -18,7 +18,6 @@ func convertHistoryPageSize(ctx context.Context, historyDir string, pageSize int
 	numDBs, _, _ := history.GetShardConfig(history.SHARD_16_256)
 	opt := database.ConvertOptions{
 		PageSize:    pageSize,
-		TempDir:     historyDir,
 		JournalMode: "WAL",
 	}
 	converted, unchanged, missing := 0, 0, 0

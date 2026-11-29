@@ -89,10 +89,13 @@ func TestMboxCmdConvertPageSize(t *testing.T) {
 	alpha, beta := database.GroupDBFile(data, miAlpha), database.GroupDBFile(data, miBeta)
 	mainDB := filepath.Join(data, "cfg", "pugleaf.sq3")
 	hist0 := filepath.Join(data, "history", "hashdb_0.sqlite3")
-	for _, p := range []string{alpha, beta, mainDB} {
+	for _, p := range []string{alpha, beta} {
 		if ps := psPageSize(t, p); ps != oldPS {
 			t.Fatalf("first run: %s has page size %d, want %d", p, ps, oldPS)
 		}
+	}
+	if ps := psPageSize(t, mainDB); ps != database.DefaultMainDBPageSize {
+		t.Fatalf("first run: %s has page size %d, want %d", mainDB, ps, database.DefaultMainDBPageSize)
 	}
 	if ps := psPageSize(t, hist0); ps != histPS {
 		t.Fatalf("first run: %s has page size %d, want %d", hist0, ps, histPS)
@@ -114,8 +117,8 @@ func TestMboxCmdConvertPageSize(t *testing.T) {
 			t.Errorf("%s has page size %d after -convert-pagesize, want %d", p, ps, database.DefaultSQLitePageSize)
 		}
 	}
-	if ps := psPageSize(t, mainDB); ps != oldPS {
-		t.Errorf("%s has page size %d, want %d (not converted on load)", mainDB, ps, oldPS)
+	if ps := psPageSize(t, mainDB); ps != database.DefaultMainDBPageSize {
+		t.Errorf("%s has page size %d, want %d (not converted on load)", mainDB, ps, database.DefaultMainDBPageSize)
 	}
 	if ps := psPageSize(t, hist0); ps != histPS {
 		t.Errorf("%s has page size %d, want %d (not converted on load)", hist0, ps, histPS)

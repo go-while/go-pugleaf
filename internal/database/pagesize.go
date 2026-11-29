@@ -33,6 +33,13 @@ const (
 	// empty group database grows from about 151 KB to about 2.2 MB with 64 KiB pages) and most
 	// groups are small.
 	DefaultConvertPageSizeMinMB = 64
+	// DefaultConvertPageSizeMaxMB is the default of -convert-pagesize-max-mb in the importer
+	// and the fetcher: larger group databases are left alone, so the writer of a group never
+	// waits for a very long conversion (recover-db converts them offline).
+	DefaultConvertPageSizeMaxMB = 1024
+	// DefaultMainDBPageSize is the page size of a new main database (cfg/pugleaf.sq3): it
+	// takes many small writes (sessions, post queue, stats), so it keeps SQLite's 4 KiB.
+	DefaultMainDBPageSize = 4096
 )
 
 // ValidSQLitePageSize reports whether n is a page size the tools accept: a power of two
@@ -93,12 +100,6 @@ type ConvertOptions struct {
 	PageSize int   // target page size (invalid or 0 = DefaultSQLitePageSize)
 	MaxBytes int64 // files larger than this are not converted (0 = no limit)
 	MinBytes int64 // files smaller than this are not converted (0 = no minimum)
-	// TempDir is where SQLite puts the temporary copy VACUUM builds (as large as the
-	// database). SQLite's temp directory is a process-wide setting (PRAGMA
-	// temp_store_directory): pass the same directory for every conversion of a process, on
-	// the filesystem of the databases. "" keeps SQLite's default (SQLITE_TMPDIR, TMPDIR,
-	// /var/tmp, /usr/tmp, /tmp).
-	TempDir string
 	// JournalMode is the journal mode the file gets afterwards, on every path once it was
 	// switched to DELETE ("" = the mode it had before).
 	JournalMode string
@@ -120,30 +121,51 @@ type ConvertResult struct {
 	Reason      string        // why a file was busy or skipped (log text)
 }
 
-// sqliteTempDir is the directory last set with PRAGMA temp_store_directory by ConvertPageSize
-// (process-wide in SQLite, guarded there by SQLite's own mutex).
+// sqliteTempDir is the directory SetSQLiteTempDir set: SQLite's temp directory is
+// process-wide and is set once, at program start.
 var (
 	sqliteTempDirMu sync.Mutex
 	sqliteTempDir   string
 )
 
-// setSQLiteTempDir points SQLite's process-wide temp directory at dir (once per directory).
-func setSQLiteTempDir(ctx context.Context, conn *sql.Conn, dir string) error {
-	sqliteTempDirMu.Lock()
-	defer sqliteTempDirMu.Unlock()
+// SetSQLiteTempDir points SQLite's process-wide temp directory (PRAGMA temp_store_directory)
+// at dir, where VACUUM in ConvertPageSize builds its copy (as large as the database): call it
+// once at program start, before the process opens any other SQLite connection, with a
+// directory on the filesystem of the databases (created when missing). It is never changed at
+// runtime: a later call with another directory is logged and keeps the first one.
+func SetSQLiteTempDir(dir string) error {
 	if abs, err := filepath.Abs(dir); err == nil {
 		dir = abs
 	}
-	if dir == sqliteTempDir {
+	sqliteTempDirMu.Lock()
+	defer sqliteTempDirMu.Unlock()
+	if sqliteTempDir != "" {
+		if dir != sqliteTempDir {
+			log.Printf("[DATABASE] SQLite temp directory stays %q (not changed to %q at runtime)", sqliteTempDir, dir)
+		}
 		return nil
 	}
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return err
+	}
+	sdb, err := sql.Open("sqlite3", ":memory:")
+	if err != nil {
+		return err
+	}
+	defer sdb.Close()
 	quoted := "'" + strings.ReplaceAll(dir, "'", "''") + "'"
-	if _, err := conn.ExecContext(ctx, "PRAGMA temp_store_directory = "+quoted); err != nil {
+	if _, err := sdb.Exec("PRAGMA temp_store_directory = " + quoted); err != nil {
 		return fmt.Errorf("temp directory %q: %w", dir, err)
 	}
 	sqliteTempDir = dir
 	return nil
 }
+
+// vacuumSQL is the statement ConvertPageSize runs (a test replaces it to make VACUUM fail).
+var vacuumSQL = "VACUUM"
+
+// convertMu lets one on-load conversion run at a time per process (convertGroupDBOnOpen).
+var convertMu sync.Mutex
 
 // ReadSQLitePageSize returns the page size stored in the header of the SQLite file at path,
 // without opening it with SQLite. ok is false when the file is missing, empty or has no
@@ -187,10 +209,11 @@ func isSQLiteBusy(err error) bool {
 // (VACUUM), on a connection of its own. It converts only with exclusive access: when another
 // connection, in this process or another, has the file open in WAL mode, the switch to DELETE
 // mode fails and the file is left as it is (ConvertBusy). The VACUUM copy goes to a temp file
-// (temp_store = FILE, in opt.TempDir), never to memory. VACUUM is atomic: a failure (disk
-// full, I/O error, ctx cancelled) leaves the old database; the journal mode is restored on
-// every path after the switch, and the result is verified (page size, PRAGMA quick_check).
-// ctx interrupts the VACUUM and the check; the journal mode is restored without it.
+// (temp_store = FILE, in the directory of SetSQLiteTempDir), never to memory. VACUUM is
+// atomic: a failure (disk full, I/O error, ctx cancelled) leaves the old database; the journal
+// mode is restored on every path after the switch, right after VACUUM, and the result is
+// verified (page size; PRAGMA quick_check on the file back in WAL mode, without the exclusive
+// lock). ctx interrupts the VACUUM and the check; the journal mode is restored without it.
 func ConvertPageSize(ctx context.Context, path string, opt ConvertOptions) (res *ConvertResult, err error) {
 	start := time.Now()
 	target := effectivePageSize(opt.PageSize)
@@ -302,20 +325,30 @@ func ConvertPageSize(ctx context.Context, path string, opt ConvertOptions) (res 
 		return res, nil
 	}
 
-	// From here on the file is in DELETE mode: restore the journal mode on every path.
-	defer func() {
+	// From here on the file is in DELETE mode: restore the journal mode on every path, on the
+	// success path right after VACUUM (restore is called once; the defer covers early returns).
+	restored := false
+	restore := func() error {
+		restored = true
 		var got string
 		rerr := conn.QueryRowContext(bg, "PRAGMA journal_mode = "+restoreMode).Scan(&got)
 		if rerr == nil && !strings.EqualFold(got, restoreMode) {
 			rerr = fmt.Errorf("journal mode is %q", got)
 		}
 		if rerr != nil {
-			rerr = fmt.Errorf("restore journal_mode %s: %w", restoreMode, rerr)
-			if err == nil {
-				res.Status = ConvertFailed
-				err = rerr
-			} else {
-				err = fmt.Errorf("%w; %v", err, rerr)
+			return fmt.Errorf("restore journal_mode %s: %w", restoreMode, rerr)
+		}
+		return nil
+	}
+	defer func() {
+		if !restored {
+			if rerr := restore(); rerr != nil {
+				if err == nil {
+					res.Status = ConvertFailed
+					err = rerr
+				} else {
+					err = fmt.Errorf("%w; %v", err, rerr)
+				}
 			}
 		}
 		if st, serr := os.Stat(path); serr == nil && res.Status == ConvertDone {
@@ -334,11 +367,6 @@ func ConvertPageSize(ctx context.Context, path string, opt ConvertOptions) (res 
 	if _, err := conn.ExecContext(bg, "PRAGMA temp_store = FILE"); err != nil {
 		return res, fmt.Errorf("temp_store FILE: %w", err)
 	}
-	if opt.TempDir != "" {
-		if err := setSQLiteTempDir(bg, conn, opt.TempDir); err != nil {
-			return res, err
-		}
-	}
 	if _, err := conn.ExecContext(bg, fmt.Sprintf("PRAGMA page_size = %d", target)); err != nil {
 		return res, fmt.Errorf("page_size %d: %w", target, err)
 	}
@@ -346,7 +374,7 @@ func ConvertPageSize(ctx context.Context, path string, opt ConvertOptions) (res 
 	if err := ctx.Err(); err != nil {
 		return res, fmt.Errorf("before VACUUM: %w", err)
 	}
-	if _, err := conn.ExecContext(ctx, "VACUUM"); err != nil {
+	if _, err := conn.ExecContext(ctx, vacuumSQL); err != nil {
 		if isSQLiteBusy(err) {
 			res.Status = ConvertBusy
 			res.Reason = "VACUUM: " + err.Error()
@@ -360,6 +388,9 @@ func ConvertPageSize(ctx context.Context, path string, opt ConvertOptions) (res 
 	res.NewPageSize = ps
 	if ps != target {
 		return res, fmt.Errorf("page size is %d after VACUUM, want %d", ps, target)
+	}
+	if err := restore(); err != nil {
+		return res, err
 	}
 	res.Status = ConvertDone
 	if err := quickCheck(ctx, conn); err != nil {
@@ -445,6 +476,12 @@ func (db *Database) convertGroupDBOnOpen(groupName, groupDBfile string) {
 	if ps, ok, err := ReadSQLitePageSize(groupDBfile); err == nil && (!ok || ps == effectivePageSize(db.dbconfig.PageSize)) {
 		return
 	}
+	// one VACUUM at a time per process: while another group converts, this one opens as it
+	// is and is tried again on a later open
+	if !convertMu.TryLock() {
+		return
+	}
+	defer convertMu.Unlock()
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -465,7 +502,6 @@ func (db *Database) convertGroupDBOnOpen(groupName, groupDBfile string) {
 		PageSize:    db.dbconfig.PageSize,
 		MaxBytes:    int64(db.dbconfig.ConvertPageSizeMaxMB) << 20,
 		MinBytes:    int64(db.dbconfig.ConvertPageSizeMinMB) << 20,
-		TempDir:     filepath.Join(db.dbconfig.DataDir, "db"),
 		JournalMode: "DELETE",
 	}
 	if db.dbconfig.WALMode {
