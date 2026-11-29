@@ -23,6 +23,7 @@ import (
 	"log"
 	"runtime"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/go-while/go-pugleaf/internal/models"
@@ -36,6 +37,14 @@ const maxWorkers = 64
 // articles read but not handed to the sink: the order queue, the job the submitter is at and
 // the one the reader is queueing. A job a worker holds is always one of these.
 const pipelineQueuePerWorker = 4
+
+// pipelineGoroutines counts the worker and submitter goroutines of all pipelines that have
+// not returned yet; tests read it to find a pipeline that was not drained.
+var pipelineGoroutines atomic.Int64
+
+// Test hooks, nil outside tests: pipelineHoldJob runs in a worker before it parses the job
+// with sequence number seq (a test holds one there), pipelineJobParsed after it parsed it.
+var pipelineHoldJob, pipelineJobParsed func(seq int)
 
 // defaultWorkers is the default of -workers: one per CPU, at most 8.
 func defaultWorkers() int {
@@ -56,6 +65,7 @@ type checkedSink interface {
 // parseJob is one article on its way through the pipeline, or a flush marker.
 type parseJob struct {
 	c             *counters // the counters of the input the article belongs to
+	seq           int       // the article's place in the input, from 0
 	rawHead, body []string
 	isBinary      bool
 	// opts is a copy of the options when the article was read: the spool walker changes
@@ -66,6 +76,7 @@ type parseJob struct {
 
 	prepared bool // false: the worker saw the stop and left the article alone
 	parse    articleParse
+	skipLog  string // logged when the skip of an article the reader skipped itself is counted
 	article  *models.Article
 	buildErr error
 	checkErr error
@@ -87,6 +98,7 @@ type pipeline struct {
 	workers   sync.WaitGroup
 	finished  chan struct{} // closed when the submitter has returned
 	cancelled int           // jobs the submitter dropped after the stop; read after finished
+	submitted int           // articles queued so far (reader only): the next seq
 	closed    bool          // finish ran (reader only)
 }
 
@@ -105,6 +117,7 @@ func startPipeline(in inputSink, workers int, stop <-chan struct{}) inputSink {
 		finished: make(chan struct{}),
 	}
 	p.checker, _ = in.(checkedSink)
+	pipelineGoroutines.Add(int64(workers) + 1)
 	for range workers {
 		p.workers.Go(p.runWorker)
 	}
@@ -131,6 +144,15 @@ func lockCounters(sink inputSink) func() {
 	return func() {}
 }
 
+// admissionStopped reports whether the sink refused an article of c because of the stop
+// (countHandled), reading it under the pipeline's lock when sink is one: the reader then
+// stops as it does on the stop channel.
+func admissionStopped(c *counters, sink inputSink) bool {
+	unlock := lockCounters(sink)
+	defer unlock()
+	return c.admissionStopped
+}
+
 // flushCounters waits until the submitter of sink, when it is a pipeline, has counted every
 // article handed to it so far: the reader may then read the counters (a foreign check at the
 // end of an mbox file in a spool). A no-op for any other sink.
@@ -142,8 +164,20 @@ func flushCounters(sink inputSink) {
 
 // submit queues one article (handleLines). It waits while the queues are full.
 func (p *pipeline) submit(c *counters, rawHead, body []string, isBinary bool, opts *runOptions) {
-	j := &parseJob{c: c, rawHead: rawHead, body: body, isBinary: isBinary, opts: *opts, done: make(chan struct{})}
+	j := &parseJob{c: c, seq: p.submitted, rawHead: rawHead, body: body, isBinary: isBinary, opts: *opts, done: make(chan struct{})}
+	p.submitted++
 	p.work <- j
+	p.order <- j
+}
+
+// skip queues an article the reader skipped itself (too big): no worker parses it, the
+// submitter counts it in its place in the file (and logs logLine), or drops it after the stop
+// like every other article.
+func (p *pipeline) skip(c *counters, reason skipReason, own bool, logLine string) {
+	j := &parseJob{c: c, seq: p.submitted, done: make(chan struct{}), prepared: true,
+		parse: articleParse{skip: reason, own: own}, skipLog: logLine}
+	p.submitted++
+	close(j.done)
 	p.order <- j
 }
 
@@ -187,9 +221,16 @@ func (p *pipeline) stopped() bool {
 
 // runWorker parses the jobs it gets until the work queue is closed.
 func (p *pipeline) runWorker() {
+	defer pipelineGoroutines.Add(-1)
 	for j := range p.work {
+		if pipelineHoldJob != nil {
+			pipelineHoldJob(j.seq)
+		}
 		if !p.stopped() {
 			j.prepare(p.checker)
+		}
+		if pipelineJobParsed != nil {
+			pipelineJobParsed(j.seq)
 		}
 		close(j.done)
 	}
@@ -218,6 +259,7 @@ func (j *parseJob) prepare(checker checkedSink) {
 // is at.
 func (p *pipeline) runSubmitter() {
 	defer close(p.finished)
+	defer pipelineGoroutines.Add(-1) // before finished is closed
 	for j := range p.order {
 		if j.flushed != nil {
 			close(j.flushed)
@@ -241,6 +283,9 @@ func (p *pipeline) apply(j *parseJob) {
 	toSink := r.count(c)
 	p.mu.Unlock()
 	if !toSink {
+		if j.skipLog != "" {
+			log.Print(j.skipLog)
+		}
 		return
 	}
 	stored, present, err := p.handle(j) // not under mu: the sink may wait (history, batch queue)
@@ -263,9 +308,12 @@ func (p *pipeline) handle(j *parseJob) (bool, bool, error) {
 }
 
 // Handle is there because inputSink requires it (the readers take the pipeline as their sink);
-// handleLines never calls it. It hands one article straight to the sink, after the queued ones.
+// handleLines never calls it. It hands one article straight to the sink, after the queued ones
+// went there; after finish nothing is queued any more and it hands over at once (never blocks).
 func (p *pipeline) Handle(msgid string, art func() (*models.Article, error), group string) (bool, bool, error) {
-	p.flush()
+	if !p.closed {
+		p.flush()
+	}
 	return p.in.Handle(msgid, art, group)
 }
 

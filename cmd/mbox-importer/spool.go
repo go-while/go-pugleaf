@@ -152,13 +152,14 @@ func newSpoolWalker(fsys fs.FS, label string, opts *runOptions, sink inputSink, 
 	}
 }
 
-// stopped reports whether the shutdown signal has arrived.
+// stopped reports whether the shutdown signal has arrived, or the sink refused an article
+// because of it (admissionStopped).
 func (w *spoolWalker) stopped() bool {
 	select {
 	case <-w.stop:
 		return true
 	default:
-		return false
+		return admissionStopped(w.c, w.sink)
 	}
 }
 

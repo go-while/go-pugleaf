@@ -6,10 +6,10 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"runtime"
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -214,21 +214,13 @@ func ppAllForeign(r *runSummary) int {
 	return n
 }
 
-// ppNoPipelineLeft fails the test when a pipeline goroutine is still running. finish waits
-// for all of them, so they are gone once the import returned; the poll only bounds a hang.
+// ppNoPipelineLeft fails the test when a pipeline goroutine is still running
+// (pipelineGoroutines). finish waits for all of them, and each one counts itself out before
+// finish can see it end, so the count is 0 as soon as the import returned.
 func ppNoPipelineLeft(t *testing.T) {
 	t.Helper()
-	deadline := time.Now().Add(testWait)
-	buf := make([]byte, 1<<20)
-	for {
-		n := runtime.Stack(buf, true)
-		if !bytes.Contains(buf[:n], []byte("(*pipeline).run")) {
-			return
-		}
-		if time.Now().After(deadline) {
-			t.Fatalf("pipeline goroutines still running:\n%s", buf[:n])
-		}
-		time.Sleep(time.Millisecond)
+	if n := pipelineGoroutines.Load(); n != 0 {
+		t.Fatalf("%d pipeline goroutines still running after the import returned", n)
 	}
 }
 
@@ -431,6 +423,248 @@ func TestMboxPipelineStop(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+// TestMboxPipelineFirstJobHeld: the worker that takes the first article holds it until 20
+// later articles are parsed (the test hooks). The submitter waits for it, so the articles
+// still reach the sink in file order and the counts equal -workers 1.
+func TestMboxPipelineFirstJobHeld(t *testing.T) {
+	t.Cleanup(func() { pipelineHoldJob, pipelineJobParsed = nil, nil })
+	in := miWrite(t, t.TempDir(), ppAlpha+".mbox", ppMbox(ppCount))
+	for _, checked := range []bool{false, true} {
+		r1, got1 := ppRun(t, []string{in}, runOptions{}, 1, checked, nil, nil)
+
+		var parsed atomic.Int32
+		var gaveUp atomic.Bool
+		ready := make(chan struct{})
+		pipelineJobParsed = func(seq int) {
+			if seq > 0 && parsed.Add(1) == 20 {
+				close(ready)
+			}
+		}
+		pipelineHoldJob = func(seq int) {
+			if seq != 0 {
+				return
+			}
+			select {
+			case <-ready:
+			case <-time.After(testWait): // hang guard only
+				gaveUp.Store(true)
+			}
+		}
+		r8, got8 := ppRun(t, []string{in}, runOptions{}, 8, checked, nil, nil)
+		pipelineHoldJob, pipelineJobParsed = nil, nil
+
+		if gaveUp.Load() {
+			t.Errorf("checked=%t: 20 later articles were not parsed while the first one was held", checked)
+		}
+		if s1, s8 := ppSummary(r1), ppSummary(r8); s1 != s8 {
+			t.Errorf("checked=%t: counts differ:\n-workers 1: %s\n-workers 8: %s", checked, s1, s8)
+		}
+		if strings.Join(got1, "\n") != strings.Join(got8, "\n") {
+			t.Errorf("checked=%t: articles differ:\n-workers 1:\n%s\n-workers 8:\n%s",
+				checked, strings.Join(got1, "\n"), strings.Join(got8, "\n"))
+		}
+	}
+}
+
+// ppBlockSink is ppSink that holds the blockAt-th article handed to it until stop is closed
+// and then refuses it with errStopped, as ReserveArticle does in the history admission wait.
+type ppBlockSink struct {
+	*ppSink
+	gmu     sync.Mutex
+	seen    int
+	blockAt int
+	entered chan struct{} // closed when the sink starts to wait
+	stop    chan struct{}
+}
+
+func (s *ppBlockSink) gate() error {
+	s.gmu.Lock()
+	s.seen++
+	n := s.seen
+	s.gmu.Unlock()
+	if n != s.blockAt {
+		return nil
+	}
+	close(s.entered)
+	<-s.stop
+	return errStopped
+}
+
+func (s *ppBlockSink) Handle(msgid string, art func() (*models.Article, error), group string) (bool, bool, error) {
+	if err := s.gate(); err != nil {
+		return false, false, err
+	}
+	return s.ppSink.Handle(msgid, art, group)
+}
+
+func (s *ppBlockSink) beginInput() inputSink { return s }
+
+type ppBlockCheckedSink struct{ *ppBlockSink }
+
+func (s ppBlockCheckedSink) beginInput() inputSink { return s }
+
+func (s ppBlockCheckedSink) checkArticle(a *models.Article) error { return s.proc.CheckBulkArticle(a) }
+
+func (s ppBlockCheckedSink) handleChecked(msgid string, _ *models.Article, checkErr error, group string) (bool, bool, error) {
+	if err := s.gate(); err != nil {
+		return false, false, err
+	}
+	return s.take(msgid, checkErr, group)
+}
+
+// TestMboxPipelineStopInSinkWait: a stop while the sink waits (an admission wait that ends
+// with errStopped) does not hang with -workers 8: the reader stops, the articles read ahead
+// are dropped, the input is not marked done, the counts are those of -workers 1 and add up,
+// and no pipeline goroutine is left.
+func TestMboxPipelineStopInSinkWait(t *testing.T) {
+	const blockAt = 30
+	in := miWrite(t, t.TempDir(), ppAlpha+".mbox", ppMbox(ppCount))
+	// the blockAt-th article that reaches the sink, and what the ones before it gave
+	read, stored, rejected, seen := 0, 0, 0, 0
+	for i := range ppCount {
+		k := ppKindOf(i)
+		if k != ppStored && k != ppCross && k != ppControl {
+			continue
+		}
+		if seen++; seen == blockAt {
+			read = i + 1
+			break
+		}
+		if k == ppControl {
+			rejected++
+		} else {
+			stored++
+		}
+	}
+	for _, checked := range []bool{false, true} {
+		var sums [2]string
+		for i, workers := range []int{1, 8} {
+			stop := make(chan struct{})
+			bs := &ppBlockSink{ppSink: newPPSink(), blockAt: blockAt, entered: make(chan struct{}), stop: stop}
+			var sink articleSink = bs
+			if checked {
+				sink = ppBlockCheckedSink{bs}
+			}
+			done := make(chan *runSummary, 1)
+			go func() { done <- importInputs([]string{in}, &runOptions{markDone: true, workers: workers}, sink, stop) }()
+			select {
+			case <-bs.entered:
+			case <-time.After(testWait):
+				t.Fatalf("checked=%t -workers %d: the sink was never reached", checked, workers)
+			}
+			close(stop)
+			var res *runSummary
+			select {
+			case res = <-done:
+			case <-time.After(testWait):
+				t.Fatalf("checked=%t -workers %d: the import still runs after the stop", checked, workers)
+			}
+			ppNoPipelineLeft(t)
+			c := res.Total
+			sums[i] = ppSummary(res)
+			if !res.Stopped || res.exitCode() != 130 || res.MarkedDone != 0 || !miExists(in) || miExists(in+".done") {
+				t.Errorf("checked=%t -workers %d: exit=%d, input not left as it was: %s", checked, workers, res.exitCode(), sums[i])
+			}
+			if c.Read != read || c.Stored != stored || c.Rejected != rejected || c.Errors != 0 {
+				t.Errorf("checked=%t -workers %d: %s, want read=%d stored=%d rejected=%d", checked, workers, sums[i], read, stored, rejected)
+			}
+			// +1: the article the sink refused because of the stop counts nowhere else
+			if c.Read != c.Stored+c.Present+c.Rejected+c.Errors+c.skippedTotal()+1 {
+				t.Errorf("checked=%t -workers %d: counts do not add up: %s", checked, workers, sums[i])
+			}
+		}
+		if sums[0] != sums[1] {
+			t.Errorf("checked=%t: counts differ:\n-workers 1: %s\n-workers 8: %s", checked, sums[0], sums[1])
+		}
+	}
+}
+
+// ppMboxBig is ppMbox with every fourth article (i%4 == 2) over 3600 bytes of body.
+func ppMboxBig(n int) string {
+	big := strings.Repeat(strings.Repeat("x", 59)+"\n", 60)
+	var b strings.Builder
+	for i := range n {
+		b.WriteString("From nobody Thu Dec  8 13:43:59 2016\n")
+		b.WriteString(ppText(i, ""))
+		if i%4 == 2 {
+			b.WriteString(big)
+		}
+		b.WriteString("\n")
+	}
+	return b.String()
+}
+
+// TestMboxPipelineStopAmongTooBig: the reader skips the too-big articles itself; with
+// -workers 8 they are counted in their place in the file, so a stop among them (the reader
+// is ahead of the sink) gives the counts of -workers 1, which add up, and so does a whole run.
+func TestMboxPipelineStopAmongTooBig(t *testing.T) {
+	const stopAt = 20
+	in := miWrite(t, t.TempDir(), ppAlpha+".mbox", ppMboxBig(ppCount))
+	opts := runOptions{markDone: true, maxArticleSize: 2000}
+	closeAt := func(got int, stop chan struct{}) {
+		if got == stopAt {
+			close(stop)
+		}
+	}
+	for _, checked := range []bool{false, true} {
+		var stopped, whole [2]string
+		for i, workers := range []int{1, 8} {
+			res, got := ppRun(t, []string{in}, opts, workers, checked, make(chan struct{}), closeAt)
+			c := res.Total
+			stopped[i] = ppSummary(res)
+			if !res.Stopped || res.MarkedDone != 0 || len(got) != stopAt || miExists(in+".done") {
+				t.Errorf("checked=%t -workers %d: handed over=%d: %s", checked, workers, len(got), stopped[i])
+			}
+			if c.Skipped[skipTooBig] == 0 {
+				t.Errorf("checked=%t -workers %d: no article skipped as too-big: %s", checked, workers, stopped[i])
+			}
+			if c.Read != c.Stored+c.Present+c.Rejected+c.Errors+c.skippedTotal() {
+				t.Errorf("checked=%t -workers %d: counts do not add up: %s", checked, workers, stopped[i])
+			}
+			all, _ := ppRun(t, []string{in}, runOptions{maxArticleSize: 2000}, workers, checked, nil, nil)
+			whole[i] = ppSummary(all)
+			if all.Total.Read != ppCount || all.Total.Skipped[skipTooBig] != ppCount/4 {
+				t.Errorf("checked=%t -workers %d: whole run: %s", checked, workers, whole[i])
+			}
+		}
+		if stopped[0] != stopped[1] {
+			t.Errorf("checked=%t: stopped counts differ:\n-workers 1: %s\n-workers 8: %s", checked, stopped[0], stopped[1])
+		}
+		if whole[0] != whole[1] {
+			t.Errorf("checked=%t: whole-run counts differ:\n-workers 1: %s\n-workers 8: %s", checked, whole[0], whole[1])
+		}
+	}
+}
+
+// TestMboxPipelineHandleAfterFinish: Handle on a drained pipeline hands the article straight
+// to the sink instead of waiting for a submitter that is gone.
+func TestMboxPipelineHandleAfterFinish(t *testing.T) {
+	s := newPPSink()
+	feed := startPipeline(s, 4, nil)
+	c := newCounters("handle-after-finish")
+	drainPipeline(feed, c)
+	ppNoPipelineLeft(t)
+	art := func() (*models.Article, error) {
+		return buildArticle(ppID(0), []string{
+			"Path: a.example!not-for-mail", "From: Tester <tester@example.invalid>", "Newsgroups: " + ppAlpha, "Subject: s",
+			"Date: Tue, 24 Jun 2003 19:30:12 +0200", "Message-ID: " + ppID(0),
+		}, []string{"body"})
+	}
+	done := make(chan error, 1)
+	go func() {
+		_, _, err := feed.Handle(ppID(0), art, ppAlpha)
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		if err != nil || len(s.list()) != 1 {
+			t.Errorf("Handle after finish: err=%v handed over=%d", err, len(s.list()))
+		}
+	case <-time.After(testWait):
+		t.Fatal("Handle after finish blocked")
 	}
 }
 
