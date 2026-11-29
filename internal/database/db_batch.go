@@ -1304,6 +1304,25 @@ func (sq *SQ3batch) processOverviewBatch(groupDB *GroupDB, batches []*models.Art
 	var messageID string
 	var articleNum, idToArticleNum, timeSpent, spentms, loops int64
 	start := time.Now()
+	// Index the inserted articles by message-id once (linear; the nested scan it replaces was
+	// quadratic: 500,500 rounds per 1000-article batch, 50 million at 10,000). Only an inserted
+	// article gets a number: a matching article that was not inserted (an ignored duplicate)
+	// keeps number 0, so a later inserted copy with the same message-id gets it (A-db-3). The
+	// first inserted article per message-id wins, as the scan's batch order did.
+	byMsgID := make(map[string]*models.Article, len(inserted))
+	for _, article := range batches {
+		loops++
+		if _, ok := inserted[article]; !ok {
+			continue
+		}
+		article.Mux.RLock()
+		id := article.MessageID
+		article.Mux.RUnlock()
+		if _, seen := byMsgID[id]; !seen {
+			byMsgID[id] = article
+		}
+	}
+	timeSpent += time.Since(start).Microseconds()
 	// Iterate through the results and map article numbers back to batches
 	for rows.Next() {
 		if err := rows.Scan(&messageID, &articleNum); err != nil {
@@ -1312,30 +1331,17 @@ func (sq *SQ3batch) processOverviewBatch(groupDB *GroupDB, batches []*models.Art
 			log.Printf("[OVB-BATCH] group '%s': Failed to scan article number: %v", groupDB.Newsgroup, err)
 			return fmt.Errorf("failed to scan article number for group '%s': %w", groupDB.Newsgroup, err)
 		}
-		// O(n²) complexity: nested loop through batches for each DB row
-		// Acceptable for small batch sizes (≤100), eliminates map allocation overhead
 		startN := time.Now()
-	forBatches:
-		for _, article := range batches {
-			loops++
-			// Assign article numbers directly to batch Articles. A matching article that was
-			// not inserted (an ignored duplicate) keeps number 0 and the scan goes on, so a
-			// later inserted copy with the same message-id still gets the number (A-db-3).
-			if _, ok := inserted[article]; !ok {
-				continue
-			}
+		loops++
+		if article := byMsgID[messageID]; article != nil {
 			article.Mux.Lock()
-			if article.MessageID == messageID {
-				if article.ArticleNums[taskNewsgroup] == 0 {
-					article.ArticleNums[taskNewsgroup] = articleNum
-				} else {
-					log.Printf("[OVB-BATCH] group '%s': Article with message_id %s already assigned article number %d, did not reassign from db: %d", groupDB.Newsgroup, messageID, article.ArticleNums[taskNewsgroup], articleNum)
-				}
-				article.Mux.Unlock()
-				timeSpent += time.Since(startN).Microseconds()
-				break forBatches
+			if article.ArticleNums[taskNewsgroup] == 0 {
+				article.ArticleNums[taskNewsgroup] = articleNum
+			} else {
+				log.Printf("[OVB-BATCH] group '%s': Article with message_id %s already assigned article number %d, did not reassign from db: %d", groupDB.Newsgroup, messageID, article.ArticleNums[taskNewsgroup], articleNum)
 			}
 			article.Mux.Unlock()
+			timeSpent += time.Since(startN).Microseconds()
 		}
 		idToArticleNum++
 	}
