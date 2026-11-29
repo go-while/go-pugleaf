@@ -5,6 +5,7 @@ import (
 	"log"
 	"maps"
 	"strings"
+	"sync"
 
 	"github.com/go-while/go-pugleaf/internal/models"
 )
@@ -13,6 +14,9 @@ import (
 type PostQueueWorker struct {
 	processor *Processor
 	stopCh    chan struct{}
+	done      chan struct{}
+	startOnce sync.Once
+	stopOnce  sync.Once
 }
 
 // NewPostQueueWorker creates a new post queue worker
@@ -20,44 +24,53 @@ func (processor *Processor) NewPostQueueWorker() *PostQueueWorker {
 	return &PostQueueWorker{
 		processor: processor,
 		stopCh:    make(chan struct{}),
+		done:      make(chan struct{}),
 	}
 }
 
 // Start begins processing articles from the post queue
 func (w *PostQueueWorker) Start() {
 	log.Printf("PostQueueWorker: Starting worker")
-	go w.processLoop()
+	w.startOnce.Do(func() { go w.processLoop() })
 }
 
 // Stop gracefully stops the worker
 func (w *PostQueueWorker) Stop() {
 	log.Printf("PostQueueWorker: Stopping worker")
-	close(w.stopCh)
+	w.stopOnce.Do(func() { close(w.stopCh) })
+	w.Start()
+	<-w.done
 }
 
 // processLoop is the main processing loop that reads from the queue
 func (w *PostQueueWorker) processLoop() {
+	defer close(w.done)
 	for {
 		select {
 		case <-w.stopCh:
-			log.Printf("PostQueueWorker: Worker stopped")
-			return
-
+			for {
+				select {
+				case article := <-models.PostQueueChannel:
+					w.processQueuedArticle(article)
+				default:
+					return
+				}
+			}
 		case article := <-models.PostQueueChannel:
-			if article == nil {
-				log.Printf("PostQueueWorker: Received nil article, skipping")
-				continue
-			}
-
-			log.Printf("PostQueueWorker: Processing article %s", article.MessageID)
-			err := w.pre_processArticle(article)
-			if err != nil {
-				log.Printf("PostQueueWorker: Error processing article %s: %v", article.MessageID, err)
-				// TODO: Implement retry logic or dead letter queue
-			} else {
-				log.Printf("PostQueueWorker: Successfully processed article %s", article.MessageID)
-			}
+			w.processQueuedArticle(article)
 		}
+	}
+}
+
+func (w *PostQueueWorker) processQueuedArticle(article *models.Article) {
+	if article == nil {
+		return
+	}
+	log.Printf("PostQueueWorker: Processing article %s", article.MessageID)
+	if err := w.pre_processArticle(article); err != nil {
+		log.Printf("PostQueueWorker: Error processing article %s: %v", article.MessageID, err)
+	} else {
+		log.Printf("PostQueueWorker: Successfully processed article %s", article.MessageID)
 	}
 }
 

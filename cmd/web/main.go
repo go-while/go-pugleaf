@@ -428,6 +428,9 @@ func main() {
 	}
 	cancelShutdown()
 
+	// Seal intake even if HTTP shutdown timed out on an active handler.
+	models.StopAcceptingWebPosts()
+
 	// Stop PostQueueWorker if running
 	if postQueueWorker != nil {
 		log.Printf("[WEB]: Stopping PostQueueWorker...")
