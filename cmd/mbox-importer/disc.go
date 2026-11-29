@@ -138,10 +138,12 @@ func importSpool(path string, kind spoolKind, opts *runOptions, sink articleSink
 			"so import it again with -reimport", path)
 	}
 	in := sink.beginInput()
-	c, readErr := walk(in)
+	feed := startPipeline(in, opts.workers, stop)
+	c, readErr := walk(feed)
 	if c == nil {
 		c = newCounters(path)
 	}
+	drainPipeline(feed, c) // before any count is read
 	c.Group = opts.group
 	stopped = errors.Is(readErr, errStopped) || c.admissionStopped
 	if readErr != nil && !stopped {

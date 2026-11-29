@@ -99,9 +99,15 @@ func (c *counters) noteUnknown(n int, opts *runOptions) {
 // noteOwn counts an article skipped before targetGroup that lists the input's file-name group
 // or a group below it (counters.own); a no-op unless foreign skips are on (foreignSkips).
 func (c *counters) noteOwn(rawHead []string, opts *runOptions) {
-	if foreignSkips(opts) && groupOfSource(opts.sourceGroup, listedGroups(rawHead)) != "" {
+	if listsOwnGroup(rawHead, opts) {
 		c.own++
 	}
+}
+
+// listsOwnGroup reports whether foreign skips are on and the article lists the input's
+// file-name group or a group below it (noteOwn). It writes nothing.
+func listsOwnGroup(rawHead []string, opts *runOptions) bool {
+	return foreignSkips(opts) && groupOfSource(opts.sourceGroup, listedGroups(rawHead)) != ""
 }
 
 // markAllForeign records and logs a file whose importable articles were all skipped as
@@ -263,6 +269,7 @@ type runOptions struct {
 	zstd, xz, tmpDir                   string // UAT archives: programs and the unpack directory ("" = system temp)
 	useShortHashLen                    int
 	parallel                           int    // inputs imported at the same time (<= 1: one after the other)
+	workers                            int    // -workers: goroutines that parse the articles of one input (<= 1: the reader does it, pipeline.go)
 	groupFromName                      bool   // -group-from-name: the target group of an input is its file name (inputOptions)
 	sourceGroup                        string // group named by the input's file name, preferred when the article lists it (targetGroup)
 	sourceDir                          string // spool directory of the article file ("SPOOL/alt/test"), preferred the same way
@@ -291,6 +298,9 @@ func readMbox(src *source, opts *runOptions, sink inputSink, stop <-chan struct{
 			return c, errStopped
 		default:
 		}
+		if admissionStopped(c, sink) {
+			return c, errStopped // the sink refused an article because of the stop
+		}
 		msg, err := src.Stream.ReadMessage()
 		if err == io.EOF {
 			return c, nil
@@ -303,7 +313,9 @@ func readMbox(src *source, opts *runOptions, sink inputSink, stop <-chan struct{
 			}
 			lastErr = err.Error()
 			c.ParserSkipped++
+			unlock := lockCounters(sink)
 			c.noteUnknown(1, opts)
+			unlock()
 			log.Printf("[MBOX-IMPORT] file=%q parser skipped a message: %v", src.Path, err)
 			continue
 		}
@@ -311,8 +323,10 @@ func readMbox(src *source, opts *runOptions, sink inputSink, stop <-chan struct{
 		c.Read++
 		handleMessage(c, msg.Headers(), msg.BodyReader(), opts, sink)
 		if c.Read%progressEvery == 0 {
+			unlock := lockCounters(sink)
 			log.Printf("[MBOX-IMPORT] progress file=%q read=%d stored=%d present=%d skipped=%d (%s) rejected=%d errors=%d",
 				src.Path, c.Read, c.Stored, c.Present, c.skippedTotal(), c.skippedDetail(), c.Rejected, c.Errors)
+			unlock()
 		}
 	}
 }
@@ -331,10 +345,16 @@ func handleMessage(c *counters, rawHead []string, bodyReader io.Reader, opts *ru
 	}
 	body, isBinary, tooBig := readBody(bodyReader, opts.keepBinary, maxBody)
 	if tooBig {
+		msgid, _ := headerField(rawHead, "Message-ID")
+		line := fmt.Sprintf("[MBOX-IMPORT] skipped msgid=%q: article over -max-article-size %d bytes", msgid, opts.maxArticleSize)
+		if p, ok := sink.(*pipeline); ok {
+			// counted by the submitter in its place in the file, like the parsed articles
+			p.skip(c, skipTooBig, listsOwnGroup(rawHead, opts), line)
+			return
+		}
 		c.Skipped[skipTooBig]++
 		c.noteOwn(rawHead, opts)
-		msgid, _ := headerField(rawHead, "Message-ID")
-		log.Printf("[MBOX-IMPORT] skipped msgid=%q: article over -max-article-size %d bytes", msgid, opts.maxArticleSize)
+		log.Print(line)
 		return
 	}
 	if isMboxrdQuoted(rawHead) {
@@ -351,39 +371,81 @@ func handleMessage(c *counters, rawHead []string, bodyReader io.Reader, opts *ru
 // handleLines runs one article (header lines and body lines, no line endings) through the
 // skip rules, the header rewrite, the target-group rule and the sink. isBinary says the body
 // was yEnc and left out (readBody), so the article counts as "binary", not "no-body".
+// When sink is a pipeline (-workers N), the same steps run on its workers and its submitter,
+// in file order (pipeline.go).
 func handleLines(c *counters, rawHead, body []string, isBinary bool, opts *runOptions, sink inputSink) {
+	if p, ok := sink.(*pipeline); ok {
+		p.submit(c, rawHead, body, isBinary, opts)
+		return
+	}
+	r := parseArticle(rawHead, body, isBinary, opts)
+	if !r.count(c) {
+		return
+	}
+	build := func() (*models.Article, error) { return buildArticle(r.msgid, r.head, body) }
+	stored, present, err := sink.Handle(r.msgid, build, r.group)
+	countHandled(c, r.msgid, r.group, stored, present, err)
+}
+
+// articleParse is what the skip rules, the header rewrite and the target-group rule decided
+// for one article (parseArticle).
+type articleParse struct {
+	skip   skipReason // skipNone: the article goes to the sink
+	own    bool       // skipped before targetGroup, and it lists the name's group (noteOwn)
+	routed bool       // it passed the skip rules and the rewrite and was handed to targetGroup
+	msgid  string
+	group  string   // the target group
+	head   []string // the rewritten header block
+}
+
+// parseArticle runs the per-article part of handleLines that needs no shared state: the
+// message-id, the binary and no-body rules, rewriteHead and targetGroup. It writes nothing
+// but its result, so the pipeline's workers run it at the same time.
+func parseArticle(rawHead, body []string, isBinary bool, opts *runOptions) articleParse {
+	var r articleParse
 	// a skip before targetGroup: the article still tells whether the name gives a group
-	skip := func(r skipReason) {
-		c.Skipped[r]++
-		c.noteOwn(rawHead, opts)
+	skip := func(reason skipReason) articleParse {
+		r.skip = reason
+		r.own = listsOwnGroup(rawHead, opts)
+		return r
 	}
 	msgid, reason := messageIDFromHeaders(rawHead, opts.strictMsgID)
 	if reason != skipNone {
-		skip(reason)
-		return
+		return skip(reason)
 	}
 	if isBinary {
-		skip(skipBinary)
-		return
+		return skip(skipBinary)
 	}
 	if len(body) == 0 {
-		skip(skipNoBody)
-		return
+		return skip(skipNoBody)
 	}
 	head, reason := rewriteHead(msgid, rawHead)
 	if reason != skipNone {
-		skip(reason)
-		return
+		return skip(reason)
 	}
-	c.routed++
-	group, reason := targetGroup(head, opts)
-	if reason != skipNone {
-		c.Skipped[reason]++
-		return
-	}
+	r.routed, r.msgid, r.head = true, msgid, head
+	r.group, r.skip = targetGroup(head, opts)
+	return r
+}
 
-	build := func() (*models.Article, error) { return buildArticle(msgid, head, body) }
-	stored, present, err := sink.Handle(msgid, build, group)
+// count adds the skip and routing counts of r to c and reports whether the article goes on
+// to the sink.
+func (r *articleParse) count(c *counters) bool {
+	if r.routed {
+		c.routed++
+	}
+	if r.skip == skipNone {
+		return true
+	}
+	c.Skipped[r.skip]++
+	if r.own {
+		c.own++
+	}
+	return false
+}
+
+// countHandled counts what the sink did with an article.
+func countHandled(c *counters, msgid, group string, stored, present bool, err error) {
 	switch {
 	case errors.Is(err, errStopped):
 		c.admissionStopped = true
@@ -876,7 +938,9 @@ func importInput(path string, opts *runOptions, sink articleSink, stop <-chan st
 	}
 	log.Printf("[MBOX-IMPORT] importing file=%q", path)
 	in := sink.beginInput()
-	c, readErr := readMbox(src, opts, in, stop)
+	feed := startPipeline(in, opts.workers, stop)
+	c, readErr := readMbox(src, opts, feed, stop)
+	drainPipeline(feed, c) // before any count is read
 	c.Group = opts.group
 	stopped = errors.Is(readErr, errStopped) || c.admissionStopped
 	c.Unread = src.Unread() // before Close: Close kills a 7z that was not read to its end
@@ -1012,8 +1076,18 @@ func (s *countingSink) Handle(msgid string, art func() (*models.Article, error),
 	if err != nil {
 		return false, false, fmt.Errorf("%w: %v", errRejected, err)
 	}
-	if err := s.proc.CheckBulkArticle(article); err != nil {
-		return false, false, fmt.Errorf("%w: %v", errRejected, err)
+	return s.handleChecked(msgid, article, s.checkArticle(article), group)
+}
+
+// checkArticle runs the article-only bulk checks (checkedSink); several workers call it at once.
+func (s *countingSink) checkArticle(article *models.Article) error {
+	return s.proc.CheckBulkArticle(article)
+}
+
+// handleChecked is Handle after the build, with checkErr the result of checkArticle.
+func (s *countingSink) handleChecked(_ string, _ *models.Article, checkErr error, group string) (bool, bool, error) {
+	if checkErr != nil {
+		return false, false, fmt.Errorf("%w: %v", errRejected, checkErr)
 	}
 	s.mu.Lock()
 	s.groups[group]++
@@ -1078,16 +1152,28 @@ type processorInput struct {
 // for another reason (no group database could be opened) or when a broken article passes
 // every check.
 func (p *processorInput) Handle(msgid string, art func() (*models.Article, error), group string) (bool, bool, error) {
-	s := p.sink
 	article, err := art()
 	if err != nil {
 		return false, false, fmt.Errorf("%w: %v", errRejected, err)
 	}
-	if err := s.proc.CheckBulkArticle(article); err != nil {
+	return p.handleChecked(msgid, article, p.checkArticle(article), group)
+}
+
+// checkArticle runs the article-only bulk checks (checkedSink); several workers call it at once.
+func (p *processorInput) checkArticle(article *models.Article) error {
+	return p.sink.proc.CheckBulkArticle(article)
+}
+
+// handleChecked is Handle after the build, with checkErr the result of checkArticle: it
+// touches the shared state (the reject memory, the group, the commit mark, the lookup, the
+// history reservation and ProcessImportedArticle), so only one goroutine of an input calls it.
+func (p *processorInput) handleChecked(msgid string, article *models.Article, checkErr error, group string) (bool, bool, error) {
+	s := p.sink
+	if checkErr != nil {
 		// ProcessArticle refuses it the same way and remembers the id as rejected, so a
 		// peer offering it later gets "not wanted": keep that without calling it
 		s.proc.RememberReject(article.MessageID)
-		return false, false, fmt.Errorf("%w: %v", errRejected, err)
+		return false, false, fmt.Errorf("%w: %v", errRejected, checkErr)
 	}
 
 	if err := s.ensure(group); err != nil {

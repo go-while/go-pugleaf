@@ -214,6 +214,7 @@ rule 4, as the versions up to 0.6.24 did.
 | `-max-article-size` | `1048576` | Skip articles larger than this many bytes, header and body, counted as `too-big` (mbox2nntp's 1 MiB cap); `0` = no limit. A bigger mbox article is read past without being held in memory; for UAT inputs the reader skips it |
 | `-commit-timeout` | `30m` | How long to wait, per input, until the batch writer has committed its articles; `0` = no limit |
 | `-parallel` | `1` | Inputs imported at the same time (1-32). Each worker takes the next input in the given order; the summary keeps that order. Every worker still hands its articles to the one batch writer, so more workers mostly help with many small inputs or slow unpacking |
+| `-workers` | `GOMAXPROCS` (the usable CPUs, a container limit included), at most 8 | Goroutines that parse and check the articles of **one** input (1-64): the header checks and rewrite, the target group, building the article and the processor's article-only checks. One goroutine per input still hands the articles to the processor in file order, as with `-workers 1`. `1` = the reader does it all, as before the flag existed. See [Throughput](#throughput) |
 | `-max-batch` | `1000` | Articles the batch writer commits per group database transaction (100-1000). Smaller batches commit sooner and hold less in memory; larger ones are faster on big inputs |
 | `-max-queue` | `0` | Articles the batch writer may hold queued over all groups (16-100000) before it stops taking more. `0` sizes it from the other two flags: twice `-parallel` × `-max-batch`, at least 1280 (so `-parallel 4` gives 8000). See [Throughput](#throughput) |
 | `-no-threading` | `false` | Store the articles without threading them: the batch writer skips the `threads` and `thread_cache` rows and `reply_count`. Faster for bulk imports; the web view lists the new articles in threads only after `recover-db -rebuild-threads` (or `-reorder-by-datesent`) for each imported group. See [Throughput](#throughput) |
@@ -305,6 +306,25 @@ summary line. The log lines of parallel inputs interleave; each carries its `fil
 
 ### Throughput
 
+Within one input, `-workers N` goroutines parse the articles (the header checks, the header
+rewrite, the target group, building the article and the processor's article-only checks) while
+the reader goes on reading and unpacking. One goroutine per input takes the parsed articles in
+file order and does the rest as before: the counts, the group, the duplicate lookup, the history
+reservation and the hand-over to the batch writer. A shutdown signal drops the articles not
+handed over yet (they are not counted as read, and the input is not marked done).
+
+Memory: each input holds at most 4 × N + 2 articles read ahead (a queue of 4 × N, the article
+the hand-over goroutine is at and the one the reader is queueing; the articles the workers parse
+are among them), on top of what the batch writer holds (`-max-queue`). Each one is a whole
+article, up to `-max-article-size` (1 MiB by default; with `-max-article-size 0` there is no
+limit per article). This multiplies with `-parallel`: `-workers 64` can hold 258 articles per
+input, several hundred MiB with large articles, and `-parallel 4` four times that.
+
+`-parallel` splits the work across inputs, `-workers` within one; on a large single archive (a
+gmane `.tar.gz`) `-workers` is the one that helps. `-workers 1` reads, parses and hands over in
+one goroutine. The default follows `GOMAXPROCS` (at most 8), which honours a container's CPU
+limit; set `-workers` to override it.
+
 The batch writer can start a group as soon as `-max-batch` articles are queued for it. Smaller
 groups flush on a timer that runs sooner as the backlog grows. The writer brakes the readers
 when the total across groups reaches 80 % of `-max-queue` and resumes at 20 %. The default
@@ -378,7 +398,7 @@ Exit codes:
 |------|---------|
 | `0` | every input was read without an article error (marked done or not, see the log; also when there was nothing to import) |
 | `1` | an input could not be opened or read (open, unpack, 7z exit status, close or rename error; for a UAT input also a missing zstd, a zstd failure or a size mismatch; for a disc image a failed `7z x`, for a spool a failed walk), an article could not be stored (`errors` > 0), the commit wait failed, or every importable article of an input (or of an mbox file in a spool) was skipped as `foreign`; a database/processor/hostname error, or the tracking database could not be opened; `-drop-empty-groups`: see [Dropping empty groups](#dropping-empty-groups) |
-| `2` | bad command line (unknown flag, no input, invalid `-group` name, `-group` with `-group-from-name`, `-foreign` other than `skip` or `file`, `-spool` with `-from-iafetch`, `-useshorthashlen` outside 2-7, negative `-commit-timeout`, `-parallel` outside 1-32, `-max-batch` outside 100-1000, `-max-queue` outside 16-100000, negative `-max-article-size`, negative `-log-keep-runs`, `-status` with `-trackdb off`, `-drop-empty-groups` with inputs, `-from-iafetch` or `-status` or without an explicit `-data`, `-force-stale-runs` without `-drop-empty-groups`, `-from-iafetch` with positional inputs or with `-trackdb off`, negative `-follow`, `-from-iafetch-base`/`-verify-md5`/`-follow` without `-from-iafetch`, and the first scan of `-from-iafetch` failing: a database that cannot be read or a relative path without `-from-iafetch-base`) |
+| `2` | bad command line (unknown flag, no input, invalid `-group` name, `-group` with `-group-from-name`, `-foreign` other than `skip` or `file`, `-spool` with `-from-iafetch`, `-useshorthashlen` outside 2-7, negative `-commit-timeout`, `-parallel` outside 1-32, `-workers` outside 1-64, `-max-batch` outside 100-1000, `-max-queue` outside 16-100000, negative `-max-article-size`, negative `-log-keep-runs`, `-status` with `-trackdb off`, `-drop-empty-groups` with inputs, `-from-iafetch` or `-status` or without an explicit `-data`, `-force-stale-runs` without `-drop-empty-groups`, `-from-iafetch` with positional inputs or with `-trackdb off`, negative `-follow`, `-from-iafetch-base`/`-verify-md5`/`-follow` without `-from-iafetch`, and the first scan of `-from-iafetch` failing: a database that cannot be read or a relative path without `-from-iafetch-base`) |
 | `130` | stopped by SIGINT/SIGTERM while an input was being imported. A signal that reaches a `-follow` run between two inputs ends it with `0`: while it waits for the next scan, while it scans, and while it was hashing an input for `-verify-md5` (that input is left `stopped` in the tracking database) |
 
 ## Tracking database
