@@ -319,6 +319,35 @@ func TestToolsTestUpdateNewsgroupCountersWatermarks(t *testing.T) {
 	}
 }
 
+func TestExpiryRaisesUnpublishedHighWaterFromSequence(t *testing.T) {
+	db := adfOptExpireDB(t)
+	const name = "tools.test.counters.unpublished"
+	toolsTestCountersGroup(t, db, name, 1)
+	groupDB, err := db.GetGroupDB(name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer groupDB.Return()
+
+	// Simulate a writer that committed article 2 but has yet to look up its
+	// assigned number or publish its catalog delta.
+	if _, err := groupDB.DB.Exec("INSERT INTO articles (article_num, message_id) VALUES (2, '<late@test>')"); err != nil {
+		t.Fatal(err)
+	}
+	ng := toolsTestDeleteAndCount(t, db, name, []int64{1, 2}, 2)
+	if ng.LastArticle != 2 || ng.HighWater != 2 || ng.LowWater != 3 {
+		t.Fatalf("watermarks after expiry beat the writer: last=%d high=%d low=%d, want 2, 2, 3",
+			ng.LastArticle, ng.HighWater, ng.LowWater)
+	}
+	if _, err := db.GetMainDB().Exec("UPDATE newsgroups SET message_count = message_count + 1 WHERE name = ?", name); err != nil {
+		t.Fatal(err)
+	}
+	ng, err = db.MainDBGetNewsgroup(name)
+	if err != nil || ng.MessageCount != 0 {
+		t.Fatalf("catalog after the writer finished: %+v, %v", ng, err)
+	}
+}
+
 func TestExpiryAccountsForCommittedBatchBeforeLaterFailure(t *testing.T) {
 	db := adfOptExpireDB(t)
 	const name = "tools.test.counters.partial"

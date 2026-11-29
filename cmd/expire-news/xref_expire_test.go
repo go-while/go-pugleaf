@@ -153,6 +153,28 @@ func TestExpiryHistoryTrimRestartsDelayForRestoredArticle(t *testing.T) {
 	}
 }
 
+func TestExpiryWithoutTrimCancelsPreviousSchedule(t *testing.T) {
+	g := toolsTestGroupDB(t)
+	if _, err := deleteArticles(g, []int64{1, 2}, 7); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := g.DB.Exec("INSERT INTO articles (article_num, message_id) VALUES (6, '<1@test>')"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := deleteArticles(g, []int64{6}, 0); err != nil {
+		t.Fatal(err)
+	}
+
+	rec := &xrefRecordingRemover{}
+	if err := trimDueHistory(g, rec, time.Now().Add(historyRetentionAfterExpiry), nil); err != nil {
+		t.Fatal(err)
+	}
+	want := []xrefRemoveCall{{"<2@test>", 7, 2}}
+	if !reflect.DeepEqual(rec.calls, want) {
+		t.Fatalf("removals = %v, want %v", rec.calls, want)
+	}
+}
+
 // TestXrefExpireTrimKeepsOtherGroupToken: against the real index, the deleted article's token
 // goes and the crosspost's token of the other group stays (with its number once the writer
 // stores numbers).
