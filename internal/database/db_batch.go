@@ -22,6 +22,13 @@ var BatchInterval = 3 * time.Second
 // minFlushInterval is the shortest gap between two timer flushes (the orchestrator's tick).
 const minFlushInterval = time.Second / 8
 
+// batchChanBatches is how many batches (maxDBbatch articles each) a group's BATCHchan holds.
+// BatchDivider is one goroutine for all groups and waits while a group's channel is full, so
+// every other group waits behind it; with room for two batches the next batch fills while
+// the writer drains the current one. The batch writer still drains at most maxDBbatch
+// per batch, and MaxQueued still brakes the total over all groups.
+const batchChanBatches = 2
+
 // flushDue is how long after the last timer flush the next one is due, with queued articles
 // waiting over all groups. Orchestrator 2 writes a group as soon as it alone has maxDBbatch
 // articles; everything below that waited for the full BatchInterval, so an intake spread over
@@ -157,9 +164,9 @@ type SQ3batch struct {
 	flushReq atomic.Bool
 
 	// Wake-ups of the orchestrators (cap 1, sent without blocking by BatchDivider): kickFull
-	// when a group's BATCHchan is full (orchestrator 2 writes it now instead of after its
-	// adaptive sleep; while the channel is full the divider, and every producer behind it,
-	// waits), kickVolume each time the total queued crosses another maxDBbatch (orchestrator 1
+	// when a group holds a full batch or its BATCHchan is full (orchestrator 2 writes it now
+	// instead of after its adaptive sleep; while the channel is full the divider, and every
+	// producer behind it, waits), kickVolume each time the total queued crosses another maxDBbatch (orchestrator 1
 	// flushes the small groups then instead of waiting for flushDue).
 	kickFull   chan struct{}
 	kickVolume chan struct{}
@@ -1297,6 +1304,25 @@ func (sq *SQ3batch) processOverviewBatch(groupDB *GroupDB, batches []*models.Art
 	var messageID string
 	var articleNum, idToArticleNum, timeSpent, spentms, loops int64
 	start := time.Now()
+	// Index the inserted articles by message-id once (linear; the nested scan it replaces was
+	// quadratic: 500,500 rounds per 1000-article batch, 50 million at 10,000). Only an inserted
+	// article gets a number: a matching article that was not inserted (an ignored duplicate)
+	// keeps number 0, so a later inserted copy with the same message-id gets it (A-db-3). The
+	// first inserted article per message-id wins, as the scan's batch order did.
+	byMsgID := make(map[string]*models.Article, len(inserted))
+	for _, article := range batches {
+		loops++
+		if _, ok := inserted[article]; !ok {
+			continue
+		}
+		article.Mux.RLock()
+		id := article.MessageID
+		article.Mux.RUnlock()
+		if _, seen := byMsgID[id]; !seen {
+			byMsgID[id] = article
+		}
+	}
+	timeSpent += time.Since(start).Microseconds()
 	// Iterate through the results and map article numbers back to batches
 	for rows.Next() {
 		if err := rows.Scan(&messageID, &articleNum); err != nil {
@@ -1305,30 +1331,17 @@ func (sq *SQ3batch) processOverviewBatch(groupDB *GroupDB, batches []*models.Art
 			log.Printf("[OVB-BATCH] group '%s': Failed to scan article number: %v", groupDB.Newsgroup, err)
 			return fmt.Errorf("failed to scan article number for group '%s': %w", groupDB.Newsgroup, err)
 		}
-		// O(n²) complexity: nested loop through batches for each DB row
-		// Acceptable for small batch sizes (≤100), eliminates map allocation overhead
 		startN := time.Now()
-	forBatches:
-		for _, article := range batches {
-			loops++
-			// Assign article numbers directly to batch Articles. A matching article that was
-			// not inserted (an ignored duplicate) keeps number 0 and the scan goes on, so a
-			// later inserted copy with the same message-id still gets the number (A-db-3).
-			if _, ok := inserted[article]; !ok {
-				continue
-			}
+		loops++
+		if article := byMsgID[messageID]; article != nil {
 			article.Mux.Lock()
-			if article.MessageID == messageID {
-				if article.ArticleNums[taskNewsgroup] == 0 {
-					article.ArticleNums[taskNewsgroup] = articleNum
-				} else {
-					log.Printf("[OVB-BATCH] group '%s': Article with message_id %s already assigned article number %d, did not reassign from db: %d", groupDB.Newsgroup, messageID, article.ArticleNums[taskNewsgroup], articleNum)
-				}
-				article.Mux.Unlock()
-				timeSpent += time.Since(startN).Microseconds()
-				break forBatches
+			if article.ArticleNums[taskNewsgroup] == 0 {
+				article.ArticleNums[taskNewsgroup] = articleNum
+			} else {
+				log.Printf("[OVB-BATCH] group '%s': Article with message_id %s already assigned article number %d, did not reassign from db: %d", groupDB.Newsgroup, messageID, article.ArticleNums[taskNewsgroup], articleNum)
 			}
 			article.Mux.Unlock()
+			timeSpent += time.Since(startN).Microseconds()
 		}
 		idToArticleNum++
 	}
@@ -2363,6 +2376,13 @@ func (sq *SQ3batch) BatchDivider() {
 	}
 }
 
+// batchChanCap is the capacity of a group's BATCHchan: batchChanBatches batches, but never
+// more than maxQueued, since the MaxQueued brake keeps the total over all groups below that
+// and the buffer is allocated for every group that receives an article.
+func (sq *SQ3batch) batchChanCap() int {
+	return min(sq.maxDBbatch*batchChanBatches, sq.maxQueued)
+}
+
 // dividerTasks returns the task of newsgroup that BatchDivider sends into: it is in TasksMap,
 // its BATCHchan exists and its expiry was renewed under GMux, so ExpireCache cannot remove it
 // between this call and the send (A-db-5).
@@ -2377,7 +2397,7 @@ func (sq *SQ3batch) dividerTasks(newsgroup string) *BatchTasks {
 		}
 		tasks.Mux.Lock()
 		if tasks.BATCHchan == nil {
-			tasks.BATCHchan = make(chan *models.Article, sq.maxDBbatch)
+			tasks.BATCHchan = make(chan *models.Article, sq.batchChanCap())
 		}
 		tasks.Expires = time.Now().Add(120 * time.Second)
 		tasks.Mux.Unlock()
