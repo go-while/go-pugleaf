@@ -113,6 +113,7 @@ func importUAT(path string, opts *runOptions, sink articleSink, stop <-chan stru
 	var encoded, addedMIME int
 	raw := make(map[string]int)
 	in := sink.beginInput()
+	feed := startPipeline(in, opts.workers, stop)
 	eachErr := p.Each(zstd, workDir, func(i int, msg []byte) error {
 		select {
 		case <-stop:
@@ -133,7 +134,10 @@ func importUAT(path string, opts *runOptions, sink articleSink, stop <-chan stru
 		if isBinary {
 			body = nil
 		}
-		handleLines(c, head, body, isBinary, opts, in)
+		noteReaderTooBig(feed, p.TooBig) // Each counts them on this goroutine, before this call
+		handleLines(c, head, body, isBinary, opts, feed)
+		unlock := lockCounters(feed)
+		defer unlock()
 		if c.admissionStopped {
 			return errStopped
 		}
@@ -143,6 +147,7 @@ func importUAT(path string, opts *runOptions, sink articleSink, stop <-chan stru
 		}
 		return nil
 	})
+	drainPipeline(feed, c) // before any count is read
 	switch {
 	case errors.Is(eachErr, errStopped):
 		stopped = true
@@ -158,12 +163,17 @@ func importUAT(path string, opts *runOptions, sink articleSink, stop <-chan stru
 			log.Printf("[MBOX-IMPORT] input error: file=%q: %v", path, eachErr)
 		}
 	}
-	if p.TooBig > 0 {
-		// messages over uat.MaxMessageSize (-max-article-size): read past by Each
-		c.Read += p.TooBig
-		c.Skipped[skipTooBig] += p.TooBig
-		c.noteUnknown(p.TooBig, opts) // no header: they may be the package's own articles
-		log.Printf("[MBOX-IMPORT] uat file=%q skipped %d message(s) over -max-article-size", path, p.TooBig)
+	if c.admissionStopped {
+		// with -workers N the stop can reach the sink after the last message was read
+		stopped = true
+	}
+	// messages over uat.MaxMessageSize (-max-article-size): read past by Each; with -workers N
+	// and a stop, only those before the article the input stopped at, as with -workers 1
+	if tooBig := readerTooBigAtCut(feed, p.TooBig); tooBig > 0 {
+		c.Read += tooBig
+		c.Skipped[skipTooBig] += tooBig
+		c.noteUnknown(tooBig, opts) // no header: they may be the package's own articles
+		log.Printf("[MBOX-IMPORT] uat file=%q skipped %d message(s) over -max-article-size", path, tooBig)
 	}
 	closeErr := p.Close()
 	if closeErr != nil {
