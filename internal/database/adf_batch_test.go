@@ -765,6 +765,70 @@ func TestAdfBatchDeleteSpamRowsForArticles(t *testing.T) {
 	}
 }
 
+// TestAdfBatchDividerGroupBuffer: a group's BATCHchan holds batchChanBatches batches, so a
+// group with more than one batch queued and no writer running does not hold up the divider:
+// an article for another group still gets through. With a one-batch channel the divider
+// waited on the first group and the second group's article never arrived.
+func TestAdfBatchDividerGroupBuffer(t *testing.T) {
+	s := adfBatchNewStopDB(t)
+	sq := s.db.Batch
+	sq.maxDBbatch = 4 // set before the divider starts; no orchestrator runs, nothing drains
+	s.start(sq.BatchDivider)
+
+	feed := func(name string, n int) {
+		ptr := sq.GetNewsgroupPointer(name)
+		for i := 0; i < n; i++ {
+			a := adfBatchArticle(&BatchTasks{Newsgroup: ptr}, adfBatchMsgID())
+			a.NewsgroupsPtr = nil
+			a.ProcessQueue = make(chan *string, 16)
+			sq.BatchCaptureOverviewForLater(ptr, a)
+		}
+	}
+	queuedIn := func(name string) int {
+		task := sq.GetOrCreateTasksMapKey(name)
+		task.Mux.RLock()
+		defer task.Mux.RUnlock()
+		return len(task.BATCHchan)
+	}
+	busy, other := w0Name("adfbatch.buffer.busy"), w0Name("adfbatch.buffer.other")
+	const busyArticles = 3*4 + 1 // more than three batches, less than the channel holds
+	feed(busy, busyArticles)
+	feed(other, 1)
+	deadline := time.Now().Add(testWait)
+	for queuedIn(other) != 1 {
+		if time.Now().After(deadline) {
+			t.Fatalf("the other group's article did not reach its channel within %v (busy group holds %d)", testWait, queuedIn(busy))
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if got := queuedIn(busy); got != busyArticles {
+		t.Errorf("busy group holds %d articles, want %d", got, busyArticles)
+	}
+	task := sq.GetOrCreateTasksMapKey(busy)
+	task.Mux.RLock()
+	capacity := cap(task.BATCHchan)
+	task.Mux.RUnlock()
+	if want := sq.maxDBbatch * batchChanBatches; capacity != want {
+		t.Errorf("BATCHchan capacity = %d, want %d", capacity, want)
+	}
+	if q := adfBatchQueued(sq); q != busyArticles+1 {
+		t.Errorf("queued = %d, want %d", q, busyArticles+1)
+	}
+
+	// The writer drains at most maxDBbatch per batch: four batches for the busy group.
+	logs := fuBatchCaptureLog(t)
+	for i := 0; queuedIn(busy) > 0; i++ {
+		if i == busyArticles {
+			t.Fatalf("busy group still holds %d articles after %d batches", queuedIn(busy), i)
+		}
+		fuBatchRun(t, s.db, task, adfBatchWait, logs)
+	}
+	fuBatchRun(t, s.db, sq.GetOrCreateTasksMapKey(other), adfBatchWait, logs)
+	if q := adfBatchQueued(sq); q != 0 {
+		t.Errorf("queued = %d after the batches, want 0", q)
+	}
+}
+
 // TestAdfBatchDividerKicks: BatchDivider wakes the orchestrators without blocking. Every
 // maxDBbatch-th queued article pings kickVolume (orchestrator 1 flushes the small groups),
 // and a group whose BATCHchan is full pings kickFull (orchestrator 2 writes it); a pending
