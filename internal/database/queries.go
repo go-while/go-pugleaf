@@ -2,6 +2,7 @@
 package database
 
 import (
+	"context"
 	"crypto/sha256"
 	"database/sql"
 	"fmt"
@@ -3795,16 +3796,17 @@ func (db *Database) GetArticlesByIDs(newsgroup *string, wantedIDs []*string) ([]
 	return articles, nil
 }
 
-// GetArticlesBatchWithDateFilter retrieves articles from a group database with optional date filtering
-func (db *Database) GetMessageIDsWithDateFilter(ng *models.Newsgroup, startTime, endTime *time.Time, batchCheck int64, resultChan chan []*string) error {
-	// Get group database
+// GetMessageIDsWithDateFilter streams batches and closes resultChan on every exit.
+func (db *Database) GetMessageIDsWithDateFilter(ctx context.Context, ng *models.Newsgroup, startTime, endTime *time.Time, batchCheck int64, resultChan chan<- []*string) error {
+	defer close(resultChan)
+	if batchCheck <= 0 {
+		return fmt.Errorf("message-ID batch size must be positive")
+	}
 	groupDB, err := db.GetGroupDB(ng.Name)
 	if err != nil {
-		return fmt.Errorf("failed to get group DBs for newsgroup '%s': %v", ng.Name, err)
+		return fmt.Errorf("failed to get group DB for %q: %w", ng.Name, err)
 	}
-	defer close(resultChan)
 	defer db.ForceCloseGroupDB(groupDB)
-	var loaded uint64
 	var query string
 	var args []interface{}
 	start := time.Now()
@@ -3836,64 +3838,49 @@ func (db *Database) GetMessageIDsWithDateFilter(ng *models.Newsgroup, startTime,
 		query = query_getMessageIDsBatchWithDateFilter_selectPart + query_getMessageIDsBatchWithDateFilter_orderby
 	}
 	log.Printf("Newsgroup: '%s' | GetMessageIDsWithDateFilter: Executing query: '%s' with args: '%v'", ng.Name, query, args)
-	rows, err := groupDB.DB.Query(query, args...)
+	rows, err := groupDB.DB.QueryContext(ctx, query, args...)
 	if err != nil {
 		log.Printf("ERROR Newsgroup: '%s' | GetMessageIDsWithDateFilter: Failed to execute query: %v", ng.Name, err)
 		return err
 	}
 	defer rows.Close()
-	//out := make([]*models.Article, dbBatchSize)
-	tmpChan := make(chan *string, batchCheck)
+	batch := make([]*string, 0, batchCheck)
+	var loaded int
+	send := func() error {
+		select {
+		case resultChan <- batch:
+			loaded += len(batch)
+			return nil
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
 	for rows.Next() {
-		var msgid string
-		if err := rows.Scan(
-			&msgid,
-		); err != nil {
-			log.Printf("ERROR GetMessageIDsWithDateFilter: Failed to scan message ID in newsgroup '%s': %v", ng.Name, err)
+		var messageID string
+		if err := rows.Scan(&messageID); err != nil {
+			return fmt.Errorf("scan message-ID for %q: %w", ng.Name, err)
+		}
+		if messageID == "" {
+			continue
+		}
+		batch = append(batch, &messageID)
+		if len(batch) == cap(batch) {
+			if err := send(); err != nil {
+				return err
+			}
+			batch = make([]*string, 0, batchCheck)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return fmt.Errorf("read message-IDs for %q: %w", ng.Name, err)
+	}
+	if len(batch) > 0 {
+		if err := send(); err != nil {
 			return err
 		}
-
-		if msgid != "" {
-		load:
-			for {
-				select {
-				case tmpChan <- &msgid:
-					break load
-				default:
-					// chan full
-					loaded += db.releaseTmpChan(tmpChan, resultChan, cap(tmpChan))
-					tmpChan <- &msgid
-					break load
-				}
-			}
-		}
 	}
-	loaded += db.releaseTmpChan(tmpChan, resultChan, 0)
 	log.Printf("Newsgroup: '%s' | GetMessageIDsWithDateFilter: Loaded %d message IDs | took: %v", ng.Name, loaded, time.Since(start))
 	return nil
-}
-
-func (db *Database) releaseTmpChan(tmpChan chan *string, resultChan chan []*string, limit int) (loaded uint64) {
-	if limit > 0 && len(tmpChan) < limit && len(tmpChan) < cap(tmpChan) {
-		return 0
-	}
-	if len(tmpChan) > 0 {
-		out := make([]*string, 0, len(tmpChan))
-	empty:
-		for {
-			select {
-			case mid := <-tmpChan:
-				out = append(out, mid)
-			default:
-				break empty
-			}
-		}
-		if len(out) > 0 {
-			resultChan <- out
-			loaded += uint64(len(out))
-		}
-	}
-	return loaded
 }
 
 // GetArticlesBatchWithDateFilter retrieves articles from a group database with optional date filtering
