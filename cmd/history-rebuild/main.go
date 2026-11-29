@@ -90,6 +90,8 @@ func main() {
 		useShortHashLen  = flag.Int("useshorthashlen", 7, "No effect since Nov 2025 (history stores full message-ids), accepted for compatibility")
 		pprofAddr        = flag.String("pprof", "", "pprof HTTP server address, loopback only (e.g. 'localhost:6060'; ':6060' means 127.0.0.1:6060)")
 		dataDir          = flag.String("data", "./data", "Directory to store database files")
+		convertPageSize  = flag.Bool("convert-pagesize", false, "Only rewrite the 16 history database files with the page size -sqlite-page-size (VACUUM, one file at a time, up to twice its size on disk while it runs) and exit; stop every go-pugleaf process first (a file still open elsewhere is skipped)")
+		pageSize         = flag.Int("sqlite-page-size", database.DefaultSQLitePageSize, "SQLite page size for -convert-pagesize and for history and group files created by this run (a power of two, 4096-65536)")
 	)
 	flag.Parse()
 	flag.Visit(func(f *flag.Flag) {
@@ -100,14 +102,18 @@ func main() {
 	})
 
 	modes := 0
-	for _, m := range []bool{*validateOnly, *analyzeOnly, *trim} {
+	for _, m := range []bool{*validateOnly, *analyzeOnly, *trim, *convertPageSize} {
 		if m {
 			modes++
 		}
 	}
 	if modes > 1 {
-		log.Fatalf("Only one of -validate-only, -analyze-only, -trim can be used")
+		log.Fatalf("Only one of -validate-only, -analyze-only, -trim, -convert-pagesize can be used")
 	}
+	if !database.ValidSQLitePageSize(*pageSize) {
+		log.Fatalf("-sqlite-page-size %d is not a power of two in %d-%d", *pageSize, database.MinSQLitePageSize, database.MaxSQLitePageSize)
+	}
+	history.NewShardPageSize = *pageSize // page size of history files a rebuild creates
 	if *batchSize <= 0 {
 		log.Fatalf("-batch-size must be > 0")
 	}
@@ -142,6 +148,8 @@ func main() {
 		fmt.Printf("  Mode:           validate (read-only)\n")
 	case *trim:
 		fmt.Printf("  Mode:           trim\n")
+	case *convertPageSize:
+		fmt.Printf("  Mode:           convert page size to %d\n", *pageSize)
 	default:
 		fmt.Printf("  Mode:           rebuild (restart=%t)\n", *restart)
 	}
@@ -160,6 +168,20 @@ func main() {
 		return
 	}
 
+	// convert works on the history files directly, no main DB needed
+	if *convertPageSize {
+		if !history.DirExists(historyDir) {
+			log.Fatalf("History directory %s does not exist, nothing to convert", historyDir)
+		}
+		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+		notConverted := convertHistoryPageSize(ctx, historyDir, *pageSize)
+		stop()
+		if notConverted > 0 {
+			os.Exit(1)
+		}
+		return
+	}
+
 	if (*validateOnly || *trim) && !history.DirExists(historyDir) {
 		log.Fatalf("History directory %s does not exist, nothing to validate/trim", historyDir)
 	}
@@ -173,6 +195,7 @@ func main() {
 	dbConfig := database.DefaultDBConfig()
 	dbConfig.DataDir = *dataDir
 	dbConfig.RequireExistingMainDB = *trim
+	dbConfig.PageSize = *pageSize
 	db, err := database.OpenDatabase(dbConfig)
 	if err != nil {
 		log.Fatalf("Failed to initialize database: %v", err)

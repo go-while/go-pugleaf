@@ -226,6 +226,12 @@ func (db *Database) initGroupDB(groupDB *GroupDB) error {
 	}
 	groupDBfile := filepath.Join(baseGroupDBdir + "/" + SanitizeGroupName(groupName) + ".db")
 
+	// -convert-pagesize: rewrite the file with the configured page size before the pool
+	// opens it (never fails the open: busy, too large and failed files open as they are)
+	if db.dbconfig.ConvertPageSize {
+		db.convertGroupDBOnOpen(groupName, groupDBfile)
+	}
+
 	// Open single database; pragmas run on every connection via the driver's ConnectHook
 	db.ensureGroupConnPragmas()
 	var err error

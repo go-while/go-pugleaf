@@ -168,6 +168,9 @@ type HistoryConfig struct {
 	// error return (SQLite behaviour).
 	PageCacheMB int `yaml:"page_cache_mb" json:"page_cache_mb"` // page cache per connection in MiB (0 = 8000 KiB, _cache_size=-8000)
 	MmapMB      int `yaml:"mmap_mb" json:"mmap_mb"`             // PRAGMA mmap_size per connection in MiB (0 = 16 MiB)
+	// PageSize is the page size of a history database file this process creates (0 =
+	// NewShardPageSize); existing files keep theirs (cmd/history-rebuild -convert-pagesize).
+	PageSize int `yaml:"page_size" json:"page_size"`
 }
 
 const (
@@ -393,6 +396,7 @@ func (h *History) initDatabase() error {
 		MaxOpenPerDB: h.config.MaxConnections,
 		CacheKiB:     h.config.pageCacheKiB(),
 		MmapBytes:    h.config.mmapBytes(),
+		PageSize:     h.config.PageSize,
 	}
 
 	shardedDB, err := NewSQLite3ShardedDB(config, true)
