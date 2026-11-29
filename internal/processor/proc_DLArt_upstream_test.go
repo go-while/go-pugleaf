@@ -358,6 +358,43 @@ func TestDLArtUpArticleCutOff(t *testing.T) {
 	}
 }
 
+// TestDLArtUpRetryIntakeRejectDropsRow: an article that downloads on a retry but is refused by
+// intake (here: no Subject) is dropped from the retry list, not tried again every run.
+func TestDLArtUpRetryIntakeRejectDropsRow(t *testing.T) {
+	const high = 3
+	group := dlFakeNewGroup()
+	rejectID := dlFakeMsgID(group, 2)
+	f := &upFake{high: high, articleHeaders: func(n int64, headers []string) []string {
+		if n != 2 {
+			return headers
+		}
+		out := headers[:0]
+		for _, h := range headers {
+			if !strings.HasPrefix(h, "Subject:") {
+				out = append(out, h)
+			}
+		}
+		return out
+	}}
+	e := upFakeSetup(t, group, f)
+	if err := e.pdb.UpdateFetchProgress(dlFakeProvider, group, high, map[string]string{rejectID: "cut off ARTICLE"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.proc.RetryFetchArticles(group, e.pdb, e.stop); err != nil {
+		t.Fatalf("retry: %v", err)
+	}
+	if n := f.articles.Load(); n != 1 {
+		t.Fatalf("ARTICLE calls = %d, want 1", n)
+	}
+	if got := e.stored(); got[rejectID] != 0 {
+		t.Fatalf("rejected article stored %d times", got[rejectID])
+	}
+	due, err := e.pdb.DueFetchRetries(dlFakeProvider, group, time.Now().Add(time.Hour), 16)
+	if err != nil || len(due) != 0 {
+		t.Fatalf("retry row after an intake reject: %v, %v (want it dropped)", due, err)
+	}
+}
+
 // TestDLArtUpEmptyInteriorRange: an empty XHDR window inside the provider's bounds (221 with
 // no records, or 423) keeps the progress, as before the port of plan fetcher-progress-followups.
 func TestDLArtUpEmptyInteriorRange(t *testing.T) {
