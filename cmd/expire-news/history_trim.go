@@ -20,19 +20,21 @@ const createPendingHistory = `
 		article_num INTEGER NOT NULL,
 		message_id TEXT NOT NULL,
 		trim_at INTEGER NOT NULL,
-		PRIMARY KEY (group_id, article_num, message_id)
+		PRIMARY KEY (group_id, message_id)
 	);
 	CREATE INDEX IF NOT EXISTS expire_history_pending_due ON expire_history_pending (trim_at);
 `
 
+// A restored article that expires again replaces the old pending removal, so
+// the first deadline cannot remove the newer copy's history prematurely.
 func queueHistoryTrim(tx *sql.Tx, groupID, trimAt int64, placeholders string, articleNums []any) error {
 	args := append([]any{groupID, trimAt}, articleNums...)
 	_, err := tx.Exec(`
 		INSERT INTO expire_history_pending (group_id, trim_at, article_num, message_id)
 		SELECT ?, ?, article_num, message_id FROM articles
 		WHERE article_num IN (`+placeholders+`) AND message_id <> ''
-		ON CONFLICT (group_id, article_num, message_id)
-		DO UPDATE SET trim_at = MAX(trim_at, excluded.trim_at)
+		ON CONFLICT (group_id, message_id) DO UPDATE SET
+			article_num = excluded.article_num, trim_at = MAX(trim_at, excluded.trim_at)
 	`, args...)
 	if err != nil {
 		return fmt.Errorf("schedule history trim: %w", err)
@@ -100,8 +102,8 @@ func trimHistoryBatch(groupDB *database.GroupDB, hist historyRemover, cutoff int
 
 	rows, err := tx.Query(`
 		DELETE FROM expire_history_pending
-		WHERE (group_id, article_num, message_id) IN (
-			SELECT group_id, article_num, message_id FROM expire_history_pending
+		WHERE (group_id, message_id) IN (
+			SELECT group_id, message_id FROM expire_history_pending
 			WHERE trim_at <= ? ORDER BY trim_at LIMIT 500
 		)
 		RETURNING group_id, article_num, message_id

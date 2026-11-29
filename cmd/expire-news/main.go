@@ -135,6 +135,7 @@ func main() {
 		history.ENABLE_HISTORY = true
 		hcfg := history.DefaultConfig()
 		hcfg.HistoryDir = filepath.Join(*dataDir, "history")
+		hcfg.BatchTimeout = 50 // milliseconds; due trims hold the group write lock until history flushes
 		hist, err = history.NewHistory(hcfg, db.WG)
 		if err != nil {
 			log.Printf("Failed to open history: %v", err)
