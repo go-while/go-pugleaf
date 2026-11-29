@@ -11,7 +11,8 @@ package main
 //   - ONE submitter takes the jobs in file order, waits until each one is parsed, and does
 //     everything that touches shared state as handleLines does it: the counts, the reject
 //     memory, the group, the commit mark, the duplicate lookup, the history reservation and
-//     ProcessImportedArticle. So the article numbers of a group follow the file order.
+//     ProcessImportedArticle. So the articles reach the processor in file order, as without
+//     a pipeline.
 //
 // Both queues are bounded, so a slow sink stops the reader. The input's import function
 // drains the pipeline (drainPipeline) before it reads a count, waits for the commits or
