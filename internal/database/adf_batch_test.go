@@ -791,7 +791,7 @@ func TestAdfBatchDividerGroupBuffer(t *testing.T) {
 		return len(task.BATCHchan)
 	}
 	busy, other := w0Name("adfbatch.buffer.busy"), w0Name("adfbatch.buffer.other")
-	const busyArticles = 3*4 + 1 // more than three batches, less than the channel holds
+	busyArticles := sq.maxDBbatch + 1 // more than one batch (a one-batch channel blocks the divider), less than two
 	feed(busy, busyArticles)
 	feed(other, 1)
 	deadline := time.Now().Add(testWait)
@@ -815,7 +815,7 @@ func TestAdfBatchDividerGroupBuffer(t *testing.T) {
 		t.Errorf("queued = %d, want %d", q, busyArticles+1)
 	}
 
-	// The writer drains at most maxDBbatch per batch: four batches for the busy group.
+	// The writer drains at most maxDBbatch per batch: two batches for the busy group.
 	logs := fuBatchCaptureLog(t)
 	for i := 0; queuedIn(busy) > 0; i++ {
 		if i == busyArticles {
