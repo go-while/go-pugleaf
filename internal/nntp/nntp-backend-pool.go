@@ -166,7 +166,7 @@ func (pool *Pool) XHdrStreamed(group string, header string, start, end int64, xh
 
 	// Handle connection cleanup in a goroutine so the function can return immediately
 	go func() {
-		_ = pool.streamXHdr(client, group, header, start, end, xhdrChan, shutdownChan)
+		_ = pool.streamXHdr(client, group, header, start, end, xhdrChan, shutdownChan, false)
 	}()
 
 	return nil
@@ -178,21 +178,31 @@ func (pool *Pool) XHdrStreamed(group string, header string, start, end int64, xh
 // returns its error and the connection is closed. xhdrChan is closed in every case, so the
 // caller must read it from another goroutine.
 func (pool *Pool) XHdrStreamedWait(group string, header string, start, end int64, xhdrChan chan<- HeaderLine, shutdownChan <-chan struct{}) error {
+	return pool.readXHdrRange(group, header, start, end, xhdrChan, shutdownChan, false)
+}
+
+// XHdrFetchRange streams message IDs like XHdrStreamedWait; XHdrContinuationLimit identifies
+// the covered prefix if the provider caps its replies, and records outside start-end are skipped.
+// The caller must read xhdrChan concurrently. The channel closes on every return.
+func (pool *Pool) XHdrFetchRange(group string, start, end int64, xhdrChan chan<- HeaderLine, shutdownChan <-chan struct{}) error {
+	return pool.readXHdrRange(group, "message-id", start, end, xhdrChan, shutdownChan, true)
+}
+
+func (pool *Pool) readXHdrRange(group, header string, start, end int64, xhdrChan chan<- HeaderLine, shutdownChan <-chan struct{}, fetchRange bool) error {
 	client, err := pool.Get(MODE_READER_MV)
 	if err != nil {
 		close(xhdrChan)
 		return fmt.Errorf("failed to get connection: %w", err)
 	}
-	return pool.streamXHdr(client, group, header, start, end, xhdrChan, shutdownChan)
+	return pool.streamXHdr(client, group, header, start, end, xhdrChan, shutdownChan, fetchRange)
 }
 
-// streamXHdr runs the XHDR stream on client (which closes xhdrChan) and gives the connection
-// back: to the pool after a complete stream and after a 423 (ErrNoArticlesInRange: the status
-// line was read completely, so the session is in sync, as in Pool.XOver), closed after any
-// other error (the response may be unread).
-func (pool *Pool) streamXHdr(client *BackendConn, group string, header string, start, end int64, xhdrChan chan<- HeaderLine, shutdownChan <-chan struct{}) error {
-	if err := client.XHdrStreamed(group, header, start, end, xhdrChan, shutdownChan); err != nil {
-		if errors.Is(err, ErrNoArticlesInRange) {
+// streamXHdr returns the connection to the pool after replies consumed in full.
+// It closes the connection after errors that could leave a reply unread.
+func (pool *Pool) streamXHdr(client *BackendConn, group string, header string, start, end int64, xhdrChan chan<- HeaderLine, shutdownChan <-chan struct{}, fetchRange bool) error {
+	if err := client.xhdrStreamed(group, header, start, end, xhdrChan, shutdownChan, fetchRange); err != nil {
+		var limited *XHdrContinuationLimit
+		if errors.Is(err, ErrNoArticlesInRange) || errors.As(err, &limited) {
 			pool.Put(client)
 			return err
 		}

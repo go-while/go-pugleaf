@@ -568,12 +568,25 @@ func parseConfigFile(filename, socksProxy, socksHost string, socksPort int, sock
 		}
 
 		// Parse line format: listen_host:listen_port:target_host:target_port
-		parts := strings.Split(line, ":")
+		listenPart := line
+		var bracketedHost string
+		if strings.HasPrefix(line, "[") {
+			host, rest, found := strings.Cut(line[1:], "]:")
+			if !found || net.ParseIP(host) == nil {
+				return nil, settings, fmt.Errorf("line %d: invalid bracketed listen address: %q", lineNum, line)
+			}
+			bracketedHost = host
+			listenPart = ":" + rest
+		}
+		parts := strings.Split(listenPart, ":")
 		if len(parts) != 4 {
 			return nil, settings, fmt.Errorf("line %d: invalid format, expected 'listen_host:listen_port:target_host:target_port', got '%s'", lineNum, line)
 		}
 
 		listenHost := strings.TrimSpace(parts[0])
+		if bracketedHost != "" {
+			listenHost = bracketedHost
+		}
 		listenPortStr := strings.TrimSpace(parts[1])
 		targetHost := strings.TrimSpace(parts[2])
 		targetPortStr := strings.TrimSpace(parts[3])
@@ -653,7 +666,8 @@ func addEntryToConfigFile(configFile, listenHost string, listenPort int, targetA
 	}
 
 	// Create the configuration line
-	configLine := fmt.Sprintf("%s:%d:%s:%s", listenHost, listenPort, targetHost, targetPort)
+	host := strings.TrimSuffix(strings.TrimPrefix(strings.TrimSpace(listenHost), "["), "]")
+	configLine := net.JoinHostPort(host, strconv.Itoa(listenPort)) + ":" + net.JoinHostPort(targetHost, targetPort)
 
 	// Check if config file exists and read existing content
 	var existingLines []string

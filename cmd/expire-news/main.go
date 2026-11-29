@@ -263,7 +263,7 @@ groupLoop:
 		if *prune && ng.MaxArticles > 0 {
 			log.Printf("Pruning %s to max %d articles", ng.Name, ng.MaxArticles)
 
-			pruned, scanned, err := pruneArticlesInGroup(db, ng.Name, ng.MaxArticles, *batchSize, *dryRun, trim)
+			pruned, scanned, err := pruneArticlesInGroup(db, ng.Name, ng.MaxArticles, *batchSize, *dryRun, totalExpiredInGroup, trim)
 			if err != nil {
 				log.Printf("Error pruning articles in %s: %v", ng.Name, err)
 				errorCount++
@@ -787,7 +787,7 @@ func getPlaceholders(count int) string {
 }
 
 // pruneArticlesInGroup removes oldest articles to keep the group under maxArticles limit
-func pruneArticlesInGroup(db *database.Database, groupName string, maxArticles int, batchSize int, dryRun bool, trim historyTrim) (int, int, error) {
+func pruneArticlesInGroup(db *database.Database, groupName string, maxArticles int, batchSize int, dryRun bool, ageExpired int, trim historyTrim) (int, int, error) {
 	// Get group database
 	groupDB, err := db.GetGroupDB(groupName)
 	if err != nil {
@@ -802,6 +802,10 @@ func pruneArticlesInGroup(db *database.Database, groupName string, maxArticles i
 		return 0, 0, fmt.Errorf("failed to count articles: %v", err)
 	}
 
+	if dryRun {
+		survivors := max(0, totalArticles-ageExpired)
+		return max(0, survivors-maxArticles), survivors, nil
+	}
 	if totalArticles <= maxArticles {
 		log.Printf("Group %s has %d articles (under limit of %d)", groupName, totalArticles, maxArticles)
 		return 0, totalArticles, nil
@@ -839,9 +843,9 @@ func pruneArticlesInGroup(db *database.Database, groupName string, maxArticles i
 		return 0, totalArticles, fmt.Errorf("error reading article results: %v", err)
 	}
 
-	// Delete articles in batches if not dry run
+	// Delete articles in batches
 	totalPruned := 0
-	if !dryRun && len(articlesToDelete) > 0 {
+	if len(articlesToDelete) > 0 {
 		// Process in smaller batches to avoid transaction size issues
 		for i := 0; i < len(articlesToDelete); i += batchSize {
 			end := i + batchSize
@@ -862,8 +866,6 @@ func pruneArticlesInGroup(db *database.Database, groupName string, maxArticles i
 				log.Printf("  Pruned %d/%d articles so far...", totalPruned, len(articlesToDelete))
 			}
 		}
-	} else {
-		totalPruned = len(articlesToDelete)
 	}
 
 	return totalPruned, totalArticles, nil

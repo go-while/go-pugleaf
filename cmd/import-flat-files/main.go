@@ -586,7 +586,9 @@ func statsReporter() {
 	}
 }
 
-func main() {
+func main() { os.Exit(runImport()) }
+
+func runImport() int {
 	flag.Parse()
 
 	log.SetFlags(log.LstdFlags | log.Lshortfile)
@@ -664,4 +666,8 @@ func main() {
 	var m runtime.MemStats
 	runtime.ReadMemStats(&m)
 	log.Printf("Final memory: Alloc=%d KB, Sys=%d KB", m.Alloc/1024, m.Sys/1024)
+	if errors > 0 {
+		return 1
+	}
+	return 0
 }

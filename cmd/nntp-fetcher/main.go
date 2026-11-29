@@ -546,6 +546,24 @@ func runPass(proc *processor.Processor, pool *nntp.Pool, bq *processor.BatchQueu
 				mux.Unlock()
 			})
 	}()
+	// groups with ARTICLE retries due for this provider: the retries are keyed per provider
+	// like the progress, so a pass services only the rows its own provider recorded
+	dueRetryGroups, err := progressDB.DueFetchRetryGroups(providerName, time.Now())
+	if err != nil {
+		log.Printf("[FETCHER]: Failed to list pending ARTICLE retries for provider '%s': %v", providerName, err)
+	}
+	// queueRetryOnly hands a group whose forward cursor has nothing to fetch to the download
+	// workers when it has retries due (FetchStart > FetchEnd: retries only)
+	queueRetryOnly := func(ng string, groupInfo *nntp.GroupInfo) {
+		if !dueRetryGroups[ng] {
+			return
+		}
+		groupInfo.FetchStart, groupInfo.FetchEnd = 1, 0
+		select {
+		case bq.TodoQ <- groupInfo:
+		case <-common.ShutdownChan:
+		}
+	}
 	var wgCheck sync.WaitGroup
 	startDates := make(map[string]time.Time) // per-group date-based download start (UTC midnight)
 	dateStarts := newDateStartLog(providerName, log.Printf)
@@ -597,7 +615,7 @@ func runPass(proc *processor.Processor, pool *nntp.Pool, bq *processor.BatchQueu
 					}
 				}
 				if groupInfo.Last == 0 || groupInfo.Last < groupInfo.First {
-					//log.Printf("[FETCHER]: Empty group '%s'", *ng)
+					queueRetryOnly(*ng, groupInfo)
 					continue
 				}
 				//log.Printf("[FETCHER]: ng '%s', REMOTE groupInfo: %#v", *ng, groupInfo),
@@ -674,7 +692,7 @@ func runPass(proc *processor.Processor, pool *nntp.Pool, bq *processor.BatchQueu
 					end = groupInfo.Last
 				}
 				if start > end {
-					//log.Printf("[FETCHER]: OK ng: '%s' start=%d end=%d (remote: first=%d last=%d)", *ng, start, end, groupInfo.First, groupInfo.Last)
+					queueRetryOnly(*ng, groupInfo)
 					continue
 				}
 				toFetch := end - start + 1
@@ -835,6 +853,15 @@ func runPass(proc *processor.Processor, pool *nntp.Pool, bq *processor.BatchQueu
 					// Import articles for the selected group
 
 					//log.Printf("[FETCHER]: Downloading articles for newsgroup: %s", ng.Name)
+
+					if dueRetryGroups[groupInfo.Name] {
+						if err := proc.RetryFetchArticles(groupInfo.Name, progressDB, common.ShutdownChan); err != nil {
+							log.Printf("[FETCHER]: ARTICLE retries for %s: %v", groupInfo.Name, err)
+						}
+					}
+					if groupInfo.FetchStart > groupInfo.FetchEnd {
+						continue // retries only: the forward cursor has nothing to fetch
+					}
 
 					// Check if date-based downloading is requested
 					var startDate time.Time

@@ -500,11 +500,39 @@ func TestMboxSpoolReadErrorMbox(t *testing.T) {
 	if c.Files != 1 || c.FileErrors != 1 || c.Errors != 0 {
 		t.Errorf("files=%d file-errors=%d errors=%d, want 1 1 0", c.Files, c.FileErrors, c.Errors)
 	}
-	// the mbox parser turns the read error into io.EOF, so the message it was in the
-	// middle of is handed over as if the file ended there; FileErrors is what says the
-	// file was damaged (an mbox file is streamed, not read whole like a one-article file)
-	if c.Read != 1 {
-		t.Errorf("read=%d, want the message the error cut short", c.Read)
+	if c.Read != 1 || len(sink.ids) != 0 {
+		t.Errorf("read=%d stored=%q, want one failed read and no stored article", c.Read, sink.ids)
+	}
+}
+
+// TestMboxSpoolReadErrorANews: a read error inside the body of the last article of an A-news
+// batch discards that article; the article before it is stored and the file counts in
+// FileErrors once, the same with -workers 1 and 8.
+func TestMboxSpoolReadErrorANews(t *testing.T) {
+	head := spoolANewsText + "Aalice.184\n" +
+		"net.games\n" +
+		"utzoo!decvax!ucbvax!mhtsa!research!alice!sjb\n" +
+		"Mon Nov 30 18:11:37 1981\n" +
+		"Columbia launch\n" +
+		strings.Repeat("a body line of the article the read error cuts short\n", 200)
+	if len(head) <= spoolPeekSize {
+		t.Fatalf("the test file is only %d bytes: it must be longer than the peek", len(head))
+	}
+	for _, workers := range []int{1, 8} {
+		sink := newSpoolSink()
+		feed := startPipeline(sink, workers, nil)
+		c, err := readSpool(spoolBadFS{name: "a13", head: head}, "utzoo.iso", &runOptions{}, feed, nil)
+		drainPipeline(feed, c)
+		if err != nil {
+			t.Fatalf("workers=%d: readSpool: %v", workers, err)
+		}
+		if c.Files != 1 || c.FileErrors != 1 || c.Errors != 0 || c.Read != 1 || c.ANewsBatches != 1 {
+			t.Errorf("workers=%d: files=%d file-errors=%d errors=%d read=%d anews-batches=%d, want 1 1 0 1 1",
+				workers, c.Files, c.FileErrors, c.Errors, c.Read, c.ANewsBatches)
+		}
+		if len(sink.ids) != 1 || sink.ids[0] != "<anews.Aalice.154>" {
+			t.Errorf("workers=%d: stored %q, want only <anews.Aalice.154>", workers, sink.ids)
+		}
 	}
 }
 
