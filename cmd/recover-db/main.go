@@ -1,15 +1,18 @@
 package main
 
 import (
+	"context"
 	"database/sql"
 	"errors"
 	"flag"
 	"fmt"
 	"log"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/go-while/go-pugleaf/internal/config"
@@ -162,7 +165,12 @@ func main() {
 		dataDir             = flag.String("data", "./data", "Data directory to open (the write modes require it given explicitly)")
 		scanOutOfOrderCheck = flag.Bool("scan-out-of-order-overview", false, "Scan newsgroups for articles with out-of-order date_sent values")
 		reorderByDateSent   = flag.Bool("reorder-by-datesent", false, "Reorder all articles by date_sent and write to new database file with .new extension")
-		force               = flag.Bool("force", false, "Required, together with an explicit -data (or the deprecated -db), by the write modes -repair, -rebuild-threads, -rewritedates, -reorder-by-datesent")
+		force               = flag.Bool("force", false, "Required, together with an explicit -data (or the deprecated -db), by the write modes -repair, -rebuild-threads, -rewritedates, -reorder-by-datesent, -convert-pagesize")
+		convertPageSize     = flag.Bool("convert-pagesize", false, "Rewrite the group databases of -group with the page size -sqlite-page-size (VACUUM; needs up to about twice the file size in extra disk space while it runs) and exit; a database another process has open is skipped (stop the web, NNTP server, fetcher and importers first)")
+		pageSize            = flag.Int("sqlite-page-size", database.DefaultSQLitePageSize, "SQLite page size for -convert-pagesize and for group databases created by this run (a power of two, 4096-65536)")
+		convertMaxMB        = flag.Int("convert-pagesize-max-mb", 0, "With -convert-pagesize: leave group databases larger than this many MiB as they are (0 = no limit)")
+		convertMinMB        = flag.Int("convert-pagesize-min-mb", database.DefaultConvertPageSizeMinMB, "With -convert-pagesize: leave group databases smaller than this many MiB as they are, only counted (0 = no minimum): a small database grows with large pages")
+		convertLargestFirst = flag.Bool("convert-largest-first", false, "With -convert-pagesize: convert the largest group databases first")
 	)
 	flag.Parse()
 
@@ -199,8 +207,18 @@ func main() {
 		log.SetFlags(log.LstdFlags | log.Lshortfile)
 	}
 
+	if !database.ValidSQLitePageSize(*pageSize) || *convertMaxMB < 0 || *convertMinMB < 0 {
+		fmt.Fprintf(os.Stderr, "Error: -sqlite-page-size %d must be a power of two in %d-%d, -convert-pagesize-min-mb %d / -max-mb %d must not be negative\n",
+			*pageSize, database.MinSQLitePageSize, database.MaxSQLitePageSize, *convertMinMB, *convertMaxMB)
+		os.Exit(2)
+	}
+
 	// Write modes need an explicit data directory and -force (D13)
-	if modes := recoverWriteModes(*repair, *rebuildThreads, *rewriteDates, *reorderByDateSent); len(modes) > 0 && (!(dbSet || dataSet) || !*force) {
+	modes := recoverWriteModes(*repair, *rebuildThreads, *rewriteDates, *reorderByDateSent)
+	if *convertPageSize {
+		modes = append(modes, "-convert-pagesize")
+	}
+	if len(modes) > 0 && (!(dbSet || dataSet) || !*force) {
 		fmt.Fprintf(os.Stderr, "Refusing write modes %s on data directory '%s'\n", strings.Join(modes, " "), resolvedDataDir)
 		fmt.Fprintf(os.Stderr, "The write modes require an explicit -data <dir> (or the deprecated -db) and -force; nothing was opened or changed.\n")
 		os.Exit(2)
@@ -213,6 +231,13 @@ func main() {
 	// Initialize database connection
 	dbConfig := database.DefaultDBConfig()
 	dbConfig.DataDir = resolvedDataDir
+	dbConfig.PageSize = *pageSize
+	if *convertPageSize {
+		// SQLite's process-wide temp directory (the VACUUM copy), set before the first connection
+		if err := database.SetSQLiteTempDir(filepath.Join(resolvedDataDir, "db")); err != nil {
+			log.Fatalf("-convert-pagesize: %v", err)
+		}
+	}
 
 	db, err := database.OpenDatabase(dbConfig)
 	if err != nil {
@@ -262,6 +287,20 @@ func main() {
 	fmt.Printf("📅 Parse Dates:   %v\n", *parseDates)
 	fmt.Printf("🔄 Rewrite Dates: %v\n", *rewriteDates)
 	fmt.Printf("\n")
+	// -convert-pagesize: convert the group database files and exit (SIGINT/SIGTERM stops
+	// before the next group and interrupts a running VACUUM, which leaves that file as it was)
+	if *convertPageSize {
+		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+		tot := convertGroupsPageSize(ctx, resolvedDataDir, newsgroups, *pageSize, *convertMinMB, *convertMaxMB, *convertLargestFirst)
+		interrupted := ctx.Err() != nil
+		stop()
+		code := 0
+		if tot.Failed > 0 || tot.Busy > 0 || interrupted {
+			code = 1
+		}
+		recoverExit(db, code)
+	}
+
 	parChan := make(chan struct{}, *maxPar)
 	var parMux sync.Mutex
 	var wg sync.WaitGroup

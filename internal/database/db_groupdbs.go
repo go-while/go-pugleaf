@@ -36,6 +36,14 @@ var (
 	errGroupDBInitTimeout = errors.New("timeout waiting for group database initialization")
 )
 
+// IsGroupDBTemporary reports whether err from GetGroupDB (or a query on the group database)
+// only means "not now": another goroutine is still initializing the group database (for
+// example converting its page size), or another process holds the file (SQLITE_BUSY/LOCKED).
+// A caller that holds data for the group retries instead of failing.
+func IsGroupDBTemporary(err error) bool {
+	return errors.Is(err, errGroupDBInitTimeout) || isSQLiteBusy(err)
+}
+
 // GroupDB holds a single database connection for a group
 type GroupDB struct {
 	state        int64 // 0 = init, 1 = CREATED, 2 = FAILED, 3 = CLOSED (guarded by mux)
@@ -45,6 +53,19 @@ type GroupDB struct {
 	Idle         time.Time // Last time this group was used
 	Workers      int64     // how many are working with this DB
 	DB           *sql.DB   // Single database containing articles, overview, threads, etc.
+	initErr      error     // why the initialization failed (state FAILED; guarded by mux)
+}
+
+// initFailedErr is the error a waiter on a FAILED entry returns: errGroupDBInitFailed with the
+// creator's init error, so IsGroupDBTemporary sees a busy/locked cause.
+func (dbs *GroupDB) initFailedErr(groupName string) error {
+	dbs.mux.RLock()
+	cause := dbs.initErr
+	dbs.mux.RUnlock()
+	if cause == nil {
+		return fmt.Errorf("failed to get group database %s: %w", groupName, errGroupDBInitFailed)
+	}
+	return fmt.Errorf("failed to get group database %s: %w: %w", groupName, errGroupDBInitFailed, cause)
 }
 
 // NewsgroupDBsIDcache cache maps newsgroup IDs to names
@@ -130,7 +151,7 @@ func (db *Database) GetGroupDB(groupName string) (*GroupDB, error) {
 			failed := waitingOn.state == stateFAILED
 			waitingOn.mux.RUnlock()
 			if failed {
-				return nil, fmt.Errorf("failed to get group database %s: %w", groupName, errGroupDBInitFailed)
+				return nil, waitingOn.initFailedErr(groupName)
 			}
 			waitingOn = nil
 		}
@@ -175,7 +196,7 @@ func (db *Database) GetGroupDB(groupName string) (*GroupDB, error) {
 			return groupDB, nil
 		}
 		if state == stateFAILED {
-			return nil, fmt.Errorf("failed to get group database %s: %w", groupName, errGroupDBInitFailed)
+			return nil, groupDB.initFailedErr(groupName)
 		}
 		// init (or, defensively, CLOSED): wait and look it up again
 		if time.Now().After(deadline) {
@@ -200,6 +221,7 @@ func (db *Database) initGroupDB(groupDB *GroupDB) error {
 		groupDB.mux.Lock()
 		if groupDB.state == 0 {
 			groupDB.state = stateFAILED
+			groupDB.initErr = err
 		}
 		groupDB.DB = nil
 		if db.groupDB[groupName] == groupDB {
@@ -225,6 +247,12 @@ func (db *Database) initGroupDB(groupDB *GroupDB) error {
 		return fail(fmt.Errorf("failed to create group %s database directory: %w", groupName, err))
 	}
 	groupDBfile := filepath.Join(baseGroupDBdir + "/" + SanitizeGroupName(groupName) + ".db")
+
+	// -convert-pagesize: rewrite the file with the configured page size before the pool
+	// opens it (never fails the open: busy, too large and failed files open as they are)
+	if db.dbconfig.ConvertPageSize {
+		db.convertGroupDBOnOpen(groupName, groupDBfile)
+	}
 
 	// Open single database; pragmas run on every connection via the driver's ConnectHook
 	db.ensureGroupConnPragmas()
