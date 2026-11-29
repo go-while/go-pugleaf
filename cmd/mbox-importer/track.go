@@ -742,6 +742,8 @@ func (t *tracker) finishInput(id int64, c *counters, inputErr, stopped bool) {
 		status, reason = trackFailed, "not opened"
 	case c.Errors > 0:
 		status, reason = trackFailed, fmt.Sprintf("%d article error(s)", c.Errors)
+	case c.StoppedEarly || c.Unread:
+		status, reason = trackFailed, "parser stopped early or left input unread"
 	case c.CommitFailed:
 		status, reason = trackFailed, "commit wait failed"
 	case c.FileErrors > 0:

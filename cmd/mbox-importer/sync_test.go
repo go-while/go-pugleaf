@@ -80,7 +80,7 @@ func TestMboxSyncReadBodyLimit(t *testing.T) {
 		{0, true, 0},
 	} {
 		r := &syReader{r: strings.NewReader(body)}
-		got, _, tooBig := readBody(r, false, tc.max)
+		got, _, tooBig, _ := readBody(r, false, tc.max)
 		if tooBig != tc.tooBig || len(got) != tc.wantLen {
 			t.Errorf("max=%d: tooBig=%t lines=%d, want %t %d", tc.max, tooBig, len(got), tc.tooBig, tc.wantLen)
 		}
@@ -89,7 +89,7 @@ func TestMboxSyncReadBodyLimit(t *testing.T) {
 		}
 	}
 	// one line longer than the limit, no newline at all
-	if got, _, tooBig := readBody(strings.NewReader(strings.Repeat("x", 3*bodyChunkSize)), false, bodyChunkSize); !tooBig || got != nil {
+	if got, _, tooBig, _ := readBody(strings.NewReader(strings.Repeat("x", 3*bodyChunkSize)), false, bodyChunkSize); !tooBig || got != nil {
 		t.Errorf("long line: tooBig=%t lines=%d", tooBig, len(got))
 	}
 }

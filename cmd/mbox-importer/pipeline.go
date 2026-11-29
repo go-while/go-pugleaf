@@ -79,6 +79,9 @@ type parseJob struct {
 	prepared bool // false: the worker saw the stop and left the article alone
 	parse    articleParse
 	skipLog  string // logged when the skip of an article the reader skipped itself is counted
+	// bodyErr is the log line of an article whose body the reader could not read (bodyError):
+	// it never reaches the sink, the submitter counts it as an article error
+	bodyErr  string
 	article  *models.Article
 	buildErr error
 	checkErr error
@@ -211,6 +214,18 @@ func (p *pipeline) skip(c *counters, reason skipReason, own bool, logLine string
 	p.order <- j
 }
 
+// bodyError queues an article whose body the reader could not read (countBodyError): no
+// worker parses it and it never goes to the sink; the submitter counts it as an article error
+// in its place in the file (and logs logLine), or drops it after the stop like every other
+// article.
+func (p *pipeline) bodyError(c *counters, logLine string) {
+	j := &parseJob{c: c, seq: p.submitted, tooBigSeen: p.readerTooBig, done: make(chan struct{}), prepared: true,
+		bodyErr: logLine}
+	p.submitted++
+	close(j.done)
+	p.order <- j
+}
+
 // flush waits until the submitter has applied every job queued before it.
 func (p *pipeline) flush() {
 	j := &parseJob{flushed: make(chan struct{})}
@@ -317,6 +332,13 @@ func (p *pipeline) cutAt(j *parseJob) {
 // apply counts one parsed article and hands it to the sink, as handleLines does.
 func (p *pipeline) apply(j *parseJob) {
 	c, r := j.c, &j.parse
+	if j.bodyErr != "" {
+		p.mu.Lock()
+		c.Errors++
+		p.mu.Unlock()
+		log.Print(j.bodyErr)
+		return
+	}
 	p.mu.Lock()
 	toSink := r.count(c)
 	p.mu.Unlock()

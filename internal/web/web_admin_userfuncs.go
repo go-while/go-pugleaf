@@ -44,15 +44,15 @@ func (s *WebServer) adminCreateUser(c *Context) {
 
 	// Get checkbox values (checkboxes not present = 0, present = 1)
 	verified := 0
-	if c.PostForm("verified") == "on" {
+	if c.PostForm("verified") == "1" || c.PostForm("verified") == "on" {
 		verified = 1
 	}
 	disabled := 0
-	if c.PostForm("disabled") == "on" {
+	if c.PostForm("disabled") == "1" || c.PostForm("disabled") == "on" {
 		disabled = 1
 	}
 	noPosting := 0
-	if c.PostForm("no_posting") == "on" {
+	if c.PostForm("no_posting") == "1" || c.PostForm("no_posting") == "on" {
 		noPosting = 1
 	}
 

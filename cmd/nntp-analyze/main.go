@@ -195,7 +195,7 @@ func main() {
 		forceRefresh       = flag.Bool("force-refresh", false, "Ignore the overview cache and fetch the XOVER data from the server again")
 		maxAnalyzeArticles = flag.Int64("max-analyze", 0, "Maximum number of articles to analyze (0 = no limit); a limited run writes no overview cache")
 		startDate          = flag.String("start-date", "", "Start date for the statistics (YYYY-MM-DD format)")
-		endDate            = flag.String("end-date", "", "End date for the statistics (YYYY-MM-DD format)")
+		endDate            = flag.String("end-date", "", "Inclusive end date for the statistics (YYYY-MM-DD, UTC)")
 		exportFormat       = flag.String("export", "", "Export analysis results (json|csv) to -out: <group>.json, or a row appended to <hierarchy>.csv")
 		validateCache      = flag.Bool("validate-cache", false, "Only validate the cache file of each selected group (no analysis)")
 		clearCache         = flag.Bool("clear-cache", false, "Only delete the cache file of each selected group (no analysis)")

@@ -397,8 +397,8 @@ func TestMboxANewsReadError(t *testing.T) {
 	if !errors.Is(err, boom) {
 		t.Fatalf("error %v, want %v", err, boom)
 	}
-	if len(got) != 1 {
-		t.Errorf("emitted %d articles before the error, want 1", len(got))
+	if len(got) != 0 {
+		t.Errorf("emitted %d articles, want 0: the read error cut the only article short", len(got))
 	}
 }
 

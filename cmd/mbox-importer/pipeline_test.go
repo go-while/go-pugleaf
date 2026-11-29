@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -307,6 +308,44 @@ func TestMboxPipelineFileOrder(t *testing.T) {
 		}
 		if res.Total.Stored != len(want) {
 			t.Errorf("checked=%t: stored=%d, want %d", checked, res.Total.Stored, len(want))
+		}
+	}
+}
+
+// TestMboxPipelineBodyReadError: a .mbox.gz without its gzip trailer fails the body read of
+// its last article (io.ErrUnexpectedEOF). That article is not handed to the sink and counts
+// as one article error, with -workers 8 in its place in the file exactly as with -workers 1.
+func TestMboxPipelineBodyReadError(t *testing.T) {
+	dir := t.TempDir()
+	full := ppGzip(t, dir, "full.mbox.gz", ppMbox(ppCount))
+	data, err := os.ReadFile(full)
+	if err != nil {
+		t.Fatal(err)
+	}
+	in := miWrite(t, dir, ppAlpha+".mbox.gz", string(data[:len(data)-8])) // drop CRC32 and size
+	last := ppID(ppCount-1) + " " + ppAlpha
+	if ppKindOf(ppCount-1) != ppStored {
+		t.Fatal("fixture: the last article must be one that is stored")
+	}
+	for _, checked := range []bool{false, true} {
+		r1, got1 := ppRun(t, []string{in}, runOptions{}, 1, checked, nil, nil)
+		r8, got8 := ppRun(t, []string{in}, runOptions{}, 8, checked, nil, nil)
+		if s1, s8 := ppSummary(r1), ppSummary(r8); s1 != s8 {
+			t.Errorf("checked=%t: counts differ:\n-workers 1: %s\n-workers 8: %s", checked, s1, s8)
+		}
+		if strings.Join(got1, "\n") != strings.Join(got8, "\n") {
+			t.Errorf("checked=%t: articles differ between -workers 1 and 8", checked)
+		}
+		for _, r := range []*runSummary{r1, r8} {
+			if r.Total.Errors != 1 || r.Total.Read != ppCount || r.MarkedDone != 0 {
+				t.Errorf("checked=%t: %s, want errors=1 read=%d and not marked done", checked, ppSummary(r), ppCount)
+			}
+		}
+		if slices.Contains(got1, last) || slices.Contains(got8, last) {
+			t.Errorf("checked=%t: the article cut short by the read error reached the sink", checked)
+		}
+		if want := len(ppWantAlpha(ppCount)) - 1; len(got8) != want {
+			t.Errorf("checked=%t: %d articles reached the sink, want %d", checked, len(got8), want)
 		}
 	}
 }

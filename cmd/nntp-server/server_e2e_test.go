@@ -1806,7 +1806,6 @@ func TestE2EWebCrosspost(t *testing.T) {
 	g1 := e2eGroupWith(t, "webxpost", true, "y", 0)
 	g2 := e2eGroupWith(t, "webxpost", true, "y", 0)
 	w := e2eProc.NewPostQueueWorker()
-	w.Start()
 	defer w.Stop()
 	id := fmt.Sprintf("<t7-webxpost-%d@test.invalid>", e2eSeq.Add(1))
 	body := "web crosspost body"
@@ -1844,6 +1843,7 @@ func TestE2EWebCrosspost(t *testing.T) {
 	case <-time.After(testWait):
 		t.Fatalf("post queue still full after %v", testWait)
 	}
+	w.Stop() // leaves the worker responsible for every accepted item
 	e2eWaitStored(t, id, g1, g2)
 }
 

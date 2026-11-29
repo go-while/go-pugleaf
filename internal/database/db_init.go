@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"net/url"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -71,7 +72,8 @@ type Database struct {
 // Config represents database configuration
 type DBConfig struct {
 	// Directory to store database files
-	DataDir string
+	DataDir               string
+	RequireExistingMainDB bool // open the catalog without creating it
 
 	// Connection pool settings
 	MaxOpenConns    int
@@ -343,7 +345,16 @@ func (db *Database) initMainDB() error {
 	mainConnPragmas.Store(&pragmas)
 
 	// Open main database
-	mainDB, err := sql.Open(driverNameMain, dbPath)
+	dsn := dbPath
+	if db.dbconfig.RequireExistingMainDB {
+		absPath, err := filepath.Abs(dbPath)
+		if err != nil {
+			return fmt.Errorf("resolve main database path: %w", err)
+		}
+		uri := url.URL{Scheme: "file", Path: filepath.ToSlash(absPath), RawQuery: "mode=rw"}
+		dsn = uri.String()
+	}
+	mainDB, err := sql.Open(driverNameMain, dsn)
 	if err != nil {
 		return fmt.Errorf("failed to open main database: %w", err)
 	}

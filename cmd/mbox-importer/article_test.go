@@ -1,11 +1,13 @@
 package main
 
 import (
+	"errors"
 	"io"
 	"reflect"
 	"slices"
 	"strings"
 	"testing"
+	"testing/iotest"
 	"time"
 
 	"github.com/go-while/go-pugleaf/internal/common"
@@ -225,10 +227,10 @@ func TestMboxArtSkipReasons(t *testing.T) {
 	if _, r := firstNewsgroup(append(without("Newsgroups"), "Newsgroups: bad/group!name,de.test.one")); r != skipBadGroup {
 		t.Errorf("bad first group: %v", r)
 	}
-	if body, bin, _ := readBody(strings.NewReader("text\n=ybegin line=128 size=3 name=a.bin\nabc\n=yend\n"), false, -1); !bin || body != nil {
+	if body, bin, _, _ := readBody(strings.NewReader("text\n=ybegin line=128 size=3 name=a.bin\nabc\n=yend\n"), false, -1); !bin || body != nil {
 		t.Errorf("binary: isBinary=%v body=%q", bin, body)
 	}
-	if body, _, _ := readBody(strings.NewReader("\n\r\n\n"), false, -1); len(body) != 0 {
+	if body, _, _, _ := readBody(strings.NewReader("\n\r\n\n"), false, -1); len(body) != 0 {
 		t.Errorf("empty body (no-body): %q", body)
 	}
 	if _, r := rewriteHead("<x@example.invalid>", base()); r != skipNone {
@@ -322,7 +324,7 @@ func TestMboxArtReadBody(t *testing.T) {
 		{"small reads", &chunkReader{data: []byte(input), n: 7}},
 		{"chunk-sized reads", &chunkReader{data: []byte(input), n: bodyChunkSize}},
 	} {
-		body, bin, _ := readBody(tc.r, true, -1)
+		body, bin, _, _ := readBody(tc.r, true, -1)
 		if bin {
 			t.Errorf("%s: isBinary with keepBinary", tc.name)
 		}
@@ -337,7 +339,7 @@ func TestMboxArtReadBody(t *testing.T) {
 	}
 
 	r := &chunkReader{data: []byte(input), n: 1000}
-	body, bin, _ := readBody(r, false, -1)
+	body, bin, _, _ := readBody(r, false, -1)
 	if !bin || body != nil {
 		t.Errorf("=ybegin without keepBinary: isBinary=%v body=%d lines", bin, len(body))
 	}
@@ -345,7 +347,7 @@ func TestMboxArtReadBody(t *testing.T) {
 		t.Errorf("readBody left %d bytes unread", len(r.data))
 	}
 
-	body, _, _ = readBody(strings.NewReader("a\r\n\r\nb\r\n\r\n\n\r\n"), false, -1)
+	body, _, _, _ = readBody(strings.NewReader("a\r\n\r\nb\r\n\r\n\n\r\n"), false, -1)
 	if !reflect.DeepEqual(body, []string{"a", "", "b"}) {
 		t.Errorf("CRLF and final empty lines: %q", body)
 	}
@@ -726,5 +728,16 @@ func TestMboxArtTitleFallback(t *testing.T) {
 	}
 	if reason != skipNone || n != 1 || common.HeaderValue(got, "Subject") != "real" {
 		t.Errorf("Subject and Title: %q %v", got, reason)
+	}
+}
+
+func TestMboxArtReadErrorPreventsStorage(t *testing.T) {
+	reader := io.MultiReader(strings.NewReader("incomplete body"), iotest.ErrReader(io.ErrUnexpectedEOF))
+	counts := newCounters("input.mbox.gz")
+	if err := handleMessage(counts, []string{"Message-ID: <partial@test.invalid>"}, reader, &runOptions{}, nil); !errors.Is(err, io.ErrUnexpectedEOF) {
+		t.Fatalf("read error = %v, want unexpected EOF", err)
+	}
+	if counts.Stored != 0 {
+		t.Fatalf("stored %d articles with a read error", counts.Stored)
 	}
 }

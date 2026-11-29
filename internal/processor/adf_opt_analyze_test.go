@@ -553,3 +553,31 @@ func TestAdfOptAnalyzeRemoteNoArticlesInRange(t *testing.T) {
 		t.Fatalf("cache changed after a failed run: %v", err)
 	}
 }
+
+func TestAnalyzeModeEndDateIncludesFullDay(t *testing.T) {
+	group := dlFakeNewGroup()
+	e := upFakeSetup(t, group, &upFake{high: 3})
+	e.proc.AnalyzeDataDir = t.TempDir()
+	_, cacheFile, err := e.proc.analyzeCacheFile(group)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Dir(cacheFile), 0750); err != nil {
+		t.Fatal(err)
+	}
+	lines := []string{
+		adfOptCacheLine(1, "<one@test.invalid>", "", 100),
+		strings.Replace(adfOptCacheLine(2, "<two@test.invalid>", "", 200), adfOptDate, "Mon, 02 Jan 2006 23:59:59 +0000", 1),
+		strings.Replace(adfOptCacheLine(3, "<three@test.invalid>", "", 300), adfOptDate, "Tue, 03 Jan 2006 00:00:00 +0000", 1),
+	}
+	if err := os.WriteFile(cacheFile, []byte(strings.Join(lines, "\n")+"\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	result, err := e.proc.AnalyzeMode(group, false, 0, "", "2006-01-02", "", false, false, false, t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.CachedArticles != 2 || result.TotalBytes != 300 {
+		t.Fatalf("end date included %d articles and %d bytes, want 2 and 300", result.CachedArticles, result.TotalBytes)
+	}
+}

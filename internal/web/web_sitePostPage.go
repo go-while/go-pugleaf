@@ -457,12 +457,11 @@ func (s *WebServer) sitePostSubmit(c *Context) {
 
 	// Put article into the queue channel
 	// This channel will be processed by the PostQueueWorker in the processor package
-	select {
-	case models.PostQueueChannel <- article:
+	if models.TryEnqueueWebPost(article) {
 		log.Printf("Article queued successfully for user '%s', message-id: '%s'", session.User.Username, article.MessageID)
 
-	default:
-		log.Printf("Warning: Post queue channel is full, article is lost.")
+	} else {
+		log.Printf("[WEB]: Post queue is full or shutting down")
 		// The reservation above already charged a post and started the back-off: give the post
 		// back, but leave a short retry window instead of the user's previous last post time.
 		// WebPostingBackOff is the only per-user throttle on this route, so restoring it fully

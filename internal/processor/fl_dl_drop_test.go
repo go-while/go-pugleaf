@@ -56,7 +56,7 @@ func (h TestFlDLDropHelper) run(pdb *database.ProgressDB, end, gots, gotQueued, 
 	defer close(stop)
 	done := make(chan error, 1)
 	go func() {
-		done <- proc.commitThenProgress(flDLDropGroup, flDLDropProvider, database.CommitMark{}, pdb, end, gots, gotQueued, dups, stop)
+		done <- proc.commitThenProgress(flDLDropGroup, flDLDropProvider, database.CommitMark{}, pdb, end, gots, gotQueued, dups, stop, nil)
 	}()
 	select {
 	case err := <-done:
