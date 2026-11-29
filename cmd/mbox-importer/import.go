@@ -321,7 +321,9 @@ func readMbox(src *source, opts *runOptions, sink inputSink, stop <-chan struct{
 		}
 		lastErr = ""
 		c.Read++
-		handleMessage(c, msg.Headers(), msg.BodyReader(), opts, sink)
+		if err := handleMessage(c, msg.Headers(), msg.BodyReader(), opts, sink); err != nil {
+			countBodyError(c, sink, fmt.Sprintf("[MBOX-IMPORT] %v", err))
+		}
 		if c.Read%progressEvery == 0 {
 			unlock := lockCounters(sink)
 			log.Printf("[MBOX-IMPORT] progress file=%q read=%d stored=%d present=%d skipped=%d (%s) rejected=%d errors=%d",
@@ -334,7 +336,9 @@ func readMbox(src *source, opts *runOptions, sink inputSink, stop <-chan struct{
 // handleMessage checks one message, hands it to the sink and counts the outcome.
 // The body is always drained. An article over -max-article-size is skipped as "too-big";
 // one written by mbox2nntp's exporters (X-Mbox2nntp-Format: mboxrd) is unquoted first.
-func handleMessage(c *counters, rawHead []string, bodyReader io.Reader, opts *runOptions, sink inputSink) {
+// A body read error other than io.EOF is returned and the article is not handed to the
+// sink; the caller counts it (countBodyError, or a file error inside a spool).
+func handleMessage(c *counters, rawHead []string, bodyReader io.Reader, opts *runOptions, sink inputSink) error {
 	maxBody := -1 // no limit
 	if opts.maxArticleSize > 0 {
 		maxBody = opts.maxArticleSize
@@ -343,19 +347,23 @@ func handleMessage(c *counters, rawHead []string, bodyReader io.Reader, opts *ru
 		}
 		maxBody = max(maxBody, 0)
 	}
-	body, isBinary, tooBig := readBody(bodyReader, opts.keepBinary, maxBody)
+	body, isBinary, tooBig, err := readBody(bodyReader, opts.keepBinary, maxBody)
+	if err != nil {
+		msgid, _ := headerField(rawHead, "Message-ID")
+		return fmt.Errorf("reading body of %q: %w", msgid, err)
+	}
 	if tooBig {
 		msgid, _ := headerField(rawHead, "Message-ID")
 		line := fmt.Sprintf("[MBOX-IMPORT] skipped msgid=%q: article over -max-article-size %d bytes", msgid, opts.maxArticleSize)
 		if p, ok := sink.(*pipeline); ok {
 			// counted by the submitter in its place in the file, like the parsed articles
 			p.skip(c, skipTooBig, listsOwnGroup(rawHead, opts), line)
-			return
+			return nil
 		}
 		c.Skipped[skipTooBig]++
 		c.noteOwn(rawHead, opts)
 		log.Print(line)
-		return
+		return nil
 	}
 	if isMboxrdQuoted(rawHead) {
 		for i, l := range rawHead {
@@ -366,6 +374,19 @@ func handleMessage(c *counters, rawHead []string, bodyReader io.Reader, opts *ru
 		}
 	}
 	handleLines(c, rawHead, body, isBinary, opts, sink)
+	return nil
+}
+
+// countBodyError counts an article whose body could not be read (handleMessage) as an
+// article error and logs logLine. With a pipeline as sink the submitter counts it in the
+// article's place in the file (pipeline.bodyError), so the counts equal those of -workers 1.
+func countBodyError(c *counters, sink inputSink, logLine string) {
+	if p, ok := sink.(*pipeline); ok {
+		p.bodyError(c, logLine)
+		return
+	}
+	c.Errors++
+	log.Print(logLine)
 }
 
 // handleLines runs one article (header lines and body lines, no line endings) through the

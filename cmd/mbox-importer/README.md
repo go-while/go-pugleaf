@@ -389,8 +389,8 @@ whose name already ends in `.done` (a re-run of a renamed input) keeps its name,
 `INPUT.done` is never replaced (the input is then logged as not marked done). An input
 that is not marked done is logged with its counters; an unread rest or a stuck parser is not an
 error by itself, article errors and a failed commit wait are (exit code 1). With the
-[tracking database](#tracking-database) on, a rename the file system refuses is not an error either:
-the database remembers that the input was imported.
+[tracking database](#tracking-database) on, an unread remainder or an early parser stop leaves
+the input eligible for retry. A refused rename of a fully imported input still records it as done.
 
 Exit codes:
 

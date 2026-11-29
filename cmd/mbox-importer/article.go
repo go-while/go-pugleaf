@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"errors"
 	"io"
 	"strings"
 	"time"
@@ -83,7 +84,7 @@ func isspace(b byte) bool {
 // limit), so a huge article never sits in memory whole. It reads r in 64 KiB chunks, joins
 // a line split over several reads, strips CR and LF at the line end and removes trailing
 // empty lines. r is always read to its end.
-func readBody(r io.Reader, keepBinary bool, maxBytes int) (body []string, isBinary, tooBig bool) {
+func readBody(r io.Reader, keepBinary bool, maxBytes int) (body []string, isBinary, tooBig bool, readErr error) {
 	buffer := make([]byte, bodyChunkSize)
 	var part []byte // the start of a line not yet ended by '\n'
 	size := 0       // body bytes read so far, line endings included
@@ -119,14 +120,17 @@ func readBody(r io.Reader, keepBinary bool, maxBytes int) (body []string, isBina
 			chunk = chunk[i+1:]
 		}
 		if err != nil {
-			// io.EOF or a read error: a last line without '\n' is kept
+			if !errors.Is(err, io.EOF) {
+				return nil, isBinary, tooBig, err
+			}
+			// At EOF, a last line without '\n' is kept
 			if len(part) > 0 {
 				addLine(string(part))
 			}
 			break
 		}
 	}
-	return removeFinalEmptyLines(body), isBinary, tooBig
+	return removeFinalEmptyLines(body), isBinary, tooBig, nil
 }
 
 // removeFinalEmptyLines drops empty lines at the end of body (mbox2nntp's
