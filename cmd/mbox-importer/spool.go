@@ -354,10 +354,16 @@ func (w *spoolWalker) readMboxFile(name string, peek []byte, f io.Reader) error 
 		return nil
 	}
 	// the counts before this file: an mbox named after a group whose importable articles
-	// were all skipped as foreign fails the spool input (markAllForeign)
+	// were all skipped as foreign fails the spool input (markAllForeign); with -workers N
+	// the articles before and in the file are counted first (flushCounters)
+	flushCounters(w.sink)
 	since := w.c.mark()
 	defer func() {
-		if !w.stopped() && foreignOnly(w.c, since) {
+		if w.stopped() {
+			return
+		}
+		flushCounters(w.sink)
+		if foreignOnly(w.c, since) {
 			markAllForeign(w.c, fmt.Sprintf("spool file=%q mbox=%q", w.label, name), w.opts.sourceGroup,
 				w.c.Skipped[skipForeign]-since.foreign)
 		}
@@ -380,7 +386,9 @@ func (w *spoolWalker) readMboxFile(name string, peek []byte, f io.Reader) error 
 			}
 			lastErr = err.Error()
 			w.c.ParserSkipped++
+			unlock := lockCounters(w.sink)
 			w.c.noteUnknown(1, w.opts)
+			unlock()
 			log.Printf("[MBOX-IMPORT] spool file=%q: mbox %q: parser skipped a message: %v", w.label, name, err)
 			continue
 		}
@@ -453,6 +461,8 @@ func (w *spoolWalker) progress() {
 	if w.c.Read%progressEvery != 0 {
 		return
 	}
+	unlock := lockCounters(w.sink)
+	defer unlock()
 	log.Printf("[MBOX-IMPORT] progress file=%q files=%d read=%d stored=%d present=%d skipped=%d (%s) rejected=%d errors=%d",
 		w.label, w.c.Files, w.c.Read, w.c.Stored, w.c.Present, w.c.skippedTotal(), w.c.skippedDetail(), w.c.Rejected, w.c.Errors)
 }

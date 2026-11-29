@@ -1,0 +1,271 @@
+package main
+
+// Parallel parsing within one input (plan importer-parallel-parse, -workers N). The reader of
+// an input (readMbox, the spool walker, the UAT loop) reads each article as before, up to the
+// body read, and hands it to handleLines. With a pipeline as its sink, handleLines queues the
+// article instead of running it:
+//
+//   - N workers run the part that needs no shared state: the message-id and header checks,
+//     rewriteHead, targetGroup, buildArticle and the processor's article-only bulk checks
+//     (parseArticle, checkedSink.checkArticle). A worker writes only into its job.
+//   - ONE submitter takes the jobs in file order, waits until each one is parsed, and does
+//     everything that touches shared state as handleLines does it: the counts, the reject
+//     memory, the group, the commit mark, the duplicate lookup, the history reservation and
+//     ProcessImportedArticle. So the article numbers of a group follow the file order.
+//
+// Both queues are bounded, so a slow sink stops the reader. The input's import function
+// drains the pipeline (drainPipeline) before it reads a count, waits for the commits or
+// writes the summary. -workers 1 makes no pipeline: the reader runs handleLines itself.
+
+import (
+	"fmt"
+	"log"
+	"runtime"
+	"sync"
+	"time"
+
+	"github.com/go-while/go-pugleaf/internal/models"
+)
+
+// maxWorkers is the upper bound of -workers.
+const maxWorkers = 64
+
+// pipelineQueuePerWorker is how many articles per worker an input's pipeline holds read but
+// not yet handed to the sink; the reader waits when the queue is full.
+const pipelineQueuePerWorker = 4
+
+// defaultWorkers is the default of -workers: one per CPU, at most 8.
+func defaultWorkers() int {
+	return min(runtime.NumCPU(), 8)
+}
+
+// checkedSink is an inputSink that takes an article the pipeline's workers built and checked
+// already, so the submitter does not build or check it again (countingSink, processorInput).
+// A sink without it gets the built article through Handle and checks it there.
+type checkedSink interface {
+	// checkArticle runs the processor's article-only bulk checks; several workers call it
+	// at the same time, so it must write nothing shared.
+	checkArticle(article *models.Article) error
+	// handleChecked is the rest of Handle, with checkErr the result of checkArticle.
+	handleChecked(msgid string, article *models.Article, checkErr error, group string) (stored, present bool, err error)
+}
+
+// parseJob is one article on its way through the pipeline, or a flush marker.
+type parseJob struct {
+	c             *counters // the counters of the input the article belongs to
+	rawHead, body []string
+	isBinary      bool
+	// opts is a copy of the options when the article was read: the spool walker changes
+	// sourceDir and sourceGroup per file while the workers run
+	opts    runOptions
+	done    chan struct{} // closed by the worker when the fields below are set
+	flushed chan struct{} // a flush marker (no article): closed by the submitter
+
+	prepared bool // false: the worker saw the stop and left the article alone
+	parse    articleParse
+	article  *models.Article
+	buildErr error
+	checkErr error
+}
+
+// pipeline is the parallel parser of one input. It is an inputSink only so the readers can
+// take it where they take the sink; handleLines hands it the articles (submit).
+type pipeline struct {
+	in      inputSink
+	checker checkedSink // in as a checkedSink, nil when it is none
+	stop    <-chan struct{}
+	work    chan *parseJob // to the workers
+	order   chan *parseJob // to the submitter, in file order
+	// mu guards the counters the submitter writes (Skipped, own, routed, Stored, Present,
+	// Rejected, Errors, admissionStopped) while the pipeline runs: the reader takes it when it
+	// writes or logs one of them (lockCounters). The reader's own counts (Read, Files, ...)
+	// are never written by the submitter.
+	mu        sync.Mutex
+	workers   sync.WaitGroup
+	finished  chan struct{} // closed when the submitter has returned
+	cancelled int           // jobs the submitter dropped after the stop; read after finished
+	closed    bool          // finish ran (reader only)
+}
+
+// startPipeline returns the sink the reader of an input hands its articles to: a pipeline
+// with workers parsing goroutines in front of in, or in itself for workers <= 1.
+func startPipeline(in inputSink, workers int, stop <-chan struct{}) inputSink {
+	if workers <= 1 {
+		return in
+	}
+	q := workers * pipelineQueuePerWorker
+	p := &pipeline{
+		in:       in,
+		stop:     stop,
+		work:     make(chan *parseJob, q),
+		order:    make(chan *parseJob, q),
+		finished: make(chan struct{}),
+	}
+	p.checker, _ = in.(checkedSink)
+	for range workers {
+		p.workers.Go(p.runWorker)
+	}
+	go p.runSubmitter()
+	return p
+}
+
+// drainPipeline waits until every article handed to feed (when it is a pipeline) went to
+// the sink and its goroutines have returned; a no-op for any other sink. It is called once
+// the reader is done, before the counters of c are read.
+func drainPipeline(feed inputSink, c *counters) {
+	if p, ok := feed.(*pipeline); ok {
+		p.finish(c)
+	}
+}
+
+// lockCounters locks the counters the submitter of sink writes, when sink is a pipeline, and
+// returns the unlock function; for any other sink both are no-ops.
+func lockCounters(sink inputSink) func() {
+	if p, ok := sink.(*pipeline); ok {
+		p.mu.Lock()
+		return p.mu.Unlock
+	}
+	return func() {}
+}
+
+// flushCounters waits until the submitter of sink, when it is a pipeline, has counted every
+// article handed to it so far: the reader may then read the counters (a foreign check at the
+// end of an mbox file in a spool). A no-op for any other sink.
+func flushCounters(sink inputSink) {
+	if p, ok := sink.(*pipeline); ok {
+		p.flush()
+	}
+}
+
+// submit queues one article (handleLines). It waits while the queues are full.
+func (p *pipeline) submit(c *counters, rawHead, body []string, isBinary bool, opts *runOptions) {
+	j := &parseJob{c: c, rawHead: rawHead, body: body, isBinary: isBinary, opts: *opts, done: make(chan struct{})}
+	p.work <- j
+	p.order <- j
+}
+
+// flush waits until the submitter has applied every job queued before it.
+func (p *pipeline) flush() {
+	j := &parseJob{flushed: make(chan struct{})}
+	p.order <- j
+	<-j.flushed
+}
+
+// finish closes the queues and waits for the workers and the submitter. The jobs the
+// submitter dropped after the stop were never handed to the sink: they are taken off c.Read
+// (as if the reader had stopped before them), and the input counts as stopped
+// (admissionStopped), so it is never marked done.
+func (p *pipeline) finish(c *counters) {
+	if p.closed {
+		return
+	}
+	p.closed = true
+	close(p.work)
+	close(p.order)
+	p.workers.Wait()
+	<-p.finished
+	if p.cancelled > 0 && c != nil {
+		c.Read -= p.cancelled
+		c.admissionStopped = true
+		log.Printf("[MBOX-IMPORT] file=%q: %d article(s) read ahead were not handed over after the shutdown signal (not counted as read)",
+			c.File, p.cancelled)
+	}
+}
+
+// stopped reports whether the shutdown signal has arrived.
+func (p *pipeline) stopped() bool {
+	select {
+	case <-p.stop:
+		return true
+	default:
+		return false
+	}
+}
+
+// runWorker parses the jobs it gets until the work queue is closed.
+func (p *pipeline) runWorker() {
+	for j := range p.work {
+		if !p.stopped() {
+			j.prepare(p.checker)
+		}
+		close(j.done)
+	}
+}
+
+// prepare runs the part of handleLines and of the sink's Handle that writes nothing shared:
+// parseArticle, buildArticle and the article-only checks.
+func (j *parseJob) prepare(checker checkedSink) {
+	j.parse = parseArticle(j.rawHead, j.body, j.isBinary, &j.opts)
+	if j.parse.skip == skipNone {
+		j.article, j.buildErr = buildArticle(j.parse.msgid, j.parse.head, j.body)
+		if j.buildErr == nil && checker != nil {
+			j.checkErr = checker.checkArticle(j.article)
+		}
+	}
+	j.rawHead, j.body, j.parse.head = nil, nil, nil // the article holds what is still needed
+	j.prepared = true
+}
+
+// runSubmitter applies the jobs in file order until the order queue is closed. After the stop
+// (the signal, or an admission the sink refused because of it) no further job goes to the
+// sink: the input is cut there, as the reader without a pipeline stops after the article it
+// is at.
+func (p *pipeline) runSubmitter() {
+	defer close(p.finished)
+	for j := range p.order {
+		if j.flushed != nil {
+			close(j.flushed)
+			continue
+		}
+		<-j.done
+		// the stop is checked after the worker is done: a worker that saw it left the job
+		// unprepared, and the submitter sees it as well
+		if !j.prepared || p.stopped() || j.c.admissionStopped {
+			p.cancelled++
+			continue
+		}
+		p.apply(j)
+	}
+}
+
+// apply counts one parsed article and hands it to the sink, as handleLines does.
+func (p *pipeline) apply(j *parseJob) {
+	c, r := j.c, &j.parse
+	p.mu.Lock()
+	toSink := r.count(c)
+	p.mu.Unlock()
+	if !toSink {
+		return
+	}
+	stored, present, err := p.handle(j) // not under mu: the sink may wait (history, batch queue)
+	p.mu.Lock()
+	countHandled(c, r.msgid, r.group, stored, present, err)
+	p.mu.Unlock()
+}
+
+// handle hands a parsed article to the sink: the built and checked article to a checkedSink,
+// else the built article through Handle.
+func (p *pipeline) handle(j *parseJob) (bool, bool, error) {
+	if p.checker == nil {
+		art := func() (*models.Article, error) { return j.article, j.buildErr }
+		return p.in.Handle(j.parse.msgid, art, j.parse.group)
+	}
+	if j.buildErr != nil {
+		return false, false, fmt.Errorf("%w: %v", errRejected, j.buildErr)
+	}
+	return p.checker.handleChecked(j.parse.msgid, j.article, j.checkErr, j.parse.group)
+}
+
+// Handle hands one article straight to the sink, after the articles queued before it; for a
+// caller that does not go through handleLines (none does today).
+func (p *pipeline) Handle(msgid string, art func() (*models.Article, error), group string) (bool, bool, error) {
+	p.flush()
+	return p.in.Handle(msgid, art, group)
+}
+
+// endInput drains the pipeline and waits for the commits of the input. The import functions
+// drain it themselves first (drainPipeline) and call the sink's endInput.
+func (p *pipeline) endInput(timeout time.Duration) error {
+	p.finish(nil)
+	return p.in.endInput(timeout)
+}
