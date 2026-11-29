@@ -717,7 +717,7 @@ func resolveTrimGroup(db *database.Database, dataDir string, groupID int64, cach
 		info.name = ng.Name
 		database.NewsgroupDBsIDcache.SetNewsgroupNameByID(groupID, ng.Name)
 		path := groupDBFilePath(dataDir, ng.Name)
-		if groupFile, err := os.Stat(path); err != nil || !groupFile.Mode().IsRegular() {
+		if err := checkGroupDBFile(path); err != nil {
 			log.Printf("[TRIM] group '%s' (id=%d) has no readable group DB file (%v): keeping its history refs", ng.Name, groupID, err)
 			info.skip = true
 		} else {
@@ -726,6 +726,23 @@ func resolveTrimGroup(db *database.Database, dataDir string, groupID int64, cach
 	}
 	cache[groupID] = info
 	return info, nil
+}
+
+// checkGroupDBFile reports why the group DB file at path cannot be used by -trim: missing,
+// not a regular file, or not readable (the file is opened and closed again).
+func checkGroupDBFile(path string) error {
+	fi, err := os.Stat(path)
+	if err != nil {
+		return err
+	}
+	if !fi.Mode().IsRegular() {
+		return fmt.Errorf("not a regular file")
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	return f.Close()
 }
 
 // articleExistsInGroup is like GroupDB.LookupMsgIdInArticlesDB (the old ExistsMsgIdInArticlesDB is gone), but returns query errors

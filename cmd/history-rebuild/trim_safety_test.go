@@ -71,3 +71,31 @@ func TestTrimPathsRequireCatalogAndGroupData(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+// TestTrimGroupDBFileUnreadable: a group DB file that passes Stat but cannot be opened is not
+// usable, so -trim skips its group (refs kept, counted in GroupsSkipped) instead of an error.
+func TestTrimGroupDBFileUnreadable(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "group.db")
+	if err := os.WriteFile(path, []byte("fixture"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := checkGroupDBFile(path); err != nil {
+		t.Fatalf("readable file: %v", err)
+	}
+	if err := checkGroupDBFile(dir); err == nil {
+		t.Fatal("accepted a directory")
+	}
+	if err := checkGroupDBFile(filepath.Join(dir, "missing.db")); err == nil {
+		t.Fatal("accepted a missing file")
+	}
+	if os.Geteuid() == 0 {
+		t.Skip("root opens a mode 000 file")
+	}
+	if err := os.Chmod(path, 0); err != nil {
+		t.Fatal(err)
+	}
+	if err := checkGroupDBFile(path); err == nil {
+		t.Fatal("accepted a file that cannot be opened")
+	}
+}
