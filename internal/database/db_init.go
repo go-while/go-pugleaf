@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -454,16 +455,21 @@ func (db *Database) buildMainConnPragmas() []string {
 var PragmaMutex sync.RWMutex // Mutex to protect building the group pragma list
 var PragmasGroupDB []string
 
+// groupConnPageSize is the page size the stored group pragma list was built with
+var groupConnPageSize atomic.Int64
+
 // ensureGroupConnPragmas builds the per-connection pragma list of the group databases
-// once (from the SQLITE_* vars and WALMode) and stores it for the group driver's
-// ConnectHook. It runs before every group database open.
+// (from the SQLITE_* vars and WALMode, once) plus the page size of this Database's config,
+// and stores it for the group driver's ConnectHook. It runs before every group database
+// open; the list is rebuilt when a Database with another page size opens a group database.
 func (db *Database) ensureGroupConnPragmas() {
-	if groupConnPragmas.Load() != nil {
+	pageSize := int64(effectivePageSize(db.dbconfig.PageSize))
+	if groupConnPragmas.Load() != nil && groupConnPageSize.Load() == pageSize {
 		return
 	}
 	PragmaMutex.Lock()
 	defer PragmaMutex.Unlock()
-	if groupConnPragmas.Load() != nil {
+	if groupConnPragmas.Load() != nil && groupConnPageSize.Load() == pageSize {
 		return
 	}
 	if len(PragmasGroupDB) == 0 {
@@ -473,9 +479,6 @@ func (db *Database) ensureGroupConnPragmas() {
 			fmt.Sprintf("PRAGMA synchronous = %s", SQLITE_sync_mode),
 			fmt.Sprintf("PRAGMA cache_size = %d", SQLITE_cache_size),
 			fmt.Sprintf("PRAGMA temp_store = %s", SQLITE_temp_store),
-			// before journal_mode: a new file gets its page size when WAL mode writes page 1
-			// (no effect on an existing file, see ConvertPageSize)
-			fmt.Sprintf("PRAGMA page_size = %d", effectivePageSize(db.dbconfig.PageSize)),
 		}
 
 		if db.dbconfig.WALMode {
@@ -483,9 +486,22 @@ func (db *Database) ensureGroupConnPragmas() {
 			PragmasGroupDB = append(PragmasGroupDB, "PRAGMA wal_autocheckpoint = 2000")
 		}
 	}
-	pragmas := make([]string, len(PragmasGroupDB))
-	copy(pragmas, PragmasGroupDB)
+	// page_size goes before journal_mode: a new file gets its page size when WAL mode writes
+	// page 1 (no effect on an existing file, see ConvertPageSize)
+	pragmas := make([]string, 0, len(PragmasGroupDB)+1)
+	added := false
+	for _, p := range PragmasGroupDB {
+		if !added && strings.HasPrefix(p, "PRAGMA journal_mode") {
+			pragmas = append(pragmas, fmt.Sprintf("PRAGMA page_size = %d", pageSize))
+			added = true
+		}
+		pragmas = append(pragmas, p)
+	}
+	if !added {
+		pragmas = append(pragmas, fmt.Sprintf("PRAGMA page_size = %d", pageSize))
+	}
 	groupConnPragmas.Store(&pragmas)
+	groupConnPageSize.Store(pageSize)
 }
 
 // sync default config providers to database
