@@ -48,7 +48,7 @@ Other flags: `-data <dir>` (default `./data`), `-progress N` (progress line ever
 default 100000), `-batch-size N` (article_num range per query, default 10000), `-verbose`,
 `-pprof localhost:6060` (loopback addresses only; `:6060` means `127.0.0.1:6060`),
 `-history-page-size N` (page size of history files a rebuild creates and the target of
-`-convert-pagesize`, a power of two 4096-65536, default 65536), `-sqlite-page-size N` (page
+`-convert-pagesize`, a power of two 4096-65536, default 16384), `-sqlite-page-size N` (page
 size of a main database the run creates, default 65536).
 
 Exit code: 0 ok, 1 errors, 130 interrupted. Validation misses are reported but are not errors.

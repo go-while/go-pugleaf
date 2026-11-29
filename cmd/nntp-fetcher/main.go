@@ -94,6 +94,7 @@ func showUsageExamples() {
 	fmt.Printf("  -history-page-size N   SQLite page size of new history files, 4096-65536 [%d]\n", history.DefaultShardPageSize)
 	fmt.Println("  -convert-pagesize      rewrite a group database with another page size when first opened (VACUUM;")
 	fmt.Println("                         skipped while another process has it open) [false]")
+	fmt.Printf("  -convert-pagesize-min-mb N  with -convert-pagesize: leave group databases under N MiB alone, 0 = no minimum [%d]\n", database.DefaultConvertPageSizeMinMB)
 	fmt.Println("  -convert-pagesize-max-mb N  with -convert-pagesize: leave group databases over N MiB alone, 0 = no limit [0]")
 	fmt.Println()
 }
@@ -131,6 +132,7 @@ func main() {
 		pageSize          = flag.Int("sqlite-page-size", database.DefaultSQLitePageSize, "SQLite page size of main and group databases created by this run (a power of two, 4096-65536; best equal to the ZFS recordsize of the dataset) and the target of -convert-pagesize; existing files keep theirs")
 		histPageSize      = flag.Int("history-page-size", history.DefaultShardPageSize, "SQLite page size of history index files created by this run (a power of two, 4096-65536); existing files keep theirs (history-rebuild -convert-pagesize)")
 		convertPS         = flag.Bool("convert-pagesize", false, "rewrite a group database whose page size differs from -sqlite-page-size when the run first opens it (VACUUM, as large again on disk while it runs; only when no other process has the file open, else it is skipped, logged once and tried again on a later open; a failure leaves the database as it was and the fetch goes on)")
+		convertPSMinMB    = flag.Int("convert-pagesize-min-mb", database.DefaultConvertPageSizeMinMB, "with -convert-pagesize: leave group databases smaller than this many MiB as they are, only counted in the log (0 = no minimum): every table and index takes at least one page, so a small database grows (an empty one from about 151 KB to 2.2 MB with 64 KiB pages)")
 		convertPSMaxMB    = flag.Int("convert-pagesize-max-mb", 0, "with -convert-pagesize: leave group databases larger than this many MiB as they are (0 = no limit); the writer of a group waits while its file is converted")
 		laxMsgID          = flag.Bool("laxmid", false, "accept RFC 3977 message-ids without '@' (like INN's laxmid), e.g. <12799969_70875456> of old mailing-list gateways; default: RFC 5536 msg-id only")
 	)
@@ -150,9 +152,9 @@ func main() {
 		fmt.Fprintf(os.Stderr, "[FETCHER]: %v\n", err)
 		os.Exit(2)
 	}
-	if !database.ValidSQLitePageSize(*pageSize) || !database.ValidSQLitePageSize(*histPageSize) || *convertPSMaxMB < 0 {
-		fmt.Fprintf(os.Stderr, "[FETCHER]: -sqlite-page-size %d and -history-page-size %d must be powers of two in %d-%d, -convert-pagesize-max-mb %d must not be negative\n",
-			*pageSize, *histPageSize, database.MinSQLitePageSize, database.MaxSQLitePageSize, *convertPSMaxMB)
+	if !database.ValidSQLitePageSize(*pageSize) || !database.ValidSQLitePageSize(*histPageSize) || *convertPSMaxMB < 0 || *convertPSMinMB < 0 {
+		fmt.Fprintf(os.Stderr, "[FETCHER]: -sqlite-page-size %d and -history-page-size %d must be powers of two in %d-%d, -convert-pagesize-min-mb %d / -max-mb %d must not be negative\n",
+			*pageSize, *histPageSize, database.MinSQLitePageSize, database.MaxSQLitePageSize, *convertPSMinMB, *convertPSMaxMB)
 		os.Exit(2)
 	}
 	history.NewShardPageSize = *histPageSize // page size of history files this run creates
@@ -199,8 +201,9 @@ func main() {
 	dbConfig.PageSize = *pageSize
 	dbConfig.ConvertPageSize = *convertPS
 	dbConfig.ConvertPageSizeMaxMB = *convertPSMaxMB
+	dbConfig.ConvertPageSizeMinMB = *convertPSMinMB
 	if *convertPS {
-		log.Printf("[FETCHER]: -convert-pagesize: group databases are rewritten with %d byte pages when first opened (max %d MiB, 0 = no limit)", *pageSize, *convertPSMaxMB)
+		log.Printf("[FETCHER]: -convert-pagesize: group databases are rewritten with %d byte pages when first opened (min %d MiB, max %d MiB, 0 = no limit)", *pageSize, *convertPSMinMB, *convertPSMaxMB)
 	}
 
 	db, err := database.OpenDatabase(dbConfig)

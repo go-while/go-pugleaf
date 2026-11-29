@@ -27,6 +27,12 @@ const (
 	DefaultSQLitePageSize = 65536
 	MinSQLitePageSize     = 4096
 	MaxSQLitePageSize     = 65536
+
+	// DefaultConvertPageSizeMinMB is the default of -convert-pagesize-min-mb: smaller group
+	// databases are not converted, because every table and index takes at least one page (an
+	// empty group database grows from about 151 KB to about 2.2 MB with 64 KiB pages) and most
+	// groups are small.
+	DefaultConvertPageSizeMinMB = 64
 )
 
 // ValidSQLitePageSize reports whether n is a page size the tools accept: a power of two
@@ -58,6 +64,7 @@ const (
 	ConvertMissing                        // no file, an empty file or no SQLite header: nothing to convert
 	ConvertBusy                           // another connection has the file open: try again later
 	ConvertTooLarge                       // larger than ConvertOptions.MaxBytes: not converted
+	ConvertTooSmall                       // smaller than ConvertOptions.MinBytes: not converted
 	ConvertFailed                         // an error (returned); the database is left usable
 )
 
@@ -73,6 +80,8 @@ func (s ConvertStatus) String() string {
 		return "busy"
 	case ConvertTooLarge:
 		return "too large"
+	case ConvertTooSmall:
+		return "too small"
 	case ConvertFailed:
 		return "failed"
 	}
@@ -83,6 +92,7 @@ func (s ConvertStatus) String() string {
 type ConvertOptions struct {
 	PageSize int   // target page size (invalid or 0 = DefaultSQLitePageSize)
 	MaxBytes int64 // files larger than this are not converted (0 = no limit)
+	MinBytes int64 // files smaller than this are not converted (0 = no minimum)
 	// TempDir is where SQLite puts the temporary copy VACUUM builds (as large as the
 	// database). SQLite's temp directory is a process-wide setting (PRAGMA
 	// temp_store_directory): pass the same directory for every conversion of a process, on
@@ -208,6 +218,11 @@ func ConvertPageSize(ctx context.Context, path string, opt ConvertOptions) (res 
 	if ps == target {
 		res.Status = ConvertUnchanged
 		res.NewPageSize = ps
+		return res, nil
+	}
+	if opt.MinBytes > 0 && res.SizeBefore < opt.MinBytes {
+		res.Status = ConvertTooSmall
+		res.Reason = fmt.Sprintf("%d bytes < minimum %d", res.SizeBefore, opt.MinBytes)
 		return res, nil
 	}
 	if opt.MaxBytes > 0 && res.SizeBefore > opt.MaxBytes {
@@ -414,7 +429,8 @@ func LogConvertResult(prefix, name string, res *ConvertResult, err error) {
 // convertGroupDBOnOpen converts the group database file to DBConfig.PageSize before
 // initGroupDB opens its pool (DBConfig.ConvertPageSize). It never fails the open: a file in
 // use elsewhere (busy) is logged once per run and tried again on a later open; a file over
-// ConvertPageSizeMaxMB or a failed conversion is logged and not tried again in this run. The
+// ConvertPageSizeMaxMB or a failed conversion is logged and not tried again in this run; a file
+// under ConvertPageSizeMinMB is only counted (logPageSizeSkips at Shutdown). The
 // VACUUM is interrupted when the database shuts down (StopChan or Shutdown). Other callers of
 // GetGroupDB for the same group wait while it runs (the batch writer without limit, others
 // up to the 60 s init timeout).
@@ -448,6 +464,7 @@ func (db *Database) convertGroupDBOnOpen(groupName, groupDBfile string) {
 	opt := ConvertOptions{
 		PageSize:    db.dbconfig.PageSize,
 		MaxBytes:    int64(db.dbconfig.ConvertPageSizeMaxMB) << 20,
+		MinBytes:    int64(db.dbconfig.ConvertPageSizeMinMB) << 20,
 		TempDir:     filepath.Join(db.dbconfig.DataDir, "db"),
 		JournalMode: "DELETE",
 	}
@@ -471,8 +488,9 @@ func (db *Database) convertGroupDBOnOpen(groupName, groupDBfile string) {
 		}
 		return
 	}
-	if !seen {
-		// busy: once per group per run; too large, failed: once (never tried again)
+	if !seen && status != ConvertTooSmall {
+		// busy: once per group per run; too large, failed: once (never tried again); too
+		// small: counted only (most groups are small)
 		LogConvertResult("[DATABASE]", "group '"+groupName+"'", res, err)
 	}
 	db.pageSizeSkipMu.Lock()
@@ -481,4 +499,21 @@ func (db *Database) convertGroupDBOnOpen(groupName, groupDBfile string) {
 	}
 	db.pageSizeSkip[groupName] = status
 	db.pageSizeSkipMu.Unlock()
+}
+
+// logPageSizeSkips logs how many group databases DBConfig.ConvertPageSize left as they were in
+// this run, by reason (Shutdown). Nothing when nothing was skipped.
+func (db *Database) logPageSizeSkips() {
+	db.pageSizeSkipMu.Lock()
+	counts := make(map[ConvertStatus]int)
+	for _, st := range db.pageSizeSkip {
+		counts[st]++
+	}
+	db.pageSizeSkipMu.Unlock()
+	if len(counts) == 0 || db.dbconfig == nil {
+		return
+	}
+	log.Printf("[DATABASE] -convert-pagesize: group databases not converted in this run: %d under %d MiB, %d over %d MiB, %d busy, %d failed",
+		counts[ConvertTooSmall], db.dbconfig.ConvertPageSizeMinMB, counts[ConvertTooLarge], db.dbconfig.ConvertPageSizeMaxMB,
+		counts[ConvertBusy], counts[ConvertFailed])
 }

@@ -14,6 +14,8 @@ import (
 	"strings"
 	"sync"
 	"testing"
+
+	"github.com/go-while/go-pugleaf/internal/history"
 )
 
 // psFreshDB returns a *Database with its own data root (no main DB: group databases only),
@@ -25,6 +27,7 @@ func psFreshDB(t *testing.T, convert bool, maxMB int) *Database {
 	cfg.DataDir = t.TempDir()
 	cfg.ConvertPageSize = convert
 	cfg.ConvertPageSizeMaxMB = maxMB
+	cfg.ConvertPageSizeMinMB = 0 // the seeded files are small
 	fresh := &Database{dbconfig: &cfg, groupDB: make(map[string]*GroupDB), WG: &sync.WaitGroup{}, Batch: shared.Batch}
 	t.Cleanup(func() {
 		if err := fresh.Shutdown(); err != nil {
@@ -198,6 +201,13 @@ func TestPageSizeNewDatabases(t *testing.T) {
 	if ps != DefaultSQLitePageSize || cache != -16384 {
 		t.Errorf("main DB: page_size=%d cache_size=%d, want %d and -16384", ps, cache, DefaultSQLitePageSize)
 	}
+	var walPages int64
+	if err := db.GetMainDB().QueryRow("PRAGMA wal_autocheckpoint").Scan(&walPages); err != nil {
+		t.Fatal(err)
+	}
+	if want := int64(mainWALAutoCheckpointBytes / DefaultSQLitePageSize); walPages != want {
+		t.Errorf("main DB: wal_autocheckpoint=%d, want %d (%d bytes)", walPages, want, mainWALAutoCheckpointBytes)
+	}
 	g, err := db.GetGroupDB(w0Name("pagesize.new"))
 	if err != nil {
 		t.Fatal(err)
@@ -212,6 +222,7 @@ func TestPageSizeNewDatabases(t *testing.T) {
 	if ps != DefaultSQLitePageSize || cache != -8000 {
 		t.Errorf("group DB: page_size=%d cache_size=%d, want %d and -8000 (KiB)", ps, cache, DefaultSQLitePageSize)
 	}
+	psCheckWAL(t, g.DB, DefaultSQLitePageSize)
 }
 
 // A group database with psOld pages is converted to DefaultSQLitePageSize on its first open; rows, indexes and the
@@ -291,6 +302,8 @@ func TestPageSizeConvertBusy(t *testing.T) {
 	if ps != psOld {
 		t.Fatalf("busy file: page size %d, want %d (unchanged)", ps, psOld)
 	}
+	// the checkpoint follows the page size of the opened file, not the configured one
+	psCheckWAL(t, g.DB, psOld)
 	db.pageSizeSkipMu.Lock()
 	st, seen := db.pageSizeSkip[group]
 	db.pageSizeSkipMu.Unlock()
@@ -404,4 +417,45 @@ func TestPageSizeConvertMaxSize(t *testing.T) {
 	if skip != ConvertTooLarge {
 		t.Fatalf("skip list: %v, want too large", skip)
 	}
+}
+
+// psCheckWAL fails unless the connections of gdb checkpoint every
+// history.WALAutoCheckpointBytes with pageSize pages.
+func psCheckWAL(t *testing.T, gdb *sql.DB, pageSize int) {
+	t.Helper()
+	var pages int64
+	if err := gdb.QueryRow("PRAGMA wal_autocheckpoint").Scan(&pages); err != nil {
+		t.Fatal(err)
+	}
+	if want := history.WALAutoCheckpointBytes / int64(pageSize); pages != want {
+		t.Errorf("wal_autocheckpoint=%d with page size %d, want %d", pages, pageSize, want)
+	}
+}
+
+// -convert-pagesize-min-mb: a smaller file is left alone, counted and not tried again.
+func TestPageSizeConvertMinSize(t *testing.T) {
+	db := psFreshDB(t, true, 0)
+	db.dbconfig.ConvertPageSizeMinMB = DefaultConvertPageSizeMinMB
+	group := w0Name("pagesize.min")
+	path := psSeed(t, db, group)
+	before := psRead(t, path)
+	res, err := ConvertPageSize(context.Background(), path, ConvertOptions{PageSize: DefaultSQLitePageSize, MinBytes: 1 << 40})
+	if err != nil || res.Status != ConvertTooSmall {
+		t.Fatalf("MinBytes: status %v err %v, want too small", res.Status, err)
+	}
+	g, err := db.GetGroupDB(group)
+	if err != nil {
+		t.Fatalf("GetGroupDB: %v", err)
+	}
+	if err := db.ForceCloseGroupDB(g); err != nil {
+		t.Fatal(err)
+	}
+	psSame(t, psRead(t, path), before, psOld)
+	db.pageSizeSkipMu.Lock()
+	skip := db.pageSizeSkip[group]
+	db.pageSizeSkipMu.Unlock()
+	if skip != ConvertTooSmall {
+		t.Fatalf("skip list: %v, want too small", skip)
+	}
+	db.logPageSizeSkips()
 }

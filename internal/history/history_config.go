@@ -321,7 +321,6 @@ func performanceHook(mmapBytes int64) func(*sqlite3.SQLiteConn) error {
 	pragmas := []string{
 		"PRAGMA temp_store = MEMORY",                             // Temp tables/indices in RAM
 		"PRAGMA mmap_size = " + strconv.FormatInt(mmapBytes, 10), // mapped reads use the kernel page cache (see HistoryConfig.MmapMB)
-		"PRAGMA wal_autocheckpoint = 2000",                       // Checkpoint every N pages
 	}
 	return func(conn *sqlite3.SQLiteConn) error {
 		for _, pragma := range pragmas {
@@ -329,6 +328,10 @@ func performanceHook(mmapBytes int64) func(*sqlite3.SQLiteConn) error {
 				// best-effort: performance only, never fail the connection
 				log.Printf("[HISTORY] WARN: Failed to execute %s: %v", pragma, err)
 			}
+		}
+		// checkpoint every WALAutoCheckpointBytes, whatever the page size of this file
+		if _, err := SetWALAutoCheckpoint(conn, WALAutoCheckpointBytes); err != nil {
+			log.Printf("[HISTORY] WARN: %v", err)
 		}
 		return nil
 	}

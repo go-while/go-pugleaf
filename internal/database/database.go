@@ -152,6 +152,7 @@ func (db *Database) Shutdown() error {
 	}
 
 	var errs []error
+	db.logPageSizeSkips() // -convert-pagesize: counts of the groups left as they were
 
 	// Close per-group databases first (thousands of them)
 	var toClose []groupDBToClose

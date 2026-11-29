@@ -2,6 +2,7 @@ package history
 
 import (
 	"database/sql"
+	"database/sql/driver"
 	"errors"
 	"fmt"
 	"log"
@@ -10,13 +11,62 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/mattn/go-sqlite3"
 )
 
 // DefaultShardPageSize is the default page size of new history database files (plan
-// sqlite-pagesize-64k): 64 KiB pages match a ZFS recordsize of 64K. The cache settings are
-// in KiB, so they do not depend on it. The group and main databases have their own default
-// (database.DefaultSQLitePageSize).
-const DefaultShardPageSize = 65536
+// sqlite-pagesize-64k): 16 KiB pages were the fastest for the history workload on a ZFS
+// dataset with recordsize 64K (measured 2026-11-29; the page size matters little there). The
+// cache settings are in KiB, so they do not depend on it. The group and main databases have
+// their own default (database.DefaultSQLitePageSize).
+const DefaultShardPageSize = 16384
+
+// WALAutoCheckpointBytes is the WAL size after which SQLite checkpoints a group database or a
+// history file: wal_autocheckpoint is a page count, so SetWALAutoCheckpoint divides this by
+// the page size of the opened file (old 4 KiB and new larger-page files coexist). 8 MiB is the
+// former 2000 pages of 4 KiB. internal/database uses it for the group databases.
+const WALAutoCheckpointBytes = 8 << 20
+
+// WALCheckpointPages is the wal_autocheckpoint page count for a WAL of bytes with pageSize
+// (at least 1; a page size <= 0 counts as 4096).
+func WALCheckpointPages(bytes int64, pageSize int) int64 {
+	if pageSize <= 0 {
+		pageSize = 4096
+	}
+	pages := bytes / int64(pageSize)
+	if pages < 1 {
+		pages = 1
+	}
+	return pages
+}
+
+// SetWALAutoCheckpoint sets PRAGMA wal_autocheckpoint on conn to bytes divided by the page
+// size of the opened file and returns the page count. Call it after the file is open in WAL
+// mode (a new file has its page size by then).
+func SetWALAutoCheckpoint(conn *sqlite3.SQLiteConn, bytes int64) (int64, error) {
+	rows, err := conn.Query("PRAGMA page_size", nil)
+	if err != nil {
+		return 0, fmt.Errorf("read page size: %w", err)
+	}
+	dest := make([]driver.Value, 1)
+	err = rows.Next(dest)
+	if cerr := rows.Close(); err == nil && cerr != nil {
+		err = cerr
+	}
+	if err != nil {
+		return 0, fmt.Errorf("read page size: %w", err)
+	}
+	ps, ok := dest[0].(int64)
+	if !ok {
+		return 0, fmt.Errorf("read page size: unexpected value %v", dest[0])
+	}
+	pages := WALCheckpointPages(bytes, int(ps))
+	if _, err := conn.Exec(fmt.Sprintf("PRAGMA wal_autocheckpoint = %d", pages), nil); err != nil {
+		return 0, fmt.Errorf("wal_autocheckpoint %d: %w", pages, err)
+	}
+	return pages, nil
+}
 
 // NewShardPageSize is the page size of a history database file created while
 // ShardConfig.PageSize / HistoryConfig.PageSize is 0. Tools set it from -history-page-size
