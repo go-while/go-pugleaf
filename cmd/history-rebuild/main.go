@@ -52,7 +52,8 @@ type TrimStats struct {
 	RowsScanned    int64
 	GroupRefs      int64
 	Removed        int64
-	GroupsMissing  int64 // refs to a group ID not in the main DB (or without group DB file)
+	GroupsMissing  int64 // refs to a group ID not in the main DB
+	GroupsSkipped  int64 // groups in the main DB without a readable group DB file: their refs are kept
 	ArticleMissing int64 // refs where the group DB does not have the article
 	RejectsSkipped int64 // remembered rejects ("r<unixday>"): no location, left to the reject prune
 	Errors         int64
@@ -519,6 +520,7 @@ func parseTrimToken(token string) (groupID, articleNum int64, err error) {
 type trimGroupInfo struct {
 	name   string
 	usable bool // group exists in the main DB and has a group DB file
+	skip   bool // group exists in the main DB but its group DB file is missing or unreadable: keep its refs
 }
 
 // runTrim sweeps every history row and removes group IDs whose article is gone from the group DB
@@ -529,6 +531,16 @@ func runTrim(ctx context.Context, db *database.Database, h historyIndex, dataDir
 	numDBs, tablesPerDB, _ := history.GetShardConfig(history.SHARD_16_256)
 	groupCache := make(map[int64]*trimGroupInfo)
 	lastReport := time.Now()
+	defer func() {
+		for _, info := range groupCache {
+			if info.skip {
+				ts.GroupsSkipped++
+			}
+		}
+		if ts.GroupsSkipped > 0 {
+			log.Printf("[TRIM] skipped %d group(s) without a readable group DB file: their history refs are kept", ts.GroupsSkipped)
+		}
+	}()
 
 	for dbIndex := 0; dbIndex < numDBs; dbIndex++ {
 		path := historyFilePath(historyDir, dbIndex)
@@ -626,6 +638,9 @@ func trimTable(ctx context.Context, db *database.Database, h historyIndex, rodb 
 					ts.Errors++
 					continue
 				}
+				if info.skip {
+					continue
+				}
 				if !info.usable {
 					ts.GroupsMissing++
 					h.RemoveArticleAt(r.messageID, groupID, articleNum)
@@ -684,8 +699,9 @@ func checkTrimPaths(dataDir string) error {
 	return nil
 }
 
-// resolveTrimGroup resolves (and caches) a group ID. A group that is not in the main DB or has no
-// group DB file is not usable: none of its articles exist. Other lookup errors are returned (no removal).
+// resolveTrimGroup resolves (and caches) a group ID. A group that is not in the main DB is not
+// usable: none of its articles exist. A group in the main DB whose group DB file is missing or
+// unreadable is skipped (its refs are kept). Other lookup errors are returned (no removal).
 func resolveTrimGroup(db *database.Database, dataDir string, groupID int64, cache map[int64]*trimGroupInfo) (*trimGroupInfo, error) {
 	if info, ok := cache[groupID]; ok {
 		return info, nil
@@ -701,15 +717,10 @@ func resolveTrimGroup(db *database.Database, dataDir string, groupID int64, cach
 		info.name = ng.Name
 		database.NewsgroupDBsIDcache.SetNewsgroupNameByID(groupID, ng.Name)
 		path := groupDBFilePath(dataDir, ng.Name)
-		groupFile, err := os.Stat(path)
-		switch {
-		case errors.Is(err, os.ErrNotExist):
-			log.Printf("[TRIM] group '%s' (id=%d) has no group DB file: removing its history refs", ng.Name, groupID)
-		case err != nil:
-			return nil, err
-		case !groupFile.Mode().IsRegular():
-			return nil, fmt.Errorf("group database is not a regular file: %s", path)
-		default:
+		if groupFile, err := os.Stat(path); err != nil || !groupFile.Mode().IsRegular() {
+			log.Printf("[TRIM] group '%s' (id=%d) has no readable group DB file (%v): keeping its history refs", ng.Name, groupID, err)
+			info.skip = true
+		} else {
 			info.usable = true
 		}
 	}
@@ -785,6 +796,7 @@ func (ts *TrimStats) PrintFinal(interrupted bool) {
 	fmt.Printf("History Rows Scanned: %d\n", ts.RowsScanned)
 	fmt.Printf("Group References:     %d\n", ts.GroupRefs)
 	fmt.Printf("Removed References:   %d (group gone: %d, article gone: %d)\n", ts.Removed, ts.GroupsMissing, ts.ArticleMissing)
+	fmt.Printf("Groups Skipped:       %d (no readable group DB file, refs kept)\n", ts.GroupsSkipped)
 	fmt.Printf("Rejects Skipped:      %d\n", ts.RejectsSkipped)
 	fmt.Printf("Errors:               %d\n", ts.Errors)
 	fmt.Printf("Scan Time:            %v (without final flush)\n", ts.EndTime.Sub(ts.StartTime).Truncate(time.Millisecond))

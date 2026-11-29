@@ -753,11 +753,6 @@ func (h *History) flushBatch(batch []historyOp) {
 		go func(dbIdx int, ops []routedOp) {
 			defer wg.Done()
 			if err := h.executeDBTransaction(dbIdx, ops); err != nil {
-				if h.admission == nil {
-					// no caller collects the error at Close: fail-stop like the in-transaction errors
-					log.Fatalf("[HISTORY] FATAL: could not write %d operations to database %x: %v", len(ops), dbIdx, err)
-				}
-				// article admission (mbox-importer): Close returns the recorded error and the import fails
 				log.Printf("[HISTORY] ERROR: dropping %d ops for database %x: %v", len(ops), dbIdx, err)
 				h.stats.errors.Add(1)
 				h.recordAdmissionError(fmt.Errorf("write history database %x: %w", dbIdx, err))
