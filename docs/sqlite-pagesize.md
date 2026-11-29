@@ -8,9 +8,13 @@ go-pugleaf creates new SQLite databases (main database, group databases, history
 
 ## What changes on its own
 
-- New files get the page size of `-sqlite-page-size` (default 65536; a power of two from 4096
-  to 65536) in `mbox-importer`, `pugleaf-fetcher`, `recover-db` and `history-rebuild`; every
-  other tool uses 65536. Set `-sqlite-page-size 4096` to keep the old size for new files.
+- New main and group databases get the page size of `-sqlite-page-size` (default
+  `database.DefaultSQLitePageSize`, 65536), new history files that of `-history-page-size`
+  (default `history.DefaultShardPageSize`, 65536); both a power of two from 4096 to 65536, in
+  `mbox-importer`, `pugleaf-fetcher` and `history-rebuild` (`recover-db` has
+  `-sqlite-page-size`); every other tool uses the defaults. Choose the recordsize of the
+  dataset the files live in (group databases and history may sit in datasets with different
+  recordsizes). Set 4096 to keep the old size for new files.
 - Existing files keep their page size (SQLite changes it only with `VACUUM`, and never in WAL
   mode). Nothing is converted unless asked for.
 - The page caches are set in KiB, so the memory per connection does not grow with the page
@@ -61,7 +65,7 @@ before the next group; a running VACUUM is interrupted and leaves that file as i
 
 ### History index (offline only)
 
-    history-rebuild -data DIR -convert-pagesize [-sqlite-page-size 65536]
+    history-rebuild -data DIR -convert-pagesize [-history-page-size N]
 
 Every process opens the history index at start and keeps it open, so it is never converted on
 load: stop every go-pugleaf process, then convert the 16 files. A file still open elsewhere is
@@ -72,7 +76,7 @@ skipped and the run exits 1.
 - Small databases grow: every table and index takes at least one page, so an empty group
   database is about 2.2 MB with 64 KiB pages instead of about 150 KB, and an empty history index
   (16 files with 256 tables and 256 indexes each) about 540 MB instead of 35 MB (lz4 compresses
-  the empty space on ZFS). Use `-sqlite-page-size 4096` for small installations on other
+  the empty space on ZFS). Use 4096 for small installations on other
   filesystems.
 - `wal_autocheckpoint` is still a page count (2000 for group databases and history files, 1000
   for the main database), so a WAL file grows to more bytes before a checkpoint with larger pages.

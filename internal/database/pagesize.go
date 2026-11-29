@@ -18,10 +18,11 @@ import (
 	"github.com/mattn/go-sqlite3"
 )
 
-// SQLite page sizes (plan sqlite-pagesize-64k). New databases (main, group, history shards)
-// are created with DefaultSQLitePageSize: 64 KiB pages match a ZFS recordsize of 64K and
-// write far less than 4 KiB pages. Existing files keep their page size until they are
-// converted with ConvertPageSize (VACUUM).
+// SQLite page sizes (plan sqlite-pagesize-64k). New main and group databases are created with
+// DefaultSQLitePageSize (the one place to change that default; history files have their own,
+// history.DefaultShardPageSize): a page size equal to the ZFS recordsize of the dataset writes
+// far less than 4 KiB pages. Existing files keep their page size until they are converted
+// with ConvertPageSize (VACUUM).
 const (
 	DefaultSQLitePageSize = 65536
 	MinSQLitePageSize     = 4096

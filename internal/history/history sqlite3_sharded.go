@@ -12,11 +12,16 @@ import (
 	"time"
 )
 
+// DefaultShardPageSize is the default page size of new history database files (plan
+// sqlite-pagesize-64k): 64 KiB pages match a ZFS recordsize of 64K. The cache settings are
+// in KiB, so they do not depend on it. The group and main databases have their own default
+// (database.DefaultSQLitePageSize).
+const DefaultShardPageSize = 65536
+
 // NewShardPageSize is the page size of a history database file created while
-// ShardConfig.PageSize / HistoryConfig.PageSize is 0. Tools set it from -sqlite-page-size
-// before the history opens. 64 KiB pages match a ZFS recordsize of 64K (plan
-// sqlite-pagesize-64k); the cache settings are in KiB, so they do not depend on it.
-var NewShardPageSize = 65536
+// ShardConfig.PageSize / HistoryConfig.PageSize is 0. Tools set it from -history-page-size
+// before the history opens.
+var NewShardPageSize = DefaultShardPageSize
 
 // validPageSize reports whether n is a SQLite page size the tools accept (4096-65536, power
 // of two; the same rule as database.ValidSQLitePageSize).
@@ -34,7 +39,7 @@ func createShardFile(path string, pageSize int) error {
 	if !validPageSize(pageSize) {
 		pageSize = NewShardPageSize
 		if !validPageSize(pageSize) {
-			pageSize = 65536
+			pageSize = DefaultShardPageSize
 		}
 	}
 	db, err := sql.Open("sqlite3", path)

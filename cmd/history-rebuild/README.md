@@ -40,15 +40,16 @@ accepted but has no effect since Nov 2025.
 | `history-rebuild -validate-only [-verbose]` | Check every article: missing message-id, or entry without this group. The summary also counts found entries whose token has no article number (`Without number`) or another number than the group DB (`Wrong number`); a full rebuild records or corrects them. `-verbose` prints the first 100 misses | no |
 | `history-rebuild -analyze-only [-verbose]` | Open the 16 files read-only: rows per file (per table with `-verbose`), total, histogram of groups per message-id | no |
 | `history-rebuild -trim` | Full sweep over all history rows: remove group IDs whose group is gone from the main DB, has no group DB file, or no longer has the article (the group's token is removed whatever number it holds) | yes |
-| `history-rebuild -convert-pagesize [-sqlite-page-size 65536]` | Rewrite the 16 files with another SQLite page size (`VACUUM`, one file at a time; the copy is built in a temp file in `<data>/history`, so a file needs up to twice its size on disk while it runs). **Stop every go-pugleaf process first**: a file another process still has open is skipped and the run exits 1. A failure leaves that file as it was. Entries are not changed. See [docs/sqlite-pagesize.md](../../docs/sqlite-pagesize.md) | yes |
+| `history-rebuild -convert-pagesize [-history-page-size N]` | Rewrite the 16 files with another SQLite page size (`VACUUM`, one file at a time; the copy is built in a temp file in `<data>/history`, so a file needs up to twice its size on disk while it runs). **Stop every go-pugleaf process first**: a file another process still has open is skipped and the run exits 1. A failure leaves that file as it was. Entries are not changed. See [docs/sqlite-pagesize.md](../../docs/sqlite-pagesize.md) | yes |
 
 Only one of `-validate-only`, `-analyze-only`, `-trim`, `-convert-pagesize` can be used per run.
 
 Other flags: `-data <dir>` (default `./data`), `-progress N` (progress line every N articles,
 default 100000), `-batch-size N` (article_num range per query, default 10000), `-verbose`,
 `-pprof localhost:6060` (loopback addresses only; `:6060` means `127.0.0.1:6060`),
-`-sqlite-page-size N` (page size of history files a rebuild creates and the target of
-`-convert-pagesize`, a power of two 4096-65536, default 65536).
+`-history-page-size N` (page size of history files a rebuild creates and the target of
+`-convert-pagesize`, a power of two 4096-65536, default 65536), `-sqlite-page-size N` (page
+size of a main database the run creates, default 65536).
 
 Exit code: 0 ok, 1 errors, 130 interrupted. Validation misses are reported but are not errors.
 `-analyze-only` exits 1 when one of the 16 files is missing; `-validate-only` and `-trim` exit 1

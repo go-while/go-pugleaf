@@ -58,8 +58,13 @@ func psFilePageSizes(t *testing.T, dir string) []int {
 }
 
 func TestConvertHistoryPageSize(t *testing.T) {
+	target := history.DefaultShardPageSize
+	old := 4096
+	if target == 4096 {
+		old = 65536
+	}
 	dir := filepath.Join(t.TempDir(), "history")
-	h := psOpenHistory(t, dir, 4096)
+	h := psOpenHistory(t, dir, old)
 	var ids []string
 	for i := 0; i < 500; i++ {
 		id := fmt.Sprintf("<ps.%d@history.invalid>", i)
@@ -78,28 +83,28 @@ func TestConvertHistoryPageSize(t *testing.T) {
 	}
 
 	// still open: every file is busy, nothing changes
-	if n := convertHistoryPageSize(context.Background(), dir, database.DefaultSQLitePageSize); n != 16 {
+	if n := convertHistoryPageSize(context.Background(), dir, target); n != 16 {
 		t.Fatalf("history open: %d files not converted, want 16", n)
 	}
 	for i, ps := range psFilePageSizes(t, dir) {
-		if ps != 4096 {
-			t.Fatalf("history open: file %d page size %d, want 4096", i, ps)
+		if ps != old {
+			t.Fatalf("history open: file %d page size %d, want %d", i, ps, old)
 		}
 	}
 
 	if err := h.Close(); err != nil {
 		t.Fatalf("Close: %v", err)
 	}
-	if n := convertHistoryPageSize(context.Background(), dir, database.DefaultSQLitePageSize); n != 0 {
+	if n := convertHistoryPageSize(context.Background(), dir, target); n != 0 {
 		t.Fatalf("history closed: %d files not converted, want 0", n)
 	}
 	for i, ps := range psFilePageSizes(t, dir) {
-		if ps != database.DefaultSQLitePageSize {
-			t.Fatalf("file %d page size %d after the conversion, want %d", i, ps, database.DefaultSQLitePageSize)
+		if ps != target {
+			t.Fatalf("file %d page size %d after the conversion, want %d", i, ps, target)
 		}
 	}
 	// a second run finds nothing to do
-	if n := convertHistoryPageSize(context.Background(), dir, database.DefaultSQLitePageSize); n != 0 {
+	if n := convertHistoryPageSize(context.Background(), dir, target); n != 0 {
 		t.Fatalf("second run: %d files not converted", n)
 	}
 
