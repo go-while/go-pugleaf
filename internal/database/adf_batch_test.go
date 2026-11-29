@@ -808,8 +808,8 @@ func TestAdfBatchDividerGroupBuffer(t *testing.T) {
 	task.Mux.RLock()
 	capacity := cap(task.BATCHchan)
 	task.Mux.RUnlock()
-	if want := sq.maxDBbatch * batchChanBatches; capacity != want {
-		t.Errorf("BATCHchan capacity = %d, want %d", capacity, want)
+	if want := min(sq.maxDBbatch*batchChanBatches, sq.maxQueued); capacity != want || capacity <= busyArticles {
+		t.Errorf("BATCHchan capacity = %d, want %d (and more than %d)", capacity, want, busyArticles)
 	}
 	if q := adfBatchQueued(sq); q != busyArticles+1 {
 		t.Errorf("queued = %d, want %d", q, busyArticles+1)
@@ -831,7 +831,7 @@ func TestAdfBatchDividerGroupBuffer(t *testing.T) {
 
 // TestAdfBatchDividerKicks: BatchDivider wakes the orchestrators without blocking. Every
 // maxDBbatch-th queued article pings kickVolume (orchestrator 1 flushes the small groups),
-// and a group whose BATCHchan is full pings kickFull (orchestrator 2 writes it); a pending
+// and a group that holds a full batch pings kickFull (orchestrator 2 writes it); a pending
 // ping is never doubled and never blocks the divider.
 func TestAdfBatchDividerKicks(t *testing.T) {
 	logs := fuBatchCaptureLog(t)
