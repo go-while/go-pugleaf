@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"sort"
 	"strings"
 	"sync"
 	"testing"
@@ -290,7 +291,7 @@ func TestMboxPipelineSameResult(t *testing.T) {
 }
 
 // TestMboxPipelineFileOrder: with -workers 8 the articles of a group reach the sink in file
-// order (the order its article numbers follow).
+// order, as with -workers 1.
 func TestMboxPipelineFileOrder(t *testing.T) {
 	in := miWrite(t, t.TempDir(), ppAlpha+".mbox", ppMbox(ppCount))
 	for _, checked := range []bool{false, true} {
@@ -411,7 +412,8 @@ func TestMboxPipelineWorkersFlag(t *testing.T) {
 	}
 }
 
-// ppGroupArticles returns "number msgid" of every article of group, by article number.
+// ppGroupArticles returns the message-ids of the articles of group, sorted, and checks that
+// the article numbers are 1..n without a gap.
 func ppGroupArticles(t *testing.T, db *database.Database, group string) []string {
 	t.Helper()
 	g, err := db.GetGroupDB(group)
@@ -431,17 +433,24 @@ func ppGroupArticles(t *testing.T, db *database.Database, group string) []string
 		if err := rows.Scan(&num, &id); err != nil {
 			t.Fatalf("articles of %s: %v", group, err)
 		}
-		list = append(list, fmt.Sprintf("%d %s", num, id))
+		if num != int64(len(list)+1) {
+			t.Errorf("%s: article number %d at position %d", group, num, len(list)+1)
+		}
+		list = append(list, id)
 	}
 	if err := rows.Err(); err != nil {
 		t.Fatalf("articles of %s: %v", group, err)
 	}
+	sort.Strings(list)
 	return list
 }
 
 // TestMboxPipelineDatabase: an mbox.gz and a .tar.gz spool imported into a real database
-// with -workers 1 and with -workers 8 give every group the same article numbers, and the
-// numbers of the mbox's group follow its file order.
+// with -workers 1 and with -workers 8 store the same articles in every group, numbered
+// without a gap. The numbers within a group are not compared: the processor hands every
+// article to a capture goroutine of its own (processArticle), so the batch writer may number
+// them in another order than they were handed over, with -workers 1 as well; the hand-over
+// order itself is TestMboxPipelineFileOrder's.
 func TestMboxPipelineDatabase(t *testing.T) {
 	miNeedDB(t)
 	miSetup(t)
@@ -484,13 +493,8 @@ func TestMboxPipelineDatabase(t *testing.T) {
 		}
 	}
 	want := ppWantAlpha(ppCount)
-	got := lists[1][ppAlpha]
-	if len(got) != len(want) {
-		t.Fatalf("%s holds %d articles, want %d", ppAlpha, len(got), len(want))
-	}
-	for i, id := range want {
-		if !strings.HasSuffix(got[i], " "+id) {
-			t.Errorf("%s article %d: %q, want %s (file order)", ppAlpha, i, got[i], id)
-		}
+	sort.Strings(want)
+	if got := lists[1][ppAlpha]; strings.Join(got, "\n") != strings.Join(want, "\n") {
+		t.Errorf("%s holds:\n%s\nwant:\n%s", ppAlpha, strings.Join(got, "\n"), strings.Join(want, "\n"))
 	}
 }
