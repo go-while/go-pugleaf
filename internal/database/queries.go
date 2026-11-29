@@ -1816,13 +1816,18 @@ func (db *Database) SearchNewsgroupsWithOptions(searchTerm string, limit, offset
 	var groups []*models.Newsgroup
 	for rows.Next() {
 		g := &models.Newsgroup{}
+		// A catalog entry can exist before a group has any article counters.
+		var last, count sql.NullInt64
+		var created, updated sql.NullTime
 		err := rows.Scan(
-			&g.Name, &g.Description, &g.LastArticle, &g.MessageCount,
-			&g.Active, &g.ExpiryDays, &g.MaxArticles, &g.MaxArtSize, &g.Status, &g.CreatedAt, &g.UpdatedAt,
+			&g.Name, &g.Description, &last, &count,
+			&g.Active, &g.ExpiryDays, &g.MaxArticles, &g.MaxArtSize, &g.Status, &created, &updated,
 		)
 		if err != nil {
 			return nil, err
 		}
+		g.LastArticle, g.MessageCount = last.Int64, count.Int64
+		g.CreatedAt, g.UpdatedAt = created.Time, updated.Time
 		groups = append(groups, g)
 	}
 

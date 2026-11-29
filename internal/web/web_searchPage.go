@@ -48,36 +48,6 @@ func (s *WebServer) searchPage(c *Context) {
 	// If there's a search query, perform the search
 	if query != "" {
 		switch searchType {
-		case "groups":
-			// Search in group names only with pagination
-			offset := (page - 1) * pageSize
-			groups, err := s.DB.SearchNewsgroups(query, pageSize, offset, false)
-			if errors.Is(err, database.ErrTooManyWildcards) {
-				s.renderError(c, http.StatusBadRequest, "Search Error", fmt.Sprintf("Use at most %d wildcards (* or %%) in a search.", database.MaxNewsgroupSearchWildcards))
-				return
-			}
-			if err != nil {
-				log.Printf("[WEB]: searchPage: SearchNewsgroups(groups, offset=%d): %v", offset, err)
-				s.renderError(c, http.StatusInternalServerError, "Search Error", publicErrorDetail)
-				return
-			}
-
-			// Get total count for pagination
-			totalCount, err := s.DB.CountSearchNewsgroups(query)
-			if err != nil {
-				log.Printf("Error counting search results: %v", err)
-				totalCount = len(groups) // Fallback to current results count
-			}
-
-			// Create pagination info
-			pagination := models.NewPaginationInfo(page, pageSize, totalCount)
-
-			data.Results = groups
-			data.ResultCount = totalCount
-			data.HasResults = len(groups) > 0
-			data.Pagination = pagination
-			data.Title = "Search Results: " + query
-
 		case "subjects":
 			// TODO: Implement article subject search
 			data.Results = []*models.Overview{}
@@ -90,8 +60,7 @@ func (s *WebServer) searchPage(c *Context) {
 			data.ResultCount = 0
 			data.HasResults = false
 
-		case "all":
-		default:
+		default: // "all" and "groups" both search the group index
 			// TODO: Implement combined search (groups + articles)
 			offset := (page - 1) * pageSize
 			groups, err := s.DB.SearchNewsgroups(query, pageSize, offset, false)
