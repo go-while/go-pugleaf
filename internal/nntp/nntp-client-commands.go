@@ -565,7 +565,25 @@ func (c *BackendConn) WantShutdown(shutdownChan <-chan struct{}) bool {
 // XHdrStreamed performs XHDR command and streams results line by line through a channel
 // Fetches max 1000 hdrs and starts a new fetch if the channel is less than 10% capacity.
 // xhdrChan is always closed when it returns; a panic is turned into an error.
-func (c *BackendConn) XHdrStreamed(groupName, field string, start, end int64, xhdrChan chan<- HeaderLine, shutdownChan <-chan struct{}) (err error) {
+func (c *BackendConn) XHdrStreamed(groupName, field string, start, end int64, xhdrChan chan<- HeaderLine, shutdownChan <-chan struct{}) error {
+	return c.xhdrStreamed(groupName, field, start, end, xhdrChan, shutdownChan, false)
+}
+
+// ErrUnconfirmedEmptyRange indicates an empty reply whose GROUP bounds did not
+// establish that the whole requested range was part of the provider's current group.
+var ErrUnconfirmedEmptyRange = errors.New("empty XHDR reply without confirmed group bounds")
+
+// XHdrContinuationLimit reports the last article covered by complete replies
+// when the fetcher exhausted its continuation budget.
+type XHdrContinuationLimit struct {
+	Last int64
+}
+
+func (e *XHdrContinuationLimit) Error() string {
+	return fmt.Sprintf("XHDR continuation limit reached at article %d", e.Last)
+}
+
+func (c *BackendConn) xhdrStreamed(groupName, field string, start, end int64, xhdrChan chan<- HeaderLine, shutdownChan <-chan struct{}, fetchRange bool) (err error) {
 	defer close(xhdrChan)
 	defer func() {
 		if r := recover(); r != nil {
@@ -606,11 +624,11 @@ func (c *BackendConn) XHdrStreamed(groupName, field string, start, end int64, xh
 
 		// Fetch this batch
 		startStream := time.Now()
-		highest, err := c.xhdrStreamedBatch(groupName, field, currentStart, batchEnd, xhdrChan, shutdownChan)
+		highest, err := c.xhdrStreamedBatch(groupName, field, currentStart, batchEnd, xhdrChan, shutdownChan, fetchRange)
 		if err != nil {
 			// A re-asked range the provider has no article in (423) is the end of this
 			// batch, not a failure: the numbers above the last record really are gone.
-			if reask > 0 && errors.Is(err, ErrNoArticlesInRange) {
+			if (reask > 0 || fetchRange) && errors.Is(err, ErrNoArticlesInRange) {
 				currentStart = batchEnd + 1
 				reask = 0
 				continue
@@ -634,14 +652,17 @@ func (c *BackendConn) XHdrStreamed(groupName, field string, start, end int64, xh
 		// A range whose tail holds no articles any more costs one extra request per run that
 		// way. MaxXHdrReasks bounds the continuations of one batch: a provider that serves
 		// very few records per request would otherwise turn one batch into hundreds of round
-		// trips. When the bound is reached, one line is logged and the batch ends as before
-		// (the numbers above the last record are then skipped, as without the re-asking).
+		// trips. When the fetcher reaches the bound, it checkpoints the covered prefix.
+		// Other callers retain the legacy behavior of moving to the next batch.
 		next := batchEnd + 1
 		if highest >= currentStart && highest < batchEnd {
 			if reask < MaxXHdrReasks {
 				next = highest + 1
 				reask++
 			} else {
+				if fetchRange {
+					return &XHdrContinuationLimit{Last: highest}
+				}
 				log.Printf("[NNTP-CLIENT] XHdrStreamed ng '%s': %d continuations in range %d-%d, last record %d: giving up on the rest of the batch (provider caps the records per request?)",
 					groupName, reask, currentStart, batchEnd, highest)
 			}
@@ -663,14 +684,14 @@ var MaxXHdrReasks = 16
 
 // XHdrStreamedBatch performs XHDR command and streams results line by line through a channel
 func (c *BackendConn) XHdrStreamedBatch(groupName, field string, start, end int64, xhdrChan chan<- HeaderLine, shutdownChan <-chan struct{}) error {
-	_, err := c.xhdrStreamedBatch(groupName, field, start, end, xhdrChan, shutdownChan)
+	_, err := c.xhdrStreamedBatch(groupName, field, start, end, xhdrChan, shutdownChan, false)
 	return err
 }
 
 // xhdrStreamedBatch is XHdrStreamedBatch with the highest article number it streamed (0 when
 // the reply held no usable record, so a positive value also means "at least one record"):
 // XHdrStreamed needs it to continue a reply whose records end below the end of the request.
-func (c *BackendConn) xhdrStreamedBatch(groupName, field string, start, end int64, xhdrChan chan<- HeaderLine, shutdownChan <-chan struct{}) (highest int64, err error) {
+func (c *BackendConn) xhdrStreamedBatch(groupName, field string, start, end int64, xhdrChan chan<- HeaderLine, shutdownChan <-chan struct{}, fetchRange bool) (highest int64, err error) {
 	if err := validGroupArg(groupName); err != nil {
 		return highest, err
 	}
@@ -694,6 +715,7 @@ func (c *BackendConn) xhdrStreamedBatch(groupName, field string, start, end int6
 	if end > groupInfo.Last {
 		return highest, ErrOutOfRange
 	}
+	emptyInBounds := groupInfo.First > 0 && groupInfo.First <= start && start <= end
 	c.lastUsed = time.Now()
 
 	// Limit to 1000 articles maximum to prevent SQLite overload
@@ -733,6 +755,9 @@ func (c *BackendConn) xhdrStreamedBatch(groupName, field string, start, end int6
 			return highest, authRequiredErr("XHDR", code, message)
 		}
 		if code == 423 {
+			if fetchRange && !emptyInBounds {
+				return highest, ErrUnconfirmedEmptyRange
+			}
 			// RFC 3977 8.3.2: no article in that range, and only this code says so. The
 			// status line was read completely, so the connection is still in sync;
 			// XHdrStreamed takes it as the end of a continued range and the pool keeps
@@ -767,6 +792,9 @@ func (c *BackendConn) xhdrStreamedBatch(groupName, field string, start, end int6
 
 		// Check for end marker
 		if line == DOT {
+			if fetchRange && lineCount == 0 && !emptyInBounds {
+				return highest, ErrUnconfirmedEmptyRange
+			}
 			break
 		}
 
@@ -778,8 +806,14 @@ func (c *BackendConn) xhdrStreamedBatch(groupName, field string, start, end int6
 		// Parse the header line
 		header, parseErr := c.parseHeaderLine(field, line)
 		if parseErr != nil {
+			if fetchRange {
+				return highest, fmt.Errorf("invalid XHDR record: %w", parseErr)
+			}
 			log.Printf("[ERROR] XHdrStreamed parse error ng: '%s' err='%v'", groupName, parseErr)
 			continue // Skip malformed lines
+		}
+		if fetchRange && (header.ArticleNum < start || header.ArticleNum > end) {
+			return highest, fmt.Errorf("XHDR article number %d outside %d-%d", header.ArticleNum, start, end)
 		}
 		if header.ArticleNum <= 0 {
 			continue // Skip invalid article numbers (A-nntp-client-7)
