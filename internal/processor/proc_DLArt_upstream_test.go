@@ -66,7 +66,9 @@ type upFake struct {
 
 	// articleDropID: ARTICLE for this message-id writes its status line and one header line
 	// and then closes the connection (the kit's Faults.DropInMultiline for one article).
-	articleDropID string
+	articleDropID   string
+	articleDropped  atomic.Bool
+	emptyXHDRStatus int
 
 	xhdrs    atomic.Int64 // XHDR commands over all connections
 	articles atomic.Int64 // ARTICLE commands over all connections
@@ -176,6 +178,10 @@ func (f *upFake) xhdr(c *fakeserver.Conn, group string, args []string) bool {
 		}
 		lines = append(lines, fmt.Sprintf("%d %s", n, a.MessageID))
 	}
+	if len(lines) == 1 && f.emptyXHDRStatus == 423 {
+		_ = c.WriteLines("423 No articles in that range")
+		return true
+	}
 	_ = c.WriteLines(append(lines, ".")...)
 	return true
 }
@@ -188,7 +194,7 @@ func (f *upFake) article(c *fakeserver.Conn, group string, args []string) bool {
 		_ = c.WriteLines("501 ARTICLE by number not served")
 		return true
 	}
-	if f.articleDropID != "" && args[0] == f.articleDropID {
+	if args[0] == f.articleDropID && f.articleDropped.CompareAndSwap(false, true) {
 		// the status line and one header line, then the connection goes away
 		_ = c.WriteLines("220 0 "+args[0], "Path: fake.provider.invalid!not-for-mail")
 		return false
@@ -311,11 +317,7 @@ func TestDLArtUpXHdrCutOff(t *testing.T) {
 // partial may be stored, the rest of the range is fetched on a fresh connection and the
 // article is asked for once (no retry loop).
 //
-// FU-progress: pinned, and a finding of the slice: the progress moves past the article whose
-// reply was cut, so that one article is never fetched again. It is the same trade-off as the poisoned
-// article of TestDLArtFakePoisonedArticle - the commit barrier only holds the progress back
-// for articles that were queued for storage - and changing it would let one unreadable
-// article block a group for good.
+// The retry is saved with the forward cursor and handled by the next run.
 func TestDLArtUpArticleCutOff(t *testing.T) {
 	const high = 30
 	const cut = 7
@@ -345,6 +347,38 @@ func TestDLArtUpArticleCutOff(t *testing.T) {
 		t.Errorf("%d ARTICLE commands, want %d (the cut-off article is asked for once)", n, high)
 	}
 	e.wantProgress(high)
+	if err := e.proc.RetryFetchArticles(group, e.pdb, e.stop); err != nil {
+		t.Fatalf("retry: %v", err)
+	}
+	e.wantStoredRange(1, high)
+	e.wantProgress(high)
+	if n := f.articles.Load(); n != high+1 {
+		t.Fatalf("ARTICLE calls = %d, want %d", n, high+1)
+	}
+}
+
+func TestDLArtUpEmptyInteriorRange(t *testing.T) {
+	for _, code := range []int{221, 423} {
+		t.Run(fmt.Sprint(code), func(t *testing.T) {
+			group := dlFakeNewGroup()
+			store := fakeserver.NewStore()
+			store.AddGenerated(group, "later articles", fakeserver.Generator{Low: 2000, High: 2001, Article: dlFakeArticle})
+			f := &upFake{st: store, emptyXHDRStatus: code, groupNumbers: func(g fakeserver.Group) fakeserver.Group { g.Low = 1; return g }}
+			e := upFakeSetup(t, group, f)
+			if err := e.pdb.UpdateProgress(dlFakeProvider, group, 100); err != nil {
+				t.Fatal(err)
+			}
+			if err := e.run(101, 1100); err != nil {
+				t.Fatal(err)
+			}
+			e.wantProgress(1100)
+			if err := e.run(1101, 2001); err != nil {
+				t.Fatal(err)
+			}
+			e.wantProgress(2001)
+			e.wantStoredRange(2000, 2001)
+		})
+	}
 }
 
 // G15: a provider that serves at most N records per XHDR reply (and terminates the reply
@@ -574,5 +608,28 @@ func TestDLArtUpArticleNULAndCR(t *testing.T) {
 			}
 			e.wantProgress(high)
 		})
+	}
+}
+
+func TestDLArtUpXHdrContinuationLimitResumesAtCoveredArticle(t *testing.T) {
+	const high = 20
+	covered := int64(nntp.MaxXHdrReasks + 1)
+	group := dlFakeNewGroup()
+	f := &upFake{high: high, xhdrCap: 1}
+	e := upFakeSetup(t, group, f)
+
+	if err := e.run(1, high); err != nil {
+		t.Fatal(err)
+	}
+	e.wantProgress(covered)
+	e.wantStoredRange(1, covered)
+
+	if err := e.run(e.progress()+1, high); err != nil {
+		t.Fatal(err)
+	}
+	e.wantProgress(high)
+	e.wantStoredRange(1, high)
+	if offered := f.articles.Load(); offered != high {
+		t.Fatalf("ARTICLE commands = %d, want %d", offered, high)
 	}
 }

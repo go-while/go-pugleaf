@@ -273,7 +273,7 @@ func (proc *Processor) DownloadArticles(newsgroup string, DLParChan chan struct{
 	//log.Printf("Launch XHdrStreamed: '%s' toFetch=%d start=%d end=%d", newsgroup, toFetch, start, end)
 	go func() {
 		// returns once the stream ended: a cut-off stream is an error, not a complete range
-		errChan <- proc.Pool.XHdrStreamedWait(newsgroup, "message-id", start, end, xhdrChan, shutdownChan)
+		errChan <- proc.Pool.XHdrFetchRange(newsgroup, start, end, xhdrChan, shutdownChan)
 	}()
 
 	//log.Printf("DownloadArticles: XHDR is fetching %d msgIds ng: '%s' (%d to %d)", len(messageIDs), newsgroup, start, end)
@@ -333,8 +333,9 @@ func (proc *Processor) DownloadArticles(newsgroup string, DLParChan chan struct{
 		}
 	}()
 	var dups, lastDups, gots, lastGots, notf, lastNotf, errs, lastErrs int64
-	var mismatch int64   // articles the provider served under a foreign Message-ID
-	var authFailed error // set when the provider's login expired: stops this group's run
+	var failures map[string]string // temporary ARTICLE failures to save with the cursor
+	var mismatch int64             // articles the provider served under a foreign Message-ID
+	var authFailed error           // set when the provider's login expired: stops this group's run
 	aliveCheck := 5 * time.Second
 	maxDeathCounter := 12 // Maximum number of allowed "stuck" checks done every aliveCheck interval
 	ticker := time.NewTicker(100 * time.Millisecond)
@@ -426,6 +427,12 @@ forProcessing:
 							break forProcessing
 						}
 						if item.MessageID != nil {
+							if !errors.Is(item.Error, nntp.ErrInvalidCommandArg) {
+								if failures == nil {
+									failures = make(map[string]string)
+								}
+								failures[*item.MessageID] = fmt.Sprint(item.Error)
+							}
 							log.Printf("DownloadArticles: '%s' Error fetching article %s: %v .. continue", newsgroup, *item.MessageID, item.Error)
 						} else {
 							log.Printf("DownloadArticles: '%s' Error fetching item: %#v .. continue", newsgroup, item)
@@ -481,16 +488,24 @@ forProcessing:
 		return fmt.Errorf("DownloadArticles: common.WantShutdown() group '%s'", newsgroup)
 	}
 	if xerr := <-errChan; xerr != nil {
-		// The message-id list of start-end is incomplete (cut-off stream, refused range): the
-		// articles after the cut were never seen, so the progress stays where it was and the
-		// next run fetches the range again (stored articles are skipped by the lookup).
-		log.Printf("DownloadArticles: '%s' XHDR %d-%d failed, progress not updated: %v", newsgroup, start, end, xerr)
-		return fmt.Errorf("DownloadArticles: '%s' XHDR %d-%d: %w", newsgroup, start, end, xerr)
+		var limited *nntp.XHdrContinuationLimit
+		switch {
+		case errors.As(xerr, &limited):
+			log.Printf("[FETCHER] %s: XHDR continuation limit for %d-%d, checkpointing through %d", newsgroup, start, end, limited.Last)
+			end = limited.Last
+		case errors.Is(xerr, nntp.ErrUnconfirmedEmptyRange):
+			log.Printf("[FETCHER] %s: keeping progress after an empty reply outside confirmed group bounds", newsgroup)
+			return nil
+		default:
+			// A cut-off or failed reply leaves progress unchanged, since it did not finish the listing.
+			log.Printf("DownloadArticles: '%s' XHDR %d-%d failed, progress not updated: %v", newsgroup, start, end, xerr)
+			return fmt.Errorf("DownloadArticles: '%s' XHDR %d-%d: %w", newsgroup, start, end, xerr)
+		}
 	}
 	if common.WantShutdown() {
 		return fmt.Errorf("DownloadArticles: common.WantShutdown() group '%s'", newsgroup)
 	}
-	if err := proc.commitThenProgress(newsgroup, proc.Pool.Backend.Provider.Name, commitMark, progressDB, end, gots, gotQueued, dups, shutdownChan); err != nil {
+	if err := proc.commitThenProgress(newsgroup, proc.Pool.Backend.Provider.Name, commitMark, progressDB, end, gots, shutdownChan, failures); err != nil {
 		return err
 	}
 	// threading.go:296: GroupCounter.Increment(newsgroup) // Increment the group counter
@@ -513,12 +528,11 @@ var downloadWaitCommitted = func(sq *database.SQ3batch, m database.CommitMark, s
 // commitThenProgress holds the progress of providerName/newsgroup back until the articles
 // queued since mark are committed, then moves it to end.
 //
-// Commit barrier (A-tools-5b): the progress may only pass articles that are stored. On a
-// dropped batch, a stop or a timeout it is held back (D-B1) and the next run fetches the
-// range again. The barrier only runs when articles were queued for storage (gots > 0); the
-// progress only moves when something was queued or found as duplicate. An UpdateProgress
-// error is returned.
-func (proc *Processor) commitThenProgress(newsgroup, providerName string, mark database.CommitMark, progressDB *database.ProgressDB, end, gots, gotQueued, dups int64, stop <-chan struct{}) error {
+// Commit barrier (A-tools-5b): wait for the queued articles to be stored before advancing
+// and persist retryable ARTICLE failures alongside the cursor. A dropped batch, stop or
+// timeout leaves progress for the next run to replay. The caller supplies a complete
+// listing, including a confirmed empty range.
+func (proc *Processor) commitThenProgress(newsgroup, providerName string, mark database.CommitMark, progressDB *database.ProgressDB, end, gots int64, stop <-chan struct{}, failures map[string]string) error {
 	if gots > 0 {
 		var sq *database.SQ3batch
 		if proc.DB != nil {
@@ -529,12 +543,8 @@ func (proc *Processor) commitThenProgress(newsgroup, providerName string, mark d
 			return fmt.Errorf("DownloadArticles: '%s' articles up to %d not committed: %w", newsgroup, end, werr)
 		}
 	}
-	if gotQueued > 0 || dups > 0 {
-		// only update progress if we actually got something
-		if err := progressDB.UpdateProgress(providerName, newsgroup, end); err != nil {
-			log.Printf("Failed to update progress for provider '%s' group '%s': %v", providerName, newsgroup, err)
-			return fmt.Errorf("DownloadArticles: '%s' update progress for provider '%s' to %d: %w", newsgroup, providerName, end, err)
-		}
+	if err := progressDB.UpdateFetchProgress(providerName, newsgroup, end, failures); err != nil {
+		return fmt.Errorf("DownloadArticles: %q update progress for provider %q to %d: %w", newsgroup, providerName, end, err)
 	}
 	return nil
 }

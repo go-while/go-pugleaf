@@ -72,6 +72,18 @@ ON progress(backend_name, newsgroup_name);
 
 CREATE INDEX IF NOT EXISTS idx_progress_last_fetched
 ON progress(last_fetched);
+
+CREATE TABLE IF NOT EXISTS fetch_retries (
+ backend_name TEXT NOT NULL,
+ newsgroup_name TEXT NOT NULL,
+ message_id TEXT NOT NULL,
+ attempts INTEGER NOT NULL DEFAULT 0,
+ next_attempt INTEGER,
+ last_error TEXT NOT NULL,
+ PRIMARY KEY (backend_name, newsgroup_name, message_id)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS idx_fetch_retries_due ON fetch_retries(backend_name, next_attempt)
+WHERE next_attempt IS NOT NULL;
 `
 
 // initSchema creates the progress tracking table
@@ -127,6 +139,88 @@ func (p *ProgressDB) UpdateProgress(backendName, newsgroupName string, lastArtic
 	}
 	log.Printf("Updated progress: %s/%s -> article %d", backendName, newsgroupName, lastArticle)
 	return nil
+}
+
+// UpdateFetchProgress records failed ARTICLE requests in the same transaction as the cursor.
+func (p *ProgressDB) UpdateFetchProgress(provider, group string, end int64, failures map[string]string) error {
+	if len(failures) == 0 {
+		return p.UpdateProgress(provider, group, end)
+	}
+	err := RetryableTransactionExec(p.db, func(tx *sql.Tx) error {
+		for id, reason := range failures {
+			if _, err := tx.Exec(`INSERT INTO fetch_retries
+        (backend_name,newsgroup_name,message_id,next_attempt,last_error)
+        VALUES (?,?,?,unixepoch(),?) ON CONFLICT DO NOTHING`, provider, group, id, reason); err != nil {
+				return err
+			}
+		}
+		_, err := tx.Exec(query_UpdateProgress, provider, group, end)
+		return err
+	})
+	if err != nil {
+		return fmt.Errorf("checkpoint fetch progress and retries: %w", err)
+	}
+	log.Printf("Updated progress: %s/%s -> article %d (%d failed ARTICLE requests recorded)", provider, group, end, len(failures))
+	return nil
+}
+
+const MaxFetchRetryAttempts = 3
+
+type FetchRetry struct {
+	MessageID string
+	Attempts  int
+}
+
+func (p *ProgressDB) DueFetchRetryGroups(provider string, now time.Time) (map[string]bool, error) {
+	rows, err := RetryableQuery(p.db, `SELECT DISTINCT newsgroup_name FROM fetch_retries
+ WHERE backend_name=? AND next_attempt<=?`, provider, now.Unix())
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	groups := make(map[string]bool)
+	for rows.Next() {
+		var group string
+		if err := rows.Scan(&group); err != nil {
+			return nil, err
+		}
+		groups[group] = true
+	}
+	return groups, rows.Err()
+}
+
+func (p *ProgressDB) DueFetchRetries(provider, group string, now time.Time, limit int) ([]FetchRetry, error) {
+	rows, err := RetryableQuery(p.db, `SELECT message_id, attempts FROM fetch_retries
+ WHERE backend_name=? AND newsgroup_name=? AND next_attempt<=?
+ ORDER BY next_attempt,message_id LIMIT ?`, provider, group, now.Unix(), limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var retries []FetchRetry
+	for rows.Next() {
+		var retry FetchRetry
+		if err := rows.Scan(&retry.MessageID, &retry.Attempts); err != nil {
+			return nil, err
+		}
+		retries = append(retries, retry)
+	}
+	return retries, rows.Err()
+}
+
+func (p *ProgressDB) FinishFetchRetry(provider, group string, retry FetchRetry, reason string, now time.Time) error {
+	if reason == "" {
+		_, err := RetryableExec(p.db, "DELETE FROM fetch_retries WHERE backend_name=? AND newsgroup_name=? AND message_id=?", provider, group, retry.MessageID)
+		return err
+	}
+	var next *int64 // NULL parks a retry after the last attempt.
+	if retry.Attempts+1 < MaxFetchRetryAttempts {
+		timestamp := now.Add(time.Minute << retry.Attempts).Unix()
+		next = &timestamp
+	}
+	_, err := RetryableExec(p.db, `UPDATE fetch_retries SET attempts=attempts+1, next_attempt=?, last_error=?
+ WHERE backend_name=? AND newsgroup_name=? AND message_id=? AND attempts=?`, next, reason, provider, group, retry.MessageID, retry.Attempts)
+	return err
 }
 
 const query_GetAllProgress = `

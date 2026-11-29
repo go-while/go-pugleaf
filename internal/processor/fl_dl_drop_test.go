@@ -49,14 +49,14 @@ func (h TestFlDLDropHelper) waiter(ret error) *atomic.Int64 {
 }
 
 // run calls commitThenProgress and fails the test if it does not return within testWait.
-func (h TestFlDLDropHelper) run(pdb *database.ProgressDB, end, gots, gotQueued, dups int64) error {
+func (h TestFlDLDropHelper) run(pdb *database.ProgressDB, end, gots int64) error {
 	h.t.Helper()
 	proc := &Processor{}
 	stop := make(chan struct{})
 	defer close(stop)
 	done := make(chan error, 1)
 	go func() {
-		done <- proc.commitThenProgress(flDLDropGroup, flDLDropProvider, database.CommitMark{}, pdb, end, gots, gotQueued, dups, stop)
+		done <- proc.commitThenProgress(flDLDropGroup, flDLDropProvider, database.CommitMark{}, pdb, end, gots, stop, nil)
 	}()
 	select {
 	case err := <-done:
@@ -84,7 +84,7 @@ func TestFlDLDropHoldsProgress(t *testing.T) {
 	h := TestFlDLDropHelper{t}
 	pdb := h.progressDB()
 	calls := h.waiter(fmt.Errorf("%w: test", database.ErrBatchDropped))
-	err := h.run(pdb, 20, 1, 1, 0)
+	err := h.run(pdb, 20, 1)
 	if !errors.Is(err, database.ErrBatchDropped) {
 		t.Fatalf("commitThenProgress = %v, want ErrBatchDropped", err)
 	}
@@ -99,7 +99,7 @@ func TestFlDLDropCommittedMovesProgress(t *testing.T) {
 	h := TestFlDLDropHelper{t}
 	pdb := h.progressDB()
 	calls := h.waiter(nil)
-	if err := h.run(pdb, 20, 1, 1, 0); err != nil {
+	if err := h.run(pdb, 20, 1); err != nil {
 		t.Fatalf("commitThenProgress = %v, want nil", err)
 	}
 	if n := calls.Load(); n != 1 {
@@ -114,7 +114,7 @@ func TestFlDLDropNoGotsSkipsBarrier(t *testing.T) {
 	h := TestFlDLDropHelper{t}
 	pdb := h.progressDB()
 	calls := h.waiter(fmt.Errorf("%w: test", database.ErrBatchDropped))
-	if err := h.run(pdb, 20, 0, 1, 0); err != nil {
+	if err := h.run(pdb, 20, 0); err != nil {
 		t.Fatalf("commitThenProgress = %v, want nil", err)
 	}
 	if n := calls.Load(); n != 0 {
@@ -123,18 +123,18 @@ func TestFlDLDropNoGotsSkipsBarrier(t *testing.T) {
 	h.wantProgress(pdb, 20)
 }
 
-// Nothing queued and no duplicates: the progress stays.
-func TestFlDLDropNothingQueuedKeepsProgress(t *testing.T) {
+// A confirmed empty listing advances without waiting for a write.
+func TestFlDLDropConfirmedEmptyMovesProgress(t *testing.T) {
 	h := TestFlDLDropHelper{t}
 	pdb := h.progressDB()
 	calls := h.waiter(nil)
-	if err := h.run(pdb, 20, 0, 0, 0); err != nil {
+	if err := h.run(pdb, 20, 0); err != nil {
 		t.Fatalf("commitThenProgress = %v, want nil", err)
 	}
 	if n := calls.Load(); n != 0 {
 		t.Errorf("waiter called %d times, want 0", n)
 	}
-	h.wantProgress(pdb, 10)
+	h.wantProgress(pdb, 20)
 }
 
 // A failing UpdateProgress (closed progress DB) is returned, not only logged.
@@ -145,7 +145,7 @@ func TestFlDLDropUpdateProgressErrorReturned(t *testing.T) {
 	if err := pdb.Close(); err != nil {
 		t.Fatalf("Close: %v", err)
 	}
-	if err := h.run(pdb, 20, 1, 1, 0); err == nil {
+	if err := h.run(pdb, 20, 1); err == nil {
 		t.Fatal("commitThenProgress on a closed progress DB = nil, want an error")
 	}
 }
