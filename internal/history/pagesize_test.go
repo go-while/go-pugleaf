@@ -9,7 +9,7 @@ import (
 )
 
 // Tests of plan sqlite-pagesize-64k: a history file created now gets the configured page size
-// (default NewShardPageSize, 64 KiB); an existing file keeps its own.
+// (default NewShardPageSize = DefaultShardPageSize); an existing file keeps its own.
 
 // psShardPageSize reads the page size from the SQLite header of history file dbIndex in dir.
 func psShardPageSize(t *testing.T, dir string, dbIndex int) int {
@@ -52,32 +52,36 @@ func psOpenShards(t *testing.T, dir string, pageSize int) {
 }
 
 func TestHistoryShardPageSize(t *testing.T) {
-	if NewShardPageSize != 65536 {
-		t.Fatalf("NewShardPageSize = %d, want 65536", NewShardPageSize)
+	if NewShardPageSize != DefaultShardPageSize {
+		t.Fatalf("NewShardPageSize = %d, want DefaultShardPageSize %d", NewShardPageSize, DefaultShardPageSize)
+	}
+	other := 4096
+	if DefaultShardPageSize == 4096 {
+		other = 65536
 	}
 	def := t.TempDir()
 	psOpenShards(t, def, 0)
 	small := t.TempDir()
-	psOpenShards(t, small, 4096)
+	psOpenShards(t, small, other)
 	for i := 0; i < 16; i++ {
-		if ps := psShardPageSize(t, def, i); ps != 65536 {
-			t.Errorf("default: file %d page size %d, want 65536", i, ps)
+		if ps := psShardPageSize(t, def, i); ps != DefaultShardPageSize {
+			t.Errorf("default: file %d page size %d, want %d", i, ps, DefaultShardPageSize)
 		}
-		if ps := psShardPageSize(t, small, i); ps != 4096 {
-			t.Errorf("PageSize 4096: file %d page size %d, want 4096", i, ps)
+		if ps := psShardPageSize(t, small, i); ps != other {
+			t.Errorf("PageSize %d: file %d page size %d", other, i, ps)
 		}
 	}
 	// existing files keep their page size
-	psOpenShards(t, small, 65536)
+	psOpenShards(t, small, DefaultShardPageSize)
 	for i := 0; i < 16; i++ {
-		if ps := psShardPageSize(t, small, i); ps != 4096 {
-			t.Errorf("reopened: file %d page size %d, want 4096 (unchanged)", i, ps)
+		if ps := psShardPageSize(t, small, i); ps != other {
+			t.Errorf("reopened: file %d page size %d, want %d (unchanged)", i, ps, other)
 		}
 	}
 	// an invalid value falls back to NewShardPageSize
 	odd := t.TempDir()
 	psOpenShards(t, odd, 5000)
-	if ps := psShardPageSize(t, odd, 0); ps != 65536 {
-		t.Errorf("PageSize 5000: page size %d, want 65536", ps)
+	if ps := psShardPageSize(t, odd, 0); ps != NewShardPageSize {
+		t.Errorf("PageSize 5000: page size %d, want %d", ps, NewShardPageSize)
 	}
 }

@@ -32,9 +32,13 @@ func TestConvertGroupsPageSize(t *testing.T) {
 		t.Fatal(err)
 	}
 	path := database.GroupDBFile(dataDir, group)
-	res, err := database.ConvertPageSize(context.Background(), path, database.ConvertOptions{PageSize: 4096, JournalMode: "WAL", TempDir: t.TempDir()})
+	old := 4096
+	if database.DefaultSQLitePageSize == 4096 {
+		old = 65536
+	}
+	res, err := database.ConvertPageSize(context.Background(), path, database.ConvertOptions{PageSize: old, JournalMode: "WAL", TempDir: t.TempDir()})
 	if err != nil || res.Status != database.ConvertDone {
-		t.Fatalf("seed: convert to 4096: %v %v", res.Status, err)
+		t.Fatalf("seed: convert to %d: %v %v", old, res.Status, err)
 	}
 
 	groups := []*models.Newsgroup{{Name: missing}, {Name: group}}

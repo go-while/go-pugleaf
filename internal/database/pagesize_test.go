@@ -36,11 +36,22 @@ func psFreshDB(t *testing.T, convert bool, maxMB int) *Database {
 
 const psArticles = 400
 
+// psOld is the page size the tests seed group databases with: any valid size other than the
+// default, so the conversion to DefaultSQLitePageSize has something to do.
+var psOld = psOtherPageSize(DefaultSQLitePageSize)
+
+func psOtherPageSize(def int) int {
+	if def == 4096 {
+		return 65536
+	}
+	return 4096
+}
+
 // psMsgID is the message-id of article num in the seeded group.
 func psMsgID(num int) string { return fmt.Sprintf("<ps.%d@pagesize.invalid>", num) }
 
 // psSeed creates the group database with psArticles articles (4 KiB bodies) and their thread
-// rows through GetGroupDB, closes it and rewrites it with 4 KiB pages. It returns the file.
+// rows through GetGroupDB, closes it and rewrites it with psOld pages. It returns the file.
 func psSeed(t *testing.T, db *Database, group string) string {
 	t.Helper()
 	g, err := db.GetGroupDB(group)
@@ -75,12 +86,12 @@ func psSeed(t *testing.T, db *Database, group string) string {
 	if ps := psHeaderPageSize(t, path); ps != DefaultSQLitePageSize {
 		t.Fatalf("new group database: page size %d, want %d", ps, DefaultSQLitePageSize)
 	}
-	res, err := ConvertPageSize(context.Background(), path, ConvertOptions{PageSize: 4096, JournalMode: "WAL", TempDir: t.TempDir()})
+	res, err := ConvertPageSize(context.Background(), path, ConvertOptions{PageSize: psOld, JournalMode: "WAL", TempDir: t.TempDir()})
 	if err != nil || res.Status != ConvertDone {
-		t.Fatalf("seed: convert to 4096: status %v err %v", res.Status, err)
+		t.Fatalf("seed: convert to %d: status %v err %v", psOld, res.Status, err)
 	}
-	if ps := psHeaderPageSize(t, path); ps != 4096 {
-		t.Fatalf("seed: page size %d after converting to 4096", ps)
+	if ps := psHeaderPageSize(t, path); ps != psOld {
+		t.Fatalf("seed: page size %d after converting to %d", ps, psOld)
 	}
 	return path
 }
@@ -174,7 +185,7 @@ func TestPageSizeValid(t *testing.T) {
 	}
 }
 
-// New main and group databases get 64 KiB pages; the caches stay the same memory (KiB).
+// New main and group databases get DefaultSQLitePageSize; the caches stay the same memory (KiB).
 func TestPageSizeNewDatabases(t *testing.T) {
 	db := w0DB(t)
 	var ps, cache int
@@ -203,14 +214,14 @@ func TestPageSizeNewDatabases(t *testing.T) {
 	}
 }
 
-// A 4 KiB group database is converted to 64 KiB on its first open; rows, indexes and the
+// A group database with psOld pages is converted to DefaultSQLitePageSize on its first open; rows, indexes and the
 // lookup by message-id are unchanged, the database is in WAL mode afterwards.
 func TestPageSizeConvertOnOpen(t *testing.T) {
 	db := psFreshDB(t, true, 0)
 	group := w0Name("pagesize.convert")
 	path := psSeed(t, db, group)
 	before := psRead(t, path)
-	psSame(t, before, before, 4096)
+	psSame(t, before, before, psOld)
 
 	g, err := db.GetGroupDB(group)
 	if err != nil {
@@ -277,8 +288,8 @@ func TestPageSizeConvertBusy(t *testing.T) {
 	if err := g.DB.QueryRow("PRAGMA page_size").Scan(&ps); err != nil {
 		t.Fatal(err)
 	}
-	if ps != 4096 {
-		t.Fatalf("busy file: page size %d, want 4096 (unchanged)", ps)
+	if ps != psOld {
+		t.Fatalf("busy file: page size %d, want %d (unchanged)", ps, psOld)
 	}
 	db.pageSizeSkipMu.Lock()
 	st, seen := db.pageSizeSkip[group]
@@ -289,7 +300,7 @@ func TestPageSizeConvertBusy(t *testing.T) {
 	if err := db.ForceCloseGroupDB(g); err != nil {
 		t.Fatal(err)
 	}
-	psSame(t, psRead(t, path), before, 4096)
+	psSame(t, psRead(t, path), before, psOld)
 
 	if err := holder.Close(); err != nil {
 		t.Fatal(err)
@@ -326,7 +337,7 @@ func TestPageSizeConvertFailure(t *testing.T) {
 	if err == nil || res.Status != ConvertFailed {
 		t.Fatalf("read-only temp dir: status %v err %v, want failed", res.Status, err)
 	}
-	psSame(t, psRead(t, path), before, 4096)
+	psSame(t, psRead(t, path), before, psOld)
 
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
@@ -334,7 +345,7 @@ func TestPageSizeConvertFailure(t *testing.T) {
 	if err == nil || res.Status != ConvertFailed {
 		t.Fatalf("cancelled: status %v err %v, want failed", res.Status, err)
 	}
-	psSame(t, psRead(t, path), before, 4096)
+	psSame(t, psRead(t, path), before, psOld)
 
 	// through GetGroupDB: <data>/db (the temp dir) read-only; the group directory below it
 	// exists and stays writable for the WAL files
@@ -359,7 +370,7 @@ func TestPageSizeConvertFailure(t *testing.T) {
 	if err := db.ForceCloseGroupDB(g); err != nil {
 		t.Fatal(err)
 	}
-	psSame(t, psRead(t, path), before, 4096)
+	psSame(t, psRead(t, path), before, psOld)
 }
 
 // -convert-pagesize-max-mb: a larger file is left alone and not tried again in the run.
@@ -386,7 +397,7 @@ func TestPageSizeConvertMaxSize(t *testing.T) {
 	if err := db.ForceCloseGroupDB(g); err != nil {
 		t.Fatal(err)
 	}
-	psSame(t, psRead(t, path), before, 4096)
+	psSame(t, psRead(t, path), before, psOld)
 	db.pageSizeSkipMu.Lock()
 	skip := db.pageSizeSkip[group]
 	db.pageSizeSkipMu.Unlock()

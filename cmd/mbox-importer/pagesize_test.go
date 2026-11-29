@@ -6,6 +6,7 @@ package main
 
 import (
 	"bytes"
+	"fmt"
 	"log"
 	"os"
 	"path/filepath"
@@ -14,7 +15,16 @@ import (
 	"testing"
 
 	"github.com/go-while/go-pugleaf/internal/database"
+	"github.com/go-while/go-pugleaf/internal/history"
 )
+
+// psOther is a valid page size other than def
+func psOther(def int) int {
+	if def == 4096 {
+		return 65536
+	}
+	return 4096
+}
 
 // psLogBuffer collects log output; safe against a late log line from another goroutine
 type psLogBuffer struct {
@@ -51,6 +61,7 @@ func TestMboxCmdPageSizeFlags(t *testing.T) {
 		{"page size not a power of two", []string{"-sqlite-page-size", "5000", "x.mbox"}},
 		{"page size too small", []string{"-sqlite-page-size", "2048", "x.mbox"}},
 		{"page size too large", []string{"-sqlite-page-size", "131072", "x.mbox"}},
+		{"history page size", []string{"-history-page-size", "1000", "x.mbox"}},
 		{"negative max mb", []string{"-convert-pagesize", "-convert-pagesize-max-mb", "-1", "x.mbox"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -61,24 +72,29 @@ func TestMboxCmdPageSizeFlags(t *testing.T) {
 	}
 }
 
-// A run with -sqlite-page-size 4096 creates 4 KiB databases; a later run with
-// -convert-pagesize converts the group databases it opens to 64 KiB and stores its articles.
-// The main database and the history keep their page size (not converted on load).
+// A run with -sqlite-page-size / -history-page-size other than the defaults creates databases
+// with those page sizes; a later run with -convert-pagesize converts the group databases it
+// opens to the default and stores its articles. The main database and the history keep their
+// page size (not converted on load).
 func TestMboxCmdConvertPageSize(t *testing.T) {
 	miNeedDB(t)
 	miSetup(t)
 	data := filepath.Join(t.TempDir(), "data")
 	in1 := miWrite(t, t.TempDir(), "g.mbox", miFixture())
-	if code, _ := miRun(t, "-data", data, "-sqlite-page-size", "4096", in1); code != 0 {
+	oldPS, histPS := psOther(database.DefaultSQLitePageSize), psOther(history.DefaultShardPageSize)
+	if code, _ := miRun(t, "-data", data, "-sqlite-page-size", fmt.Sprint(oldPS), "-history-page-size", fmt.Sprint(histPS), in1); code != 0 {
 		t.Fatalf("first run: exit %d", code)
 	}
 	alpha, beta := database.GroupDBFile(data, miAlpha), database.GroupDBFile(data, miBeta)
 	mainDB := filepath.Join(data, "cfg", "pugleaf.sq3")
 	hist0 := filepath.Join(data, "history", "hashdb_0.sqlite3")
-	for _, p := range []string{alpha, beta, mainDB, hist0} {
-		if ps := psPageSize(t, p); ps != 4096 {
-			t.Fatalf("first run: %s has page size %d, want 4096", p, ps)
+	for _, p := range []string{alpha, beta, mainDB} {
+		if ps := psPageSize(t, p); ps != oldPS {
+			t.Fatalf("first run: %s has page size %d, want %d", p, ps, oldPS)
 		}
+	}
+	if ps := psPageSize(t, hist0); ps != histPS {
+		t.Fatalf("first run: %s has page size %d, want %d", hist0, ps, histPS)
 	}
 
 	const id4, id5 = "<four@mbox.test.invalid>", "<five@mbox.test.invalid>"
@@ -97,14 +113,15 @@ func TestMboxCmdConvertPageSize(t *testing.T) {
 			t.Errorf("%s has page size %d after -convert-pagesize, want %d", p, ps, database.DefaultSQLitePageSize)
 		}
 	}
-	for _, p := range []string{mainDB, hist0} {
-		if ps := psPageSize(t, p); ps != 4096 {
-			t.Errorf("%s has page size %d, want 4096 (not converted on load)", p, ps)
-		}
+	if ps := psPageSize(t, mainDB); ps != oldPS {
+		t.Errorf("%s has page size %d, want %d (not converted on load)", mainDB, ps, oldPS)
+	}
+	if ps := psPageSize(t, hist0); ps != histPS {
+		t.Errorf("%s has page size %d, want %d (not converted on load)", hist0, ps, histPS)
 	}
 	out := logs.String()
 	for _, g := range []string{miAlpha, miBeta} {
-		if !strings.Contains(out, "[DATABASE] page size of group '"+g+"' converted 4096 -> 65536") {
+		if !strings.Contains(out, fmt.Sprintf("[DATABASE] page size of group '%s' converted %d -> %d", g, oldPS, database.DefaultSQLitePageSize)) {
 			t.Errorf("no conversion log line for %s:\n%s", g, out)
 		}
 	}
