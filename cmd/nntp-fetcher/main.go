@@ -90,6 +90,12 @@ func showUsageExamples() {
 	fmt.Println("  -reuse-crossposts=false  download crossposts again instead of copying them (needs -history) [true]")
 	fmt.Println("  -useshorthashlen N     history short hash length 2-7, fixed after the first run [7]")
 	fmt.Println("  -laxmid                accept message-ids without '@' (RFC 3977 syntax, INN's laxmid) [false]")
+	fmt.Printf("  -sqlite-page-size N    SQLite page size of new group databases, 4096-65536 [%d]\n", database.DefaultSQLitePageSize)
+	fmt.Printf("  -history-page-size N   SQLite page size of new history files, 4096-65536 [%d]\n", history.DefaultShardPageSize)
+	fmt.Println("  -convert-pagesize      rewrite a group database with another page size when first opened (VACUUM;")
+	fmt.Println("                         skipped while another process has it open) [false]")
+	fmt.Printf("  -convert-pagesize-min-mb N  with -convert-pagesize: leave group databases under N MiB alone, 0 = no minimum [%d]\n", database.DefaultConvertPageSizeMinMB)
+	fmt.Printf("  -convert-pagesize-max-mb N  with -convert-pagesize: leave group databases over N MiB alone, 0 = no limit [%d]\n", database.DefaultConvertPageSizeMaxMB)
 	fmt.Println()
 }
 
@@ -123,6 +129,11 @@ func main() {
 		providerName      = flag.String("provider", "", "Use only this provider (by name): only its pass of the fetch run (the LIST of every provider taking part is still read, the assignment is global), and the provider of -reset-progress and -fetch-newsgroups-from-remote (default: every pass; the primary for those two)")
 		routingDryRun     = flag.Bool("routing-dry-run", false, "Print the group -> provider assignment and the skipped groups of this run, then exit without fetching articles (refuses -reset-progress and -fetch-newsgroups-from-remote, exit code 2)")
 		showHelp          = flag.Bool("help", false, "Show usage examples and exit")
+		pageSize          = flag.Int("sqlite-page-size", database.DefaultSQLitePageSize, "SQLite page size of group databases created by this run (a power of two, 4096-65536; best equal to the ZFS recordsize of the dataset) and the target of -convert-pagesize; existing files keep theirs (a new main database always gets 4096)")
+		histPageSize      = flag.Int("history-page-size", history.DefaultShardPageSize, "SQLite page size of history index files created by this run (a power of two, 4096-65536); existing files keep theirs (history-rebuild -convert-pagesize)")
+		convertPS         = flag.Bool("convert-pagesize", false, "rewrite a group database whose page size differs from -sqlite-page-size when the run first opens it (VACUUM, needs up to about twice its size in extra disk space while it runs; only when no other process has the file open, else it is skipped, logged once and tried again on a later open; a failure leaves the database as it was and the fetch goes on)")
+		convertPSMinMB    = flag.Int("convert-pagesize-min-mb", database.DefaultConvertPageSizeMinMB, "with -convert-pagesize: leave group databases smaller than this many MiB as they are, only counted in the log (0 = no minimum): every table and index takes at least one page, so a small database grows (an empty one from about 151 KB to 2.2 MB with 64 KiB pages)")
+		convertPSMaxMB    = flag.Int("convert-pagesize-max-mb", database.DefaultConvertPageSizeMaxMB, "with -convert-pagesize: leave group databases larger than this many MiB as they are (0 = no limit); the writer of a group waits while its file is converted, convert larger ones offline with recover-db")
 		laxMsgID          = flag.Bool("laxmid", false, "accept RFC 3977 message-ids without '@' (like INN's laxmid), e.g. <12799969_70875456> of old mailing-list gateways; default: RFC 5536 msg-id only")
 	)
 	flag.Parse()
@@ -141,6 +152,12 @@ func main() {
 		fmt.Fprintf(os.Stderr, "[FETCHER]: %v\n", err)
 		os.Exit(2)
 	}
+	if !database.ValidSQLitePageSize(*pageSize) || !database.ValidSQLitePageSize(*histPageSize) || *convertPSMaxMB < 0 || *convertPSMinMB < 0 {
+		fmt.Fprintf(os.Stderr, "[FETCHER]: -sqlite-page-size %d and -history-page-size %d must be powers of two in %d-%d, -convert-pagesize-min-mb %d / -max-mb %d must not be negative\n",
+			*pageSize, *histPageSize, database.MinSQLitePageSize, database.MaxSQLitePageSize, *convertPSMinMB, *convertPSMaxMB)
+		os.Exit(2)
+	}
+	history.NewShardPageSize = *histPageSize // page size of history files this run creates
 	// Validate -download-start-date before anything is opened (the workers use the parsed value)
 	var downloadStart time.Time
 	if *downloadStartDate != "" {
@@ -181,6 +198,17 @@ func main() {
 	dbConfig.MaxDBbatch = *maxBatch
 	dbConfig.MaxDBthreads = *maxBatchThreads
 	dbConfig.MaxQueued = *maxQueued
+	dbConfig.PageSize = *pageSize
+	dbConfig.ConvertPageSize = *convertPS
+	dbConfig.ConvertPageSizeMaxMB = *convertPSMaxMB
+	dbConfig.ConvertPageSizeMinMB = *convertPSMinMB
+	if *convertPS {
+		// SQLite's process-wide temp directory (the VACUUM copy), set before the first connection
+		if err := database.SetSQLiteTempDir(filepath.Join(*dataDir, "db")); err != nil {
+			log.Fatalf("[FETCHER]: -convert-pagesize: %v", err)
+		}
+		log.Printf("[FETCHER]: -convert-pagesize: group databases are rewritten with %d byte pages when first opened (min %d MiB, max %d MiB, 0 = no limit)", *pageSize, *convertPSMinMB, *convertPSMaxMB)
+	}
 
 	db, err := database.OpenDatabase(dbConfig)
 	if err != nil {

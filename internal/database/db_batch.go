@@ -721,6 +721,8 @@ func (c *batchShutdownClock) expired(isShutdown func() bool) bool {
 //   - errGroupDBClosed: never, the group databases are shut down.
 //   - errGroupDBInitTimeout: every second without a limit, the initialization of that
 //     group is still running and the articles are only held in memory.
+//   - SQLITE_BUSY/LOCKED: every second without a limit, another process holds the file
+//     (e.g. converts its page size).
 //   - anything else: min(2^attempt s, 30 s), for batchGroupDBAttempts attempts.
 func batchGroupDBRetry(err error, attempt int) (retry bool, delay time.Duration) {
 	switch {
@@ -728,7 +730,7 @@ func batchGroupDBRetry(err error, attempt int) (retry bool, delay time.Duration)
 		return false, 0
 	case errors.Is(err, errGroupDBClosed):
 		return false, 0
-	case errors.Is(err, errGroupDBInitTimeout):
+	case errors.Is(err, errGroupDBInitTimeout), isSQLiteBusy(err):
 		return true, time.Second
 	}
 	if attempt >= batchGroupDBAttempts-1 {

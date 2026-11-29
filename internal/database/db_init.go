@@ -9,11 +9,13 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/go-while/go-pugleaf/internal/config"
+	"github.com/go-while/go-pugleaf/internal/history"
 	"github.com/go-while/go-pugleaf/internal/models"
 	"github.com/mattn/go-sqlite3"
 )
@@ -24,7 +26,9 @@ var ENABLE_ARTICLE_CACHE = true
 var NNTP_AUTH_CACHE_TIME = 15 * time.Minute
 var NO_CACHE_BOOT = false // set true in fetcher/main.go
 
-var SQLITE_cache_size = 2000 // 2000 pages or -2000 = 2 MB
+// SQLITE_cache_size is the page cache of a group DB connection; negative = KiB, so the memory
+// does not depend on the page size: -8000 is the 2000 pages of 4 KiB used before 64 KiB pages.
+var SQLITE_cache_size = -8000
 var SQLITE_busy_timeout = 30000
 var SQLITE_foreign_keys = "ON"
 var SQLITE_temp_store = "MEMORY"
@@ -67,6 +71,12 @@ type Database struct {
 	bgStop        chan struct{}
 	bgStopOnce    sync.Once
 	initResetOnce sync.Once // Shutdown resets INIT at most once per Database
+
+	// pageSizeSkip holds the group databases DBConfig.ConvertPageSize did not convert in this
+	// run (convertGroupDBOnOpen): busy ones are logged once and tried again on a later open,
+	// failed and too large ones are not tried again. Created on first use.
+	pageSizeSkipMu sync.Mutex
+	pageSizeSkip   map[string]ConvertStatus
 }
 
 // Config represents database configuration
@@ -83,7 +93,8 @@ type DBConfig struct {
 	// Performance settings
 	WALMode      bool   // Write-Ahead Logging
 	SyncMode     string // OFF, NORMAL, FULL
-	CacheSize    int    // KB
+	CacheSize    int    // negative = KiB (PRAGMA cache_size), independent of the page size
+	PageSize     int    // page size of new group databases (0 or invalid = DefaultSQLitePageSize; the main DB: DefaultMainDBPageSize); existing files keep theirs
 	TempStore    string // MEMORY, FILE
 	MaxDBbatch   int    // maximum number of DB operations in a batch
 	MaxDBthreads int    // maximum number of concurrent DB batch threads
@@ -95,6 +106,15 @@ type DBConfig struct {
 	// -no-threading). recover-db -rebuild-threads builds the threads later, reply_count
 	// included (RebuildThreadsFromScratch step 6).
 	DisableThreading bool
+
+	// ConvertPageSize rewrites a group database whose page size differs from PageSize the first
+	// time this process opens it (VACUUM on a connection of its own, only when no other
+	// connection has the file open; see convertGroupDBOnOpen). ConvertPageSizeMinMB > 0 leaves
+	// smaller files alone (DefaultConvertPageSizeMinMB), ConvertPageSizeMaxMB > 0 leaves
+	// larger files alone.
+	ConvertPageSize      bool
+	ConvertPageSizeMaxMB int
+	ConvertPageSizeMinMB int
 
 	// Backup settings
 	BackupEnabled  bool
@@ -110,22 +130,25 @@ type DBConfig struct {
 // DefaultDBConfig returns default database configuration
 func DefaultDBConfig() (dbconfig *DBConfig) {
 	return &DBConfig{
-		DataDir:            "./data",
-		MaxOpenConns:       100, // Increased from 15 to support high concurrency
-		MaxIdleConns:       25,  // Increased from 5 to keep connections ready
-		ConnMaxLifetime:    0,   // Unlimited for SQLite - connections don't need to be recycled
-		WALMode:            true,
-		SyncMode:           "NORMAL",
-		CacheSize:          -16384, // -16384 == 1024 KB * 16384 = 16MB cache
-		TempStore:          "MEMORY",
-		BackupEnabled:      SQLITE_BACKUP_ENABLED,
-		BackupInterval:     SQLITE_BACKUP_INTERVAL,
-		BackupDir:          "./backups",
-		ArticleCacheSize:   1000,             // Default cache size
-		ArticleCacheExpiry: 15 * time.Minute, // Default cache expiry
-		MaxDBbatch:         1000,             // default max DB batch size (db_batch.go -> *SQ3batch)
-		MaxDBthreads:       16,               // default max DB threads (db_batch.go -> *SQ3batch)
-		MaxQueued:          1280,             // default max queued articles (db_batch.go -> *SQ3batch)
+		DataDir:              "./data",
+		MaxOpenConns:         100, // Increased from 15 to support high concurrency
+		MaxIdleConns:         25,  // Increased from 5 to keep connections ready
+		ConnMaxLifetime:      0,   // Unlimited for SQLite - connections don't need to be recycled
+		WALMode:              true,
+		SyncMode:             "NORMAL",
+		CacheSize:            -16384, // -16384 == 1024 KB * 16384 = 16MB cache
+		PageSize:             DefaultSQLitePageSize,
+		ConvertPageSizeMinMB: DefaultConvertPageSizeMinMB,
+		ConvertPageSizeMaxMB: DefaultConvertPageSizeMaxMB,
+		TempStore:            "MEMORY",
+		BackupEnabled:        SQLITE_BACKUP_ENABLED,
+		BackupInterval:       SQLITE_BACKUP_INTERVAL,
+		BackupDir:            "./backups",
+		ArticleCacheSize:     1000,             // Default cache size
+		ArticleCacheExpiry:   15 * time.Minute, // Default cache expiry
+		MaxDBbatch:           1000,             // default max DB batch size (db_batch.go -> *SQ3batch)
+		MaxDBthreads:         16,               // default max DB threads (db_batch.go -> *SQ3batch)
+		MaxQueued:            1280,             // default max queued articles (db_batch.go -> *SQ3batch)
 	}
 }
 
@@ -342,6 +365,11 @@ func (db *Database) initMainDB() error {
 
 	// Pragmas run on every pooled connection through the driver's ConnectHook
 	pragmas := db.buildMainConnPragmas()
+	walBytes := int64(0)
+	if db.dbconfig.WALMode {
+		walBytes = mainWALAutoCheckpointBytes
+	}
+	mainWALCheckpointBytes.Store(walBytes)
 	mainConnPragmas.Store(&pragmas)
 
 	// Open main database
@@ -389,22 +417,40 @@ const (
 var (
 	mainConnPragmas  atomic.Pointer[[]string]
 	groupConnPragmas atomic.Pointer[[]string]
+	// WAL size in bytes after which a connection checkpoints (0 = not in WAL mode): the
+	// ConnectHook turns it into wal_autocheckpoint pages with the page size of the opened file
+	mainWALCheckpointBytes  atomic.Int64
+	groupWALCheckpointBytes atomic.Int64
 )
 
+// mainWALAutoCheckpointBytes is the WAL size after which the main database checkpoints: the
+// former wal_autocheckpoint of 1000 pages of 4 KiB. Group databases use
+// history.WALAutoCheckpointBytes.
+const mainWALAutoCheckpointBytes = 1000 * 4096
+
 func init() {
-	for name, list := range map[string]*atomic.Pointer[[]string]{
-		driverNameMain:  &mainConnPragmas,
-		driverNameGroup: &groupConnPragmas,
+	for name, hook := range map[string]struct {
+		list     *atomic.Pointer[[]string]
+		walBytes *atomic.Int64
+	}{
+		driverNameMain:  {&mainConnPragmas, &mainWALCheckpointBytes},
+		driverNameGroup: {&groupConnPragmas, &groupWALCheckpointBytes},
 	} {
 		sql.Register(name, &sqlite3.SQLiteDriver{
 			ConnectHook: func(conn *sqlite3.SQLiteConn) error {
-				pragmas := list.Load()
+				pragmas := hook.list.Load()
 				if pragmas == nil {
 					return nil
 				}
 				for _, p := range *pragmas {
 					if _, err := conn.Exec(p, nil); err != nil {
 						return fmt.Errorf("pragma %q: %w", p, err)
+					}
+				}
+				// after journal_mode = WAL: the file (also a new one) has its page size now
+				if b := hook.walBytes.Load(); b > 0 {
+					if _, err := history.SetWALAutoCheckpoint(conn, b); err != nil {
+						return err
 					}
 				}
 				return nil
@@ -423,11 +469,13 @@ func (db *Database) buildMainConnPragmas() []string {
 		fmt.Sprintf("PRAGMA cache_size = %d", db.dbconfig.CacheSize),
 		fmt.Sprintf("PRAGMA temp_store = %s", db.dbconfig.TempStore),
 		"PRAGMA mmap_size = 0",
+		// before journal_mode: a new file gets its page size when WAL mode writes page 1
+		fmt.Sprintf("PRAGMA page_size = %d", DefaultMainDBPageSize),
 	}
 
 	if db.dbconfig.WALMode {
 		pragmas = append(pragmas, "PRAGMA journal_mode = WAL")
-		pragmas = append(pragmas, "PRAGMA wal_autocheckpoint = 1000")
+		// wal_autocheckpoint: mainWALAutoCheckpointBytes / page size, set by the ConnectHook
 	}
 	return pragmas
 }
@@ -435,16 +483,21 @@ func (db *Database) buildMainConnPragmas() []string {
 var PragmaMutex sync.RWMutex // Mutex to protect building the group pragma list
 var PragmasGroupDB []string
 
+// groupConnPageSize is the page size the stored group pragma list was built with
+var groupConnPageSize atomic.Int64
+
 // ensureGroupConnPragmas builds the per-connection pragma list of the group databases
-// once (from the SQLITE_* vars and WALMode) and stores it for the group driver's
-// ConnectHook. It runs before every group database open.
+// (from the SQLITE_* vars and WALMode, once) plus the page size of this Database's config,
+// and stores it for the group driver's ConnectHook. It runs before every group database
+// open; the list is rebuilt when a Database with another page size opens a group database.
 func (db *Database) ensureGroupConnPragmas() {
-	if groupConnPragmas.Load() != nil {
+	pageSize := int64(effectivePageSize(db.dbconfig.PageSize))
+	if groupConnPragmas.Load() != nil && groupConnPageSize.Load() == pageSize {
 		return
 	}
 	PragmaMutex.Lock()
 	defer PragmaMutex.Unlock()
-	if groupConnPragmas.Load() != nil {
+	if groupConnPragmas.Load() != nil && groupConnPageSize.Load() == pageSize {
 		return
 	}
 	if len(PragmasGroupDB) == 0 {
@@ -452,18 +505,39 @@ func (db *Database) ensureGroupConnPragmas() {
 			fmt.Sprintf("PRAGMA busy_timeout = %d", SQLITE_busy_timeout),
 			fmt.Sprintf("PRAGMA foreign_keys = %s", SQLITE_foreign_keys),
 			fmt.Sprintf("PRAGMA synchronous = %s", SQLITE_sync_mode),
-			fmt.Sprintf("PRAGMA cache_size = %d", SQLITE_cache_size),
 			fmt.Sprintf("PRAGMA temp_store = %s", SQLITE_temp_store),
 		}
 
 		if db.dbconfig.WALMode {
 			PragmasGroupDB = append(PragmasGroupDB, "PRAGMA journal_mode = WAL")
-			PragmasGroupDB = append(PragmasGroupDB, "PRAGMA wal_autocheckpoint = 2000")
+			// wal_autocheckpoint: history.WALAutoCheckpointBytes / page size of the file, set
+			// by the ConnectHook (groupWALCheckpointBytes)
 		}
 	}
-	pragmas := make([]string, len(PragmasGroupDB))
-	copy(pragmas, PragmasGroupDB)
+	// page_size goes before journal_mode: a new file gets its page size when WAL mode writes
+	// page 1 (no effect on an existing file, see ConvertPageSize). cache_size goes last, after
+	// journal_mode has read the file: SQLite turns a KiB cache_size into a page count with the
+	// page size it knows at that moment and keeps that count when the page size changes later.
+	pragmas := make([]string, 0, len(PragmasGroupDB)+2)
+	added := false
+	for _, p := range PragmasGroupDB {
+		if !added && strings.HasPrefix(p, "PRAGMA journal_mode") {
+			pragmas = append(pragmas, fmt.Sprintf("PRAGMA page_size = %d", pageSize))
+			added = true
+		}
+		pragmas = append(pragmas, p)
+	}
+	if !added {
+		pragmas = append(pragmas, fmt.Sprintf("PRAGMA page_size = %d", pageSize))
+	}
+	pragmas = append(pragmas, fmt.Sprintf("PRAGMA cache_size = %d", SQLITE_cache_size))
+	walBytes := int64(0)
+	if db.dbconfig.WALMode {
+		walBytes = history.WALAutoCheckpointBytes
+	}
+	groupWALCheckpointBytes.Store(walBytes)
 	groupConnPragmas.Store(&pragmas)
+	groupConnPageSize.Store(pageSize)
 }
 
 // sync default config providers to database
