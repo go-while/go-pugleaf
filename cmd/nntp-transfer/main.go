@@ -1299,7 +1299,13 @@ func transferNewsgroup(db *database.Database, ng *models.Newsgroup, batchCheck i
 
 	//log.Printf("Newsgroup: '%s' | transferNewsgroup: Got article count (%d), closing group DBs...", ng.Name, totalArticles)
 
-	//log.Printf("Newsgroup: '%s' | transferNewsgroup: Closed group DBs, checking if articles exist...", ng.Name)
+	// A missing or stale catalog count is not proof that a group has no articles.
+	if totalNGArticles == 0 && startTime == nil && endTime == nil {
+		if err := database.RetryableQueryRowScan(groupDBA.DB, "SELECT COUNT(*) FROM articles", nil, &totalNGArticles); err != nil {
+			groupDBA.Return()
+			return fmt.Errorf("verify empty transfer source %q: %w", ng.Name, err)
+		}
+	}
 
 	if totalNGArticles == 0 {
 		if ferr := db.ForceCloseGroupDB(groupDBA); ferr != nil {
@@ -1313,9 +1319,9 @@ func transferNewsgroup(db *database.Database, ng *models.Newsgroup, batchCheck i
 		}
 		nntp.ResultsMutex.Unlock()
 		// Insert result into progress database
-		if transferProgressDB != nil {
+		if transferProgressDB != nil && !dryRun && !debugCapture && !common.WantShutdown() {
 			if err := transferProgressDB.InsertResult(ng.Name, startTime, endTime, 0, 0, 0, 0, 0, 0, 0, 0); err != nil {
-				log.Printf("Warning: Failed to insert result to progress DB for '%s': %v", ng.Name, err)
+				return fmt.Errorf("checkpoint empty transfer source %q: %w", ng.Name, err)
 			}
 		}
 		// No articles to process
@@ -1361,43 +1367,54 @@ func transferNewsgroup(db *database.Database, ng *models.Newsgroup, batchCheck i
 		CheckMode: CHECK_FIRST,
 	}
 	ttResponsesSetupChan := make(chan *nntp.TTSetup, totalNGArticles/int64(batchCheck)+2)
+	collectorClosed := false
+	closeCollector := func() {
+		if !collectorClosed {
+			close(ttResponsesSetupChan)
+			collectorClosed = true
+		}
+	}
+	defer closeCollector()
+	// The collector reads this after the setup channel closes.
+	checkpointReady := false
 	start := time.Now()
 
-	// WaitGroup to ensure collector goroutine finishes before returning
-	var collectorWG sync.WaitGroup
-	collectorWG.Add(1)
-
-	// WaitGroup to track individual batched jobs response channel processors
-	var responseWG sync.WaitGroup
-
-	go func(responseWG *sync.WaitGroup) {
-		defer collectorWG.Done()
+	collectorDone := make(chan struct{})
+	var responseFailed atomic.Bool
+	var checkpointErr error // read only after collectorDone closes
+	go func() {
+		defer close(collectorDone)
+		defer deassignWorker(ng.Name)
+		var responseWG sync.WaitGroup
 		var num uint64
 		for setup := range ttResponsesSetupChan {
 			if setup == nil || setup.ResponseChan == nil {
+				responseFailed.Store(true)
 				log.Printf("Newsgroup: '%s' | Warning: nil TT response channel received in collector!?", ng.Name)
 				continue
 			}
 			num++
 			//log.Printf("Newsgroup: '%s' | Starting response channel processor num %d (goroutines: %d)", ng.Name, num, runtime.NumGoroutine())
 			responseWG.Add(1)
-			go func(responseChan chan *nntp.TTResponse, num uint64, responseWG *sync.WaitGroup) {
+			go func(responseChan chan *nntp.TTResponse) {
 				defer responseWG.Done()
 				//defer log.Printf("Newsgroup: '%s' | Quit response channel processor num %d (goroutines: %d)", ng.Name, num, runtime.NumGoroutine())
 
 				// Read exactly ONE response from this channel (channel is buffered with cap 1)
-				resp := <-responseChan // job.Response(ForceCleanUp, err) arrives here
-
-				if resp == nil {
-					log.Printf("Newsgroup: '%s' | Warning: nil TT response received!?", ng.Name)
+				var resp *nntp.TTResponse
+				select {
+				case resp = <-responseChan:
+				case <-common.ShutdownChan:
+					return
+				}
+				if resp == nil || resp.Job == nil {
+					responseFailed.Store(true)
+					log.Printf("Newsgroup: '%s' | Incomplete TT response", ng.Name)
 					return
 				}
 				if resp.Err != nil {
-					log.Printf("Newsgroup: '%s' | Error in TT response job #%d err='%v' job='%v' ForceCleanUp=%t", ng.Name, resp.Job.JobID, resp.Err, resp.Job, resp.ForceCleanUp)
-				}
-				if resp.Job == nil {
-					log.Printf("Newsgroup: '%s' | Warning: nil Job in TT response job without error!? ForceCleanUp=%t", ng.Name, resp.ForceCleanUp)
-					return
+					responseFailed.Store(true)
+					log.Printf("Newsgroup: '%s' | TT response job #%d: %v", ng.Name, resp.Job.JobID, resp.Err)
 				}
 				if !resp.ForceCleanUp {
 					return
@@ -1421,7 +1438,7 @@ func transferNewsgroup(db *database.Database, ng *models.Newsgroup, batchCheck i
 				//resp.Job.Mux.Unlock()
 				nntp.RecycleTTResponseChan(responseChan)
 				nntp.RecycleTTResponse(resp)
-			}(setup.ResponseChan, num, responseWG)
+			}(setup.ResponseChan)
 			nntp.RecycleTTSetup(setup)
 		}
 		if VERBOSE {
@@ -1497,7 +1514,7 @@ func transferNewsgroup(db *database.Database, ng *models.Newsgroup, batchCheck i
 		// without being transferred, and a row without errors marks the group as done (NC-2).
 		if transferProgressDB != nil && common.WantShutdown() {
 			log.Printf("Newsgroup: '%s' | WantShutdown: not recording a progress row for this run", ng.Name)
-		} else if transferProgressDB != nil {
+		} else if checkpointReady && !responseFailed.Load() && transferProgressDB != nil {
 			if err := transferProgressDB.InsertResult(
 				ng.Name,
 				startTime,
@@ -1511,10 +1528,10 @@ func transferNewsgroup(db *database.Database, ng *models.Newsgroup, batchCheck i
 				int64(tmptotalTXErrors),
 				int64(tmptotalConnErrors),
 			); err != nil {
-				log.Printf("Warning: Failed to insert result to progress DB for '%s': %v", ng.Name, err)
+				checkpointErr = fmt.Errorf("checkpoint transfer of %q: %w", ng.Name, err)
 			}
 		}
-	}(&responseWG)
+	}()
 
 	OffsetQueue := &nntp.OffsetQueue{
 		Newsgroup:     &ng.Name,
@@ -1524,7 +1541,13 @@ func transferNewsgroup(db *database.Database, ng *models.Newsgroup, batchCheck i
 	// Use simple OFFSET pagination
 	var processed int64
 	msgIDsChan := make(chan []*string, MaxQueuedJobs)
-	go db.GetMessageIDsWithDateFilter(ng, startTime, endTime, batchCheck, msgIDsChan)
+	streamCtx, cancelStream := context.WithCancel(context.Background())
+	defer cancelStream()
+	sourceDone := make(chan error, 1)
+	go func() {
+		sourceDone <- db.GetMessageIDsWithDateFilter(streamCtx, ng, startTime, endTime, batchCheck, msgIDsChan)
+	}()
+
 	// Get articles in database batches (much larger than network batches)
 	var dbOffset int64
 	//start := time.Now()
@@ -1592,6 +1615,8 @@ func transferNewsgroup(db *database.Database, ng *models.Newsgroup, batchCheck i
 		//start = time.Now()
 	} // end for msgIDsChan
 
+	sourceErr := <-sourceDone
+
 	log.Printf("Newsgroup: '%s' | msgIDsChan closed, checking for requeued jobs...", ng.Name)
 
 	// Process any remaining requeued jobs after main loop completes
@@ -1604,7 +1629,9 @@ func transferNewsgroup(db *database.Database, ng *models.Newsgroup, batchCheck i
 		processed, err := processRequeuedJobs(ng.Name, ttMode, ttResponsesSetupChan, redisCli)
 		if err != nil {
 			log.Printf("Newsgroup: '%s' | Error in final requeue processing: %v", ng.Name, err)
-			// Don't return error, just log it - we've already processed most articles
+			if sourceErr == nil {
+				sourceErr = err
+			}
 			break
 		}
 		if processed == 0 {
@@ -1617,19 +1644,15 @@ func transferNewsgroup(db *database.Database, ng *models.Newsgroup, batchCheck i
 
 	//log.Printf("Newsgroup: '%s' | Final requeue processing completed, closing ttResponses channel...", ng.Name)
 
-	// Close the ttResponses channel to signal collector goroutine to finish
-	close(ttResponsesSetupChan)
+	// A progress row is authoritative only after a complete source scan.
+	checkpointReady = sourceErr == nil
+	closeCollector()
 
 	//log.Printf("Newsgroup: '%s' | ttResponses channel closed, waiting for collector to finish...", ng.Name)
 
 	// Wait for collector goroutine to finish processing all responses. On shutdown, jobs with
 	// outstanding CHECK/TAKETHIS answers may never be answered, so do not wait for them then
 	// (the collector does not record a progress row after a shutdown, see above).
-	collectorDone := make(chan struct{})
-	go func() {
-		collectorWG.Wait()
-		close(collectorDone)
-	}()
 	select {
 	case <-collectorDone:
 	case <-common.ShutdownChan:
@@ -1637,8 +1660,16 @@ func transferNewsgroup(db *database.Database, ng *models.Newsgroup, batchCheck i
 		return nil
 	}
 
+	if sourceErr != nil {
+		return fmt.Errorf("incomplete transfer of %q: %w", ng.Name, sourceErr)
+	}
+	if responseFailed.Load() {
+		return fmt.Errorf("incomplete transfer of %q: unsuccessful batch response", ng.Name)
+	}
+	if checkpointErr != nil {
+		return checkpointErr
+	}
 	log.Printf("Newsgroup: '%s' | All jobs completed and responses collected", ng.Name)
-	deassignWorker(ng.Name)
 	return nil
 } // end func transferNewsgroup
 
@@ -1721,19 +1752,17 @@ func processBatch(ttMode *nntp.TakeThisMode, messageIDs []*string, redisCli *red
 	if redisCli != nil {
 		pipe := redisCli.Pipeline()
 		cmds := make([]*redis.IntCmd, len(messageIDs))
-		redis2Check := 0
 		// Queue all EXISTS commands
 		for i, msgid := range messageIDs {
 			if msgid == nil {
 				continue
 			}
 			cmds[i] = pipe.Exists(redisCtx, redisKey(*msgid))
-			redis2Check++
 		}
 
 		// Execute all in one network round trip
 		if _, err := pipe.Exec(redisCtx); err != nil {
-			log.Printf("Newsgroup: '%s' | Redis pipeline error: %v", *ttMode.Newsgroup, err)
+			log.Printf("Newsgroup: '%s' | Redis pipeline error, treating batch as uncached: %v", *ttMode.Newsgroup, err)
 		} else {
 
 			// Process results and filter cached articles
@@ -1757,10 +1786,6 @@ func processBatch(ttMode *nntp.TakeThisMode, messageIDs []*string, redisCli *red
 				if cmdErr != nil {
 					log.Printf("Newsgroup: '%s' | Redis cache error for message ID '%s' in job #%d: %v (include in CHECK)", *ttMode.Newsgroup, *msgid, job.JobID, cmdErr)
 				}
-				// Not cached - add to valid list
-				//job.Articles = append(job.Articles, article)
-				//job.ArticleMap[&article.MessageID] = article
-				job.MessageIDs = append(job.MessageIDs, msgid)
 			}
 		}
 		if redis_cached == uint64(len(messageIDs)) {
@@ -1774,14 +1799,10 @@ func processBatch(ttMode *nntp.TakeThisMode, messageIDs []*string, redisCli *red
 				log.Printf("Newsgroup: '%s' | Redis got %d/%d cached articles in job #%d (before CHECK)", *ttMode.Newsgroup, redis_cached, len(messageIDs), job.JobID)
 			}
 		}
-	} else {
-		// No Redis - add all non-nil message IDs
-		for _, msgid := range messageIDs {
-			if msgid == nil {
-				continue
-			}
-			//job.Articles = append(job.Articles, article)
-			//job.ArticleMap[&article.MessageID] = article
+	}
+	// Unavailable cache data never suppresses an offer.
+	for _, msgid := range messageIDs {
+		if msgid != nil {
 			job.MessageIDs = append(job.MessageIDs, msgid)
 		}
 	}
