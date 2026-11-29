@@ -31,8 +31,10 @@ import (
 // maxWorkers is the upper bound of -workers.
 const maxWorkers = 64
 
-// pipelineQueuePerWorker is how many articles per worker an input's pipeline holds read but
-// not yet handed to the sink; the reader waits when the queue is full.
+// pipelineQueuePerWorker sizes both queues of a pipeline (work and order: 4 × workers each).
+// The reader waits when the order queue is full, so an input holds at most 4 × workers + 2
+// articles read but not handed to the sink: the order queue, the job the submitter is at and
+// the one the reader is queueing. A job a worker holds is always one of these.
 const pipelineQueuePerWorker = 4
 
 // defaultWorkers is the default of -workers: one per CPU, at most 8.
@@ -200,6 +202,9 @@ func (j *parseJob) prepare(checker checkedSink) {
 	if j.parse.skip == skipNone {
 		j.article, j.buildErr = buildArticle(j.parse.msgid, j.parse.head, j.body)
 		if j.buildErr == nil && checker != nil {
+			// Workers may only run code that writes nothing shared. CheckBulkArticle does
+			// write shared state (batch group pointers) under processor.RunRSLIGHTImport;
+			// mbox-importer never sets it, and a use of that flag here would race.
 			j.checkErr = checker.checkArticle(j.article)
 		}
 	}
@@ -257,15 +262,15 @@ func (p *pipeline) handle(j *parseJob) (bool, bool, error) {
 	return p.checker.handleChecked(j.parse.msgid, j.article, j.checkErr, j.parse.group)
 }
 
-// Handle hands one article straight to the sink, after the articles queued before it; for a
-// caller that does not go through handleLines (none does today).
+// Handle is there because inputSink requires it (the readers take the pipeline as their sink);
+// handleLines never calls it. It hands one article straight to the sink, after the queued ones.
 func (p *pipeline) Handle(msgid string, art func() (*models.Article, error), group string) (bool, bool, error) {
 	p.flush()
 	return p.in.Handle(msgid, art, group)
 }
 
-// endInput drains the pipeline and waits for the commits of the input. The import functions
-// drain it themselves first (drainPipeline) and call the sink's endInput.
+// endInput is there because inputSink requires it; the import functions drain the pipeline
+// themselves (drainPipeline) and call the inner sink's endInput. It drains, then delegates.
 func (p *pipeline) endInput(timeout time.Duration) error {
 	p.finish(nil)
 	return p.in.endInput(timeout)

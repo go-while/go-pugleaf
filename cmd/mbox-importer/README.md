@@ -310,9 +310,15 @@ Within one input, `-workers N` goroutines parse the articles (the header checks,
 rewrite, the target group, building the article and the processor's article-only checks) while
 the reader goes on reading and unpacking. One goroutine per input takes the parsed articles in
 file order and does the rest as before: the counts, the group, the duplicate lookup, the history
-reservation and the hand-over to the batch writer. At most 4 × N articles per input are read
-ahead; a shutdown signal drops the ones not handed over yet (they are not counted as read, and
-the input is not marked done). `-parallel` splits the work across inputs, `-workers` within
+reservation and the hand-over to the batch writer. A shutdown signal drops the articles not
+handed over yet (they are not counted as read, and the input is not marked done).
+
+Memory: each input holds at most 4 × N + 2 articles read ahead (a queue of 4 × N, the article
+the hand-over goroutine is at and the one the reader is queueing; the articles the workers parse
+are among them), on top of what the batch writer holds (`-max-queue`). Each one is a whole
+article, up to `-max-article-size` (1 MiB by default; with `-max-article-size 0` there is no
+limit per article). This multiplies with `-parallel`: `-workers 64` can hold 258 articles per
+input, several hundred MiB with large articles, and `-parallel 4` four times that. `-parallel` splits the work across inputs, `-workers` within
 one; on a large single archive (a gmane `.tar.gz`) `-workers` is the one that helps. `-workers 1`
 reads, parses and hands over in one goroutine.
 
