@@ -195,6 +195,11 @@ func run(args []string, stdout, stderr io.Writer) int {
 		}
 		path := groupDBPath(*dataDir, group)
 		if _, serr := os.Stat(path); serr != nil {
+			if !errors.Is(serr, os.ErrNotExist) {
+				errs++
+				fmt.Fprintf(stderr, "[AUDIT] group %s: %v\n", group, serr)
+				continue
+			}
 			missing += len(rows)
 			fmt.Fprintf(stderr, "[AUDIT] no group DB for %s (%s): %d queued message-id(s) skipped\n", group, path, len(rows))
 			continue
