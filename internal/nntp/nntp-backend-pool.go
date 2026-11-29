@@ -181,8 +181,8 @@ func (pool *Pool) XHdrStreamedWait(group string, header string, start, end int64
 	return pool.readXHdrRange(group, header, start, end, xhdrChan, shutdownChan, false)
 }
 
-// XHdrFetchRange streams message IDs and accepts a confirmed empty in-bounds range.
-// XHdrContinuationLimit identifies the covered prefix if the provider caps its replies.
+// XHdrFetchRange streams message IDs like XHdrStreamedWait; XHdrContinuationLimit identifies
+// the covered prefix if the provider caps its replies, and records outside start-end are skipped.
 // The caller must read xhdrChan concurrently. The channel closes on every return.
 func (pool *Pool) XHdrFetchRange(group string, start, end int64, xhdrChan chan<- HeaderLine, shutdownChan <-chan struct{}) error {
 	return pool.readXHdrRange(group, "message-id", start, end, xhdrChan, shutdownChan, true)
@@ -202,7 +202,7 @@ func (pool *Pool) readXHdrRange(group, header string, start, end int64, xhdrChan
 func (pool *Pool) streamXHdr(client *BackendConn, group string, header string, start, end int64, xhdrChan chan<- HeaderLine, shutdownChan <-chan struct{}, fetchRange bool) error {
 	if err := client.xhdrStreamed(group, header, start, end, xhdrChan, shutdownChan, fetchRange); err != nil {
 		var limited *XHdrContinuationLimit
-		if errors.Is(err, ErrNoArticlesInRange) || errors.Is(err, ErrUnconfirmedEmptyRange) || errors.As(err, &limited) {
+		if errors.Is(err, ErrNoArticlesInRange) || errors.As(err, &limited) {
 			pool.Put(client)
 			return err
 		}

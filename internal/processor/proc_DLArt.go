@@ -294,7 +294,8 @@ func (proc *Processor) DownloadArticles(newsgroup string, DLParChan chan struct{
 			// A-db-3: a failed lookup is not "not stored": the item fails instead of being downloaded
 			stored, err := groupDB.LookupMsgIdInArticlesDB(messageID)
 			if err != nil {
-				return &BatchItem{Error: fmt.Errorf("message-id lookup of '%s' in '%s': %w", messageID, newsgroup, err)}
+				// MessageID set: the consumer records it for a retry like an ARTICLE failure
+				return &BatchItem{MessageID: &messageID, Error: fmt.Errorf("message-id lookup of '%s' in '%s': %w", messageID, newsgroup, err)}
 			}
 			if stored {
 				return &BatchItem{Error: errIsDuplicateError}
@@ -460,6 +461,12 @@ forProcessing:
 					response, err := proc.ProcessArticle(item.Article, newsgroup, bulkmode)
 					if err != nil {
 						log.Printf("DownloadArticles: '%s' Failed to process article (%s): response=%d err='%v'", newsgroup, *item.MessageID, response, err)
+						if !errors.Is(err, common.ErrIntakeRejected) { // a rejected article stays rejected
+							if failures == nil {
+								failures = make(map[string]string)
+							}
+							failures[*item.MessageID] = err.Error()
+						}
 						errs++
 					} else {
 						gots++
@@ -493,9 +500,6 @@ forProcessing:
 		case errors.As(xerr, &limited):
 			log.Printf("[FETCHER] %s: XHDR continuation limit for %d-%d, checkpointing through %d", newsgroup, start, end, limited.Last)
 			end = limited.Last
-		case errors.Is(xerr, nntp.ErrUnconfirmedEmptyRange):
-			log.Printf("[FETCHER] %s: keeping progress after an empty reply outside confirmed group bounds", newsgroup)
-			return nil
 		default:
 			// A cut-off or failed reply leaves progress unchanged, since it did not finish the listing.
 			log.Printf("DownloadArticles: '%s' XHDR %d-%d failed, progress not updated: %v", newsgroup, start, end, xerr)
@@ -505,7 +509,7 @@ forProcessing:
 	if common.WantShutdown() {
 		return fmt.Errorf("DownloadArticles: common.WantShutdown() group '%s'", newsgroup)
 	}
-	if err := proc.commitThenProgress(newsgroup, proc.Pool.Backend.Provider.Name, commitMark, progressDB, end, gots, shutdownChan, failures); err != nil {
+	if err := proc.commitThenProgress(newsgroup, proc.Pool.Backend.Provider.Name, commitMark, progressDB, end, gots, gotQueued, dups, shutdownChan, failures); err != nil {
 		return err
 	}
 	// threading.go:296: GroupCounter.Increment(newsgroup) // Increment the group counter
@@ -528,11 +532,13 @@ var downloadWaitCommitted = func(sq *database.SQ3batch, m database.CommitMark, s
 // commitThenProgress holds the progress of providerName/newsgroup back until the articles
 // queued since mark are committed, then moves it to end.
 //
-// Commit barrier (A-tools-5b): wait for the queued articles to be stored before advancing
-// and persist retryable ARTICLE failures alongside the cursor. A dropped batch, stop or
-// timeout leaves progress for the next run to replay. The caller supplies a complete
-// listing, including a confirmed empty range.
-func (proc *Processor) commitThenProgress(newsgroup, providerName string, mark database.CommitMark, progressDB *database.ProgressDB, end, gots int64, stop <-chan struct{}, failures map[string]string) error {
+// Commit barrier (A-tools-5b): the progress may only pass articles that are stored. On a
+// dropped batch, a stop or a timeout it is held back (D-B1) and the next run fetches the
+// range again. The barrier only runs when articles were queued for storage (gots > 0); the
+// progress only moves when something was queued or found as duplicate (an empty listing
+// keeps it). Retryable ARTICLE failures are saved in the same transaction as the progress.
+// An UpdateProgress error is returned.
+func (proc *Processor) commitThenProgress(newsgroup, providerName string, mark database.CommitMark, progressDB *database.ProgressDB, end, gots, gotQueued, dups int64, stop <-chan struct{}, failures map[string]string) error {
 	if gots > 0 {
 		var sq *database.SQ3batch
 		if proc.DB != nil {
@@ -542,6 +548,9 @@ func (proc *Processor) commitThenProgress(newsgroup, providerName string, mark d
 			log.Printf("DownloadArticles: '%s' articles up to %d not committed, progress not updated: %v", newsgroup, end, werr)
 			return fmt.Errorf("DownloadArticles: '%s' articles up to %d not committed: %w", newsgroup, end, werr)
 		}
+	}
+	if gotQueued <= 0 && dups <= 0 {
+		return nil // only update progress if we actually got something
 	}
 	if err := progressDB.UpdateFetchProgress(providerName, newsgroup, end, failures); err != nil {
 		return fmt.Errorf("DownloadArticles: %q update progress for provider %q to %d: %w", newsgroup, providerName, end, err)

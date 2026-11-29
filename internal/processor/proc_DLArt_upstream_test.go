@@ -20,6 +20,7 @@ package processor
 // No wall-clock assertion: testWait (PUGLEAF_TEST_DEADLINE) is a hang guard only.
 
 import (
+	"errors"
 	"fmt"
 	"strings"
 	"sync/atomic"
@@ -357,6 +358,8 @@ func TestDLArtUpArticleCutOff(t *testing.T) {
 	}
 }
 
+// TestDLArtUpEmptyInteriorRange: an empty XHDR window inside the provider's bounds (221 with
+// no records, or 423) keeps the progress, as before the port of plan fetcher-progress-followups.
 func TestDLArtUpEmptyInteriorRange(t *testing.T) {
 	for _, code := range []int{221, 423} {
 		t.Run(fmt.Sprint(code), func(t *testing.T) {
@@ -368,15 +371,21 @@ func TestDLArtUpEmptyInteriorRange(t *testing.T) {
 			if err := e.pdb.UpdateProgress(dlFakeProvider, group, 100); err != nil {
 				t.Fatal(err)
 			}
-			if err := e.run(101, 1100); err != nil {
-				t.Fatal(err)
+			// an empty window is not counted as done: the progress stays and the next run
+			// asks for it again (a first-ask 423 is an error, an empty 221 listing is not)
+			for range 2 {
+				err := e.run(101, 1100)
+				if code == 221 && err != nil {
+					t.Fatal(err)
+				}
+				if code == 423 && !errors.Is(err, nntp.ErrNoArticlesInRange) {
+					t.Fatalf("first-ask 423: err = %v, want ErrNoArticlesInRange", err)
+				}
+				e.wantProgress(100)
 			}
-			e.wantProgress(1100)
-			if err := e.run(1101, 2001); err != nil {
-				t.Fatal(err)
+			if got := e.stored(); len(got) != 0 {
+				t.Fatalf("%d articles stored from an empty window: %v", len(got), got)
 			}
-			e.wantProgress(2001)
-			e.wantStoredRange(2000, 2001)
 		})
 	}
 }
