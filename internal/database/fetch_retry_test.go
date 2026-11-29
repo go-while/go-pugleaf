@@ -35,7 +35,9 @@ func TestFetchProgressAndRetryAreAtomic(t *testing.T) {
 	if err := p.UpdateFetchProgress(provider, group, 20, failures); err != nil {
 		t.Fatal(err)
 	}
-	for i := 0; i < MaxFetchRetryAttempts; i++ {
+	// a failed retry is never given up: after FetchRetryDelay it is due again, every time
+	const failedRuns = 5
+	for i := 0; i < failedRuns; i++ {
 		got, err := p.DueFetchRetries(provider, group, now, 1)
 		if err != nil || len(got) != 1 || got[0] != (FetchRetry{MessageID: id, Attempts: i}) {
 			t.Fatalf("due at attempt %d: %v, %v", i, got, err)
@@ -44,16 +46,19 @@ func TestFetchProgressAndRetryAreAtomic(t *testing.T) {
 			t.Fatal(err)
 		}
 		if got, err := p.DueFetchRetries(provider, group, now, 1); err != nil || len(got) != 0 {
-			t.Fatalf("retry ignored backoff: %v, %v", got, err)
+			t.Fatalf("retry ignored the delay: %v, %v", got, err)
 		}
-		now = now.Add(time.Hour)
+		now = now.Add(FetchRetryDelay)
+	}
+	if got, err := p.DueFetchRetryGroups(provider, now); err != nil || !got[group] {
+		t.Fatalf("failed retry no longer due: %v, %v", got, err)
+	}
+	// a success removes the row
+	if err := p.FinishFetchRetry(provider, group, FetchRetry{MessageID: id, Attempts: failedRuns}, "", now); err != nil {
+		t.Fatal(err)
 	}
 	if got, err := p.DueFetchRetryGroups(provider, now); err != nil || len(got) != 0 {
-		t.Fatalf("parked retry still eligible: %v, %v", got, err)
-	}
-	var attempts int
-	if err := p.db.QueryRow("SELECT attempts FROM fetch_retries WHERE message_id=?", id).Scan(&attempts); err != nil || attempts != MaxFetchRetryAttempts {
-		t.Fatalf("parked attempts = %d, err = %v", attempts, err)
+		t.Fatalf("stored retry still due: %v, %v", got, err)
 	}
 }
 

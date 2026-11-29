@@ -164,7 +164,10 @@ func (p *ProgressDB) UpdateFetchProgress(provider, group string, end int64, fail
 	return nil
 }
 
-const MaxFetchRetryAttempts = 3
+// FetchRetryDelay is how long a failed retry waits before the next run tries it again.
+// A retry is never given up: it stays in fetch_retries until the article is stored or the
+// provider answers that it does not have it.
+const FetchRetryDelay = time.Minute
 
 type FetchRetry struct {
 	MessageID string
@@ -213,11 +216,7 @@ func (p *ProgressDB) FinishFetchRetry(provider, group string, retry FetchRetry, 
 		_, err := RetryableExec(p.db, "DELETE FROM fetch_retries WHERE backend_name=? AND newsgroup_name=? AND message_id=?", provider, group, retry.MessageID)
 		return err
 	}
-	var next *int64 // NULL parks a retry after the last attempt.
-	if retry.Attempts+1 < MaxFetchRetryAttempts {
-		timestamp := now.Add(time.Minute << retry.Attempts).Unix()
-		next = &timestamp
-	}
+	next := now.Add(FetchRetryDelay).Unix()
 	_, err := RetryableExec(p.db, `UPDATE fetch_retries SET attempts=attempts+1, next_attempt=?, last_error=?
  WHERE backend_name=? AND newsgroup_name=? AND message_id=? AND attempts=?`, next, reason, provider, group, retry.MessageID, retry.Attempts)
 	return err

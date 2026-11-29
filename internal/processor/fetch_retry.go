@@ -40,9 +40,7 @@ func (proc *Processor) RetryFetchArticles(group string, progress *database.Progr
 		var reason string
 		if err != nil {
 			reason = err.Error()
-			if retry.Attempts+1 >= database.MaxFetchRetryAttempts {
-				log.Printf("[FETCHER] %s/%s parked retry for %s: %s", provider, group, retry.MessageID, reason)
-			}
+			log.Printf("[FETCHER] %s/%s retry of %s failed (attempt %d), tried again next run: %s", provider, group, retry.MessageID, retry.Attempts+1, reason)
 		}
 		if err := progress.FinishFetchRetry(provider, group, retry, reason, time.Now()); err != nil {
 			return err
