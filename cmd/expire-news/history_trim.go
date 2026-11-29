@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/go-while/go-pugleaf/internal/database"
@@ -20,7 +21,7 @@ const createPendingHistory = `
 		article_num INTEGER NOT NULL,
 		message_id TEXT NOT NULL,
 		trim_at INTEGER NOT NULL,
-		PRIMARY KEY (group_id, message_id)
+		PRIMARY KEY (message_id, group_id)
 	);
 	CREATE INDEX IF NOT EXISTS expire_history_pending_due ON expire_history_pending (trim_at);
 `
@@ -33,11 +34,25 @@ func queueHistoryTrim(tx *sql.Tx, groupID, trimAt int64, placeholders string, ar
 		INSERT INTO expire_history_pending (group_id, trim_at, article_num, message_id)
 		SELECT ?, ?, article_num, message_id FROM articles
 		WHERE article_num IN (`+placeholders+`) AND message_id <> ''
-		ON CONFLICT (group_id, message_id) DO UPDATE SET
+		ON CONFLICT (message_id, group_id) DO UPDATE SET
 			article_num = excluded.article_num, trim_at = MAX(trim_at, excluded.trim_at)
 	`, args...)
 	if err != nil {
 		return fmt.Errorf("schedule history trim: %w", err)
+	}
+	return nil
+}
+
+// Expiry without -trim-history keeps history. Cancel an old trim if a
+// restored Message-ID is now being deleted under that policy.
+func cancelHistoryTrim(tx *sql.Tx, placeholders string, articleNums []any) error {
+	_, err := tx.Exec(`
+		DELETE FROM expire_history_pending WHERE message_id IN (
+			SELECT message_id FROM articles WHERE article_num IN (`+placeholders+`)
+		)
+	`, articleNums...)
+	if err != nil && !strings.Contains(err.Error(), "no such table: expire_history_pending") {
+		return fmt.Errorf("cancel pending history trim: %w", err)
 	}
 	return nil
 }

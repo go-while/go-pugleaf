@@ -648,6 +648,8 @@ func deleteArticles(groupDB *database.GroupDB, articleNums []int64, trimGroupID 
 			if err := queueHistoryTrim(tx, trimGroupID, trimAt, placeholders, args); err != nil {
 				return 0, err
 			}
+		} else if err := cancelHistoryTrim(tx, placeholders, args); err != nil {
+			return 0, err
 		}
 
 		// Delete from articles table (main table)
@@ -834,24 +836,30 @@ func expireBatch(db *database.Database, groupDB *database.GroupDB, groupName str
 		return deleted, err
 	}
 
-	// Read the minimum and the empty-group fallback in the same SQLite snapshot.
-	// A later insert uses the sequence, so it cannot make this candidate too high.
-	var lowWater sql.NullInt64
-	lowErr := database.RetryableQueryRowScan(groupDB.DB, `
-		SELECT COALESCE((SELECT MIN(article_num) FROM articles),
-		                (SELECT last_num + 1 FROM article_num_seq WHERE id = 1), 1)
-	`, nil, &lowWater)
-	if lowErr != nil {
-		lowWater = sql.NullInt64{}
-		lowErr = fmt.Errorf("read low water mark after %d committed deletes: %w", deleted, lowErr)
+	// Read both marks in one snapshot. If expiry removes a row before the
+	// writer reads back its assigned number, the persisted sequence still
+	// records it. Use that number as a floor for the catalog's high marks.
+	var lowWater, lastAssigned sql.NullInt64
+	markErr := database.RetryableQueryRowScan(groupDB.DB, `
+		WITH sequence AS (
+		    SELECT COALESCE((SELECT last_num FROM article_num_seq WHERE id = 1), 0) AS last_num
+		)
+		SELECT COALESCE((SELECT MIN(article_num) FROM articles), last_num + 1), last_num
+		FROM sequence
+	`, nil, &lowWater, &lastAssigned)
+	if markErr != nil {
+		lowWater, lastAssigned = sql.NullInt64{}, sql.NullInt64{}
+		markErr = fmt.Errorf("read watermarks after %d committed deletes: %w", deleted, markErr)
 	}
 	// The delta commutes with the writer's increment. Publish it even if the
-	// low water read failed. Neither writer nor expiry can reuse article numbers.
+	// watermark read failed, and preserve any newer marks the writer published.
 	result, err := database.RetryableExec(db.GetMainDB(), `
 		UPDATE newsgroups
-		SET message_count = COALESCE(message_count, 0) - ?,
-		    low_water = MAX(COALESCE(low_water, 1), COALESCE(?, 1))
-		WHERE name = ?`, deleted, lowWater, groupName)
+		SET message_count = COALESCE(message_count, 0) - ?1,
+		    low_water = MAX(COALESCE(low_water, 1), COALESCE(?2, 1)),
+		    last_article = MAX(COALESCE(last_article, 0), COALESCE(?3, 0)),
+		    high_water = MAX(COALESCE(high_water, 0), COALESCE(?3, 0))
+		WHERE name = ?4`, deleted, lowWater, lastAssigned, groupName)
 	if err == nil {
 		var updated int64
 		updated, err = result.RowsAffected()
@@ -863,5 +871,5 @@ func expireBatch(db *database.Database, groupDB *database.GroupDB, groupName str
 		err = fmt.Errorf("update catalog after %d committed deletes: %w", deleted, err)
 	}
 	cleanupAfterDelete(db, groupName, nums)
-	return deleted, errors.Join(lowErr, err)
+	return deleted, errors.Join(markErr, err)
 }

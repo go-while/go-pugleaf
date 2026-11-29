@@ -108,6 +108,10 @@ group removes the deleted location once it has been kept for 24 hours. Run the
 command on a schedule to process due trims, including on days when there are
 no new deletions. An entry without any group left is deleted. Crossposts keep
 their other locations, and an article restored to the group keeps its history.
+A later deletion without `-trim-history` cancels any older scheduled trim
+for that location. Run large trim backlogs off-peak. The command holds the
+group write transaction while each batch of history removals commits, so
+writers for that group may wait.
 
 ```bash
 ./expire-news -group '$all' -days 30 -force -trim-history
@@ -150,8 +154,11 @@ CREATE TABLE newsgroups (
 5. **Counter Updates**: After each committed batch, expiry subtracts the number of rows
    actually deleted from `message_count`. It raises `low_water` to the first surviving
    article number, or to the next article number if the group is empty. The batch
-   writer owns `last_article` and `high_water`. The group delete and catalog update
-   commit separately. A failure between the commits may require a catalog repair.
+   writer normally publishes `last_article` and `high_water`. Expiry raises them to
+   at least the last assigned number so deleting a row before the writer reads
+   back its number cannot leave the high marks behind. The group delete and
+   catalog update commit separately. Catalogs with existing counter drift or a
+   failure between those commits may need a one-time catalog repair.
 6. **Progress Logging**: Detailed logging of operations and progress
 
 ## Performance Considerations
