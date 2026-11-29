@@ -113,6 +113,7 @@ func importUAT(path string, opts *runOptions, sink articleSink, stop <-chan stru
 	var encoded, addedMIME int
 	raw := make(map[string]int)
 	in := sink.beginInput()
+	feed := startPipeline(in, opts.workers, stop)
 	eachErr := p.Each(zstd, workDir, func(i int, msg []byte) error {
 		select {
 		case <-stop:
@@ -133,7 +134,9 @@ func importUAT(path string, opts *runOptions, sink articleSink, stop <-chan stru
 		if isBinary {
 			body = nil
 		}
-		handleLines(c, head, body, isBinary, opts, in)
+		handleLines(c, head, body, isBinary, opts, feed)
+		unlock := lockCounters(feed)
+		defer unlock()
 		if c.admissionStopped {
 			return errStopped
 		}
@@ -143,6 +146,7 @@ func importUAT(path string, opts *runOptions, sink articleSink, stop <-chan stru
 		}
 		return nil
 	})
+	drainPipeline(feed, c) // before any count is read
 	switch {
 	case errors.Is(eachErr, errStopped):
 		stopped = true
@@ -157,6 +161,10 @@ func importUAT(path string, opts *runOptions, sink articleSink, stop <-chan stru
 			inputErr = true
 			log.Printf("[MBOX-IMPORT] input error: file=%q: %v", path, eachErr)
 		}
+	}
+	if c.admissionStopped {
+		// with -workers N the stop can reach the sink after the last message was read
+		stopped = true
 	}
 	if p.TooBig > 0 {
 		// messages over uat.MaxMessageSize (-max-article-size): read past by Each
