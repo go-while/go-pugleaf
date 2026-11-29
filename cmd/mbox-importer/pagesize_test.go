@@ -91,7 +91,7 @@ func TestMboxCmdConvertPageSize(t *testing.T) {
 	if code != 0 {
 		t.Fatalf("second run: exit %d", code)
 	}
-	miCheck(t, sum, 2, 2, 0, 0, 0, "")
+	miCheck(t, sum, 2, 2, 0, 0, 0, "-")
 	for _, p := range []string{alpha, beta} {
 		if ps := psPageSize(t, p); ps != database.DefaultSQLitePageSize {
 			t.Errorf("%s has page size %d after -convert-pagesize, want %d", p, ps, database.DefaultSQLitePageSize)
