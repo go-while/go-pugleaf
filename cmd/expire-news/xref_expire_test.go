@@ -10,6 +10,7 @@ import (
 	"sort"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/go-while/go-pugleaf/internal/history"
 )
@@ -25,12 +26,22 @@ type xrefRemoveCall struct {
 type xrefRecordingRemover struct {
 	mu    sync.Mutex
 	calls []xrefRemoveCall
+	fail  bool
 }
 
 func (r *xrefRecordingRemover) RemoveArticleAt(messageID string, groupID, articleNum int64) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.calls = append(r.calls, xrefRemoveCall{messageID, groupID, articleNum})
+}
+
+func (r *xrefRecordingRemover) GetStats() history.HistoryStats {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.fail {
+		return history.HistoryStats{Errors: int64(len(r.calls))}
+	}
+	return history.HistoryStats{TotalCommitted: int64(len(r.calls))}
 }
 
 // xrefHistoryStoresNumbers reports whether the history writer stores "groupID:articleNum" tokens
@@ -58,8 +69,11 @@ func xrefHistoryStoresNumbers(t *testing.T, h *history.History) bool {
 func TestXrefExpireTrimPassesArticleNumbers(t *testing.T) {
 	g := toolsTestGroupDB(t)
 	rec := &xrefRecordingRemover{}
-	if err := deleteArticles(g, []int64{2, 5, 99}, historyTrim{hist: rec, groupID: 7}); err != nil {
+	if _, err := deleteArticles(g, []int64{2, 5, 99}, 7); err != nil {
 		t.Fatalf("deleteArticles: %v", err)
+	}
+	if err := trimDueHistory(g, rec, time.Now().Add(historyRetentionAfterExpiry), nil); err != nil {
+		t.Fatal(err)
 	}
 	sort.Slice(rec.calls, func(i, j int) bool { return rec.calls[i].articleNum < rec.calls[j].articleNum })
 	want := []xrefRemoveCall{{"<2@test>", 7, 2}, {"<5@test>", 7, 5}}
@@ -68,11 +82,42 @@ func TestXrefExpireTrimPassesArticleNumbers(t *testing.T) {
 	}
 
 	// no trim: nothing is selected or removed
-	if err := deleteArticles(g, []int64{1}, historyTrim{}); err != nil {
+	if _, err := deleteArticles(g, []int64{1}, 0); err != nil {
 		t.Fatalf("deleteArticles without trim: %v", err)
+	}
+	if err := trimDueHistory(g, rec, time.Now().Add(historyRetentionAfterExpiry), nil); err != nil {
+		t.Fatal(err)
 	}
 	if len(rec.calls) != 2 {
 		t.Fatalf("calls after a delete without trim: %v", rec.calls)
+	}
+}
+
+func TestExpiryHistoryTrimRetriesFailedFlush(t *testing.T) {
+	g := toolsTestGroupDB(t)
+	if _, err := deleteArticles(g, []int64{1, 2}, 7); err != nil {
+		t.Fatal(err)
+	}
+	// A bulk import may restore a Message-ID before expiry revisits history.
+	if _, err := g.DB.Exec("INSERT INTO articles (article_num, message_id) VALUES (6, '<2@test>')"); err != nil {
+		t.Fatal(err)
+	}
+
+	due := time.Now().Add(historyRetentionAfterExpiry)
+	broken := &xrefRecordingRemover{fail: true}
+	if err := trimDueHistory(g, broken, due, nil); err == nil {
+		t.Fatal("trim succeeded despite a failed history flush")
+	}
+	rec := &xrefRecordingRemover{}
+	if err := trimDueHistory(g, rec, due, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := trimDueHistory(g, rec, due, nil); err != nil {
+		t.Fatal(err)
+	}
+	want := []xrefRemoveCall{{"<1@test>", 7, 1}}
+	if !reflect.DeepEqual(rec.calls, want) {
+		t.Fatalf("retried removals = %v, want %v", rec.calls, want)
 	}
 }
 
@@ -102,10 +147,12 @@ func TestXrefExpireTrimKeepsOtherGroupToken(t *testing.T) {
 	h.AddArticleAt("<4@test>", groupID, 4)
 	toolsTestWaitPending(t, h)
 
-	if err := deleteArticles(g, []int64{3}, historyTrim{hist: h, groupID: groupID}); err != nil {
+	if _, err := deleteArticles(g, []int64{3}, groupID); err != nil {
 		t.Fatalf("deleteArticles: %v", err)
 	}
-	toolsTestWaitPending(t, h)
+	if err := trimDueHistory(g, h, time.Now().Add(historyRetentionAfterExpiry), nil); err != nil {
+		t.Fatal(err)
+	}
 
 	locs, err := h.LookupLocations("<3@test>")
 	if err != nil || len(locs) != 1 || locs[0].GroupID != otherGroupID {
