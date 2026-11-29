@@ -24,10 +24,10 @@ const minFlushInterval = time.Second / 8
 
 // batchChanBatches is how many batches (maxDBbatch articles each) a group's BATCHchan holds.
 // BatchDivider is one goroutine for all groups and waits while a group's channel is full, so
-// every other group waits behind it; with room for several batches a group that is being
-// written can take more articles meanwhile. The batch writer still drains at most maxDBbatch
+// every other group waits behind it; with room for two batches the next batch fills while
+// the writer drains the current one. The batch writer still drains at most maxDBbatch
 // per batch, and MaxQueued still brakes the total over all groups.
-const batchChanBatches = 10
+const batchChanBatches = 2
 
 // flushDue is how long after the last timer flush the next one is due, with queued articles
 // waiting over all groups. Orchestrator 2 writes a group as soon as it alone has maxDBbatch
