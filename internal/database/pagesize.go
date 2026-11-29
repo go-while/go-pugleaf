@@ -326,6 +326,10 @@ func ConvertPageSize(ctx context.Context, path string, opt ConvertOptions) (res 
 	if _, err := conn.ExecContext(bg, fmt.Sprintf("PRAGMA page_size = %d", target)); err != nil {
 		return res, fmt.Errorf("page_size %d: %w", target, err)
 	}
+	// sqlite3_interrupt is a no-op before a statement runs: check a cancelled ctx first
+	if err := ctx.Err(); err != nil {
+		return res, fmt.Errorf("before VACUUM: %w", err)
+	}
 	if _, err := conn.ExecContext(ctx, "VACUUM"); err != nil {
 		if isSQLiteBusy(err) {
 			res.Status = ConvertBusy
@@ -341,10 +345,16 @@ func ConvertPageSize(ctx context.Context, path string, opt ConvertOptions) (res 
 	if ps != target {
 		return res, fmt.Errorf("page size is %d after VACUUM, want %d", ps, target)
 	}
+	res.Status = ConvertDone
 	if err := quickCheck(ctx, conn); err != nil {
+		if ctx.Err() != nil {
+			// converted (VACUUM and page size are done), only the check was cut short
+			res.Reason = "quick_check interrupted: " + err.Error()
+			return res, nil
+		}
+		res.Status = ConvertFailed
 		return res, err
 	}
-	res.Status = ConvertDone
 	return res, nil
 }
 
@@ -383,8 +393,12 @@ func LogConvertResult(prefix, name string, res *ConvertResult, err error) {
 	}
 	switch res.Status {
 	case ConvertDone:
-		log.Printf("%s page size of %s converted %d -> %d: %d -> %d bytes in %v",
-			prefix, name, res.OldPageSize, res.NewPageSize, res.SizeBefore, res.SizeAfter, res.Duration.Round(time.Millisecond))
+		note := ""
+		if res.Reason != "" {
+			note = " (" + res.Reason + ")"
+		}
+		log.Printf("%s page size of %s converted %d -> %d: %d -> %d bytes in %v%s",
+			prefix, name, res.OldPageSize, res.NewPageSize, res.SizeBefore, res.SizeAfter, res.Duration.Round(time.Millisecond), note)
 	case ConvertBusy:
 		log.Printf("%s page size of %s not converted (%d bytes, page size %d): in use by another connection: %s",
 			prefix, name, res.SizeBefore, res.OldPageSize, res.Reason)
