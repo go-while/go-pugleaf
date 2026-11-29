@@ -16,6 +16,7 @@ import (
 	"github.com/go-while/go-pugleaf/internal/database"
 	"github.com/go-while/go-pugleaf/internal/models"
 	"github.com/go-while/go-pugleaf/internal/processor"
+	"github.com/go-while/mbox2nntp/uat"
 )
 
 // Tests of the parallel parsing within one input (pipeline.go, -workers N).
@@ -665,6 +666,101 @@ func TestMboxPipelineHandleAfterFinish(t *testing.T) {
 		}
 	case <-time.After(testWait):
 		t.Fatal("Handle after finish blocked")
+	}
+}
+
+// TestMboxPipelineUATTooBigStop: a UAT package with records over the size limit, which the
+// package reader skips itself (Package.TooBig). The sink holds an article until the stop and
+// refuses it; with -workers 8 the reader is ahead by then and has read past a too-big record
+// after that article. Only the too-big record before the article counts, as with -workers 1,
+// and the counts add up (skipped without zstd).
+func TestMboxPipelineUATTooBigStop(t *testing.T) {
+	const n, blockAt = 80, 15
+	old := uat.MaxMessageSize
+	uat.MaxMessageSize = 2000
+	t.Cleanup(func() {
+		uat.MaxMessageSize = old
+		pipelineJobParsed = nil
+	})
+	big := map[int]bool{10: true}
+	// a: the record of the blockAt-th article that reaches the sink
+	a, seen := -1, 0
+	for i := range n {
+		if k := ppKindOf(i); big[i] || (k != ppStored && k != ppCross && k != ppControl) {
+			continue
+		}
+		if seen++; seen == blockAt {
+			a = i
+			break
+		}
+	}
+	big[a+2] = true // read past by the reader of -workers 8 while the sink holds a
+	seqA := a - 1   // a's place among the records handed over (record 10 is not)
+	var msgs []string
+	for i := range n {
+		text := ppText(i, "")
+		if big[i] {
+			text += strings.Repeat(strings.Repeat("x", 59)+"\n", 60)
+		}
+		msgs = append(msgs, text)
+	}
+	in := uaWrite(t, t.TempDir(), ppAlpha, msgs)
+
+	for _, checked := range []bool{false, true} {
+		var sums [2]string
+		for i, workers := range []int{1, 8} {
+			stop := make(chan struct{})
+			bs := &ppBlockSink{ppSink: newPPSink(), blockAt: blockAt, entered: make(chan struct{}), stop: stop}
+			var sink articleSink = bs
+			if checked {
+				sink = ppBlockCheckedSink{bs}
+			}
+			ahead := make(chan struct{})
+			var once sync.Once
+			pipelineJobParsed = func(seq int) {
+				if seq >= seqA+10 {
+					once.Do(func() { close(ahead) })
+				}
+			}
+			opts := &runOptions{zstd: "zstd", tmpDir: t.TempDir(), markDone: true, workers: workers}
+			done := make(chan *runSummary, 1)
+			go func() { done <- importInputs([]string{in}, opts, sink, stop) }()
+			waits := []chan struct{}{bs.entered}
+			if workers > 1 {
+				waits = append(waits, ahead) // the reader went past the too-big record after a
+			}
+			for _, w := range waits {
+				select {
+				case <-w:
+				case <-time.After(testWait):
+					t.Fatalf("checked=%t -workers %d: the import did not get there", checked, workers)
+				}
+			}
+			close(stop)
+			var res *runSummary
+			select {
+			case res = <-done:
+			case <-time.After(testWait):
+				t.Fatalf("checked=%t -workers %d: the import still runs after the stop", checked, workers)
+			}
+			pipelineJobParsed = nil
+			ppNoPipelineLeft(t)
+			c := res.Total
+			sums[i] = ppSummary(res)
+			if !res.Stopped || res.MarkedDone != 0 || miExists(in+".done") {
+				t.Errorf("checked=%t -workers %d: not a stopped input: %s", checked, workers, sums[i])
+			}
+			if c.Skipped[skipTooBig] != 1 || c.Read != a+1 {
+				t.Errorf("checked=%t -workers %d: %s, want too-big=1 read=%d", checked, workers, sums[i], a+1)
+			}
+			// +1: the article the sink refused because of the stop counts nowhere else
+			if c.Read != c.Stored+c.Present+c.Rejected+c.Errors+c.skippedTotal()+1 {
+				t.Errorf("checked=%t -workers %d: counts do not add up: %s", checked, workers, sums[i])
+			}
+		}
+		if sums[0] != sums[1] {
+			t.Errorf("checked=%t: counts differ:\n-workers 1: %s\n-workers 8: %s", checked, sums[0], sums[1])
+		}
 	}
 }
 

@@ -78,7 +78,7 @@ func runWith(args []string, stopChan <-chan struct{}) (code int) {
 		strictMsgID     = fs.Bool("strict-msgid", false, "require Message-IDs that pass go-pugleaf's validator instead of the lax mbox2nntp rules")
 		commitTimeout   = fs.Duration("commit-timeout", 30*time.Minute, "per input: how long to wait until the batch writer committed its articles (0 = no limit)")
 		parallel        = fs.Int("parallel", 1, "inputs imported at the same time (1-32; each worker takes the next input in order)")
-		workers         = fs.Int("workers", defaultWorkers(), fmt.Sprintf("goroutines that parse and check the articles of one input while one goroutine hands them to the database in file order (1-%d; 1 = the reader does it all; default: one per CPU, at most 8)", maxWorkers))
+		workers         = fs.Int("workers", defaultWorkers(), fmt.Sprintf("goroutines that parse and check the articles of one input while one goroutine hands them to the database in file order (1-%d; 1 = the reader does it all; default: GOMAXPROCS, at most 8)", maxWorkers))
 		maxBatch        = fs.Int("max-batch", 1000, "articles the batch writer commits per group database transaction (100-1000)")
 		maxArtSize      = fs.Int("max-article-size", defaultMaxArticleSize, "skip articles larger than this many bytes, header and body, counted as too-big (0 = no limit)")
 		maxQueue        = fs.Int("max-queue", 0, "articles the batch writer may hold queued over all groups (16-100000; 0 = 2 x parallel x max-batch, at least 1280)")

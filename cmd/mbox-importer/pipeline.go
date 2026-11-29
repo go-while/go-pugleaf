@@ -46,9 +46,10 @@ var pipelineGoroutines atomic.Int64
 // with sequence number seq (a test holds one there), pipelineJobParsed after it parsed it.
 var pipelineHoldJob, pipelineJobParsed func(seq int)
 
-// defaultWorkers is the default of -workers: one per CPU, at most 8.
+// defaultWorkers is the default of -workers: GOMAXPROCS (the CPUs the process may use, a
+// container's CPU limit included), at most 8.
 func defaultWorkers() int {
-	return min(runtime.NumCPU(), 8)
+	return min(runtime.GOMAXPROCS(0), 8)
 }
 
 // checkedSink is an inputSink that takes an article the pipeline's workers built and checked
@@ -66,6 +67,7 @@ type checkedSink interface {
 type parseJob struct {
 	c             *counters // the counters of the input the article belongs to
 	seq           int       // the article's place in the input, from 0
+	tooBigSeen    int       // records the source read past as too big before this article (UAT)
 	rawHead, body []string
 	isBinary      bool
 	// opts is a copy of the options when the article was read: the spool walker changes
@@ -100,6 +102,12 @@ type pipeline struct {
 	cancelled int           // jobs the submitter dropped after the stop; read after finished
 	submitted int           // articles queued so far (reader only): the next seq
 	closed    bool          // finish ran (reader only)
+	// readerTooBig is the too-big records the source has read past so far (reader only,
+	// noteReaderTooBig); cutTooBig is that number for the article the submitter stopped at,
+	// set once (cut) and read after finished (readerTooBigAtCut)
+	readerTooBig int
+	cut          bool
+	cutTooBig    int
 }
 
 // startPipeline returns the sink the reader of an input hands its articles to: a pipeline
@@ -153,6 +161,27 @@ func admissionStopped(c *counters, sink inputSink) bool {
 	return c.admissionStopped
 }
 
+// noteReaderTooBig tells the pipeline, when sink is one, how many records the source has read
+// past as too big so far without handing them over (a UAT package's TooBig); every article
+// queued after it carries the number. A no-op for any other sink.
+func noteReaderTooBig(sink inputSink, n int) {
+	if p, ok := sink.(*pipeline); ok {
+		p.readerTooBig = n
+	}
+}
+
+// readerTooBigAtCut returns how many of the total too-big records the source read past are
+// counted once the pipeline is drained: all of them, or, when the submitter stopped at an
+// article (refused because of the stop, or dropped after it), only those read past before
+// that article. The reader may have read past more while it was ahead of the submitter;
+// -workers 1 stops at that article and never reaches them.
+func readerTooBigAtCut(sink inputSink, total int) int {
+	if p, ok := sink.(*pipeline); ok && p.cut {
+		return p.cutTooBig
+	}
+	return total
+}
+
 // flushCounters waits until the submitter of sink, when it is a pipeline, has counted every
 // article handed to it so far: the reader may then read the counters (a foreign check at the
 // end of an mbox file in a spool). A no-op for any other sink.
@@ -164,7 +193,8 @@ func flushCounters(sink inputSink) {
 
 // submit queues one article (handleLines). It waits while the queues are full.
 func (p *pipeline) submit(c *counters, rawHead, body []string, isBinary bool, opts *runOptions) {
-	j := &parseJob{c: c, seq: p.submitted, rawHead: rawHead, body: body, isBinary: isBinary, opts: *opts, done: make(chan struct{})}
+	j := &parseJob{c: c, seq: p.submitted, tooBigSeen: p.readerTooBig, rawHead: rawHead, body: body, isBinary: isBinary,
+		opts: *opts, done: make(chan struct{})}
 	p.submitted++
 	p.work <- j
 	p.order <- j
@@ -174,7 +204,7 @@ func (p *pipeline) submit(c *counters, rawHead, body []string, isBinary bool, op
 // submitter counts it in its place in the file (and logs logLine), or drops it after the stop
 // like every other article.
 func (p *pipeline) skip(c *counters, reason skipReason, own bool, logLine string) {
-	j := &parseJob{c: c, seq: p.submitted, done: make(chan struct{}), prepared: true,
+	j := &parseJob{c: c, seq: p.submitted, tooBigSeen: p.readerTooBig, done: make(chan struct{}), prepared: true,
 		parse: articleParse{skip: reason, own: own}, skipLog: logLine}
 	p.submitted++
 	close(j.done)
@@ -269,10 +299,18 @@ func (p *pipeline) runSubmitter() {
 		// the stop is checked after the worker is done: a worker that saw it left the job
 		// unprepared, and the submitter sees it as well
 		if !j.prepared || p.stopped() || j.c.admissionStopped {
+			p.cutAt(j)
 			p.cancelled++
 			continue
 		}
 		p.apply(j)
+	}
+}
+
+// cutAt records the first article the submitter stopped at (readerTooBigAtCut).
+func (p *pipeline) cutAt(j *parseJob) {
+	if !p.cut {
+		p.cut, p.cutTooBig = true, j.tooBigSeen
 	}
 }
 
@@ -291,7 +329,11 @@ func (p *pipeline) apply(j *parseJob) {
 	stored, present, err := p.handle(j) // not under mu: the sink may wait (history, batch queue)
 	p.mu.Lock()
 	countHandled(c, r.msgid, r.group, stored, present, err)
+	refused := c.admissionStopped
 	p.mu.Unlock()
+	if refused {
+		p.cutAt(j) // the sink refused it because of the stop: the input ends here
+	}
 }
 
 // handle hands a parsed article to the sink: the built and checked article to a checkedSink,
