@@ -39,12 +39,14 @@ func main() {
 func mergeDescriptionFiles(activeFilesDir string) (map[string]string, error) {
 	// Initialize the newsgroup descriptions map
 	descriptions := make(map[string]string)
+	filesRead := 0
 
 	// Read the latest newsgroups file first
 	latestFile := filepath.Join(activeFilesDir, "newsgroups.isc.latest")
 	if err := readNewsgroupsFile(latestFile, descriptions); err != nil {
 		log.Printf("Warning: Could not read %s: %v", latestFile, err)
 	} else {
+		filesRead++
 		log.Printf("Read %d descriptions from %s", len(descriptions), latestFile)
 	}
 
@@ -62,9 +64,13 @@ func mergeDescriptionFiles(activeFilesDir string) (map[string]string, error) {
 			log.Printf("Warning: Could not read %s: %v", yearFile, err)
 			continue
 		}
+		filesRead++
 		addedCount := len(descriptions) - initialCount
 		log.Printf("Read %s: added %d new descriptions (total: %d)",
 			filepath.Base(yearFile), addedCount, len(descriptions))
+	}
+	if filesRead == 0 {
+		return nil, fmt.Errorf("no readable newsgroup description inputs in %s", activeFilesDir)
 	}
 	return descriptions, nil
 }
@@ -138,8 +144,21 @@ func readNewsgroupsFile(filename string, descriptions map[string]string) error {
 // Write, flush and close errors are returned, so a full disk does not leave a
 // silently truncated file behind a success message.
 func writeDescriptions(filename string, descriptions map[string]string) error {
-	file, err := os.Create(filename)
+	file, err := os.CreateTemp(filepath.Dir(filename), ".newsgroups.descriptions-*")
 	if err != nil {
+		return err
+	}
+
+	defer os.Remove(file.Name())
+	mode := os.FileMode(0644)
+	if info, err := os.Stat(filename); err == nil {
+		mode = info.Mode().Perm()
+	} else if !os.IsNotExist(err) {
+		_ = file.Close()
+		return err
+	}
+	if err := file.Chmod(mode); err != nil {
+		_ = file.Close()
 		return err
 	}
 
@@ -169,5 +188,5 @@ func writeDescriptions(filename string, descriptions map[string]string) error {
 	if err := file.Close(); err != nil {
 		return fmt.Errorf("close %s: %w", filename, err)
 	}
-	return nil
+	return os.Rename(file.Name(), filename)
 }

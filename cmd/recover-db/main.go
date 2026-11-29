@@ -377,6 +377,14 @@ func main() {
 		result.ArticleCount = report.ArticleCount
 		result.InitialInconsistencies = report.HasInconsistencies
 
+		if len(report.Errors) > 0 {
+			result.Status = "ERROR"
+			result.ErrorMessage = strings.Join(report.Errors, "; ")
+			results = append(results, result)
+			errorGroups++
+			continue
+		}
+
 		// Skip empty newsgroups
 		if report.ArticleCount == 0 && report.OverviewCount == 0 && report.ThreadCount == 0 {
 			result.Status = "EMPTY"
@@ -429,6 +437,9 @@ func main() {
 
 			// Re-run consistency check after repair
 			report, err = db.CheckDatabaseConsistency(newsgroup.Name)
+			if err == nil && len(report.Errors) > 0 {
+				err = errors.New(strings.Join(report.Errors, "; "))
+			}
 			if err != nil {
 				result.Status = "ERROR"
 				result.ErrorMessage = "Failed to re-check after repair: " + err.Error()
