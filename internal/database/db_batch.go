@@ -2376,6 +2376,13 @@ func (sq *SQ3batch) BatchDivider() {
 	}
 }
 
+// batchChanCap is the capacity of a group's BATCHchan: batchChanBatches batches, but never
+// more than maxQueued, since the MaxQueued brake keeps the total over all groups below that
+// and the buffer is allocated for every group that receives an article.
+func (sq *SQ3batch) batchChanCap() int {
+	return min(sq.maxDBbatch*batchChanBatches, sq.maxQueued)
+}
+
 // dividerTasks returns the task of newsgroup that BatchDivider sends into: it is in TasksMap,
 // its BATCHchan exists and its expiry was renewed under GMux, so ExpireCache cannot remove it
 // between this call and the send (A-db-5).
@@ -2390,7 +2397,7 @@ func (sq *SQ3batch) dividerTasks(newsgroup string) *BatchTasks {
 		}
 		tasks.Mux.Lock()
 		if tasks.BATCHchan == nil {
-			tasks.BATCHchan = make(chan *models.Article, sq.maxDBbatch*batchChanBatches)
+			tasks.BATCHchan = make(chan *models.Article, sq.batchChanCap())
 		}
 		tasks.Expires = time.Now().Add(120 * time.Second)
 		tasks.Mux.Unlock()
