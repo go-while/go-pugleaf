@@ -505,6 +505,37 @@ func TestMboxSpoolReadErrorMbox(t *testing.T) {
 	}
 }
 
+// TestMboxSpoolReadErrorANews: a read error inside the body of the last article of an A-news
+// batch discards that article; the article before it is stored and the file counts in
+// FileErrors once, the same with -workers 1 and 8.
+func TestMboxSpoolReadErrorANews(t *testing.T) {
+	head := spoolANewsText + "Aalice.184\n" +
+		"net.games\n" +
+		"utzoo!decvax!ucbvax!mhtsa!research!alice!sjb\n" +
+		"Mon Nov 30 18:11:37 1981\n" +
+		"Columbia launch\n" +
+		strings.Repeat("a body line of the article the read error cuts short\n", 200)
+	if len(head) <= spoolPeekSize {
+		t.Fatalf("the test file is only %d bytes: it must be longer than the peek", len(head))
+	}
+	for _, workers := range []int{1, 8} {
+		sink := newSpoolSink()
+		feed := startPipeline(sink, workers, nil)
+		c, err := readSpool(spoolBadFS{name: "a13", head: head}, "utzoo.iso", &runOptions{}, feed, nil)
+		drainPipeline(feed, c)
+		if err != nil {
+			t.Fatalf("workers=%d: readSpool: %v", workers, err)
+		}
+		if c.Files != 1 || c.FileErrors != 1 || c.Errors != 0 || c.Read != 1 || c.ANewsBatches != 1 {
+			t.Errorf("workers=%d: files=%d file-errors=%d errors=%d read=%d anews-batches=%d, want 1 1 0 1 1",
+				workers, c.Files, c.FileErrors, c.Errors, c.Read, c.ANewsBatches)
+		}
+		if len(sink.ids) != 1 || sink.ids[0] != "<anews.Aalice.154>" {
+			t.Errorf("workers=%d: stored %q, want only <anews.Aalice.154>", workers, sink.ids)
+		}
+	}
+}
+
 // TestMboxSpoolTooBigArticle: with -max-article-size the file is read spoolSizeSlack bytes
 // past the cap and counted as too-big, not stored.
 func TestMboxSpoolTooBigArticle(t *testing.T) {
