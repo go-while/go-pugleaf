@@ -22,6 +22,13 @@ var BatchInterval = 3 * time.Second
 // minFlushInterval is the shortest gap between two timer flushes (the orchestrator's tick).
 const minFlushInterval = time.Second / 8
 
+// batchChanBatches is how many batches (maxDBbatch articles each) a group's BATCHchan holds.
+// BatchDivider is one goroutine for all groups and waits while a group's channel is full, so
+// every other group waits behind it; with room for several batches a group that is being
+// written can take more articles meanwhile. The batch writer still drains at most maxDBbatch
+// per batch, and MaxQueued still brakes the total over all groups.
+const batchChanBatches = 10
+
 // flushDue is how long after the last timer flush the next one is due, with queued articles
 // waiting over all groups. Orchestrator 2 writes a group as soon as it alone has maxDBbatch
 // articles; everything below that waited for the full BatchInterval, so an intake spread over
@@ -157,9 +164,9 @@ type SQ3batch struct {
 	flushReq atomic.Bool
 
 	// Wake-ups of the orchestrators (cap 1, sent without blocking by BatchDivider): kickFull
-	// when a group's BATCHchan is full (orchestrator 2 writes it now instead of after its
-	// adaptive sleep; while the channel is full the divider, and every producer behind it,
-	// waits), kickVolume each time the total queued crosses another maxDBbatch (orchestrator 1
+	// when a group holds a full batch or its BATCHchan is full (orchestrator 2 writes it now
+	// instead of after its adaptive sleep; while the channel is full the divider, and every
+	// producer behind it, waits), kickVolume each time the total queued crosses another maxDBbatch (orchestrator 1
 	// flushes the small groups then instead of waiting for flushDue).
 	kickFull   chan struct{}
 	kickVolume chan struct{}
@@ -2377,7 +2384,7 @@ func (sq *SQ3batch) dividerTasks(newsgroup string) *BatchTasks {
 		}
 		tasks.Mux.Lock()
 		if tasks.BATCHchan == nil {
-			tasks.BATCHchan = make(chan *models.Article, sq.maxDBbatch)
+			tasks.BATCHchan = make(chan *models.Article, sq.maxDBbatch*batchChanBatches)
 		}
 		tasks.Expires = time.Now().Add(120 * time.Second)
 		tasks.Mux.Unlock()
