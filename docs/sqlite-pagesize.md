@@ -18,7 +18,7 @@ pages 129 s / 12.9 GiB.)
 - New group databases get the page size of `-sqlite-page-size` (default
   `database.DefaultSQLitePageSize`, 65536), new history files that of `-history-page-size`
   (default `history.DefaultShardPageSize`, 16384); both a power of two from 4096 to 65536, in
-  `mbox-importer`, `pugleaf-fetcher` and `history-rebuild` (`recover-db` has
+  `mbox-importer`, `nntp-fetcher` (built as `pugleaf-fetcher`) and `history-rebuild` (`recover-db` has
   `-sqlite-page-size`); every other tool uses the defaults. Set 4096 to keep the old size for
   new files. A new main database always gets 4096 (`database.DefaultMainDBPageSize`).
 - Existing files keep their page size (SQLite changes it only with `VACUUM`, and never in WAL
@@ -50,10 +50,12 @@ per process):
 4. switch back to WAL mode (on every path once step 1 succeeded), then `PRAGMA quick_check` on
    the WAL-mode file, without the exclusive lock.
 
-While it runs the file needs up to **twice its size** on disk (temp copy plus rollback
-journal). VACUUM is atomic: a failure (disk full, I/O error, an interrupt at shutdown) leaves
-the old database; a crash leaves a hot `-journal` that the next open rolls back. Every
-conversion logs one line, e.g.
+While it runs a conversion needs up to about **twice the file size in extra disk space**, on
+top of the file itself (temp copy plus rollback journal). VACUUM is atomic: a failure (disk full, I/O error, an interrupt at shutdown) leaves
+the old database; a crash leaves a hot `-journal` that the next open rolls back. A process that
+opens the group between the switch to DELETE and the VACUUM can switch it back to WAL; the
+conversion then fails cleanly and the group is converted on a later run. Every conversion logs
+one line, e.g.
 
     [DATABASE] page size of group 'de.test' converted 4096 -> 65536: 838860800 -> 522190848 bytes in 41.2s
 
@@ -61,7 +63,8 @@ Small group databases are **not** converted by default (`-convert-pagesize-min-m
 64): every table and index takes at least one page, so an empty group database grows from about
 151 KB to about 2.2 MB with 64 KiB pages, and most groups are small (arc1-ca: about 76,000
 groups under 1,000 articles). They are only counted in the log (`... N under 64 MiB ...`), not
-listed. `0` converts every size.
+listed. `0` converts every size. A group skipped as too small is checked again only in the
+next run.
 
 ### Group databases while importing or fetching
 

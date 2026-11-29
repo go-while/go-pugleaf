@@ -575,3 +575,39 @@ func TestPageSizeBatchRetriesBusyGroupDB(t *testing.T) {
 	default:
 	}
 }
+
+// IsGroupDBTemporary: an init timeout and busy/locked errors (also wrapped) are temporary.
+func TestPageSizeIsGroupDBTemporary(t *testing.T) {
+	for _, err := range []error{
+		fmt.Errorf("group database x: %w", errGroupDBInitTimeout),
+		fmt.Errorf("open: %w", sqlite3.Error{Code: sqlite3.ErrBusy}),
+		fmt.Errorf("lookup: %w", sqlite3.Error{Code: sqlite3.ErrLocked}),
+	} {
+		if !IsGroupDBTemporary(err) {
+			t.Errorf("IsGroupDBTemporary(%v) = false, want true", err)
+		}
+	}
+	for _, err := range []error{nil, errGroupDBClosed, errGroupDBInitFailed, sqlite3.Error{Code: sqlite3.ErrFull}} {
+		if IsGroupDBTemporary(err) {
+			t.Errorf("IsGroupDBTemporary(%v) = true, want false", err)
+		}
+	}
+}
+
+// The group pragma list sets page_size before journal_mode and cache_size after it: SQLite
+// turns the KiB cache_size into pages with the page size it knows then.
+func TestPageSizeGroupPragmaOrder(t *testing.T) {
+	w0DB(t).ensureGroupConnPragmas()
+	list := *groupConnPragmas.Load()
+	idx := map[string]int{}
+	for i, p := range list {
+		for _, name := range []string{"page_size", "journal_mode", "cache_size"} {
+			if strings.HasPrefix(p, "PRAGMA "+name) {
+				idx[name] = i
+			}
+		}
+	}
+	if len(idx) != 3 || idx["page_size"] >= idx["journal_mode"] || idx["journal_mode"] >= idx["cache_size"] {
+		t.Fatalf("group pragma order %v (list %q), want page_size < journal_mode < cache_size", idx, list)
+	}
+}

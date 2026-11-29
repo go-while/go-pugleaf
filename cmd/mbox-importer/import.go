@@ -1205,17 +1205,25 @@ func (p *processorInput) handleChecked(msgid string, article *models.Article, ch
 		p.order = append(p.order, group)
 	}
 
-	groupDB, err := s.db.GetGroupDB(group)
-	if err != nil {
-		if groupDB != nil {
-			groupDB.Return()
+	// while the group database is converted (-convert-pagesize, by another input or another
+	// process) the open or the lookup fails for a while: wait for it, not an article error
+	found, err := retryGroupDB(s.stop, group, func() (bool, error) {
+		groupDB, err := s.db.GetGroupDB(group)
+		if err != nil {
+			if groupDB != nil {
+				groupDB.Return()
+			}
+			return false, fmt.Errorf("open group database: %w", err)
 		}
-		return false, false, fmt.Errorf("open group database: %w", err)
-	}
-	found, err := groupDB.LookupMsgIdInArticlesDB(msgid)
-	groupDB.Return()
+		found, err := groupDB.LookupMsgIdInArticlesDB(msgid)
+		groupDB.Return()
+		if err != nil {
+			return false, fmt.Errorf("message-id lookup: %w", err)
+		}
+		return found, nil
+	})
 	if err != nil {
-		return false, false, fmt.Errorf("message-id lookup: %w", err)
+		return false, false, err
 	}
 	if found {
 		return false, true, nil
@@ -1240,6 +1248,30 @@ func (p *processorInput) handleChecked(msgid string, article *models.Article, ch
 		return false, false, fmt.Errorf("process (case %d): %w", res, err)
 	}
 	return false, false, fmt.Errorf("process: unexpected case %d", res)
+}
+
+// retryGroupDBEvery is the pause between two attempts of retryGroupDB.
+const retryGroupDBEvery = time.Second
+
+// retryGroupDB runs lookup until it returns no error or an error that is not temporary
+// (database.IsGroupDBTemporary: the group database is being initialized or converted, or
+// another process holds it), once per retryGroupDBEvery. It returns errStopped when stop is
+// closed while it waits.
+func retryGroupDB(stop <-chan struct{}, group string, lookup func() (bool, error)) (bool, error) {
+	for attempt := 1; ; attempt++ {
+		found, err := lookup()
+		if err == nil || !database.IsGroupDBTemporary(err) {
+			return found, err
+		}
+		if attempt == 1 || attempt%60 == 0 {
+			log.Printf("[MBOX-IMPORT] group database '%s' not available yet (attempt %d), waiting: %v", group, attempt, err)
+		}
+		select {
+		case <-stop:
+			return false, errStopped
+		case <-time.After(retryGroupDBEvery):
+		}
+	}
 }
 
 // endInput waits for every commit mark of the input. stop is nil on purpose: a shutdown

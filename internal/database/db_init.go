@@ -505,7 +505,6 @@ func (db *Database) ensureGroupConnPragmas() {
 			fmt.Sprintf("PRAGMA busy_timeout = %d", SQLITE_busy_timeout),
 			fmt.Sprintf("PRAGMA foreign_keys = %s", SQLITE_foreign_keys),
 			fmt.Sprintf("PRAGMA synchronous = %s", SQLITE_sync_mode),
-			fmt.Sprintf("PRAGMA cache_size = %d", SQLITE_cache_size),
 			fmt.Sprintf("PRAGMA temp_store = %s", SQLITE_temp_store),
 		}
 
@@ -516,8 +515,10 @@ func (db *Database) ensureGroupConnPragmas() {
 		}
 	}
 	// page_size goes before journal_mode: a new file gets its page size when WAL mode writes
-	// page 1 (no effect on an existing file, see ConvertPageSize)
-	pragmas := make([]string, 0, len(PragmasGroupDB)+1)
+	// page 1 (no effect on an existing file, see ConvertPageSize). cache_size goes last, after
+	// journal_mode has read the file: SQLite turns a KiB cache_size into a page count with the
+	// page size it knows at that moment and keeps that count when the page size changes later.
+	pragmas := make([]string, 0, len(PragmasGroupDB)+2)
 	added := false
 	for _, p := range PragmasGroupDB {
 		if !added && strings.HasPrefix(p, "PRAGMA journal_mode") {
@@ -529,6 +530,7 @@ func (db *Database) ensureGroupConnPragmas() {
 	if !added {
 		pragmas = append(pragmas, fmt.Sprintf("PRAGMA page_size = %d", pageSize))
 	}
+	pragmas = append(pragmas, fmt.Sprintf("PRAGMA cache_size = %d", SQLITE_cache_size))
 	walBytes := int64(0)
 	if db.dbconfig.WALMode {
 		walBytes = history.WALAutoCheckpointBytes

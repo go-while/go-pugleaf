@@ -90,7 +90,7 @@ func main() {
 		useShortHashLen  = flag.Int("useshorthashlen", 7, "No effect since Nov 2025 (history stores full message-ids), accepted for compatibility")
 		pprofAddr        = flag.String("pprof", "", "pprof HTTP server address, loopback only (e.g. 'localhost:6060'; ':6060' means 127.0.0.1:6060)")
 		dataDir          = flag.String("data", "./data", "Directory to store database files")
-		convertPageSize  = flag.Bool("convert-pagesize", false, "Only rewrite the 16 history database files with the page size -history-page-size (VACUUM, one file at a time, up to twice its size on disk while it runs) and exit; stop every go-pugleaf process first (a file still open elsewhere is skipped)")
+		convertPageSize  = flag.Bool("convert-pagesize", false, "Only rewrite the 16 history database files with the page size -history-page-size (VACUUM, one file at a time, up to about twice its size in extra disk space while it runs) and exit; stop every go-pugleaf process first (a file still open elsewhere is skipped)")
 		histPageSize     = flag.Int("history-page-size", history.DefaultShardPageSize, "SQLite page size for -convert-pagesize and for history files created by this run (a power of two, 4096-65536)")
 	)
 	flag.Parse()

@@ -36,6 +36,14 @@ var (
 	errGroupDBInitTimeout = errors.New("timeout waiting for group database initialization")
 )
 
+// IsGroupDBTemporary reports whether err from GetGroupDB (or a query on the group database)
+// only means "not now": another goroutine is still initializing the group database (for
+// example converting its page size), or another process holds the file (SQLITE_BUSY/LOCKED).
+// A caller that holds data for the group retries instead of failing.
+func IsGroupDBTemporary(err error) bool {
+	return errors.Is(err, errGroupDBInitTimeout) || isSQLiteBusy(err)
+}
+
 // GroupDB holds a single database connection for a group
 type GroupDB struct {
 	state        int64 // 0 = init, 1 = CREATED, 2 = FAILED, 3 = CLOSED (guarded by mux)
