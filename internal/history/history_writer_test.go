@@ -3,6 +3,9 @@ package history
 import (
 	"database/sql"
 	"fmt"
+	"os"
+	"os/exec"
+	"strings"
 	"testing"
 )
 
@@ -141,5 +144,40 @@ func TestHistoryCloseReleasesWriters(t *testing.T) {
 	}
 	if err := h.Close(); err != nil {
 		t.Fatalf("second Close: %v", err)
+	}
+}
+
+// A dead writer must terminate instead of letting Close report a drained queue.
+func TestHistoryWriterStartFailureIsFatal(t *testing.T) {
+	const childKey = "PUGLEAF_TEST_WRITER_START_FAILURE_DIR"
+	if dir := os.Getenv(childKey); dir != "" {
+		histTestEnable(t, true)
+		h, err := NewHistory(histTestConfig(dir), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		id := "<fatal-writer@test>"
+		shard, _, err := h.routeHash(id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		w, err := h.writer(shard)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := w.conn.Close(); err != nil {
+			t.Fatal(err)
+		}
+		h.AddArticleAt(id, 7, 1)
+		if err := h.Close(); err != nil {
+			t.Fatal(err)
+		}
+		return
+	}
+	cmd := exec.Command(os.Args[0], "-test.run=^TestHistoryWriterStartFailureIsFatal$")
+	cmd.Env = append(os.Environ(), childKey+"="+t.TempDir())
+	out, err := cmd.CombinedOutput()
+	if err == nil || !strings.Contains(string(out), "[HISTORY] FATAL: could not write 1 operations") {
+		t.Fatalf("writer failure did not exit as intended: %v\n%s", err, out)
 	}
 }

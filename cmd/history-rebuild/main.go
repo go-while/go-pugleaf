@@ -163,14 +163,24 @@ func main() {
 		log.Fatalf("History directory %s does not exist, nothing to validate/trim", historyDir)
 	}
 
+	if *trim {
+		if err := checkTrimPaths(*dataDir); err != nil {
+			log.Fatal(err)
+		}
+	}
 	database.NO_CACHE_BOOT = true // prevents booting caches
 	dbConfig := database.DefaultDBConfig()
 	dbConfig.DataDir = *dataDir
+	dbConfig.RequireExistingMainDB = *trim
 	db, err := database.OpenDatabase(dbConfig)
 	if err != nil {
 		log.Fatalf("Failed to initialize database: %v", err)
 	}
 
+	if *trim && db.MainDBGetAllNewsgroupsCount() == 0 {
+		shutdownDatabase(db)
+		log.Fatal("[TRIM] refusing to trim without a readable, non-empty group catalog")
+	}
 	history.ENABLE_HISTORY = true
 	hcfg := history.DefaultConfig()
 	hcfg.HistoryDir = historyDir
@@ -645,6 +655,35 @@ func trimTable(ctx context.Context, db *database.Database, h historyIndex, rodb 
 	}
 }
 
+// checkTrimPaths rejects incomplete data roots before opening any databases.
+func checkTrimPaths(dataDir string) error {
+	catalog := filepath.Join(dataDir, "cfg", "pugleaf.sq3")
+	info, err := os.Stat(catalog)
+	if err != nil {
+		return fmt.Errorf("[TRIM] cannot access group catalog: %w", err)
+	}
+	if !info.Mode().IsRegular() || info.Size() == 0 {
+		return fmt.Errorf("[TRIM] %s must be a non-empty group catalog", catalog)
+	}
+	groups := filepath.Join(dataDir, "db")
+	info, err = os.Stat(groups)
+	if err != nil {
+		return fmt.Errorf("[TRIM] cannot access group database directory: %w", err)
+	}
+	if !info.IsDir() {
+		return fmt.Errorf("[TRIM] %s must be a group database directory", groups)
+	}
+	dir, err := os.Open(groups)
+	if err != nil {
+		return fmt.Errorf("[TRIM] cannot open group database directory: %w", err)
+	}
+	defer dir.Close()
+	if _, err := dir.Readdirnames(1); err != nil {
+		return fmt.Errorf("[TRIM] cannot trim with an empty or unreadable group database directory %s: %w", groups, err)
+	}
+	return nil
+}
+
 // resolveTrimGroup resolves (and caches) a group ID. A group that is not in the main DB or has no
 // group DB file is not usable: none of its articles exist. Other lookup errors are returned (no removal).
 func resolveTrimGroup(db *database.Database, dataDir string, groupID int64, cache map[int64]*trimGroupInfo) (*trimGroupInfo, error) {
@@ -661,10 +700,17 @@ func resolveTrimGroup(db *database.Database, dataDir string, groupID int64, cach
 	default:
 		info.name = ng.Name
 		database.NewsgroupDBsIDcache.SetNewsgroupNameByID(groupID, ng.Name)
-		if database.FileExists(groupDBFilePath(dataDir, ng.Name)) {
-			info.usable = true
-		} else {
+		path := groupDBFilePath(dataDir, ng.Name)
+		groupFile, err := os.Stat(path)
+		switch {
+		case errors.Is(err, os.ErrNotExist):
 			log.Printf("[TRIM] group '%s' (id=%d) has no group DB file: removing its history refs", ng.Name, groupID)
+		case err != nil:
+			return nil, err
+		case !groupFile.Mode().IsRegular():
+			return nil, fmt.Errorf("group database is not a regular file: %s", path)
+		default:
+			info.usable = true
 		}
 	}
 	cache[groupID] = info
