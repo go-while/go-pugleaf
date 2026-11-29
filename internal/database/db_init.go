@@ -94,7 +94,7 @@ type DBConfig struct {
 	WALMode      bool   // Write-Ahead Logging
 	SyncMode     string // OFF, NORMAL, FULL
 	CacheSize    int    // negative = KiB (PRAGMA cache_size), independent of the page size
-	PageSize     int    // page size of new databases (0 or invalid = DefaultSQLitePageSize); existing files keep theirs
+	PageSize     int    // page size of new group databases (0 or invalid = DefaultSQLitePageSize; the main DB: DefaultMainDBPageSize); existing files keep theirs
 	TempStore    string // MEMORY, FILE
 	MaxDBbatch   int    // maximum number of DB operations in a batch
 	MaxDBthreads int    // maximum number of concurrent DB batch threads
@@ -139,6 +139,7 @@ func DefaultDBConfig() (dbconfig *DBConfig) {
 		CacheSize:            -16384, // -16384 == 1024 KB * 16384 = 16MB cache
 		PageSize:             DefaultSQLitePageSize,
 		ConvertPageSizeMinMB: DefaultConvertPageSizeMinMB,
+		ConvertPageSizeMaxMB: DefaultConvertPageSizeMaxMB,
 		TempStore:            "MEMORY",
 		BackupEnabled:        SQLITE_BACKUP_ENABLED,
 		BackupInterval:       SQLITE_BACKUP_INTERVAL,
@@ -469,7 +470,7 @@ func (db *Database) buildMainConnPragmas() []string {
 		fmt.Sprintf("PRAGMA temp_store = %s", db.dbconfig.TempStore),
 		"PRAGMA mmap_size = 0",
 		// before journal_mode: a new file gets its page size when WAL mode writes page 1
-		fmt.Sprintf("PRAGMA page_size = %d", effectivePageSize(db.dbconfig.PageSize)),
+		fmt.Sprintf("PRAGMA page_size = %d", DefaultMainDBPageSize),
 	}
 
 	if db.dbconfig.WALMode {

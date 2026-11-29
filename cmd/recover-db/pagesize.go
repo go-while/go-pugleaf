@@ -4,7 +4,6 @@ import (
 	"context"
 	"log"
 	"os"
-	"path/filepath"
 	"sort"
 
 	"github.com/go-while/go-pugleaf/internal/database"
@@ -44,7 +43,6 @@ func convertGroupsPageSize(ctx context.Context, dataDir string, groups []*models
 		PageSize:    pageSize,
 		MaxBytes:    int64(maxMB) << 20,
 		MinBytes:    int64(minMB) << 20,
-		TempDir:     filepath.Join(dataDir, "db"),
 		JournalMode: "WAL",
 	}
 	var tot convertTotals

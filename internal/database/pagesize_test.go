@@ -14,8 +14,10 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/go-while/go-pugleaf/internal/history"
+	"github.com/mattn/go-sqlite3"
 )
 
 // psFreshDB returns a *Database with its own data root (no main DB: group databases only),
@@ -89,7 +91,7 @@ func psSeed(t *testing.T, db *Database, group string) string {
 	if ps := psHeaderPageSize(t, path); ps != DefaultSQLitePageSize {
 		t.Fatalf("new group database: page size %d, want %d", ps, DefaultSQLitePageSize)
 	}
-	res, err := ConvertPageSize(context.Background(), path, ConvertOptions{PageSize: psOld, JournalMode: "WAL", TempDir: t.TempDir()})
+	res, err := ConvertPageSize(context.Background(), path, ConvertOptions{PageSize: psOld, JournalMode: "WAL"})
 	if err != nil || res.Status != ConvertDone {
 		t.Fatalf("seed: convert to %d: status %v err %v", psOld, res.Status, err)
 	}
@@ -188,7 +190,8 @@ func TestPageSizeValid(t *testing.T) {
 	}
 }
 
-// New main and group databases get DefaultSQLitePageSize; the caches stay the same memory (KiB).
+// A new main database gets DefaultMainDBPageSize, new group databases DefaultSQLitePageSize;
+// the caches stay the same memory (KiB), the WAL checkpoint the same bytes.
 func TestPageSizeNewDatabases(t *testing.T) {
 	db := w0DB(t)
 	var ps, cache int
@@ -198,14 +201,14 @@ func TestPageSizeNewDatabases(t *testing.T) {
 	if err := db.GetMainDB().QueryRow("PRAGMA cache_size").Scan(&cache); err != nil {
 		t.Fatal(err)
 	}
-	if ps != DefaultSQLitePageSize || cache != -16384 {
-		t.Errorf("main DB: page_size=%d cache_size=%d, want %d and -16384", ps, cache, DefaultSQLitePageSize)
+	if ps != DefaultMainDBPageSize || cache != -16384 {
+		t.Errorf("main DB: page_size=%d cache_size=%d, want %d and -16384", ps, cache, DefaultMainDBPageSize)
 	}
 	var walPages int64
 	if err := db.GetMainDB().QueryRow("PRAGMA wal_autocheckpoint").Scan(&walPages); err != nil {
 		t.Fatal(err)
 	}
-	if want := int64(mainWALAutoCheckpointBytes / DefaultSQLitePageSize); walPages != want {
+	if want := int64(mainWALAutoCheckpointBytes / DefaultMainDBPageSize); walPages != want {
 		t.Errorf("main DB: wal_autocheckpoint=%d, want %d (%d bytes)", walPages, want, mainWALAutoCheckpointBytes)
 	}
 	g, err := db.GetGroupDB(w0Name("pagesize.new"))
@@ -334,21 +337,20 @@ func TestPageSizeConvertBusy(t *testing.T) {
 	}
 }
 
-// A conversion that fails (temp directory not writable, VACUUM interrupted) leaves the
-// database as it was, in WAL mode, and the open and the writer go on.
+// A conversion that fails (VACUUM fails, or the context is cancelled) leaves the database as
+// it was, in WAL mode, and the open and the writer go on.
 func TestPageSizeConvertFailure(t *testing.T) {
 	db := psFreshDB(t, true, 0)
 	group := w0Name("pagesize.fail")
 	path := psSeed(t, db, group)
 	before := psRead(t, path)
 
-	roDir := filepath.Join(t.TempDir(), "ro")
-	if err := os.Mkdir(roDir, 0o500); err != nil {
-		t.Fatal(err)
-	}
-	res, err := ConvertPageSize(context.Background(), path, ConvertOptions{PageSize: DefaultSQLitePageSize, JournalMode: "WAL", TempDir: roDir})
+	// VACUUM fails (vacuumSQL names a schema that does not exist)
+	vacuumSQL = "VACUUM nosuchschema"
+	t.Cleanup(func() { vacuumSQL = "VACUUM" })
+	res, err := ConvertPageSize(context.Background(), path, ConvertOptions{PageSize: DefaultSQLitePageSize, JournalMode: "WAL"})
 	if err == nil || res.Status != ConvertFailed {
-		t.Fatalf("read-only temp dir: status %v err %v, want failed", res.Status, err)
+		t.Fatalf("failing VACUUM: status %v err %v, want failed", res.Status, err)
 	}
 	psSame(t, psRead(t, path), before, psOld)
 
@@ -360,13 +362,7 @@ func TestPageSizeConvertFailure(t *testing.T) {
 	}
 	psSame(t, psRead(t, path), before, psOld)
 
-	// through GetGroupDB: <data>/db (the temp dir) read-only; the group directory below it
-	// exists and stays writable for the WAL files
-	dbDir := filepath.Join(db.dbconfig.DataDir, "db")
-	if err := os.Chmod(dbDir, 0o500); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = os.Chmod(dbDir, 0o755) })
+	// through GetGroupDB, VACUUM still failing
 	g, err := db.GetGroupDB(group)
 	if err != nil {
 		t.Fatalf("GetGroupDB after a failed conversion: %v", err)
@@ -458,4 +454,124 @@ func TestPageSizeConvertMinSize(t *testing.T) {
 		t.Fatalf("skip list: %v, want too small", skip)
 	}
 	db.logPageSizeSkips()
+}
+
+// One on-load conversion at a time per process: while another runs, the group opens as it is
+// and is converted on a later open.
+func TestPageSizeConvertOneAtATime(t *testing.T) {
+	db := psFreshDB(t, true, 0)
+	group := w0Name("pagesize.serial")
+	path := psSeed(t, db, group)
+	before := psRead(t, path)
+	convertMu.Lock()
+	g, err := db.GetGroupDB(group)
+	convertMu.Unlock()
+	if err != nil {
+		t.Fatalf("GetGroupDB while another conversion runs: %v", err)
+	}
+	if err := db.ForceCloseGroupDB(g); err != nil {
+		t.Fatal(err)
+	}
+	psSame(t, psRead(t, path), before, psOld)
+	g, err = db.GetGroupDB(group)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.ForceCloseGroupDB(g); err != nil {
+		t.Fatal(err)
+	}
+	psSame(t, psRead(t, path), before, DefaultSQLitePageSize)
+}
+
+// SetSQLiteTempDir sets the directory once; a later call never changes it.
+func TestPageSizeSetSQLiteTempDir(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "tmp")
+	if err := SetSQLiteTempDir(dir); err != nil {
+		t.Fatal(err)
+	}
+	if err := SetSQLiteTempDir(t.TempDir()); err != nil {
+		t.Fatal(err)
+	}
+	sqliteTempDirMu.Lock()
+	got := sqliteTempDir
+	sqliteTempDirMu.Unlock()
+	if got != dir {
+		t.Fatalf("temp directory %q, want %q (set once)", got, dir)
+	}
+}
+
+// A busy or locked group database is temporary for the batch writer: it retries every second
+// without a limit while the database is live, instead of dropping the batch.
+func TestPageSizeBatchRetriesBusyGroupDB(t *testing.T) {
+	for _, code := range []sqlite3.ErrNo{sqlite3.ErrBusy, sqlite3.ErrLocked} {
+		err := fmt.Errorf("failed to migrate group database x: %w", fmt.Errorf("pragma: %w", sqlite3.Error{Code: code}))
+		if retry, delay := batchGroupDBRetry(err, 1000); !retry || delay != time.Second {
+			t.Errorf("batchGroupDBRetry(%v, 1000) = %v, %v; want true, 1s", code, retry, delay)
+		}
+	}
+
+	// a group held in DELETE mode with an exclusive lock by another connection: the open fails
+	// with a busy error, getBatchGroupDB keeps the batch and succeeds once the lock is gone
+	db := psFreshDB(t, false, 0)
+	group := w0Name("pagesize.locked")
+	path := psSeed(t, db, group)
+	saved := groupConnPragmas.Load()
+	short := make([]string, 0, len(*saved))
+	for _, p := range *saved {
+		if strings.HasPrefix(p, "PRAGMA busy_timeout") {
+			p = "PRAGMA busy_timeout = 50"
+		}
+		short = append(short, p)
+	}
+	groupConnPragmas.Store(&short)
+	t.Cleanup(func() { groupConnPragmas.Store(saved) })
+
+	holder, err := sql.Open("sqlite3", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer holder.Close()
+	hc, err := holder.Conn(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer hc.Close()
+	var mode string
+	if err := hc.QueryRowContext(context.Background(), "PRAGMA journal_mode = DELETE").Scan(&mode); err != nil || mode != "delete" {
+		t.Fatalf("holder journal_mode DELETE: %q %v", mode, err)
+	}
+	if _, err := hc.ExecContext(context.Background(), "BEGIN EXCLUSIVE"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.GetGroupDB(group); !isSQLiteBusy(err) {
+		t.Fatalf("GetGroupDB while locked: %v, want a busy/locked error", err)
+	}
+
+	sq := &SQ3batch{db: db}
+	done := make(chan error, 1)
+	dropped := make(chan struct{}, 1)
+	go func() {
+		g, err := sq.getBatchGroupDB(&group, 1, func(_, _ error) { dropped <- struct{}{} })
+		if err == nil {
+			err = db.ForceCloseGroupDB(g)
+		}
+		done <- err
+	}()
+	time.Sleep(2500 * time.Millisecond) // a few busy attempts (1 s apart) while the lock is held
+	if _, err := hc.ExecContext(context.Background(), "ROLLBACK"); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("getBatchGroupDB after the lock was released: %v", err)
+		}
+	case <-time.After(testWait):
+		t.Fatal("getBatchGroupDB did not return after the lock was released")
+	}
+	select {
+	case <-dropped:
+		t.Fatal("the batch was dropped while the group database was locked")
+	default:
+	}
 }

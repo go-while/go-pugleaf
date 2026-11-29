@@ -92,7 +92,6 @@ func main() {
 		dataDir          = flag.String("data", "./data", "Directory to store database files")
 		convertPageSize  = flag.Bool("convert-pagesize", false, "Only rewrite the 16 history database files with the page size -history-page-size (VACUUM, one file at a time, up to twice its size on disk while it runs) and exit; stop every go-pugleaf process first (a file still open elsewhere is skipped)")
 		histPageSize     = flag.Int("history-page-size", history.DefaultShardPageSize, "SQLite page size for -convert-pagesize and for history files created by this run (a power of two, 4096-65536)")
-		pageSize         = flag.Int("sqlite-page-size", database.DefaultSQLitePageSize, "SQLite page size of main and group databases created by this run (a power of two, 4096-65536)")
 	)
 	flag.Parse()
 	flag.Visit(func(f *flag.Flag) {
@@ -111,8 +110,8 @@ func main() {
 	if modes > 1 {
 		log.Fatalf("Only one of -validate-only, -analyze-only, -trim, -convert-pagesize can be used")
 	}
-	if !database.ValidSQLitePageSize(*pageSize) || !database.ValidSQLitePageSize(*histPageSize) {
-		log.Fatalf("-sqlite-page-size %d / -history-page-size %d: not a power of two in %d-%d", *pageSize, *histPageSize, database.MinSQLitePageSize, database.MaxSQLitePageSize)
+	if !database.ValidSQLitePageSize(*histPageSize) {
+		log.Fatalf("-history-page-size %d: not a power of two in %d-%d", *histPageSize, database.MinSQLitePageSize, database.MaxSQLitePageSize)
 	}
 	history.NewShardPageSize = *histPageSize // page size of history files a rebuild creates
 	if *batchSize <= 0 {
@@ -174,6 +173,10 @@ func main() {
 		if !history.DirExists(historyDir) {
 			log.Fatalf("History directory %s does not exist, nothing to convert", historyDir)
 		}
+		// SQLite's process-wide temp directory (the VACUUM copy), set before the first connection
+		if err := database.SetSQLiteTempDir(historyDir); err != nil {
+			log.Fatalf("-convert-pagesize: %v", err)
+		}
 		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 		notConverted := convertHistoryPageSize(ctx, historyDir, *histPageSize)
 		stop()
@@ -196,7 +199,6 @@ func main() {
 	dbConfig := database.DefaultDBConfig()
 	dbConfig.DataDir = *dataDir
 	dbConfig.RequireExistingMainDB = *trim
-	dbConfig.PageSize = *pageSize
 	db, err := database.OpenDatabase(dbConfig)
 	if err != nil {
 		log.Fatalf("Failed to initialize database: %v", err)

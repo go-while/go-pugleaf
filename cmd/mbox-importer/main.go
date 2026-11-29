@@ -63,11 +63,11 @@ func runWith(args []string, stopChan <-chan struct{}) (code int) {
 		useHistory      = fs.Bool("history", true, "maintain and use the message-id history index (<data>/history)")
 		histCacheMB     = fs.Int("history-cache-mb", 0, fmt.Sprintf("SQLite page cache of the history index, private to each connection, in MiB (0 = default 8000 KiB; sensible: a few tens; the total can reach 128 x the value: 8 connections per file, 16 files; at most %d, larger values are clamped)", history.MaxPageCacheMB))
 		histMmapMB      = fs.Int("history-mmap-mb", 0, fmt.Sprintf("SQLite mmap size of the history index per connection in MiB, the setting that shares memory: mapped pages are the kernel page cache (0 = default 16; at most %d, SQLite's own limit, larger values are clamped). On ZFS the mapped pages are held on top of the ARC, so the ARC size matters more there; a disk I/O error on a mapped page ends the process with SIGBUS", history.MaxMmapMB))
-		pageSize        = fs.Int("sqlite-page-size", database.DefaultSQLitePageSize, "SQLite page size of main and group databases created by this run (a power of two, 4096-65536; best equal to the ZFS recordsize of the dataset) and the target of -convert-pagesize; existing files keep theirs")
+		pageSize        = fs.Int("sqlite-page-size", database.DefaultSQLitePageSize, "SQLite page size of group databases created by this run (a power of two, 4096-65536; best equal to the ZFS recordsize of the dataset) and the target of -convert-pagesize; existing files keep theirs (a new main database always gets 4096)")
 		histPageSize    = fs.Int("history-page-size", history.DefaultShardPageSize, "SQLite page size of history index files created by this run (a power of two, 4096-65536); existing files keep theirs (history-rebuild -convert-pagesize)")
 		convertPS       = fs.Bool("convert-pagesize", false, "rewrite a group database whose page size differs from -sqlite-page-size when the run first opens it (VACUUM, as large again on disk while it runs; only when no other process has the file open, else it is skipped, logged once and tried again on a later open; a failure leaves the database as it was and the import goes on)")
 		convertPSMinMB  = fs.Int("convert-pagesize-min-mb", database.DefaultConvertPageSizeMinMB, "with -convert-pagesize: leave group databases smaller than this many MiB as they are, only counted in the log (0 = no minimum): every table and index takes at least one page, so a small database grows (an empty one from about 151 KB to 2.2 MB with 64 KiB pages)")
-		convertPSMaxMB  = fs.Int("convert-pagesize-max-mb", 0, "with -convert-pagesize: leave group databases larger than this many MiB as they are (0 = no limit); the writer of a group waits while its file is converted")
+		convertPSMaxMB  = fs.Int("convert-pagesize-max-mb", database.DefaultConvertPageSizeMaxMB, "with -convert-pagesize: leave group databases larger than this many MiB as they are (0 = no limit); the writer of a group waits while its file is converted, convert larger ones offline with recover-db")
 		forceGroup      = fs.String("group", "", "file every article into this group (default: the input's own group when the article lists it, else the first group of its Newsgroups header, see -foreign)")
 		groupFromName   = fs.Bool("group-from-name", false, "file every article of an input into the group named by its file name (de.comm.foo.mbox.gz -> de.comm.foo); not with -group")
 		foreignFlag     = fs.String("foreign", foreignSkip, "an article in an input whose file name names a group or hierarchy (alt.test.20141010.mbox.gz, free.pt.mbox.7z) that lists neither that group nor a group below it: skip (counted as skipped foreign) or file (into the first group of its Newsgroups header); no effect with -group, -group-from-name or a name without a dot")
@@ -307,6 +307,14 @@ func runWith(args []string, stopChan <-chan struct{}) (code int) {
 	// after it) catches the shutdown lines too. A run with nothing to import does not
 	// create it (and a dry run never touches it); a -follow run does, because a later scan
 	// will have inputs.
+	// -convert-pagesize: SQLite's process-wide temp directory (the VACUUM copy) on the data
+	// filesystem, set once before the first SQLite connection of the run
+	if *convertPS && !opts.dryRun {
+		if err := database.SetSQLiteTempDir(filepath.Join(opts.dataDir, "db")); err != nil {
+			log.Printf("[MBOX-IMPORT] -convert-pagesize: %v", err)
+			return 1
+		}
+	}
 	var track *tracker
 	if trackPath != "" && !opts.dryRun && (len(planned) > 0 || opts.follow > 0) {
 		t, err := openTracker(trackPath, args, *reimport, *logDB, *logKeepRuns)

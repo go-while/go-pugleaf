@@ -167,7 +167,7 @@ func main() {
 		reorderByDateSent   = flag.Bool("reorder-by-datesent", false, "Reorder all articles by date_sent and write to new database file with .new extension")
 		force               = flag.Bool("force", false, "Required, together with an explicit -data (or the deprecated -db), by the write modes -repair, -rebuild-threads, -rewritedates, -reorder-by-datesent, -convert-pagesize")
 		convertPageSize     = flag.Bool("convert-pagesize", false, "Rewrite the group databases of -group with the page size -sqlite-page-size (VACUUM; needs up to twice the file size on disk while it runs) and exit; a database another process has open is skipped (stop the web, NNTP server, fetcher and importers first)")
-		pageSize            = flag.Int("sqlite-page-size", database.DefaultSQLitePageSize, "SQLite page size for -convert-pagesize and for databases created by this run (a power of two, 4096-65536)")
+		pageSize            = flag.Int("sqlite-page-size", database.DefaultSQLitePageSize, "SQLite page size for -convert-pagesize and for group databases created by this run (a power of two, 4096-65536)")
 		convertMaxMB        = flag.Int("convert-pagesize-max-mb", 0, "With -convert-pagesize: leave group databases larger than this many MiB as they are (0 = no limit)")
 		convertMinMB        = flag.Int("convert-pagesize-min-mb", database.DefaultConvertPageSizeMinMB, "With -convert-pagesize: leave group databases smaller than this many MiB as they are, only counted (0 = no minimum): a small database grows with large pages")
 		convertLargestFirst = flag.Bool("convert-largest-first", false, "With -convert-pagesize: convert the largest group databases first")
@@ -232,6 +232,12 @@ func main() {
 	dbConfig := database.DefaultDBConfig()
 	dbConfig.DataDir = resolvedDataDir
 	dbConfig.PageSize = *pageSize
+	if *convertPageSize {
+		// SQLite's process-wide temp directory (the VACUUM copy), set before the first connection
+		if err := database.SetSQLiteTempDir(filepath.Join(resolvedDataDir, "db")); err != nil {
+			log.Fatalf("-convert-pagesize: %v", err)
+		}
+	}
 
 	db, err := database.OpenDatabase(dbConfig)
 	if err != nil {
