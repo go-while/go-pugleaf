@@ -42,9 +42,10 @@ The `expire-news` tool manages article lifecycle in newsgroups by providing two 
 | Flag | Description | Default |
 |------|-------------|---------|
 | `-group` | Newsgroup pattern (`$all`, `alt.*`, or specific group) | Required |
-| `-days` | Delete articles older than N days (one of `-days`, `-respect-expiry` or `-prune` is required) | 0 (no age expiry) |
+| `-days` | Delete articles older than N days (one of `-days`, `-respect-expiry`, `-peer-cutoff`, or `-prune` is required) | 0 (no age expiry) |
 | `-prune` | Remove oldest articles to respect max_articles limit | false |
 | `-respect-expiry` | Use per-group expiry_days from database | false |
+| `-peer-cutoff` | Match peer intake age on transit installations | false |
 | `-dry-run` | Preview mode - show what would be deleted | false |
 | `-force` | Required for actual deletions | false |
 | `-batch-size` | Articles to process per batch (1-10000) | 1000 |
@@ -79,6 +80,21 @@ Removes articles older than specified days using the article's `date_sent` field
 **Default Behavior**: Groups with `expiry_days = 0` are considered to have infinite retention (no expiry).
 With `-respect-expiry` a group's `expiry_days` overrides `-days`, and groups with `expiry_days = 0`
 are not expired by age even when `-days` is set.
+
+### Transit Expiry
+
+`-peer-cutoff` uses the same `PeerArticleMaxAgeHours` database setting as
+`IHAVE` and `TAKETHIS`. It prefers a valid `Injection-Date` and falls back to
+the stored sender date. Set the peer limit to `168` for a seven-day transit
+policy. A limit of `0` disables age expiry and allows previously scheduled
+history trims to finish.
+
+Use this mode on the transit server's data root. Run the same command again
+to process history trims after their 24-hour hold:
+
+```bash
+./expire-news -data /path/to/transit-data -group '$all' -peer-cutoff -force -trim-history
+```
 
 ### Count-Based Pruning
 
