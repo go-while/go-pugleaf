@@ -247,6 +247,16 @@ func intakeDateLimits(db *database.Database, posted bool) (maxAge, maxFuture tim
 	return db.PeerDateMaxAge(), db.PeerDateMaxFuture()
 }
 
+// PeerArticleAgeDate is the timestamp used for peer intake and transit expiry.
+func PeerArticleAgeDate(date time.Time, injectionDate string) time.Time {
+	if injectionDate != "" {
+		if injected, ok := ParseNNTPDateStrict(injectionDate); ok && !injected.IsZero() {
+			return injected
+		}
+	}
+	return date
+}
+
 // checkIntakeDates parses the Date of a non-bulk article strictly (D10) and checks the
 // margins against now, measured on the Injection-Date when it is present and parseable,
 // else on the Date. maxFuture <= 0 accepts any future date, maxAge <= 0 any past date.
@@ -256,12 +266,7 @@ func checkIntakeDates(dateStr, injectionDate string, now time.Time, maxAge, maxF
 	if !ok || t.IsZero() {
 		return time.Time{}, fmt.Errorf("%w: invalid date", common.ErrIntakeRejected)
 	}
-	measured := t
-	if injectionDate != "" {
-		if it, iok := ParseNNTPDateStrict(injectionDate); iok && !it.IsZero() {
-			measured = it
-		}
-	}
+	measured := PeerArticleAgeDate(t, injectionDate)
 	// Neither date refusal is remembered: both margins are settings and the clock moves, so an
 	// article refused for its date is judged again on the next offer (after the admin changed
 	// the limit, an archive transfer of old articles, or once a future date has arrived). INN

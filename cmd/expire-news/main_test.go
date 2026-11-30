@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/go-while/go-pugleaf/internal/config"
 	"github.com/go-while/go-pugleaf/internal/database"
 	"github.com/go-while/go-pugleaf/internal/history"
 	"github.com/go-while/go-pugleaf/internal/models"
@@ -57,7 +58,7 @@ func toolsTestGroupDB(t *testing.T) *database.GroupDB {
 
 func TestToolsTestGetArticleBatchNullDate(t *testing.T) {
 	g := toolsTestGroupDB(t)
-	got, err := getArticleBatch(g, 0, 10)
+	got, err := getArticleBatch(g, 0, 10, false)
 	if err != nil {
 		t.Fatalf("getArticleBatch: %v", err)
 	}
@@ -75,7 +76,7 @@ func TestToolsTestGetArticleBatchNullDate(t *testing.T) {
 	}
 
 	// keyset paging
-	got, err = getArticleBatch(g, 3, 1)
+	got, err = getArticleBatch(g, 3, 1, false)
 	if err != nil || len(got) != 1 || got[0].Num != 4 {
 		t.Fatalf("paging: %v %v", got, err)
 	}
@@ -365,12 +366,50 @@ func TestExpiryAccountsForCommittedBatchBeforeLaterFailure(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	deleted, _, err := expireArticlesInGroup(db, name, time.Date(2002, 1, 1, 0, 0, 0, 0, time.UTC), 1, false, 0)
+	deleted, _, err := expireArticlesInGroup(db, name, time.Date(2002, 1, 1, 0, 0, 0, 0, time.UTC), 1, false, false, 0)
 	if deleted != 1 || err == nil || !strings.Contains(err.Error(), "second batch failed") {
 		t.Fatalf("deleted=%d, err=%v", deleted, err)
 	}
 	ng, err := db.MainDBGetNewsgroup(name)
 	if err != nil || ng.MessageCount != 2 || ng.LowWater != 2 || ng.LastArticle != 3 || ng.HighWater != 3 {
 		t.Fatalf("catalog after partial expiry: %+v, %v", ng, err)
+	}
+}
+
+func TestExpiryMatchesPeerCutoff(t *testing.T) {
+	db := adfOptExpireDB(t)
+	const name = "tools.test.peer.cutoff"
+	toolsTestCountersGroup(t, db, name, 4)
+	if err := db.SetConfigValue(config.CFG_KEY_PEERDATEMAXAGE, "168"); err != nil {
+		t.Fatal(err)
+	}
+	groupDB, err := db.GetGroupDB(name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer groupDB.Return()
+
+	now := time.Date(2026, 11, 30, 12, 0, 0, 0, time.UTC)
+	cutoff := now.Add(-db.PeerDateMaxAge())
+	layout := "2006-01-02 15:04:05"
+	old := cutoff.Add(-time.Second)
+	if _, err := groupDB.DB.Exec(`UPDATE articles SET
+		date_sent = CASE article_num WHEN 2 THEN ? WHEN 4 THEN ? ELSE ? END,
+		headers_json = CASE article_num WHEN 1 THEN ? WHEN 3 THEN 'Injection-Date: invalid' WHEN 4 THEN ? END`,
+		cutoff.Format(layout), now.Format(layout), old.Format(layout),
+		"Injection-Date: "+cutoff.Add(time.Second).Format(time.RFC1123Z),
+		"Injection-Date: "+old.Format(time.RFC1123Z)); err != nil {
+		t.Fatal(err)
+	}
+
+	if deleted, _, err := expireArticlesInGroup(db, name, cutoff, 2, true, false, 0); err != nil || deleted != 2 {
+		t.Fatalf("legacy dry run: deleted=%d err=%v, want 2 from Date", deleted, err)
+	}
+	if deleted, _, err := expireArticlesInGroup(db, name, cutoff, 2, false, true, 0); err != nil || deleted != 2 {
+		t.Fatalf("peer cutoff: deleted=%d err=%v, want 2", deleted, err)
+	}
+	got, err := db.NNTPArticleNumbers(groupDB, 1, 4, 4)
+	if err != nil || len(got) != 2 || got[0] != 1 || got[1] != 2 {
+		t.Fatalf("survivors=%v err=%v, want [1 2]", got, err)
 	}
 }
