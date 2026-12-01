@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -38,7 +39,7 @@ func showUsageExamples() {
 	fmt.Println()
 	fmt.Println("Options:")
 	fmt.Println("  -group: Newsgroup(s) to expire ('$all' for all groups, prefix.* for wildcard)")
-	fmt.Println("  -days: Delete articles older than N days (required unless using -prune)")
+	fmt.Println("  -days: Delete articles older than N days")
 	fmt.Println("  -dry-run: Show what would be deleted without actually deleting")
 	fmt.Println("  -batch-size: Number of articles to process per batch (default: 1000)")
 	fmt.Println("  -respect-expiry: Honor per-group expiry_days settings from database")
@@ -137,7 +138,7 @@ func main() {
 	if *peerCutoff {
 		if age := db.PeerDateMaxAge(); age > 0 {
 			peerExpiryCutoff = time.Now().Add(-age)
-			log.Printf("PEER CUTOFF: expiring articles older than %s by their effective sender date", age)
+			log.Printf("PEER CUTOFF: expiring articles older than %s by their effective sender date%s", age, peerCutoffDefaultNote(db, age))
 		} else {
 			log.Printf("PEER CUTOFF: age expiry disabled by PeerArticleMaxAgeHours=0")
 		}
@@ -450,6 +451,26 @@ func getNewsgroupsToExpire(db *database.Database, targetGroup string) ([]*models
 	}
 
 	return newsgroups, nil
+}
+
+// Keep the intake getter authoritative. Inspect the raw setting only to
+// distinguish its default from an explicitly configured age of 240 hours.
+func peerCutoffDefaultNote(db *database.Database, age time.Duration) string {
+	if age != time.Duration(config.DefaultPeerDateMaxAgeHours)*time.Hour {
+		return ""
+	}
+	value, err := db.GetConfigValue(config.CFG_KEY_PEERDATEMAXAGE)
+	if err != nil {
+		return " (default, PeerArticleMaxAgeHours unreadable)"
+	}
+	value = strings.TrimSpace(value)
+	if value == "" {
+		return " (default, PeerArticleMaxAgeHours unset)"
+	}
+	if hours, err := strconv.Atoi(value); err != nil || hours != config.DefaultPeerDateMaxAgeHours {
+		return " (default, PeerArticleMaxAgeHours invalid)"
+	}
+	return ""
 }
 
 // expireArticlesInGroup expires articles older than cutoffDate in the specified group

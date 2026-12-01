@@ -86,11 +86,16 @@ are not expired by age even when `-days` is set.
 `-peer-cutoff` uses the same `PeerArticleMaxAgeHours` database setting as
 `IHAVE` and `TAKETHIS`. It prefers a valid `Injection-Date` and falls back to
 the stored sender date. Set the peer limit to `168` for a seven-day transit
-policy. A limit of `0` disables age expiry and allows previously scheduled
-history trims to finish.
+policy. An unset, non-numeric, or out-of-range value uses the 240-hour
+(ten-day) default. Set it explicitly to `0` to skip age deletion. Previously
+scheduled history trims can still finish.
 
-Use this mode on the transit server's data root. Run the same command again
-to process history trims after their 24-hour hold:
+Use this mode only on the transit server's data root. It applies the age
+limit to all articles in the selected groups, including fetched, imported,
+and locally posted articles. A future `Injection-Date` also delays expiry.
+The peer intake setting `PeerArticleMaxFutureHours` bounds future-dated
+offers unless set to `0`, which allows arbitrarily future-dated articles.
+Run the same command again to process history trims after their 24-hour hold:
 
 ```bash
 ./expire-news -data /path/to/transit-data -group '$all' -peer-cutoff -force -trim-history
