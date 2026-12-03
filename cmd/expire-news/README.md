@@ -86,7 +86,8 @@ are not expired by age even when `-days` is set.
 `-peer-cutoff` uses the same `PeerArticleMaxAgeHours` database setting as
 `IHAVE` and `TAKETHIS`. It prefers a valid `Injection-Date` and falls back to
 the stored sender date. Set the peer limit to `168` for a seven-day transit
-policy. An unset, non-numeric, or out-of-range value uses the 240-hour
+policy. Migration 0037 seeds `PeerArticleMaxAgeHours=240` if the setting is
+absent. An unset, non-numeric, or out-of-range value also uses this 240-hour
 (ten-day) default. Set it explicitly to `0` to skip age deletion. Previously
 scheduled history trims can still finish.
 
@@ -143,9 +144,10 @@ remove history still within the one-day window.
 
 ### Articles without date_sent
 
-Articles with a NULL or unparseable `date_sent` are never expired by age. They are
-counted and reported per group (`skipped N articles without a valid date_sent`);
-`-prune` still removes them by article number.
+With `-peer-cutoff`, a valid `Injection-Date` can determine expiry even
+when `date_sent` is NULL or unparseable. Other age-based modes require a
+valid `date_sent`. The command reports articles without a usable expiry date
+per group. `-prune` can still remove them by article number.
 
 ## Database Schema Requirements
 

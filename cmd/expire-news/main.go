@@ -484,13 +484,13 @@ func expireArticlesInGroup(db *database.Database, groupName string, cutoffDate t
 
 	totalExpired := 0
 	totalScanned := 0
-	noDate := 0 // articles without a valid date_sent are never expired by age
+	noDate := 0
 	if !peerCutoff {
 		cutoffDate = cutoffDate.Truncate(time.Second)
 	}
 	defer func() {
 		if noDate > 0 {
-			log.Printf("  %s: skipped %d articles without a valid date_sent", groupName, noDate)
+			log.Printf("  %s: skipped %d articles without a usable expiry date", groupName, noDate)
 		}
 	}()
 	// Process articles in batches using keyset paging on article_num
@@ -562,7 +562,7 @@ func expireArticlesInGroup(db *database.Database, groupName string, cutoffDate t
 // expireCandidate carries an article number and the date used by the expiry scan.
 type expireCandidate struct {
 	Num      int64
-	DateSent sql.NullTime // NULL date_sent: Valid == false
+	DateSent sql.NullTime // Effective expiry date, which can come from Injection-Date.
 }
 
 // getArticleBatch retrieves up to limit articles with article_num > afterNum from the group database
@@ -594,9 +594,11 @@ func getArticleBatch(groupDB *database.GroupDB, afterNum int64, limit int, peerC
 			return nil, err
 		}
 		c.DateSent = toNullTime(dateSent)
-		if peerCutoff && c.DateSent.Valid && headers.Valid {
+		if peerCutoff && headers.Valid {
 			injected := common.HeaderValue(strings.Split(headers.String, "\n"), "Injection-Date")
-			c.DateSent.Time = processor.PeerArticleAgeDate(c.DateSent.Time, injected)
+			if date := processor.PeerArticleAgeDate(time.Time{}, injected); !date.IsZero() {
+				c.DateSent = sql.NullTime{Time: date, Valid: true}
+			}
 		}
 		articles = append(articles, c)
 	}

@@ -59,6 +59,41 @@ func TestPeerCutoffDefaultNote(t *testing.T) {
 	}
 }
 
+func TestPeerCutoffUsesInjectionDateWithoutDateSent(t *testing.T) {
+	db := adfOptExpireDB(t)
+	const group = "tools.test.peer.cutoff.missing.date"
+	toolsTestCountersGroup(t, db, group, 5)
+	groupDB, err := db.GetGroupDB(group)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer groupDB.Return()
+
+	cutoff := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+	oldHeader := "Injection-Date: " + cutoff.Add(-time.Hour).Format(time.RFC1123Z)
+	recentHeader := "Injection-Date: " + cutoff.Add(time.Hour).Format(time.RFC1123Z)
+	if _, err := groupDB.DB.Exec(`UPDATE articles SET
+		date_sent = CASE WHEN article_num IN (2, 4) THEN 'invalid date' END,
+		headers_json = CASE
+			WHEN article_num IN (1, 2) THEN ?
+			WHEN article_num = 3 THEN 'Injection-Date: invalid'
+			WHEN article_num = 5 THEN ?
+		END`, oldHeader, recentHeader); err != nil {
+		t.Fatal(err)
+	}
+
+	if deleted, _, err := expireArticlesInGroup(db, group, cutoff, 2, true, false, 0); err != nil || deleted != 0 {
+		t.Fatalf("legacy dry run: deleted=%d err=%v, want 0", deleted, err)
+	}
+	if deleted, _, err := expireArticlesInGroup(db, group, cutoff, 2, false, true, 0); err != nil || deleted != 2 {
+		t.Fatalf("peer cutoff: deleted=%d err=%v, want 2", deleted, err)
+	}
+	got, err := db.NNTPArticleNumbers(groupDB, 1, 5, 5)
+	if err != nil || len(got) != 3 || got[0] != 3 || got[1] != 4 || got[2] != 5 {
+		t.Fatalf("survivors=%v err=%v, want [3 4 5]", got, err)
+	}
+}
+
 func TestPeerCutoffDisabledStillTrims(t *testing.T) {
 	const childData = "PUGLEAF_EXPIRE_NEWS_TEST_DATA"
 	const group = "tools.test.peer.cutoff.disabled"
