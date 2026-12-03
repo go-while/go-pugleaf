@@ -10,15 +10,18 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
 	"time"
 
+	"github.com/go-while/go-pugleaf/internal/common"
 	"github.com/go-while/go-pugleaf/internal/config"
 	"github.com/go-while/go-pugleaf/internal/database"
 	"github.com/go-while/go-pugleaf/internal/history"
 	"github.com/go-while/go-pugleaf/internal/models"
+	"github.com/go-while/go-pugleaf/internal/processor"
 )
 
 var appVersion = "-unset-"
@@ -36,10 +39,11 @@ func showUsageExamples() {
 	fmt.Println()
 	fmt.Println("Options:")
 	fmt.Println("  -group: Newsgroup(s) to expire ('$all' for all groups, prefix.* for wildcard)")
-	fmt.Println("  -days: Delete articles older than N days (required unless using -prune)")
+	fmt.Println("  -days: Delete articles older than N days")
 	fmt.Println("  -dry-run: Show what would be deleted without actually deleting")
 	fmt.Println("  -batch-size: Number of articles to process per batch (default: 1000)")
 	fmt.Println("  -respect-expiry: Honor per-group expiry_days settings from database")
+	fmt.Println("  -peer-cutoff: Match peer intake's age limit and sender timestamp")
 	fmt.Println("  -prune: Remove oldest articles to respect max_articles limit per group")
 	fmt.Println("  -trim-history: Trim history locations one day after article deletion")
 	fmt.Println("                 (default: history entries are kept, so expired articles are still")
@@ -86,6 +90,7 @@ func main() {
 		force         = flag.Bool("force", false, "Actually perform deletions (required for non-dry-run)")
 		batchSize     = flag.Int("batch-size", 1000, "Number of articles to process per batch")
 		respectExpiry = flag.Bool("respect-expiry", false, "Use per-group expiry_days settings from database")
+		peerCutoff    = flag.Bool("peer-cutoff", false, "Expire using the configured peer intake age limit and sender timestamp")
 		prune         = flag.Bool("prune", false, "Remove oldest articles to respect max_articles limit per group")
 		trimHistory   = flag.Bool("trim-history", false, "Trim history one day after article deletion (default: keep history entries)")
 		showHelp      = flag.Bool("help", false, "Show usage examples and exit")
@@ -104,8 +109,11 @@ func main() {
 		log.Fatal("Error: -group flag is required. Use -help for examples.")
 	}
 
-	if !*respectExpiry && *expireDays <= 0 && !*prune {
-		log.Fatal("Error: -days must be > 0, or use -respect-expiry, or use -prune to use database settings")
+	if *peerCutoff && (*expireDays != 0 || *respectExpiry) {
+		log.Fatal("Error: -peer-cutoff cannot be combined with -days or -respect-expiry")
+	}
+	if !*peerCutoff && !*respectExpiry && *expireDays <= 0 && !*prune {
+		log.Fatal("Error: use -days > 0, -respect-expiry, -peer-cutoff, or -prune")
 	}
 
 	if *batchSize <= 0 || *batchSize > 10000 {
@@ -124,6 +132,16 @@ func main() {
 	db, err := database.OpenDatabase(dbConfig)
 	if err != nil {
 		log.Fatalf("Failed to initialize database: %v", err)
+	}
+
+	var peerExpiryCutoff time.Time
+	if *peerCutoff {
+		if age := db.PeerDateMaxAge(); age > 0 {
+			peerExpiryCutoff = time.Now().Add(-age)
+			log.Printf("PEER CUTOFF: expiring articles older than %s by their effective sender date%s", age, peerCutoffDefaultNote(db, age))
+		} else {
+			log.Printf("PEER CUTOFF: age expiry disabled by PeerArticleMaxAgeHours=0")
+		}
 	}
 
 	// History index: only opened for -trim-history in live mode
@@ -188,7 +206,7 @@ func main() {
 	if *prune {
 		log.Printf("PRUNE MODE: Will respect max_articles limits")
 	}
-	if *expireDays > 0 || *respectExpiry {
+	if *expireDays > 0 || *respectExpiry || !peerExpiryCutoff.IsZero() {
 		log.Printf("EXPIRY MODE: Will remove old articles")
 	}
 
@@ -227,40 +245,29 @@ groupLoop:
 		var totalExpiredInGroup, totalScannedInGroup int
 
 		// 1. First handle expiry by date if requested
-		if (*expireDays > 0) || (*respectExpiry && ng.ExpiryDays > 0) {
-			// Determine expiry days for this group
+		cutoffDate := peerExpiryCutoff
+		if !*peerCutoff && (*expireDays > 0 || *respectExpiry) {
 			effectiveExpireDays := *expireDays
-			if *respectExpiry && ng.ExpiryDays > 0 {
+			if *respectExpiry {
 				effectiveExpireDays = ng.ExpiryDays
-				log.Printf("\n[%d/%d] Processing %s expiry (using group setting: %d days)",
-					i+1, len(newsgroups), ng.Name, effectiveExpireDays)
-			} else if *respectExpiry && ng.ExpiryDays == 0 {
-				log.Printf("\n[%d/%d] Skipping %s expiry (no expiry days set)",
-					i+1, len(newsgroups), ng.Name)
-				effectiveExpireDays = 0
-			} else {
-				log.Printf("\n[%d/%d] Processing %s expiry (using command line: %d days)",
-					i+1, len(newsgroups), ng.Name, effectiveExpireDays)
 			}
-
 			if effectiveExpireDays > 0 {
-				// Calculate cutoff date
-				cutoffDate := time.Now().AddDate(0, 0, -effectiveExpireDays)
-				log.Printf("Expiring articles older than: %s", cutoffDate.Format("2006-01-02 15:04:05"))
-
-				// Expire articles in this group
-				expired, scanned, err := expireArticlesInGroup(db, ng.Name, cutoffDate, *batchSize, *dryRun, trimGroupID)
-				totalExpiredInGroup += expired
-				totalScannedInGroup += scanned
-				if err != nil {
-					log.Printf("Error expiring articles in %s: %v", ng.Name, err)
-					errorCount++
-					totalExpired += totalExpiredInGroup
-					totalScanned += totalScannedInGroup
-					continue
-				}
-				operations = append(operations, fmt.Sprintf("expired %d (age)", expired))
+				cutoffDate = time.Now().AddDate(0, 0, -effectiveExpireDays)
 			}
+		}
+		if !cutoffDate.IsZero() {
+			log.Printf("[%d/%d] Expiring %s articles older than %s", i+1, len(newsgroups), ng.Name, cutoffDate.Format(time.RFC3339))
+			expired, scanned, err := expireArticlesInGroup(db, ng.Name, cutoffDate, *batchSize, *dryRun, *peerCutoff, trimGroupID)
+			totalExpiredInGroup += expired
+			totalScannedInGroup += scanned
+			if err != nil {
+				log.Printf("Error expiring articles in %s: %v", ng.Name, err)
+				errorCount++
+				totalExpired += totalExpiredInGroup
+				totalScanned += totalScannedInGroup
+				continue
+			}
+			operations = append(operations, fmt.Sprintf("expired %d (age)", expired))
 		}
 
 		// 2. Then handle pruning by count if requested
@@ -446,8 +453,28 @@ func getNewsgroupsToExpire(db *database.Database, targetGroup string) ([]*models
 	return newsgroups, nil
 }
 
+// Keep the intake getter authoritative. Inspect the raw setting only to
+// distinguish its default from an explicitly configured age of 240 hours.
+func peerCutoffDefaultNote(db *database.Database, age time.Duration) string {
+	if age != time.Duration(config.DefaultPeerDateMaxAgeHours)*time.Hour {
+		return ""
+	}
+	value, err := db.GetConfigValue(config.CFG_KEY_PEERDATEMAXAGE)
+	if err != nil {
+		return " (default, PeerArticleMaxAgeHours unreadable)"
+	}
+	value = strings.TrimSpace(value)
+	if value == "" {
+		return " (default, PeerArticleMaxAgeHours unset)"
+	}
+	if hours, err := strconv.Atoi(value); err != nil || hours != config.DefaultPeerDateMaxAgeHours {
+		return " (default, PeerArticleMaxAgeHours invalid)"
+	}
+	return ""
+}
+
 // expireArticlesInGroup expires articles older than cutoffDate in the specified group
-func expireArticlesInGroup(db *database.Database, groupName string, cutoffDate time.Time, batchSize int, dryRun bool, trimGroupID int64) (int, int, error) {
+func expireArticlesInGroup(db *database.Database, groupName string, cutoffDate time.Time, batchSize int, dryRun, peerCutoff bool, trimGroupID int64) (int, int, error) {
 	// Get group database
 	groupDB, err := db.GetGroupDB(groupName)
 	if err != nil {
@@ -457,11 +484,13 @@ func expireArticlesInGroup(db *database.Database, groupName string, cutoffDate t
 
 	totalExpired := 0
 	totalScanned := 0
-	noDate := 0 // articles without a valid date_sent are never expired by age
-	cutoffTimestamp := cutoffDate.Unix()
+	noDate := 0
+	if !peerCutoff {
+		cutoffDate = cutoffDate.Truncate(time.Second)
+	}
 	defer func() {
 		if noDate > 0 {
-			log.Printf("  %s: skipped %d articles without a valid date_sent", groupName, noDate)
+			log.Printf("  %s: skipped %d articles without a usable expiry date", groupName, noDate)
 		}
 	}()
 	// Process articles in batches using keyset paging on article_num
@@ -469,7 +498,7 @@ func expireArticlesInGroup(db *database.Database, groupName string, cutoffDate t
 	var lastArticleNum int64 = 0
 	for {
 		// Get batch of articles with article_num > lastArticleNum
-		articles, err := getArticleBatch(groupDB, lastArticleNum, batchSize)
+		articles, err := getArticleBatch(groupDB, lastArticleNum, batchSize, peerCutoff)
 		if err != nil {
 			return totalExpired, totalScanned, fmt.Errorf("failed to get article batch: %v", err)
 		}
@@ -489,8 +518,7 @@ func expireArticlesInGroup(db *database.Database, groupName string, cutoffDate t
 				noDate++
 				continue
 			}
-			// Check if article is older than cutoff (using DateSent instead of PostedAt)
-			if article.DateSent.Time.Unix() < cutoffTimestamp {
+			if article.DateSent.Time.Before(cutoffDate) {
 				expiredInBatch++
 				articlesToDelete = append(articlesToDelete, article.Num)
 
@@ -531,16 +559,20 @@ func expireArticlesInGroup(db *database.Database, groupName string, cutoffDate t
 	return totalExpired, totalScanned, nil
 }
 
-// expireCandidate is an article number with its date_sent, used by the age-based expiry scan
+// expireCandidate carries an article number and the date used by the expiry scan.
 type expireCandidate struct {
 	Num      int64
-	DateSent sql.NullTime // NULL date_sent: Valid == false
+	DateSent sql.NullTime // Effective expiry date, which can come from Injection-Date.
 }
 
 // getArticleBatch retrieves up to limit articles with article_num > afterNum from the group database
-func getArticleBatch(groupDB *database.GroupDB, afterNum int64, limit int) ([]expireCandidate, error) {
+func getArticleBatch(groupDB *database.GroupDB, afterNum int64, limit int, peerCutoff bool) ([]expireCandidate, error) {
+	headersColumn := "NULL"
+	if peerCutoff {
+		headersColumn = "headers_json"
+	}
 	query := `
-		SELECT article_num, date_sent
+		SELECT article_num, date_sent, ` + headersColumn + `
 		FROM articles
 		WHERE article_num > ?
 		ORDER BY article_num
@@ -557,10 +589,17 @@ func getArticleBatch(groupDB *database.GroupDB, afterNum int64, limit int) ([]ex
 	for rows.Next() {
 		var c expireCandidate
 		var dateSent interface{}
-		if err := rows.Scan(&c.Num, &dateSent); err != nil {
+		var headers sql.NullString
+		if err := rows.Scan(&c.Num, &dateSent, &headers); err != nil {
 			return nil, err
 		}
 		c.DateSent = toNullTime(dateSent)
+		if peerCutoff && headers.Valid {
+			injected := common.HeaderValue(strings.Split(headers.String, "\n"), "Injection-Date")
+			if date := processor.PeerArticleAgeDate(time.Time{}, injected); !date.IsZero() {
+				c.DateSent = sql.NullTime{Time: date, Valid: true}
+			}
+		}
 		articles = append(articles, c)
 	}
 
