@@ -44,6 +44,81 @@ type BatchItem struct {
 	// download worker passes it to Pool.GetArticleStop: an item of a run that is gone is not
 	// fetched, and one in flight has its connection closed, so no slot stays pinned.
 	Stop <-chan struct{}
+	// Reused: the article is a crosspost already stored in another group (reuseStoredArticle),
+	// not fetched from the provider: it says nothing about the provider's health.
+	Reused bool
+}
+
+// errDownloadLocal marks a DownloadArticles item failure of this side (a group DB lookup),
+// not of the provider.
+var errDownloadLocal = errors.New("local failure")
+
+// runHealth tracks the provider's answers during one DownloadArticles run (runHealth.failed):
+// failures of one kind in a row since the last real upstream answer, and the answers at all.
+type runHealth struct {
+	limit     int   // downloadConsecutiveLimit of the run
+	record    bool  // record mode: ARTICLE timeouts do not stop the run
+	noConn    int   // nntp.ErrNoConnection items since the last answer
+	timeouts  int   // nntp.ErrArticleTimeout items since the last answer
+	answers   int64 // upstream ARTICLE answers: an article, or 430/451
+	completed int64 // upstream ARTICLE items done: answers and provider failures
+}
+
+// healthVerdict is what runHealth.failed decides for the run.
+type healthVerdict int
+
+const (
+	healthGoOn         healthVerdict = iota // record the item for a retry, go on
+	healthOutage                            // limit failures without a connection in a row: the provider is down
+	healthHung                              // limit ARTICLE timeouts in a row: it hangs on everything
+	healthSilentRecord                      // record mode, no answer after downloadRecordSilentFactor x limit items
+)
+
+// downloadRecordSilentFactor: a record-mode run (downloadStallRunsForRecord) still stops,
+// progress kept and nothing recorded, when the provider answered none of the first
+// downloadRecordSilentFactor x downloadConsecutiveLimit ARTICLEs: it hangs on everything,
+// and waiting out the whole range would cost up to range x read timeout / MaxConns and record
+// a row for every article. Hung articles among answered ones still complete the run.
+const downloadRecordSilentFactor = 4
+
+// answered counts a real upstream ARTICLE answer (an article, or 430/451).
+func (h *runHealth) answered() {
+	h.noConn, h.timeouts = 0, 0
+	h.answers++
+	h.completed++
+}
+
+// article counts a returned article: an upstream answer unless it was a locally reused
+// crosspost, which neither resets nor counts anything.
+func (h *runHealth) article(reused bool) {
+	if !reused {
+		h.answered()
+	}
+}
+
+// failed counts a failed item and decides for the run. A local failure (errDownloadLocal) or
+// all pool slots busy (nntp.ErrPoolWaitTimeout) is not about the provider and counts nothing.
+func (h *runHealth) failed(err error) healthVerdict {
+	if errors.Is(err, errDownloadLocal) || errors.Is(err, nntp.ErrPoolWaitTimeout) {
+		return healthGoOn
+	}
+	h.completed++
+	switch {
+	case errors.Is(err, nntp.ErrNoConnection):
+		h.noConn++
+		if h.noConn >= h.limit {
+			return healthOutage
+		}
+	case errors.Is(err, nntp.ErrArticleTimeout):
+		h.timeouts++
+		if h.timeouts >= h.limit && !h.record {
+			return healthHung
+		}
+	}
+	if h.record && h.answers == 0 && h.completed >= int64(downloadRecordSilentFactor*h.limit) {
+		return healthSilentRecord
+	}
+	return healthGoOn
 }
 
 var ErrUpToDate = fmt.Errorf("up2date")
@@ -419,7 +494,7 @@ func (proc *Processor) DownloadArticles(newsgroup string, DLParChan chan struct{
 			stored, err := groupDB.LookupMsgIdInArticlesDB(messageID)
 			if err != nil {
 				// MessageID set: the consumer records it for a retry like an ARTICLE failure
-				return &BatchItem{MessageID: &messageID, Error: fmt.Errorf("message-id lookup of '%s' in '%s': %w", messageID, newsgroup, err)}
+				return &BatchItem{MessageID: &messageID, Error: fmt.Errorf("%w: message-id lookup of '%s' in '%s': %w", errDownloadLocal, messageID, newsgroup, err)}
 			}
 			if stored {
 				return &BatchItem{Error: errIsDuplicateError}
@@ -443,6 +518,7 @@ func (proc *Processor) DownloadArticles(newsgroup string, DLParChan chan struct{
 				MessageID: &msgIdItem.MessageId, // Use pointer to avoid copying
 				GroupName: proc.DB.Batch.GetNewsgroupPointer(newsgroup),
 				Article:   art,
+				Reused:    art != nil, // no upstream ARTICLE: says nothing about the provider
 				ReturnQ:   groupBatch.ReturnQ,
 				Stop:      runDone, // a worker closes its connection when the run returns
 			}
@@ -462,9 +538,6 @@ func (proc *Processor) DownloadArticles(newsgroup string, DLParChan chan struct{
 	var failures map[string]string // temporary ARTICLE failures to save with the cursor
 	var mismatch int64             // articles the provider served under a foreign Message-ID
 	var runStopped error           // set when the provider's login expired, it is down or hangs: stops this group's run
-	var noConnRun, timeoutRun int  // ErrNoConnection / ErrArticleTimeout items since the last answered ARTICLE
-	// the download workers fetch with up to MaxConns connections at once (cmd/nntp-fetcher)
-	consecutiveLimit := downloadConsecutiveLimit(proc.Pool.Backend.MaxConns)
 	providerName := ""
 	if p := proc.Pool.Backend.Provider; p != nil {
 		providerName = p.Name
@@ -472,6 +545,8 @@ func (proc *Processor) DownloadArticles(newsgroup string, DLParChan chan struct{
 	// record mode: this range start was stopped downloadStallRunsForRecord times for ARTICLE
 	// timeouts in a row; this run records timeouts as retries instead of stopping again
 	recordMode := proc.downloadRecordMode(progressDB, providerName, newsgroup, start, end)
+	// the download workers fetch with up to MaxConns connections at once (cmd/nntp-fetcher)
+	health := runHealth{limit: downloadConsecutiveLimit(proc.Pool.Backend.MaxConns), record: recordMode}
 	var timeoutStop bool // runStopped by consecutive ARTICLE timeouts (counted in fetch_stalls)
 	aliveCheck := 5 * time.Second
 	// A run without a finished item for stallLimit (0: no limit) is given up. The limit is
@@ -552,10 +627,10 @@ forProcessing:
 						dups++
 					case nntp.ErrArticleNotFound:
 						notf++
-						noConnRun, timeoutRun = 0, 0 // answered
+						health.answered() // 430: the provider answered
 					case nntp.ErrArticleRemoved:
 						notf++
-						noConnRun, timeoutRun = 0, 0 // answered
+						health.answered() // 451: the provider answered
 					default:
 						// An expired login (480) hits every following article the same
 						// way: retrying the rest of the group only burns a re-dial and a
@@ -569,34 +644,29 @@ forProcessing:
 							log.Printf("DownloadArticles: '%s' provider authentication expired, stopping group run: %v", newsgroup, item.Error)
 							break forProcessing
 						}
-						// No connection (dial, DNS, refused, EOF at connect, pool closed):
-						// no ARTICLE was sent. consecutiveLimit of them in a row with no
-						// answered ARTICLE in between is an outage: like the 480,
-						// stop the group run once, keep the progress and record nothing;
-						// the next run fetches the range again. Fewer are recorded for a
-						// retry below (no attempt counted) and the run goes on.
-						if errors.Is(item.Error, nntp.ErrNoConnection) {
-							noConnRun++
-							if noConnRun >= consecutiveLimit {
-								errs++
-								runStopped = item.Error
-								log.Printf("DownloadArticles: '%s' no connection to the provider (%d in a row), stopping group run: %v", newsgroup, noConnRun, item.Error)
-								break forProcessing
-							}
-						}
-						// The same for ARTICLE exchanges that timed out (a reply that never
-						// ends or drips): consecutiveLimit in a row with no answered ARTICLE
-						// in between stop the run, fewer are retries. In record mode they
-						// are all retries and the run completes.
-						if errors.Is(item.Error, nntp.ErrArticleTimeout) {
-							timeoutRun++
-							if timeoutRun >= consecutiveLimit && !recordMode {
-								errs++
-								runStopped = item.Error
-								timeoutStop = true
-								log.Printf("DownloadArticles: '%s' %d ARTICLE timeouts in a row, stopping group run: %v", newsgroup, timeoutRun, item.Error)
-								break forProcessing
-							}
+						// The provider is down (no connection), hangs on everything (ARTICLE
+						// timeouts) or, in record mode, answers nothing at all: stop the
+						// group run once like the 480, keep the progress and record nothing;
+						// the next run fetches the range again (runHealth). Otherwise the
+						// item is recorded for a retry below (no attempt counted) and the
+						// run goes on.
+						switch v := health.failed(item.Error); v {
+						case healthOutage:
+							errs++
+							runStopped = item.Error
+							log.Printf("DownloadArticles: '%s' no connection to the provider (%d in a row), stopping group run: %v", newsgroup, health.noConn, item.Error)
+							break forProcessing
+						case healthHung:
+							errs++
+							runStopped = item.Error
+							timeoutStop = true
+							log.Printf("DownloadArticles: '%s' %d ARTICLE timeouts in a row, stopping group run: %v", newsgroup, health.timeouts, item.Error)
+							break forProcessing
+						case healthSilentRecord:
+							errs++
+							runStopped = fmt.Errorf("record mode: no ARTICLE answered after %d tries: %w", health.completed, item.Error)
+							log.Printf("DownloadArticles: '%s' record mode: the provider answered none of %d ARTICLEs, stopping group run without recording: %v", newsgroup, health.completed, item.Error)
+							break forProcessing
 						}
 						// All slots busy (nntp.ErrPoolWaitTimeout: other groups, XHDR and
 						// retries share the pool) is local back-pressure, not a provider
@@ -620,7 +690,7 @@ forProcessing:
 					errs++
 				}
 			} else if item.Error == nil && item.Article != nil {
-				noConnRun, timeoutRun = 0, 0 // answered
+				health.article(item.Reused) // a reused crosspost is no upstream answer
 				// A provider whose overview is out of step with its articles answers
 				// ARTICLE <id> with another article. ProcessArticle rejects that too
 				// (A-intake-3), but once per article; a provider out of step does it for
@@ -697,8 +767,9 @@ forProcessing:
 	if err := proc.commitThenProgress(newsgroup, providerName, commitMark, progressDB, end, gots, gotQueued, dups, shutdownChan, failures); err != nil {
 		return err
 	}
-	if recordMode && progressDB != nil {
-		// the stalled range is done (a progress update past its start deleted the row already)
+	// commitThenProgress moves the cursor only when something was queued or found as duplicate
+	if cursorMoved := gotQueued > 0 || dups > 0; recordMode && cursorMoved && progressDB != nil {
+		// the stalled range is done (the checkpoint past its start deleted the row already)
 		if err := progressDB.ClearFetchStall(providerName, newsgroup); err != nil {
 			log.Printf("DownloadArticles: '%s' %v", newsgroup, err)
 		}

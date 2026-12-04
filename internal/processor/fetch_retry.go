@@ -40,11 +40,15 @@ var errRetryLocal = errors.New("local failure")
 // No connection to the provider (nntp.ErrNoConnection), all pool slots busy
 // (nntp.ErrPoolWaitTimeout) or an expired login (480) ends the fetching: the row that hit it
 // and the rows not tried yet stay as they are (no attempt is counted: nothing was asked for),
-// what was fetched before is still stored and finished, and the error is returned. So does
+// what was fetched before is still stored and finished, and the error is returned. So do
 // downloadConsecutiveLimit(1) (the pass fetches one article at a time: 3) ARTICLE timeouts in a
-// row (each of those rows counts its attempt). A local failure (a message-id lookup, the commit barrier) counts no attempt
-// either: the row stays due. stop (closed on shutdown) also closes the connection of a
-// running ARTICLE, so the pass returns at once.
+// row with no answer in between. Note: each of those timed-out rows counts its attempt before
+// the stop (it was a real ARTICLE exchange that failed), so against a provider that hangs on
+// everything every pass moves up to 3 rows one backoff step further; the untried rows stay
+// as they are. A local failure (a message-id lookup, a temporary intake or database failure,
+// common.ErrIntakeTemporary, or the commit barrier) counts no attempt either: the row stays
+// due. stop (closed on shutdown) also closes the connection of a running ARTICLE or of one
+// being set up, so the pass returns at once.
 func (proc *Processor) RetryFetchArticles(group string, progress *database.ProgressDB, stop <-chan struct{}) error {
 	provider := proc.Pool.Backend.Provider.Name
 	due, err := progress.DueFetchRetries(provider, group, time.Now(), fetchRetryBatch)
@@ -109,6 +113,9 @@ func (proc *Processor) RetryFetchArticles(group string, progress *database.Progr
 			// downloaded but refused by intake: it would be refused again on every run, so
 			// the row is dropped, as the forward path skips a rejected article
 			log.Printf("[FETCHER] %s/%s retry of %s rejected by intake, dropped from the retry list: %v", provider, group, o.retry.MessageID, err)
+		case retryIntakeLocal(err):
+			o.local = true // history or database trouble here: no attempt, the row stays due
+			log.Printf("[FETCHER] %s/%s retry of %s: temporary intake failure, tried again next run: %v", provider, group, o.retry.MessageID, err)
 		case err != nil:
 			o.reason = err.Error()
 		default:
@@ -157,6 +164,12 @@ func (proc *Processor) RetryFetchArticles(group string, progress *database.Progr
 		}
 	}
 	return stopErr
+}
+
+// retryIntakeLocal reports whether a ProcessArticle error of the retry pass is a failure of
+// this side (common.ErrIntakeTemporary: a history or database error), which counts no attempt.
+func retryIntakeLocal(err error) bool {
+	return errors.Is(err, common.ErrIntakeTemporary)
 }
 
 func fetchRetryStopped(stop <-chan struct{}) bool {

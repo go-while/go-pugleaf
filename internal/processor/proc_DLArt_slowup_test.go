@@ -205,7 +205,11 @@ func TestDLArtScatteredHungCompletes(t *testing.T) {
 // for consecutive timeouts (each counted in fetch_stalls at the range start, progress kept,
 // nothing recorded); the next run is in record mode: it completes, the hung articles are
 // retries without attempts, the progress reaches the end and the stall row is gone.
+//
+// Between the runs the cursor is set back to a higher value, as DownloadArticlesFromDate
+// restores its original cursor after a failed date rescan: that must not clear the count.
 func TestDLArtStalledRangeRecordMode(t *testing.T) {
+	const restored = 100 // the original cursor a date rescan restores
 	const high = 16
 	group := dlFakeNewGroup()
 	hungIDs := make(map[string]bool)
@@ -226,6 +230,9 @@ func TestDLArtStalledRangeRecordMode(t *testing.T) {
 		return n
 	}
 	for run := 1; run <= downloadStallRunsForRecord; run++ {
+		if err := e.pdb.UpdateProgress(dlFakeProvider, group, 0); err != nil { // the rescan's cursor
+			t.Fatal(err)
+		}
 		if err := e.run(1, high); !errors.Is(err, nntp.ErrArticleTimeout) {
 			t.Fatalf("run %d: error %v, want a stop wrapping nntp.ErrArticleTimeout", run, err)
 		}
@@ -236,6 +243,15 @@ func TestDLArtStalledRangeRecordMode(t *testing.T) {
 		if n := stalls(); n != run {
 			t.Fatalf("run %d: %d stalls counted, want %d", run, n, run)
 		}
+		if err := e.pdb.UpdateProgress(dlFakeProvider, group, restored); err != nil { // restore
+			t.Fatal(err)
+		}
+		if n := stalls(); n != run {
+			t.Fatalf("run %d: restoring the cursor to %d left %d stalls, want %d", run, restored, n, run)
+		}
+	}
+	if err := e.pdb.UpdateProgress(dlFakeProvider, group, 0); err != nil {
+		t.Fatal(err)
 	}
 
 	if err := e.run(1, high); err != nil {

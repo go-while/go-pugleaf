@@ -6,8 +6,8 @@ import (
 )
 
 // fetch_stalls counts stopped runs per provider, group and range start; a stop at another
-// start begins again at 1; the row goes when the cursor reaches its start (UpdateProgress,
-// UpdateFetchProgress) or by ClearFetchStall.
+// start begins again at 1; the row goes when a completed run's checkpoint reaches its start
+// (UpdateFetchProgress; a plain UpdateProgress never) or by ClearFetchStall.
 func TestFetchStalls(t *testing.T) {
 	p, err := NewProgressDB(t.TempDir())
 	if err != nil {
@@ -47,17 +47,23 @@ func TestFetchStalls(t *testing.T) {
 	want(11, 0)
 	want(21, 1)
 
-	// the cursor before the start keeps the row, at or past it deletes it
-	if err := p.UpdateProgress(provider, group, 20); err != nil {
-		t.Fatal(err)
-	}
-	want(21, 1)
+	// a plain cursor write (a date rescan setting or restoring its cursor) never ends a stall,
+	// also at or past the start
 	if err := p.UpdateProgress(provider, group, 30); err != nil {
 		t.Fatal(err)
 	}
-	want(21, 0)
+	want(21, 1)
 
-	// the same for a checkpoint with retries
+	// the checkpoint of a completed run: before the start keeps the row, at or past it
+	// deletes it, with or without retries
+	if err := p.UpdateFetchProgress(provider, group, 20, nil); err != nil {
+		t.Fatal(err)
+	}
+	want(21, 1)
+	if err := p.UpdateFetchProgress(provider, group, 30, nil); err != nil {
+		t.Fatal(err)
+	}
+	want(21, 0)
 	record(31, 1)
 	if err := p.UpdateFetchProgress(provider, group, 40, map[string]string{"<s@test.invalid>": "timeout"}); err != nil {
 		t.Fatal(err)

@@ -351,8 +351,35 @@ func NewConn(backend *BackendConfig) *BackendConn {
 	}
 }
 
-// Connect establishes connection to the NNTP server
+// closeSock closes the dialed socket without taking c.mux (nil: nothing dialed yet) and
+// without the pool bookkeeping of CloseNow: a setup read blocked on it fails at once.
+func (c *BackendConn) closeSock() {
+	c.sockMux.Lock()
+	s := c.sock
+	c.sockMux.Unlock()
+	if s != nil {
+		_ = s.Close()
+	}
+}
+
+// switchModeBounded runs SwitchMode on a connection that is still being set up (not shared
+// yet), with ConnectTimeout (> 0) as the total deadline of its reads, like Connect.
+func (c *BackendConn) switchModeBounded(mode int) error {
+	c.Backend.Mux.Lock()
+	ct := c.Backend.ConnectTimeout
+	c.Backend.Mux.Unlock()
+	if dc := c.dconn; dc != nil && ct > 0 {
+		dc.setHardDeadline(time.Now().Add(ct))
+		defer dc.setHardDeadline(time.Time{})
+	}
+	return c.SwitchMode(mode)
+}
+
+// Connect establishes connection to the NNTP server. The whole setup (dial, TLS, greeting,
+// AUTHINFO, COMPRESS) is bounded by ConnectTimeout in total (< 0: none), not only each Read:
+// a server that trickles its greeting below the per-Read deadline cannot hold it.
 func (c *BackendConn) Connect() error {
+	setupStart := time.Now()
 	c.Backend.Mux.Lock()
 	if c.Backend.ConnectTimeout == 0 {
 		c.Backend.ConnectTimeout = config.DefaultConnectTimeout
@@ -412,6 +439,9 @@ func (c *BackendConn) Connect() error {
 	// bounded by ConnectTimeout; the idle timeouts are set at the end.
 	c.setSock(conn) // for CloseNow, which must not wait for c.mux
 	dc := newDeadlineConn(conn, c.Backend.ConnectTimeout, c.Backend.ConnectTimeout)
+	if ct := c.Backend.ConnectTimeout; ct > 0 {
+		dc.setHardDeadline(setupStart.Add(ct)) // the whole setup, the dial included
+	}
 	maxLine := c.Backend.MaxResponseLineBytes // < 0: unlimited (setMaxLine treats <= 0 as no cap)
 	if maxLine == 0 {
 		maxLine = DefaultClientMaxLineBytes
@@ -469,6 +499,7 @@ func (c *BackendConn) Connect() error {
 		}
 	}
 
+	dc.setHardDeadline(time.Time{}) // setup done
 	dc.setTimeouts(pickDuration(c.Backend.ReadTimeout, DefaultClientReadTimeout), pickDuration(c.Backend.WriteTimeout, DefaultClientWriteTimeout))
 	c.isConnected <- struct{}{}
 	return nil

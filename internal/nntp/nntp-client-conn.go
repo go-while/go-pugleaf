@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"math"
 	"net"
 	"sync/atomic"
 	"time"
@@ -86,7 +87,22 @@ func (dc *deadlineConn) setHardDeadline(t time.Time) {
 		}
 		return
 	}
-	dc.hardDeadline.Store(t.UnixNano())
+	dc.hardDeadline.Store(hardDeadlineNanos(t))
+}
+
+// maxDeadline is the latest time a UnixNano int64 holds (year 2262).
+var maxDeadline = time.Unix(0, math.MaxInt64)
+
+// hardDeadlineNanos returns t as UnixNano, saturated: a t after year 2262 (a huge timeout
+// added to now) would wrap into the past and time out at once.
+func hardDeadlineNanos(t time.Time) int64 {
+	if t.After(maxDeadline) {
+		return math.MaxInt64
+	}
+	if n := t.UnixNano(); n > 0 {
+		return n
+	}
+	return 1 // before 1970: already passed, but never 0 (0 means none)
 }
 
 // setMaxLine sets the response line cap (bytes before the '\n'); n <= 0

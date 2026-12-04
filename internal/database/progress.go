@@ -138,22 +138,17 @@ ON CONFLICT(backend_name, newsgroup_name) DO UPDATE SET
 	updated_at = excluded.updated_at
 `
 
-// query_clearPassedStall deletes the fetch_stalls row of a group whose cursor moved to or past
-// its start article (the range that stalled is done).
+// query_clearPassedStall deletes the fetch_stalls row of a group whose cursor a completed run
+// moved to or past its start article (the range that stalled is done).
 const query_clearPassedStall = `DELETE FROM fetch_stalls WHERE backend_name=? AND newsgroup_name=? AND start_article<=?`
 
-// UpdateProgress updates the fetching progress for a newsgroup on a backend. A fetch_stalls row
-// whose range start the cursor reaches is deleted in the same transaction.
+// UpdateProgress updates the fetching progress for a newsgroup on a backend. It is also used to
+// set or restore a cursor (a date rescan), so it leaves fetch_stalls alone: only the checkpoint
+// of a completed run (UpdateFetchProgress) ends a stall.
 func (p *ProgressDB) UpdateProgress(backendName, newsgroupName string, lastArticle int64) error {
 	//p.mux.Lock()
 	//defer p.mux.Unlock()
-	err := RetryableTransactionExec(p.db, func(tx *sql.Tx) error {
-		if _, err := tx.Exec(query_UpdateProgress, backendName, newsgroupName, lastArticle); err != nil {
-			return err
-		}
-		_, err := tx.Exec(query_clearPassedStall, backendName, newsgroupName, lastArticle)
-		return err
-	})
+	_, err := RetryableExec(p.db, query_UpdateProgress, backendName, newsgroupName, lastArticle)
 	if err != nil {
 		return fmt.Errorf("failed to update progress: %w", err)
 	}
@@ -161,11 +156,10 @@ func (p *ProgressDB) UpdateProgress(backendName, newsgroupName string, lastArtic
 	return nil
 }
 
-// UpdateFetchProgress records failed ARTICLE requests in the same transaction as the cursor.
+// UpdateFetchProgress is the checkpoint of a completed download run: it records the failed
+// ARTICLE requests, moves the cursor to end and deletes a fetch_stalls row whose range start
+// the cursor reached, all in one transaction.
 func (p *ProgressDB) UpdateFetchProgress(provider, group string, end int64, failures map[string]string) error {
-	if len(failures) == 0 {
-		return p.UpdateProgress(provider, group, end)
-	}
 	err := RetryableTransactionExec(p.db, func(tx *sql.Tx) error {
 		for id, reason := range failures {
 			if _, err := tx.Exec(`INSERT INTO fetch_retries
@@ -192,7 +186,8 @@ func (p *ProgressDB) UpdateFetchProgress(provider, group string, end int64, fail
 // stop). A range that stalls again and again is then fetched in record mode, so a long run of
 // hung articles cannot freeze a group's cursor for good. One row per group: a stop at another
 // start begins the count again; the row goes when the cursor reaches its start
-// (UpdateProgress, UpdateFetchProgress) or by ClearFetchStall.
+// (UpdateFetchProgress, the checkpoint of a completed run; never a plain UpdateProgress, which
+// also restores cursors) or by ClearFetchStall.
 
 // RecordFetchStall counts one stopped run of provider/group at range start start and returns
 // the stops counted at that start so far (1 after the first, or after a stop at another start).
