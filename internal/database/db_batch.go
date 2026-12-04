@@ -401,7 +401,11 @@ var shutdownLogLimiter = &logRateLimiter{last: make(map[string]time.Time)}
 
 // allow reports whether a message of this kind may be logged now
 func (l *logRateLimiter) allow(key string) bool {
-	now := time.Now()
+	return l.allowAt(key, time.Now())
+}
+
+// allowAt is allow at the time now (explicit for the tests).
+func (l *logRateLimiter) allowAt(key string, now time.Time) bool {
 	l.mux.Lock()
 	defer l.mux.Unlock()
 	if last, ok := l.last[key]; ok && now.Sub(last) < shutdownLogInterval {
@@ -2192,6 +2196,7 @@ func (o *BatchOrchestrator) StartOrch() {
 	var wgProcessAllBatches sync.WaitGroup
 	ShutDownCounter := DefaultShutDownCounter
 	wantShutdown := false
+	var shutdownSeen time.Time // when the shutdown was first seen (for the wait log)
 	tick := time.NewTimer(minFlushInterval)
 	defer tick.Stop()
 wait:
@@ -2200,17 +2205,20 @@ wait:
 		<-tick.C
 	nosleep:
 		if o.batch.db.IsDBshutdown() {
-			if ShutDownCounter == DefaultShutDownCounter || ShutDownCounter%10 == 0 {
-				log.Printf("[ORCHESTRATOR1] Database shutdown detected ShutDownCounter=%d", ShutDownCounter)
-			}
 			if !wantShutdown {
 				wantShutdown = true
+				shutdownSeen = time.Now()
+				log.Printf("[ORCHESTRATOR1] Database shutdown detected: writing pending batches before exit")
 			}
 			if o.batch.processAllPendingBatches(&wgProcessAllBatches, o.batch.maxDBbatch) {
 				goto nosleep
 			}
 			if !o.batch.CheckNoMoreWorkInMaps() {
 				ShutDownCounter = DefaultShutDownCounter
+				// once per shutdownLogInterval; CheckNoMoreWorkInMaps names the work (rate-limited too)
+				if shutdownLogLimiter.allow("orchestrator1-wait") {
+					log.Printf("[ORCHESTRATOR1] Shutdown still waiting for pending work (%v since shutdown detected)", time.Since(shutdownSeen).Round(time.Second))
+				}
 				continue wait
 			} else {
 				ShutDownCounter--
@@ -2237,6 +2245,7 @@ func (o *BatchOrchestrator) StartOrchestrator() {
 	sleep := 1000 * 1000 // @AI: DO NOT CHANGE THIS!!!!
 	ShutDownCounter := DefaultShutDownCounter
 	wantShutdown := false
+	var shutdownSeen time.Time // when the shutdown was first seen (for the wait log)
 	newSleep := sleep
 	wake := time.NewTimer(time.Duration(sleep/2) * time.Microsecond)
 	defer wake.Stop()
@@ -2253,14 +2262,17 @@ func (o *BatchOrchestrator) StartOrchestrator() {
 		//log.Printf("[ORCHESTRATOR2] Current sleep interval: (%d ms) hasWork=%t", sleep, hasWork)
 		if o.batch.db.IsDBshutdown() {
 			sleep = 250 * 1000 // 250 ms
-			if ShutDownCounter == DefaultShutDownCounter || ShutDownCounter%10 == 0 {
-				log.Printf("[ORCHESTRATOR2] Database shutdown detected ShutDownCounter=%d", ShutDownCounter)
-			}
 			if !wantShutdown {
 				wantShutdown = true
+				shutdownSeen = time.Now()
+				log.Printf("[ORCHESTRATOR2] Database shutdown detected: waiting for pending work before exit")
 			}
 			if !o.batch.CheckNoMoreWorkInMaps() {
 				ShutDownCounter = DefaultShutDownCounter
+				// once per shutdownLogInterval; CheckNoMoreWorkInMaps names the work (rate-limited too)
+				if shutdownLogLimiter.allow("orchestrator2-wait") {
+					log.Printf("[ORCHESTRATOR2] Shutdown still waiting for pending work (%v since shutdown detected)", time.Since(shutdownSeen).Round(time.Second))
+				}
 				continue
 			} else {
 				ShutDownCounter--
