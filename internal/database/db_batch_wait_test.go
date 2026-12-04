@@ -220,9 +220,13 @@ func TestBatchWaitShutdownFlushesAll(t *testing.T) {
 	}
 }
 
-// TestBatchWaitBrakeReleasedByAge: the MaxQueued brake only throttles the producers. With four
+// TestBatchWaitBrakeReleasedByAge: the MaxQueued brake only throttles the producers. With three
 // groups each far below maxDBbatch the divider brakes on the total; nothing is written for that
 // total, and the age flush of the groups releases the brake, so the held articles go through.
+//
+// Three groups of 4 braked articles: while any one group's batch is still unfinished, its 4
+// articles keep the count above the release point (3), so the brake opens only after every
+// writer of the age flush drained and finished, and none of them can take a released article.
 func TestBatchWaitBrakeReleasedByAge(t *testing.T) {
 	logs := fuBatchCaptureLog(t)
 	s := adfBatchNewStopDB(t)
@@ -231,7 +235,7 @@ func TestBatchWaitBrakeReleasedByAge(t *testing.T) {
 	sq.batchWait = time.Hour
 	s.start(sq.BatchDivider)
 
-	const groups, perGroup = 4, 5
+	const groups, perGroup = 3, 6 // 12 braked (4 per group), 6 held back (2 per group)
 	names := make([]string, groups)
 	ptrs := make([]*string, groups)
 	for i := range names {

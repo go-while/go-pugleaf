@@ -160,8 +160,11 @@ the backfill is done. Like the webserver it needs `-nntphostname` on its first r
 databases below `-data` (default `./data`). `./pugleaf-fetcher -help` prints usage examples.
 The fetched articles of a group are written to its database in one batch when the group's run
 ends, when it has `-max-batch` articles, or when its oldest article has waited `-batch-wait`
-(default 2 minutes), never because of the total over all groups; with `-download-max-par N`
-keep `-max-queue` at least 1.25 × N × `-max-batch`, or the downloads wait for that age rule.
+(default 2 minutes), never because of the total over all groups (articles left over after a
+full batch start a new wait, so they can wait up to about twice `-batch-wait`). With a
+`-batch-wait` above 3 seconds the fetcher raises `-max-queue` to at least 1.25 × N ×
+`-max-batch` (N = `-download-max-par`, at most 100000), so the queue brake does not hold the
+downloads; it logs the raised value.
 
 ```bash
 # Initial backfill from specific date
