@@ -51,6 +51,14 @@ type Pool struct {
 	// A connection is added when it is created and removed (its counters
 	// added to the totals) when it is closed. Guarded by mux.
 	liveConns map[*BackendConn]struct{}
+
+	// slotFree gets a token (non-blocking, capacity maxConns) whenever a slot is freed
+	// without a connection coming back on connections (a connection closed, a failed
+	// create). GetContext waiting for a slot wakes on it and tries to create one: without
+	// it a waiter slept until a connection was returned or its wait timed out, although a
+	// slot was free (a force-closed connection after a read timeout). nil in a Pool not
+	// made by NewPool: never signalled.
+	slotFree chan struct{}
 }
 
 var ErrNewsgroupNotFound = fmt.Errorf("newsgroup not found")
@@ -80,6 +88,7 @@ func NewPool(cfg *BackendConfig) *Pool {
 		maxConns:    cfg.MaxConns,
 		idleTimeout: pickDuration(cfg.IdleExpire, DefaultConnExpire), // 0 (IdleExpire < 0): never expire
 		liveConns:   make(map[*BackendConn]struct{}, cfg.MaxConns),
+		slotFree:    make(chan struct{}, max(cfg.MaxConns, 1)),
 	}
 	go pool.startCleanupWorker()
 	return pool
@@ -459,6 +468,19 @@ newConn:
 		// Connection expired, close and create new one
 		pool.closeConn(pconn, true)
 		goto newConn
+	case <-pool.slotFree:
+		// a slot was freed (a connection closed): create a connection in it. Another
+		// caller may have taken it first: then this one waits again, with the same deadline.
+		if timer != nil {
+			timer.Stop()
+		}
+		pool.mux.RLock()
+		closed := pool.closed
+		pool.mux.RUnlock()
+		if closed {
+			return nil, fmt.Errorf("connection pool is closed")
+		}
+		goto newConn
 	case <-timeout:
 		// Timeout waiting for a connection
 		return nil, fmt.Errorf("timeout waiting for connection from pool after %v", wait)
@@ -476,6 +498,17 @@ func (pool *Pool) failSlot() {
 	pool.activeConns--
 	pool.failedConns++
 	pool.mux.Unlock()
+	pool.signalSlotFree()
+}
+
+// signalSlotFree tells one waiting GetContext that a slot was freed (slotFree). A token
+// nobody takes stays for a later waiter, which then re-checks the slots; when the channel is
+// full there are enough tokens already.
+func (pool *Pool) signalSlotFree() {
+	select {
+	case pool.slotFree <- struct{}{}:
+	default:
+	}
 }
 
 // strayLogEvery is the shortest gap between two log lines about connections Put closed for
@@ -566,6 +599,7 @@ func (pool *Pool) closeConn(client *BackendConn, lock bool) error {
 		// taken over into the pool totals before the connection is dropped.
 		pool.collectBytesLocked(client)
 		pool.mux.Unlock()
+		pool.signalSlotFree()
 	}
 	return nil
 }
