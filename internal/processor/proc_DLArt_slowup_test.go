@@ -113,10 +113,11 @@ func TestDLArtSingleRefusedConnectContinues(t *testing.T) {
 	}
 }
 
-// G: a provider that hangs on every article from some point on. After
-// downloadMaxConsecutiveTimeouts timeouts in a row with no answered ARTICLE in between the
-// run stops like an outage: progress kept, no retries recorded. The retry pass stops on the
-// same count: the tried rows count an attempt, the others stay as they are.
+// G: a provider that hangs on every article from some point on (12 in a row). After
+// downloadConsecutiveLimit(MaxConns) timeouts in a row with no answered ARTICLE in between
+// the run stops like an outage: progress kept, no retries recorded. The retry pass (one
+// ARTICLE at a time) stops after downloadConsecutiveLimit(1): the tried rows count an
+// attempt, the others stay as they are.
 func TestDLArtManyHungStopsRun(t *testing.T) {
 	const high = 16
 	group := dlFakeNewGroup()
@@ -157,8 +158,52 @@ func TestDLArtManyHungStopsRun(t *testing.T) {
 			t.Errorf("retry %s has %d attempts", r.MessageID, r.Attempts)
 		}
 	}
-	if len(rows) != len(failures) || tried != downloadMaxConsecutiveTimeouts {
-		t.Errorf("%d rows, %d with an attempt; want %d rows, %d tried", len(rows), tried, len(failures), downloadMaxConsecutiveTimeouts)
+	if want := downloadConsecutiveLimit(1); len(rows) != len(failures) || tried != want {
+		t.Errorf("%d rows, %d with an attempt; want %d rows, %d tried", len(rows), tried, len(failures), want)
+	}
+}
+
+// G must not trip on a few scattered hung articles (nntp.perl.org, 2 connections: 1122, 1124
+// and 1125 hang, 1123 answers). Their timeouts can complete one after another with no answer
+// in between; the limit scales with the connections (downloadConsecutiveLimit), so the run
+// completes, the progress reaches the end and the three are retries.
+func TestDLArtScatteredHungCompletes(t *testing.T) {
+	const high = 30
+	group := dlFakeNewGroup()
+	hungIDs := map[string]bool{
+		dlFakeMsgID(group, 22): true, // 1122
+		dlFakeMsgID(group, 24): true, // 1124 (23 = 1123 answers)
+		dlFakeMsgID(group, 25): true, // 1125
+	}
+	f := &dlFake{high: high, hungIDs: hungIDs}
+	e := dlFakeSetup(t, group, f, func(cfg *nntp.BackendConfig) {
+		cfg.MaxConns = 2
+		cfg.ReadTimeout = time.Second
+		cfg.ConnectTimeout = 5 * time.Second
+	})
+	if err := e.run(1, high); err != nil {
+		t.Fatalf("DownloadArticles stopped on scattered hung articles: %v", err)
+	}
+	e.wantProgress(high)
+	rows := e.dueRows()
+	if len(rows) != len(hungIDs) {
+		t.Fatalf("fetch_retries = %v, want the %d hung articles", rows, len(hungIDs))
+	}
+	for _, r := range rows {
+		if !hungIDs[r.MessageID] || r.Attempts != 0 {
+			t.Errorf("retry %s (attempts %d): want only the hung articles, 0 attempts", r.MessageID, r.Attempts)
+		}
+	}
+	if got := e.stored(); len(got) != high-len(hungIDs) {
+		t.Errorf("%d stored, want %d", len(got), high-len(hungIDs))
+	}
+}
+
+func TestDownloadConsecutiveLimit(t *testing.T) {
+	for _, c := range []struct{ parallel, want int }{{0, 3}, {1, 3}, {2, 5}, {10, 21}} {
+		if got := downloadConsecutiveLimit(c.parallel); got != c.want {
+			t.Errorf("downloadConsecutiveLimit(%d) = %d, want %d", c.parallel, got, c.want)
+		}
 	}
 }
 

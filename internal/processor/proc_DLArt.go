@@ -64,18 +64,32 @@ var downloadStallFloor = 60 * time.Second
 // bounded steps (taking the item, writing the command, the hand-back).
 const downloadStallMargin = 30 * time.Second
 
-// downloadMaxConsecutiveNoConn: a run stops (progress kept, like an expired login) after this
-// many ARTICLE items in a row failed for lack of a connection (nntp.ErrNoConnection) with no
-// answered ARTICLE in between: the provider is down. A single failed connect among answered
-// ARTICLEs is recorded for a retry (no attempt counted) and the run goes on.
-const downloadMaxConsecutiveNoConn = 3
+// downloadConsecutiveMin is the smallest limit of downloadConsecutiveLimit (one fetcher at a
+// time, as in the retry pass).
+const downloadConsecutiveMin = 3
 
-// downloadMaxConsecutiveTimeouts: a run stops (progress kept, like an outage) after this many
-// ARTICLE exchanges in a row timed out (nntp.ErrArticleTimeout) with no answered ARTICLE in
-// between: the provider hangs on everything, and each hung article would cost a read timeout.
-// A few hung articles between answered ones (nntp.perl.org) are recorded for retries and the
-// run goes on. The retry pass (RetryFetchArticles) stops on the same count.
-const downloadMaxConsecutiveTimeouts = 3
+// downloadConsecutiveLimit returns how many failures of one kind in a row, with no answered
+// ARTICLE (an article, or 430/451) in between, stop a run of parallel concurrent fetchers:
+// max(downloadConsecutiveMin, 2 x parallel + 1). Kinds: no connection (nntp.ErrNoConnection:
+// the provider is down) and ARTICLE timeouts (nntp.ErrArticleTimeout: it hangs on
+// everything). The run then stops like an expired login: progress kept, nothing recorded.
+// Fewer are recorded for retries (forward rows count no attempt) and the run goes on.
+//
+// The count is in completion order. With parallel fetchers, up to parallel articles are in
+// flight when the last answer comes, and timeouts complete a read timeout after their start,
+// so a few scattered hung articles can complete one after another with no answer between
+// them (nntp.perl.org, 2 connections: 1122, 1124 and 1125 hang, 1123 answers; the three
+// timeouts complete in a row). Scaling with the parallelism keeps such ranges completing: a
+// row of 2 x parallel + 1 completions without an answer needs more than parallel hung
+// articles in a row in the order they were handed out (all fetchers busy on hung articles,
+// at least twice over), which is what a provider that hangs on everything does.
+func downloadConsecutiveLimit(parallel int) int {
+	k := 2*parallel + 1
+	if k < downloadConsecutiveMin {
+		k = downloadConsecutiveMin
+	}
+	return k
+}
 
 // satAdd adds non-negative durations, saturating at the largest Duration instead of
 // overflowing.
@@ -423,6 +437,8 @@ func (proc *Processor) DownloadArticles(newsgroup string, DLParChan chan struct{
 	var mismatch int64             // articles the provider served under a foreign Message-ID
 	var runStopped error           // set when the provider's login expired, it is down or hangs: stops this group's run
 	var noConnRun, timeoutRun int  // ErrNoConnection / ErrArticleTimeout items since the last answered ARTICLE
+	// the download workers fetch with up to MaxConns connections at once (cmd/nntp-fetcher)
+	consecutiveLimit := downloadConsecutiveLimit(proc.Pool.Backend.MaxConns)
 	aliveCheck := 5 * time.Second
 	// A run without a finished item for stallLimit (0: no limit) is given up. The limit is
 	// longer than one item may take (downloadStallLimit): a hung or dripping article returns
@@ -520,14 +536,14 @@ forProcessing:
 							break forProcessing
 						}
 						// No connection (dial, DNS, refused, EOF at connect, pool closed):
-						// no ARTICLE was sent. downloadMaxConsecutiveNoConn of them in a row
-						// with no answered ARTICLE in between is an outage: like the 480,
+						// no ARTICLE was sent. consecutiveLimit of them in a row with no
+						// answered ARTICLE in between is an outage: like the 480,
 						// stop the group run once, keep the progress and record nothing;
 						// the next run fetches the range again. Fewer are recorded for a
 						// retry below (no attempt counted) and the run goes on.
 						if errors.Is(item.Error, nntp.ErrNoConnection) {
 							noConnRun++
-							if noConnRun >= downloadMaxConsecutiveNoConn {
+							if noConnRun >= consecutiveLimit {
 								errs++
 								runStopped = item.Error
 								log.Printf("DownloadArticles: '%s' no connection to the provider (%d in a row), stopping group run: %v", newsgroup, noConnRun, item.Error)
@@ -535,11 +551,11 @@ forProcessing:
 							}
 						}
 						// The same for ARTICLE exchanges that timed out (a reply that never
-						// ends or drips): downloadMaxConsecutiveTimeouts in a row with no
-						// answered ARTICLE in between stop the run, a few are retries.
+						// ends or drips): consecutiveLimit in a row with no answered ARTICLE
+						// in between stop the run, fewer are retries.
 						if errors.Is(item.Error, nntp.ErrArticleTimeout) {
 							timeoutRun++
-							if timeoutRun >= downloadMaxConsecutiveTimeouts {
+							if timeoutRun >= consecutiveLimit {
 								errs++
 								runStopped = item.Error
 								log.Printf("DownloadArticles: '%s' %d ARTICLE timeouts in a row, stopping group run: %v", newsgroup, timeoutRun, item.Error)

@@ -41,8 +41,8 @@ var errRetryLocal = errors.New("local failure")
 // (nntp.ErrPoolWaitTimeout) or an expired login (480) ends the fetching: the row that hit it
 // and the rows not tried yet stay as they are (no attempt is counted: nothing was asked for),
 // what was fetched before is still stored and finished, and the error is returned. So does
-// downloadMaxConsecutiveTimeouts ARTICLE timeouts in a row (each of those rows counts its
-// attempt). A local failure (a message-id lookup, the commit barrier) counts no attempt
+// downloadConsecutiveLimit(1) (the pass fetches one article at a time: 3) ARTICLE timeouts in a
+// row (each of those rows counts its attempt). A local failure (a message-id lookup, the commit barrier) counts no attempt
 // either: the row stays due. stop (closed on shutdown) also closes the connection of a
 // running ARTICLE, so the pass returns at once.
 func (proc *Processor) RetryFetchArticles(group string, progress *database.ProgressDB, stop <-chan struct{}) error {
@@ -84,7 +84,7 @@ func (proc *Processor) RetryFetchArticles(group string, progress *database.Progr
 		outcomes = append(outcomes, o)
 		if errors.Is(err, nntp.ErrArticleTimeout) {
 			timeoutRun++
-			if timeoutRun >= downloadMaxConsecutiveTimeouts {
+			if timeoutRun >= downloadConsecutiveLimit(1) { // one ARTICLE at a time: 3
 				stopErr = err
 				log.Printf("[FETCHER] %s/%s retries stopped after %d ARTICLE timeouts in a row: %v", provider, group, timeoutRun, err)
 				break
