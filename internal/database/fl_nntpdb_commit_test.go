@@ -26,6 +26,15 @@ func flNntpdbCounts(sq *SQ3batch, group string) (captured, settled, dropped uint
 	return c.captured, c.settled, c.dropped
 }
 
+// flNntpdbFlushRequested reports whether a flush of group is requested (requestFlush) and not
+// yet taken by the orchestrator.
+func flNntpdbFlushRequested(sq *SQ3batch, group string) bool {
+	sq.commitMu.Lock()
+	defer sq.commitMu.Unlock()
+	_, ok := sq.flushGroups[group]
+	return ok
+}
+
 // flNntpdbNote counts n captures of the task's group, as ProcessArticle does per article.
 func flNntpdbNote(sq *SQ3batch, task *BatchTasks, n int) {
 	for i := 0; i < n; i++ {
@@ -75,11 +84,12 @@ func TestFlNntpdbCommitBarrierCommitted(t *testing.T) {
 	flNntpdbNote(sq, task, n)
 
 	done := flNntpdbWaitAsync(sq, mark, nil, testWait)
-	// the waiter requests a flush (flushReq) while it waits; polled, hang guard testWait
+	// the waiter requests a flush of its own group (requestFlush) while it waits; polled, hang
+	// guard testWait
 	deadline := time.Now().Add(testWait)
-	for !sq.flushReq.Load() {
+	for !flNntpdbFlushRequested(sq, name) {
 		if time.Now().After(deadline) {
-			t.Fatalf("a waiting WaitCommitted did not request a flush (flushReq) within %v", testWait)
+			t.Fatalf("a waiting WaitCommitted did not request a flush of '%s' within %v", name, testWait)
 		}
 		time.Sleep(time.Millisecond)
 	}
@@ -298,8 +308,8 @@ func TestFlNntpdbCommitBarrierConcurrent(t *testing.T) {
 }
 
 // TestFlNntpdbCommitBarrierSharedDB: on the shared database the running orchestrator flushes a
-// batch below the size threshold and the waiter returns nil (flushReq or BatchInterval,
-// whichever comes first: only the result is asserted).
+// batch below the size threshold and the waiter returns nil (its group's flush request or the
+// batch wait, whichever comes first: only the result is asserted).
 func TestFlNntpdbCommitBarrierSharedDB(t *testing.T) {
 	adfOptHierSkipLowEUID(t)
 	db := w0DB(t)

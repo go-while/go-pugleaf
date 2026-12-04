@@ -15,7 +15,7 @@ func TestMboxCmdParallelFlags(t *testing.T) {
 		{"parallel 0", []string{"-parallel", "0", "x.mbox"}},
 		{"parallel 33", []string{"-parallel", "33", "x.mbox"}},
 		{"max-batch 99", []string{"-max-batch", "99", "x.mbox"}},
-		{"max-batch 1001", []string{"-max-batch", "1001", "x.mbox"}},
+		{"max-batch 10001", []string{"-max-batch", "10001", "x.mbox"}},
 		{"max-queue 15", []string{"-max-queue", "15", "x.mbox"}},
 		{"max-queue 100001", []string{"-max-queue", "100001", "x.mbox"}},
 		{"max-queue -1", []string{"-max-queue", "-1", "x.mbox"}},
