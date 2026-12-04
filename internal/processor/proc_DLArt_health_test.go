@@ -15,6 +15,7 @@ import (
 
 	"github.com/go-while/go-pugleaf/internal/common"
 	"github.com/go-while/go-pugleaf/internal/nntp"
+	"github.com/go-while/nntp-testkit/fakeserver"
 )
 
 func TestRunHealthReusedIsNoAnswer(t *testing.T) {
@@ -130,8 +131,10 @@ func TestDLArtRecordModeSilentProviderStops(t *testing.T) {
 func TestDLArtRecordModeNoMoveKeepsStall(t *testing.T) {
 	const high = 5
 	group := dlFakeNewGroup()
-	e := dlFakeSetup(t, group, &dlFake{high: high}, nil)
-	const start, end = 10, 20 // beyond the group: an empty listing
+	// GROUP reports up to 30, but only 1-5 exist: 10-20 is an empty interior range (221, no records)
+	f := &dlFake{high: high, groupNumbers: func(_ int, g fakeserver.Group) fakeserver.Group { g.High = 30; return g }}
+	e := dlFakeSetup(t, group, f, nil)
+	const start, end = 10, 20
 	for i := 0; i < downloadStallRunsForRecord; i++ {
 		if _, err := e.pdb.RecordFetchStall(dlFakeProvider, group, start, time.Now()); err != nil {
 			t.Fatal(err)
