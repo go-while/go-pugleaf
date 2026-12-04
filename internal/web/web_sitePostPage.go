@@ -167,7 +167,7 @@ func (s *WebServer) sitePostPage(c *Context) {
 	maxArticleSizeStr, err := s.DB.GetConfigValue(config.CFG_KEY_WEBPOSTSIZE)
 	if err != nil {
 		log.Printf("Warning: Failed to get WebPostMaxArticleSize config in sitePostPage, using default: %v", err)
-		maxArticleSizeStr = "32768" // fallback to default
+		maxArticleSizeStr = "262144" // fallback to default
 	}
 
 	// Create template data with no errors (this is just displaying the form)

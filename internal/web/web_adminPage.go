@@ -462,7 +462,7 @@ func (s *WebServer) adminPage(c *Context) {
 	webPostMaxSize, err := s.DB.GetConfigValue(config.CFG_KEY_WEBPOSTSIZE)
 	if err != nil {
 		log.Printf("Failed to get WebPostMaxArticleSize: %v", err)
-		webPostMaxSize = "32768" // Default to 32KB on error
+		webPostMaxSize = "262144" // Default to 256KB on error
 	}
 
 	// Get current AbuseMail from database
