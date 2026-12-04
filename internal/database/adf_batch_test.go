@@ -829,10 +829,9 @@ func TestAdfBatchDividerGroupBuffer(t *testing.T) {
 	}
 }
 
-// TestAdfBatchDividerKicks: BatchDivider wakes the orchestrators without blocking. Every
-// maxDBbatch-th queued article pings kickVolume (orchestrator 1 flushes the small groups),
-// and a group that holds a full batch pings kickFull (orchestrator 2 writes it); a pending
-// ping is never doubled and never blocks the divider.
+// TestAdfBatchDividerKicks: BatchDivider wakes orchestrator 2 without blocking: a group that
+// holds a full batch pings kickFull (orchestrator 2 writes it); a pending ping is never doubled
+// and never blocks the divider. Nothing is pinged for the total queued over all groups.
 func TestAdfBatchDividerKicks(t *testing.T) {
 	logs := fuBatchCaptureLog(t)
 	s := adfBatchNewStopDB(t)
@@ -860,14 +859,11 @@ func TestAdfBatchDividerKicks(t *testing.T) {
 	}
 	feed(3)
 	select {
-	case <-sq.kickVolume:
-		t.Fatal("kickVolume before maxDBbatch articles were queued")
 	case <-sq.kickFull:
 		t.Fatal("kickFull before the group's channel was full")
 	case <-time.After(50 * time.Millisecond): // a slow machine only makes this pass more easily
 	}
-	feed(1) // the 4th article: total queued = maxDBbatch and the group's channel is full
-	waitKick(sq.kickVolume, "kickVolume")
+	feed(1) // the 4th article: the group holds a full batch
 	waitKick(sq.kickFull, "kickFull")
 
 	// kick never blocks and keeps at most one pending ping

@@ -100,6 +100,11 @@ type DBConfig struct {
 	MaxDBthreads int    // maximum number of concurrent DB batch threads
 	MaxQueued    int    // maximum number of queued articles for batch processing
 
+	// BatchWait is how long the oldest pending article of a group waits before the batch writer
+	// writes the group's batch (sooner when the group alone has MaxDBbatch articles or a commit
+	// barrier waits for it; see database.BatchInterval). <= 0 uses BatchInterval (3 s).
+	BatchWait time.Duration
+
 	// DisableThreading skips the batch writer's threading phase (threads, thread_cache and
 	// articles.reply_count): only the web view reads them. For a standalone NNTP server
 	// (nntp-server -disable-webserver-post-threads) and bulk imports (mbox-importer

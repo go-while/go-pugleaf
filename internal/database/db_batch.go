@@ -8,19 +8,42 @@ import (
 	"slices"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/go-while/go-pugleaf/internal/history"
 	"github.com/go-while/go-pugleaf/internal/models"
 )
 
-// BatchInterval is the longest a queued article waits for the timer flush of the batch
-// orchestrator (orchestrator 1). With more articles queued it flushes sooner: flushDue.
+// BatchInterval is the default batch wait: how long the oldest pending article of a group waits
+// before orchestrator 1 writes the group's batch (DBConfig.BatchWait <= 0 uses it).
+//
+// A group's pending articles are written, each group on its own, when
+//
+//	(a) the group alone has maxDBbatch articles (orchestrator 2, checkThresholds),
+//	(b) its oldest pending article has waited the batch wait (orchestrator 1, flushDueGroups),
+//	(c) a commit-barrier waiter asked for that group (WaitCommitted -> requestFlush, orchestrator 1),
+//	(d) the database shuts down (orchestrator 1 writes everything).
+//
+// No write is ever triggered by the total queued over all groups. MaxQueued only throttles
+// the producers (the BatchDivider brake); the age rule (b) writes every group that holds
+// articles within the batch wait, so a braked divider is always released.
 var BatchInterval = 3 * time.Second
 
-// minFlushInterval is the shortest gap between two timer flushes (the orchestrator's tick).
+// minFlushInterval is orchestrator 1's tick: how often it looks for groups that are due.
 const minFlushInterval = time.Second / 8
+
+// MinDBbatch and MaxDBbatchCap bound DBConfig.MaxDBbatch, the articles of one group written in
+// one batch. The cap keeps every statement built from a batch under SQLite's 32766 bound
+// parameters (sqliteMaxVariables): the article-number SELECT binds one per article, the
+// reply-count UPDATE three per parent (at most one parent per article); every other statement
+// of the batch writer is prepared per row.
+const (
+	MinDBbatch    = 100
+	MaxDBbatchCap = 10000
+)
+
+// sqliteMaxVariables is SQLITE_MAX_VARIABLE_NUMBER of the bundled SQLite (3.32 and later).
+const sqliteMaxVariables = 32766
 
 // batchChanBatches is how many batches (maxDBbatch articles each) a group's BATCHchan holds.
 // BatchDivider is one goroutine for all groups and waits while a group's channel is full, so
@@ -28,22 +51,6 @@ const minFlushInterval = time.Second / 8
 // the writer drains the current one. The batch writer still drains at most maxDBbatch
 // per batch, and MaxQueued still brakes the total over all groups.
 const batchChanBatches = 2
-
-// flushDue is how long after the last timer flush the next one is due, with queued articles
-// waiting over all groups. Orchestrator 2 writes a group as soon as it alone has maxDBbatch
-// articles; everything below that waited for the full BatchInterval, so an intake spread over
-// thousands of small groups (old spools, a fetcher on many quiet groups) stalled for 3 s
-// between flushes while articles kept coming. The interval now shrinks with the backlog:
-// up to maxDBbatch/4 queued it is BatchInterval, at maxDBbatch a quarter of it, and it never
-// drops below minFlushInterval (3 s, 750 ms, 250 ms at 3x, 125 ms from 6x maxDBbatch).
-func flushDue(queued, maxDBbatch int, interval time.Duration) time.Duration {
-	quarter := max(maxDBbatch/4, 1)
-	if queued <= quarter {
-		return interval
-	}
-	due := time.Duration(int64(interval) * int64(quarter) / int64(queued))
-	return max(due, minFlushInterval)
-}
 
 // kick wakes the orchestrator waiting on ch without ever blocking the sender: ch has room for
 // one wake-up, and a pending one already covers this one.
@@ -119,9 +126,8 @@ type ProcessorInterface interface {
 // SetProcessor sets the threading processor callback interface
 func (sq *SQ3batch) SetProcessor(proc ProcessorInterface) {
 	sq.proc = proc
-	if sq.maxDBbatch > 1000 {
-		//log.Printf("[BATCH] sq.maxDBbatch is set to %d, reduced to 1000 in db_batch", sq.maxDBbatch)
-		sq.maxDBbatch = 1000
+	if sq.maxDBbatch > MaxDBbatchCap {
+		sq.maxDBbatch = MaxDBbatchCap
 	}
 }
 
@@ -132,6 +138,7 @@ type SQ3batch struct {
 	maxDBbatch   int                // limits db batches to avoid mem and sqlite limits
 	maxDBthreads int                // limits number of concurrent db batch threads
 	maxQueued    int                // limits number of queued articles for batch processing
+	batchWait    time.Duration      // how long a group's oldest pending article waits (rule (b)); 0: BatchInterval
 	retryGrace   time.Duration      // grace of the retry loops of processNewsgroupBatch; 0: batchShutdownGrace
 
 	GMux               sync.RWMutex           // Mutex for TasksMap to ensure thread safety
@@ -156,20 +163,18 @@ type SQ3batch struct {
 	groupNames map[string]*string
 
 	// Commit barrier (db_batch_commit.go, A-tools-5b): per-group captured/settled/dropped
-	// counters under the leaf lock commitMu, never expired (like groupNames). flushReq asks
-	// StartOrch to flush the pending batches at its next 125 ms tick instead of waiting for
-	// BatchInterval.
-	commitMu sync.Mutex
-	commits  map[string]*commitCounters
-	flushReq atomic.Bool
+	// counters under the leaf lock commitMu, never expired (like groupNames). flushGroups
+	// (commitMu) holds the groups a WaitCommitted caller asked for (rule (c)): StartOrch
+	// writes exactly those groups at its next 125 ms tick instead of waiting for the batch wait.
+	commitMu    sync.Mutex
+	commits     map[string]*commitCounters
+	flushGroups map[string]struct{}
 
-	// Wake-ups of the orchestrators (cap 1, sent without blocking by BatchDivider): kickFull
-	// when a group holds a full batch or its BATCHchan is full (orchestrator 2 writes it now
-	// instead of after its adaptive sleep; while the channel is full the divider, and every
-	// producer behind it, waits), kickVolume each time the total queued crosses another maxDBbatch (orchestrator 1
-	// flushes the small groups then instead of waiting for flushDue).
-	kickFull   chan struct{}
-	kickVolume chan struct{}
+	// Wake-up of orchestrator 2 (cap 1, sent without blocking by BatchDivider) when a group
+	// holds a full batch or its BATCHchan is full: orchestrator 2 writes it now instead of
+	// after its adaptive sleep (while the channel is full the divider, and every producer
+	// behind it, waits).
+	kickFull chan struct{}
 
 	// testAfterInsertCommit, when set (tests only), runs in processOverviewBatch after the
 	// insert transaction committed and before the article numbers are selected; an error it
@@ -185,13 +190,17 @@ type BatchTasks struct {
 	BATCHchan       chan *models.Article // Single channel for all batch items
 	BATCHprocessing bool                 // Flag to indicate if batch processing is ongoing
 	Expires         time.Time
+	// pendingSince is when the oldest article now in BATCHchan was routed there (zero: none
+	// known). BatchDivider sets it when it is zero, processNewsgroupBatch clears it once the
+	// channel is empty after a drain or restarts it for what is left (rule (b) of BatchInterval).
+	pendingSince time.Time
 }
 
 func NewSQ3batch(db *Database) *SQ3batch {
-	if db.dbconfig.MaxDBbatch < 100 {
-		db.dbconfig.MaxDBbatch = 100 // hardcoded lower limit
-	} else if db.dbconfig.MaxDBbatch > 1000 {
-		db.dbconfig.MaxDBbatch = 1000 // hardcoded upper limit
+	if db.dbconfig.MaxDBbatch < MinDBbatch {
+		db.dbconfig.MaxDBbatch = MinDBbatch // hardcoded lower limit
+	} else if db.dbconfig.MaxDBbatch > MaxDBbatchCap {
+		db.dbconfig.MaxDBbatch = MaxDBbatchCap // hardcoded upper limit
 	}
 	if db.dbconfig.MaxDBthreads < 1 {
 		db.dbconfig.MaxDBthreads = 1 // hardcoded lower limit
@@ -203,11 +212,16 @@ func NewSQ3batch(db *Database) *SQ3batch {
 	} else if db.dbconfig.MaxQueued > 100000 {
 		db.dbconfig.MaxQueued = 100000 // hardcoded upper limit
 	}
+	batchWait := db.dbconfig.BatchWait
+	if batchWait <= 0 {
+		batchWait = BatchInterval
+	}
 	batch := &SQ3batch{
 		db:                 db,
 		maxDBbatch:         db.dbconfig.MaxDBbatch,
 		maxDBthreads:       db.dbconfig.MaxDBthreads,
 		maxQueued:          db.dbconfig.MaxQueued,
+		batchWait:          batchWait,
 		TasksMap:           make(map[string]*BatchTasks, 128), // Initialize TasksMap
 		TmpTasksChans:      make(chan chan *BatchTasks, 128),
 		TmpArticleSlices:   make(chan []*models.Article, 128),
@@ -217,7 +231,6 @@ func NewSQ3batch(db *Database) *SQ3batch {
 		LPending:           make(chan struct{}, 1),
 		dividerChan:        make(chan *models.Article, 128),
 		kickFull:           make(chan struct{}, 1),
-		kickVolume:         make(chan struct{}, 1),
 		groupNames:         make(map[string]*string, 128),
 	}
 	batch.orchestrator = NewBatchOrchestrator(batch)
@@ -527,6 +540,13 @@ fill:
 	//start := time.Now()
 
 	log.Printf("[BATCH] processAllPendingBatches! %d newsgroups toProcess: total %d articles queued", len(tasksToProcess), queued)
+	sq.runPendingTasks(tasksToProcess, wgProcessAllBatches)
+	return
+}
+
+// runPendingTasks writes the batch of every task in tasksToProcess (skipping empty and busy
+// ones), at most maxDBthreads at once, and returns when they are done. The caller holds LPending.
+func (sq *SQ3batch) runPendingTasks(tasksToProcess chan *BatchTasks, wgProcessAllBatches *sync.WaitGroup) {
 	//doWork:
 	//log.Printf("[BATCH-DEBUG] processAllPendingBatches: entering doWork loop, toProcess=%d", toProcess)
 	//startLoop := time.Now() // Reset start time for each iteration
@@ -577,7 +597,72 @@ process:
 	} // end for tasksToProcess
 	//log.Printf("[BATCH] processAllPendingBatches: launched %d goroutines, remaining tasks %d / %d, done %d", launched, len(tasksToProcess)-toProcess, len(tasksToProcess), len(doneProcessing))
 	wgProcessAllBatches.Wait() // Wait for all goroutines to finish
-	return
+}
+
+// groupFlushDue reports whether orchestrator 1 writes a group's pending articles now (rules
+// (b) and (c) of BatchInterval): the group has pending articles and a commit-barrier waiter
+// asked for it, or its oldest pending article (since) has waited wait at now. A zero since
+// with pending articles counts as due: the age is unknown (BatchDivider sets it around every
+// send, so this is at most a moment), and an unknown age must never strand the articles.
+// The total queued over all groups plays no part.
+func groupFlushDue(pending int, since, now time.Time, wait time.Duration, requested bool) bool {
+	if pending <= 0 {
+		return false
+	}
+	if requested || since.IsZero() {
+		return true
+	}
+	return now.Sub(since) >= wait
+}
+
+// dueGroups returns the tasks that orchestrator 1 writes at now: every group not being written
+// whose groupFlushDue holds, with requested the groups commit-barrier waiters asked for.
+func (sq *SQ3batch) dueGroups(now time.Time, requested map[string]struct{}) []*BatchTasks {
+	var due []*BatchTasks
+	sq.GMux.RLock()
+	defer sq.GMux.RUnlock()
+	for name, task := range sq.TasksMap {
+		_, req := requested[name]
+		task.Mux.RLock()
+		ok := !task.BATCHprocessing && groupFlushDue(len(task.BATCHchan), task.pendingSince, now, sq.groupWait(), req)
+		task.Mux.RUnlock()
+		if ok {
+			due = append(due, task)
+		}
+	}
+	return due
+}
+
+// groupWait is the batch wait of rule (b): DBConfig.BatchWait, or BatchInterval when unset.
+func (sq *SQ3batch) groupWait() time.Duration {
+	if sq.batchWait > 0 {
+		return sq.batchWait
+	}
+	return BatchInterval
+}
+
+// flushDueGroups is orchestrator 1's tick outside shutdown: it takes the groups requested by
+// commit-barrier waiters and writes every group that is due (dueGroups), each on its own, and
+// returns how many groups it handed to the writer. Groups that are not due stay pending,
+// however many articles are queued over all groups.
+func (sq *SQ3batch) flushDueGroups(wg *sync.WaitGroup, now time.Time) int {
+	requested := sq.takeFlushRequests()
+	due := sq.dueGroups(now, requested)
+	if len(due) == 0 {
+		return 0
+	}
+	if !sq.LockPending() {
+		log.Printf("[BATCH] flushDueGroups: LockPending failed")
+		return 0 // a waiter asks again at its next tick, the age rule holds on
+	}
+	defer sq.ReturnPending()
+	tasksToProcess := make(chan *BatchTasks, len(due))
+	for _, task := range due {
+		tasksToProcess <- task
+	}
+	log.Printf("[BATCH] flushDueGroups: %d newsgroups due (%d requested)", len(due), len(requested))
+	sq.runPendingTasks(tasksToProcess, wg)
+	return len(due)
 }
 
 func (sq *SQ3batch) returnModelsArticleSlice(batches []*models.Article) {
@@ -877,6 +962,15 @@ drainChannel:
 			break drainChannel // Channel empty
 		}
 	}
+	// rule (b): an empty channel has no age; what is left after a full batch (or arrived during
+	// the drain) starts a new batch wait now
+	task.Mux.Lock()
+	if len(task.BATCHchan) == 0 {
+		task.pendingSince = time.Time{}
+	} else {
+		task.pendingSince = time.Now()
+	}
+	task.Mux.Unlock()
 
 	if len(batches) == 0 {
 		return
@@ -2068,17 +2162,14 @@ type threadCacheUpdateData struct {
 }
 
 type BatchOrchestrator struct {
-	// Configuration
-	BatchInterval time.Duration // Timer interval for fallback processing
-	mux           sync.RWMutex
+	mux sync.RWMutex
 	// Control
 	batch *SQ3batch
 }
 
 func NewBatchOrchestrator(batch *SQ3batch) *BatchOrchestrator {
 	return &BatchOrchestrator{
-		batch:         batch,
-		BatchInterval: BatchInterval, // Set to the global BatchInterval
+		batch: batch,
 	}
 }
 
@@ -2088,21 +2179,15 @@ func (o *BatchOrchestrator) StartOrch() {
 	go o.batch.BatchDivider()
 	defer o.batch.db.WG.Done() // (defer MainWG)
 	defer log.Printf("[ORCHESTRATOR1] Exiting timer goroutine (defer MainWG)")
-	lastFlush := time.Now() // Fixed: initialize to current time, not future time
 	var wgProcessAllBatches sync.WaitGroup
 	ShutDownCounter := DefaultShutDownCounter
 	wantShutdown := false
 	tick := time.NewTimer(minFlushInterval)
 	defer tick.Stop()
-	kicked := false // BatchDivider reported another maxDBbatch queued (kickVolume)
 wait:
 	for {
-		tick.Reset(minFlushInterval) // 125 ms, or sooner when kicked
-		select {
-		case <-o.batch.kickVolume:
-			kicked = true
-		case <-tick.C:
-		}
+		tick.Reset(minFlushInterval) // 125 ms
+		<-tick.C
 	nosleep:
 		if o.batch.db.IsDBshutdown() {
 			if ShutDownCounter == DefaultShutDownCounter || ShutDownCounter%10 == 0 {
@@ -2125,22 +2210,9 @@ wait:
 			}
 		}
 		if !wantShutdown {
-			// flushReq: a WaitCommitted caller waits for the pending batches (commit barrier)
-			// the more is queued, the sooner the timer flush is due (flushDue)
-			o.batch.GMux.RLock()
-			queued := o.batch.queued
-			o.batch.GMux.RUnlock()
-			due := flushDue(queued, o.batch.maxDBbatch, o.BatchInterval)
-			volume := kicked && queued >= o.batch.maxDBbatch
-			kicked = false
-			if volume || (queued > 0 && time.Since(lastFlush) > due) || time.Since(lastFlush) > o.BatchInterval || o.batch.flushReq.Swap(false) {
-				lastFlush = time.Now()
-				//log.Printf("[ORCHESTRATOR1] Timer triggered - processing all pending batches smaller than sq.maxDBbatch")
-			loop:
-				if o.batch.processAllPendingBatches(&wgProcessAllBatches, o.batch.maxDBbatch-1) {
-					goto loop
-				}
-			}
+			// each group on its own: the groups commit-barrier waiters asked for and the
+			// groups whose oldest pending article has waited the batch wait (flushDueGroups)
+			o.batch.flushDueGroups(&wgProcessAllBatches, time.Now())
 		}
 	}
 }
@@ -2295,6 +2367,11 @@ fillQ:
 // down to 20 % (A-db-9). The target task is looked up (and renewed) only after the brake,
 // right before the send, so a long brake cannot leave it expired (A-db-5). Each newsgroup
 // channel is created lazily on first use.
+//
+// The brake only throttles: it never writes a group. It cannot deadlock, because every group
+// that holds articles is written within the batch wait by its own age (rule (b) of
+// BatchInterval), sooner when it is full or a waiter asks for it, so the live count always
+// falls to the release point.
 // It returns when the Database's background stop channel is closed (Shutdown).
 func (sq *SQ3batch) BatchDivider() {
 	stop := sq.db.backgroundStop()
@@ -2351,11 +2428,7 @@ func (sq *SQ3batch) BatchDivider() {
 		// subtract it before it was added.
 		sq.GMux.Lock()
 		sq.queued++
-		volume := sq.queued%sq.maxDBbatch == 0
 		sq.GMux.Unlock()
-		if volume {
-			kick(sq.kickVolume)
-		}
 		select {
 		case tasks.BATCHchan <- article:
 		default:
@@ -2372,6 +2445,13 @@ func (sq *SQ3batch) BatchDivider() {
 				return
 			}
 		}
+		// dividerTasks set pendingSince before the send; a writer that emptied the channel in
+		// between cleared it, so set it again now that the article is in the channel
+		tasks.Mux.Lock()
+		if tasks.pendingSince.IsZero() {
+			tasks.pendingSince = time.Now()
+		}
+		tasks.Mux.Unlock()
 		if len(tasks.BATCHchan) >= sq.maxDBbatch {
 			kick(sq.kickFull) // a full batch is waiting: write it now
 		}
@@ -2400,6 +2480,9 @@ func (sq *SQ3batch) dividerTasks(newsgroup string) *BatchTasks {
 		tasks.Mux.Lock()
 		if tasks.BATCHchan == nil {
 			tasks.BATCHchan = make(chan *models.Article, sq.batchChanCap())
+		}
+		if tasks.pendingSince.IsZero() {
+			tasks.pendingSince = time.Now() // the article about to be sent starts the batch wait
 		}
 		tasks.Expires = time.Now().Add(120 * time.Second)
 		tasks.Mux.Unlock()
