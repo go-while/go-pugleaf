@@ -388,7 +388,7 @@ func (proc *Processor) DownloadArticles(newsgroup string, DLParChan chan struct{
 	var dups, lastDups, gots, lastGots, notf, lastNotf, errs, lastErrs int64
 	var failures map[string]string // temporary ARTICLE failures to save with the cursor
 	var mismatch int64             // articles the provider served under a foreign Message-ID
-	var authFailed error           // set when the provider's login expired: stops this group's run
+	var runStopped error           // set when the provider's login expired or no connection: stops this group's run
 	aliveCheck := 5 * time.Second
 	// A run without a finished item for stallLimit is given up. The limit is longer than one
 	// ARTICLE may take before the client's read timeout ends it: a hung article (a provider
@@ -479,8 +479,19 @@ forProcessing:
 						// (plan fetcher-hostile-peer, design point 2).
 						if errors.Is(item.Error, nntp.ErrAuthRequired) {
 							errs++
-							authFailed = item.Error
+							runStopped = item.Error
 							log.Printf("DownloadArticles: '%s' provider authentication expired, stopping group run: %v", newsgroup, item.Error)
+							break forProcessing
+						}
+						// No connection (dial, DNS, refused, EOF at connect, pool wait
+						// timeout, pool closed): no ARTICLE was sent, so this says nothing
+						// about the article, and the following ones fail the same way.
+						// Like the 480: stop the group run once, keep the progress and
+						// record no retry; the next run fetches the range again.
+						if errors.Is(item.Error, nntp.ErrNoConnection) {
+							errs++
+							runStopped = item.Error
+							log.Printf("DownloadArticles: '%s' no connection to the provider, stopping group run: %v", newsgroup, item.Error)
 							break forProcessing
 						}
 						if item.MessageID != nil {
@@ -543,9 +554,9 @@ forProcessing:
 			}
 		}
 	} // end for processing routine (counts only)
-	if authFailed != nil {
+	if runStopped != nil {
 		// the progress stays where it was: the rest of the range was never fetched
-		return fmt.Errorf("DownloadArticles: '%s' %d-%d stopped: %w", newsgroup, start, end, authFailed)
+		return fmt.Errorf("DownloadArticles: '%s' %d-%d stopped: %w", newsgroup, start, end, runStopped)
 	}
 	if common.WantShutdown() {
 		return fmt.Errorf("DownloadArticles: common.WantShutdown() group '%s'", newsgroup)

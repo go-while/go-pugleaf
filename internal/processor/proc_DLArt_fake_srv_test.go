@@ -118,6 +118,12 @@ type dlFake struct {
 	hungClosed atomic.Int64
 	hungReused atomic.Int64
 
+	// refuseFrom > 0: from the refuseFrom-th connection on (accept order, from 1) the
+	// provider closes every connection right after the greeting (an EOF at connect).
+	// refused counts them.
+	refuseFrom int
+	refused    atomic.Int64
+
 	// deadline bounds the endless writer; 0: dlFakeDeadline.
 	deadline time.Duration
 
@@ -147,6 +153,10 @@ func dlFakeStart(t *testing.T, f *dlFake) *fakeserver.Server {
 
 // handle serves one connection: the subset of RFC 3977 that DownloadArticles uses.
 func (f *dlFake) handle(c *fakeserver.Conn) {
+	if f.refuseFrom > 0 && c.ID() >= f.refuseFrom {
+		f.refused.Add(1)
+		return // the server closes the connection after the greeting
+	}
 	authOK := f.user == ""
 	group := ""
 	for {

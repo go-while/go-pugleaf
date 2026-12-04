@@ -57,6 +57,21 @@ var ErrNewsgroupNotFound = fmt.Errorf("newsgroup not found")
 var ErrArticleNotFound = fmt.Errorf("article not found")
 var ErrArticleRemoved = fmt.Errorf("article removed (DMCA)")
 
+// ErrNoConnection is wrapped by Pool.GetArticle when it had no connection to send ARTICLE on:
+// the pool is closed, it could not create a connection (dial, DNS, refused, TLS, greeting,
+// AUTHINFO, MODE READER, EOF at connect) or the wait for a free slot timed out. No ARTICLE
+// was sent, so it says nothing about the article: the fetcher stops the group run and keeps
+// the progress instead of recording the article for a retry. errors.Is still finds the
+// cause (e.g. ErrAuthRequired) as well.
+var ErrNoConnection = errors.New("nntp: no connection to the provider")
+
+// noConnectionError wraps the error of a failed pool.Get with ErrNoConnection; its text is
+// the cause's text.
+type noConnectionError struct{ err error }
+
+func (e *noConnectionError) Error() string   { return e.err.Error() }
+func (e *noConnectionError) Unwrap() []error { return []error{ErrNoConnection, e.err} }
+
 // NewPool creates a new connection pool
 func NewPool(cfg *BackendConfig) *Pool {
 	pool := &Pool{
@@ -213,18 +228,20 @@ func (pool *Pool) streamXHdr(client *BackendConn, group string, header string, s
 	return nil
 }
 
+// GetArticle fetches one article by message-id over a pooled connection. An error before
+// ARTICLE was sent (no connection) wraps ErrNoConnection.
 func (pool *Pool) GetArticle(messageID *string, bulkmode bool) (*models.Article, error) {
 	pool.mux.RLock()
 	if pool.closed {
 		pool.mux.RUnlock()
-		return nil, fmt.Errorf("connection pool is closed")
+		return nil, &noConnectionError{err: fmt.Errorf("connection pool is closed")}
 	}
 	pool.mux.RUnlock()
 
 	// Get a connection from the pool
 	client, err := pool.Get(MODE_READER_MV)
 	if err != nil {
-		return nil, fmt.Errorf("failed to get connection: %w", err)
+		return nil, &noConnectionError{err: fmt.Errorf("failed to get connection: %w", err)}
 	}
 
 	article, err := client.GetArticle(messageID, bulkmode)
