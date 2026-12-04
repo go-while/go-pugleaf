@@ -27,6 +27,10 @@ import (
 // No write is ever triggered by the total queued over all groups. MaxQueued only throttles
 // the producers (the BatchDivider brake); the age rule (b) writes every group that holds
 // articles within the batch wait, so a braked divider is always released.
+//
+// The age of a group is that of its oldest pending article, tracked per group, not per
+// article: the articles left in the channel after a full batch (a) start a new batch wait, so
+// they can wait up to about twice the batch wait.
 var BatchInterval = 3 * time.Second
 
 // minFlushInterval is orchestrator 1's tick: how often it looks for groups that are due.
@@ -40,6 +44,12 @@ const minFlushInterval = time.Second / 8
 const (
 	MinDBbatch    = 100
 	MaxDBbatchCap = 10000
+)
+
+// MinQueued and MaxQueuedCap bound DBConfig.MaxQueued (NewSQ3batch clamps it).
+const (
+	MinQueued    = 16
+	MaxQueuedCap = 100000
 )
 
 // sqliteMaxVariables is SQLITE_MAX_VARIABLE_NUMBER of the bundled SQLite (3.32 and later).
@@ -207,10 +217,10 @@ func NewSQ3batch(db *Database) *SQ3batch {
 	} else if db.dbconfig.MaxDBthreads > 256 {
 		db.dbconfig.MaxDBthreads = 256 // hardcoded upper limit
 	}
-	if db.dbconfig.MaxQueued < 16 {
-		db.dbconfig.MaxQueued = 16 // hardcoded lower limit
-	} else if db.dbconfig.MaxQueued > 100000 {
-		db.dbconfig.MaxQueued = 100000 // hardcoded upper limit
+	if db.dbconfig.MaxQueued < MinQueued {
+		db.dbconfig.MaxQueued = MinQueued // hardcoded lower limit
+	} else if db.dbconfig.MaxQueued > MaxQueuedCap {
+		db.dbconfig.MaxQueued = MaxQueuedCap // hardcoded upper limit
 	}
 	batchWait := db.dbconfig.BatchWait
 	if batchWait <= 0 {
@@ -2371,7 +2381,10 @@ fillQ:
 // The brake only throttles: it never writes a group. It cannot deadlock, because every group
 // that holds articles is written within the batch wait by its own age (rule (b) of
 // BatchInterval), sooner when it is full or a waiter asks for it, so the live count always
-// falls to the release point.
+// falls to the release point. One brake lasts at most about one batch wait, but a producer
+// queued behind several brakes (the captures wait in order) can wait several; a tool with a
+// long batch wait sizes MaxQueued so that the brake does not engage in normal operation
+// (nntp-fetcher -batch-wait raises -max-queue).
 // It returns when the Database's background stop channel is closed (Shutdown).
 func (sq *SQ3batch) BatchDivider() {
 	stop := sq.db.backgroundStop()
