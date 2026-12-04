@@ -201,6 +201,64 @@ func TestDLArtScatteredHungCompletes(t *testing.T) {
 	}
 }
 
+// A range with a long run of hung articles: the first downloadStallRunsForRecord runs stop
+// for consecutive timeouts (each counted in fetch_stalls at the range start, progress kept,
+// nothing recorded); the next run is in record mode: it completes, the hung articles are
+// retries without attempts, the progress reaches the end and the stall row is gone.
+func TestDLArtStalledRangeRecordMode(t *testing.T) {
+	const high = 16
+	group := dlFakeNewGroup()
+	hungIDs := make(map[string]bool)
+	for n := int64(5); n <= high; n++ {
+		hungIDs[dlFakeMsgID(group, n)] = true
+	}
+	f := &dlFake{high: high, hungIDs: hungIDs}
+	e := dlFakeSetup(t, group, f, func(cfg *nntp.BackendConfig) {
+		cfg.ReadTimeout = time.Second
+		cfg.ConnectTimeout = 5 * time.Second
+	})
+	stalls := func() int {
+		t.Helper()
+		n, err := e.pdb.FetchStalls(dlFakeProvider, group, 1)
+		if err != nil {
+			t.Fatalf("FetchStalls: %v", err)
+		}
+		return n
+	}
+	for run := 1; run <= downloadStallRunsForRecord; run++ {
+		if err := e.run(1, high); !errors.Is(err, nntp.ErrArticleTimeout) {
+			t.Fatalf("run %d: error %v, want a stop wrapping nntp.ErrArticleTimeout", run, err)
+		}
+		e.wantProgress(0)
+		if rows := e.dueRows(); len(rows) != 0 {
+			t.Fatalf("run %d: fetch_retries %v after a stopped run, want none", run, rows)
+		}
+		if n := stalls(); n != run {
+			t.Fatalf("run %d: %d stalls counted, want %d", run, n, run)
+		}
+	}
+
+	if err := e.run(1, high); err != nil {
+		t.Fatalf("record-mode run: %v", err)
+	}
+	e.wantProgress(high)
+	rows := e.dueRows()
+	if len(rows) != len(hungIDs) {
+		t.Fatalf("fetch_retries = %d rows, want the %d hung articles", len(rows), len(hungIDs))
+	}
+	for _, r := range rows {
+		if !hungIDs[r.MessageID] || r.Attempts != 0 {
+			t.Errorf("retry %s (attempts %d): want only the hung articles, 0 attempts", r.MessageID, r.Attempts)
+		}
+	}
+	if got := e.stored(); len(got) != high-len(hungIDs) {
+		t.Errorf("%d stored, want %d", len(got), high-len(hungIDs))
+	}
+	if n := stalls(); n != 0 {
+		t.Errorf("%d stalls left after the record-mode run, want the row gone", n)
+	}
+}
+
 func TestDownloadConsecutiveLimit(t *testing.T) {
 	for _, c := range []struct{ parallel, want int }{{0, 3}, {1, 3}, {2, 5}, {10, 21}} {
 		if got := downloadConsecutiveLimit(c.parallel); got != c.want {

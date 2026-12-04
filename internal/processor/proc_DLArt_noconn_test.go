@@ -53,6 +53,10 @@ func TestDLArtNoConnectionStopsRun(t *testing.T) {
 	if err != nil || len(due) != 0 {
 		t.Fatalf("fetch_retries after a connection failure: %v, %v (want none)", due, err)
 	}
+	// an outage stop is not a stalled range: it never leads to record mode
+	if stops, err := e.pdb.FetchStalls(dlFakeProvider, group, 1); err != nil || stops != 0 {
+		t.Fatalf("fetch_stalls after an outage stop: %d, %v (want 0)", stops, err)
+	}
 
 	// rows already in fetch_retries: a connection failure counts no attempt
 	ids := map[string]string{dlFakeMsgID(group, 3): "cut off ARTICLE", dlFakeMsgID(group, 4): "cut off ARTICLE"}

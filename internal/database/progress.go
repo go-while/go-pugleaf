@@ -84,6 +84,15 @@ CREATE TABLE IF NOT EXISTS fetch_retries (
 ) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS idx_fetch_retries_due ON fetch_retries(backend_name, next_attempt)
 WHERE next_attempt IS NOT NULL;
+
+CREATE TABLE IF NOT EXISTS fetch_stalls (
+ backend_name TEXT NOT NULL,
+ newsgroup_name TEXT NOT NULL,
+ start_article INTEGER NOT NULL,
+ stops INTEGER NOT NULL DEFAULT 0,
+ last_stop INTEGER NOT NULL,
+ PRIMARY KEY (backend_name, newsgroup_name)
+) WITHOUT ROWID;
 `
 
 // initSchema creates the progress tracking table
@@ -129,11 +138,22 @@ ON CONFLICT(backend_name, newsgroup_name) DO UPDATE SET
 	updated_at = excluded.updated_at
 `
 
-// UpdateProgress updates the fetching progress for a newsgroup on a backend
+// query_clearPassedStall deletes the fetch_stalls row of a group whose cursor moved to or past
+// its start article (the range that stalled is done).
+const query_clearPassedStall = `DELETE FROM fetch_stalls WHERE backend_name=? AND newsgroup_name=? AND start_article<=?`
+
+// UpdateProgress updates the fetching progress for a newsgroup on a backend. A fetch_stalls row
+// whose range start the cursor reaches is deleted in the same transaction.
 func (p *ProgressDB) UpdateProgress(backendName, newsgroupName string, lastArticle int64) error {
 	//p.mux.Lock()
 	//defer p.mux.Unlock()
-	_, err := RetryableExec(p.db, query_UpdateProgress, backendName, newsgroupName, lastArticle)
+	err := RetryableTransactionExec(p.db, func(tx *sql.Tx) error {
+		if _, err := tx.Exec(query_UpdateProgress, backendName, newsgroupName, lastArticle); err != nil {
+			return err
+		}
+		_, err := tx.Exec(query_clearPassedStall, backendName, newsgroupName, lastArticle)
+		return err
+	})
 	if err != nil {
 		return fmt.Errorf("failed to update progress: %w", err)
 	}
@@ -154,13 +174,67 @@ func (p *ProgressDB) UpdateFetchProgress(provider, group string, end int64, fail
 				return err
 			}
 		}
-		_, err := tx.Exec(query_UpdateProgress, provider, group, end)
+		if _, err := tx.Exec(query_UpdateProgress, provider, group, end); err != nil {
+			return err
+		}
+		_, err := tx.Exec(query_clearPassedStall, provider, group, end)
 		return err
 	})
 	if err != nil {
 		return fmt.Errorf("checkpoint fetch progress and retries: %w", err)
 	}
 	log.Printf("Updated progress: %s/%s -> article %d (%d failed ARTICLE requests recorded)", provider, group, end, len(failures))
+	return nil
+}
+
+// fetch_stalls counts, per provider and group, the runs that were stopped at the same range
+// start because the provider hung on ARTICLE after ARTICLE (the fetcher's consecutive-timeout
+// stop). A range that stalls again and again is then fetched in record mode, so a long run of
+// hung articles cannot freeze a group's cursor for good. One row per group: a stop at another
+// start begins the count again; the row goes when the cursor reaches its start
+// (UpdateProgress, UpdateFetchProgress) or by ClearFetchStall.
+
+// RecordFetchStall counts one stopped run of provider/group at range start start and returns
+// the stops counted at that start so far (1 after the first, or after a stop at another start).
+func (p *ProgressDB) RecordFetchStall(provider, group string, start int64, now time.Time) (int, error) {
+	var stops int
+	err := RetryableTransactionExec(p.db, func(tx *sql.Tx) error {
+		if _, err := tx.Exec(`INSERT INTO fetch_stalls (backend_name,newsgroup_name,start_article,stops,last_stop)
+ VALUES (?,?,?,1,?)
+ ON CONFLICT(backend_name,newsgroup_name) DO UPDATE SET
+  stops = CASE WHEN fetch_stalls.start_article = excluded.start_article THEN fetch_stalls.stops+1 ELSE 1 END,
+  start_article = excluded.start_article,
+  last_stop = excluded.last_stop`, provider, group, start, now.Unix()); err != nil {
+			return err
+		}
+		return tx.QueryRow(`SELECT stops FROM fetch_stalls WHERE backend_name=? AND newsgroup_name=?`, provider, group).Scan(&stops)
+	})
+	if err != nil {
+		return 0, fmt.Errorf("record fetch stall %s/%s at %d: %w", provider, group, start, err)
+	}
+	return stops, nil
+}
+
+// FetchStalls returns the stopped runs counted for provider/group at range start start (0 when
+// none, or when the row counts another start).
+func (p *ProgressDB) FetchStalls(provider, group string, start int64) (int, error) {
+	var stops int
+	err := RetryableQueryRowScan(p.db, `SELECT stops FROM fetch_stalls WHERE backend_name=? AND newsgroup_name=? AND start_article=?`,
+		[]interface{}{provider, group, start}, &stops)
+	if err == sql.ErrNoRows {
+		return 0, nil
+	}
+	if err != nil {
+		return 0, fmt.Errorf("fetch stalls %s/%s at %d: %w", provider, group, start, err)
+	}
+	return stops, nil
+}
+
+// ClearFetchStall deletes the fetch_stalls row of provider/group.
+func (p *ProgressDB) ClearFetchStall(provider, group string) error {
+	if _, err := RetryableExec(p.db, `DELETE FROM fetch_stalls WHERE backend_name=? AND newsgroup_name=?`, provider, group); err != nil {
+		return fmt.Errorf("clear fetch stall %s/%s: %w", provider, group, err)
+	}
 	return nil
 }
 

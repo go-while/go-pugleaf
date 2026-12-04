@@ -83,6 +83,32 @@ const downloadConsecutiveMin = 3
 // row of 2 x parallel + 1 completions without an answer needs more than parallel hung
 // articles in a row in the order they were handed out (all fetchers busy on hung articles,
 // at least twice over), which is what a provider that hangs on everything does.
+// downloadStallRunsForRecord: after this many runs stopped at the same range start for
+// consecutive ARTICLE timeouts (database fetch_stalls), the next run of that range is in
+// record mode: timeouts are per-article failures (fetch_retries, with the retry backoff), the
+// run does not stop for them, completes and moves the progress. So a long run of hung
+// articles inside a good group costs a few stopped runs, not the group's cursor for good.
+const downloadStallRunsForRecord = 3
+
+// downloadRecordMode reports whether the run of provider/group from start is in record mode
+// (downloadStallRunsForRecord stops counted at start) and logs it once. A nil progressDB or a
+// read error means no record mode.
+func (proc *Processor) downloadRecordMode(progressDB *database.ProgressDB, provider, group string, start, end int64) bool {
+	if progressDB == nil {
+		return false
+	}
+	stops, err := progressDB.FetchStalls(provider, group, start)
+	if err != nil {
+		log.Printf("DownloadArticles: '%s' %v", group, err)
+		return false
+	}
+	if stops < downloadStallRunsForRecord {
+		return false
+	}
+	log.Printf("DownloadArticles: provider '%s' group '%s' range %d-%d in record mode after %d stopped runs: ARTICLE timeouts are recorded as retries", provider, group, start, end, stops)
+	return true
+}
+
 func downloadConsecutiveLimit(parallel int) int {
 	k := 2*parallel + 1
 	if k < downloadConsecutiveMin {
@@ -439,6 +465,14 @@ func (proc *Processor) DownloadArticles(newsgroup string, DLParChan chan struct{
 	var noConnRun, timeoutRun int  // ErrNoConnection / ErrArticleTimeout items since the last answered ARTICLE
 	// the download workers fetch with up to MaxConns connections at once (cmd/nntp-fetcher)
 	consecutiveLimit := downloadConsecutiveLimit(proc.Pool.Backend.MaxConns)
+	providerName := ""
+	if p := proc.Pool.Backend.Provider; p != nil {
+		providerName = p.Name
+	}
+	// record mode: this range start was stopped downloadStallRunsForRecord times for ARTICLE
+	// timeouts in a row; this run records timeouts as retries instead of stopping again
+	recordMode := proc.downloadRecordMode(progressDB, providerName, newsgroup, start, end)
+	var timeoutStop bool // runStopped by consecutive ARTICLE timeouts (counted in fetch_stalls)
 	aliveCheck := 5 * time.Second
 	// A run without a finished item for stallLimit (0: no limit) is given up. The limit is
 	// longer than one item may take (downloadStallLimit): a hung or dripping article returns
@@ -552,12 +586,14 @@ forProcessing:
 						}
 						// The same for ARTICLE exchanges that timed out (a reply that never
 						// ends or drips): consecutiveLimit in a row with no answered ARTICLE
-						// in between stop the run, fewer are retries.
+						// in between stop the run, fewer are retries. In record mode they
+						// are all retries and the run completes.
 						if errors.Is(item.Error, nntp.ErrArticleTimeout) {
 							timeoutRun++
-							if timeoutRun >= consecutiveLimit {
+							if timeoutRun >= consecutiveLimit && !recordMode {
 								errs++
 								runStopped = item.Error
+								timeoutStop = true
 								log.Printf("DownloadArticles: '%s' %d ARTICLE timeouts in a row, stopping group run: %v", newsgroup, timeoutRun, item.Error)
 								break forProcessing
 							}
@@ -629,6 +665,15 @@ forProcessing:
 	} // end for processing routine (counts only)
 	if runStopped != nil {
 		// the progress stays where it was: the rest of the range was never fetched
+		if timeoutStop && progressDB != nil {
+			// counted per range start: downloadStallRunsForRecord stops switch it to record mode
+			// (an outage, ErrNoConnection, is not counted: it keeps its quick stop for good)
+			if stops, err := progressDB.RecordFetchStall(providerName, newsgroup, start, time.Now()); err != nil {
+				log.Printf("DownloadArticles: '%s' %v", newsgroup, err)
+			} else {
+				log.Printf("DownloadArticles: '%s' range from %d stopped for ARTICLE timeouts %d time(s) (record mode from %d)", newsgroup, start, stops, downloadStallRunsForRecord)
+			}
+		}
 		return fmt.Errorf("DownloadArticles: '%s' %d-%d stopped: %w", newsgroup, start, end, runStopped)
 	}
 	if common.WantShutdown() {
@@ -649,8 +694,14 @@ forProcessing:
 	if common.WantShutdown() {
 		return fmt.Errorf("DownloadArticles: common.WantShutdown() group '%s'", newsgroup)
 	}
-	if err := proc.commitThenProgress(newsgroup, proc.Pool.Backend.Provider.Name, commitMark, progressDB, end, gots, gotQueued, dups, shutdownChan, failures); err != nil {
+	if err := proc.commitThenProgress(newsgroup, providerName, commitMark, progressDB, end, gots, gotQueued, dups, shutdownChan, failures); err != nil {
 		return err
+	}
+	if recordMode && progressDB != nil {
+		// the stalled range is done (a progress update past its start deleted the row already)
+		if err := progressDB.ClearFetchStall(providerName, newsgroup); err != nil {
+			log.Printf("DownloadArticles: '%s' %v", newsgroup, err)
+		}
 	}
 	// threading.go:296: GroupCounter.Increment(newsgroup) // Increment the group counter
 	groupCnt := GroupCounter.GetReset(newsgroup)
