@@ -84,6 +84,8 @@ func showUsageExamples() {
 	fmt.Println("Tuning (defaults in brackets):")
 	fmt.Println("  -max-batch N           articles per group and run, clamped to 10-1000 [1000]")
 	fmt.Println("  -max-batch-threads N   newsgroup batches processed concurrently, 1-1024 [4]")
+	fmt.Println("  -no-threading          store articles without threading them (no threads, thread_cache or reply_count")
+	fmt.Println("                         updates); run recover-db -rebuild-threads per group later [false]")
 	fmt.Println("  -max-queue N           articles queued in db_batch over all groups [1280]")
 	fmt.Println("  -download-max-par N    groups downloaded in parallel [1]")
 	fmt.Println("  -history=false         do not use the message-id history index [true]")
@@ -110,6 +112,7 @@ func main() {
 	var newsgroups []*models.Newsgroup
 	var (
 		maxBatchThreads    = flag.Int("max-batch-threads", 4, "Limit how many newsgroup batches will be processed concurrently (1-1024); more can eat your memory and disk IO!")
+		noThreading        = flag.Bool("no-threading", false, "store articles without threading them (no threads, thread_cache or reply_count updates): less disk I/O during catch-up fetches; the web view shows the new articles in threads only after recover-db -rebuild-threads (or -reorder-by-datesent) for each fetched group")
 		maxBatch           = flag.Int("max-batch", 1000, "Maximum number of articles to process in a batch (10-1000; values above 1000 are clamped to 1000)")
 		maxQueued          = flag.Int("max-queue", 1280, "Limit db_batch to have max N articles queued over all newsgroups")
 		fetchNewsgroup     = flag.String("group", "", "Newsgroups to fetch: one or more patterns separated by space, ',' or ';', each a name, 'prefix.*' (final wildcard) or '$all' (default: empty = all groups once up to -max-batch)")
@@ -198,6 +201,10 @@ func main() {
 	dbConfig.MaxDBbatch = *maxBatch
 	dbConfig.MaxDBthreads = *maxBatchThreads
 	dbConfig.MaxQueued = *maxQueued
+	dbConfig.DisableThreading = *noThreading
+	if *noThreading {
+		log.Printf("[FETCHER]: -no-threading: articles are stored without threads; run recover-db -rebuild-threads for each fetched group afterwards")
+	}
 	dbConfig.PageSize = *pageSize
 	dbConfig.ConvertPageSize = *convertPS
 	dbConfig.ConvertPageSizeMaxMB = *convertPSMaxMB
