@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"math"
 	"net"
 	"net/textproto"
 	"strconv"
@@ -186,6 +187,9 @@ type BackendConfig struct {
 	ReadTimeout time.Duration
 	// WriteTimeout is the idle timeout per Write after connect; 0 = DefaultClientWriteTimeout, <0 = none.
 	WriteTimeout time.Duration
+	// ArticleTimeout bounds one ARTICLE exchange in total (ReadTimeout only bounds each Read);
+	// 0 = derived (ArticleDeadline), <0 = none.
+	ArticleTimeout time.Duration
 	// AuthFailureBackoff is the sleep after a failed AUTHINFO; 0 = DefaultAuthFailureBackoff, <0 = none.
 	AuthFailureBackoff time.Duration
 	// IdleExpire is the idle expiry of pooled connections; 0 = DefaultConnExpire, <0 = never expire.
@@ -209,6 +213,62 @@ type BackendConfig struct {
 	ProxyUsername string // proxy authentication username
 	ProxyPassword string // proxy authentication password
 	Mux           sync.Mutex
+}
+
+// ArticleTimeoutReadFactor and ArticleMinRate derive the default total deadline of one
+// ARTICLE exchange (BackendConfig.ArticleDeadline).
+const (
+	// ArticleTimeoutReadFactor: the default total deadline is at least this many read timeouts.
+	ArticleTimeoutReadFactor = 4
+	// ArticleMinRate (bytes per second): the default total deadline is at least the time the
+	// article octet budget (MaxArticleResponseBytes) takes at this rate, so a large article
+	// on a slow but working link is not cut.
+	ArticleMinRate = 64 << 10
+)
+
+// ArticleDeadline returns the total deadline of one ARTICLE exchange (0: none):
+// ArticleTimeout when set (> 0; < 0: none), else the larger of ArticleTimeoutReadFactor x the
+// read timeout and the article octet budget at ArticleMinRate (plus one second). Without a
+// read timeout the budget alone counts, without a budget the read timeouts alone; with
+// neither there is none. With the defaults (2 min, 64 MiB) it is 1025 s.
+//
+// The idle read timeout is re-armed on every Read, so a reply that drips a line now and then
+// without ever ending would hold its connection forever without this deadline. When it
+// passes, the read fails with a timeout and Pool.GetArticle closes the connection.
+func (b *BackendConfig) ArticleDeadline() time.Duration {
+	b.Mux.Lock()
+	at, rt, budget := b.ArticleTimeout, b.ReadTimeout, b.MaxArticleResponseBytes
+	b.Mux.Unlock()
+	switch {
+	case at > 0:
+		return at
+	case at < 0:
+		return 0
+	}
+	rt = pickDuration(rt, DefaultClientReadTimeout) // 0: none
+	switch {
+	case budget == 0:
+		budget = DefaultClientMaxArticleBytes
+	case budget < 0:
+		budget = 0 // unlimited
+	}
+	var d time.Duration
+	if rt > 0 {
+		d = rt * ArticleTimeoutReadFactor
+		if d/ArticleTimeoutReadFactor != rt { // overflow
+			d = time.Duration(math.MaxInt64)
+		}
+	}
+	if budget > 0 {
+		bt := time.Duration(math.MaxInt64)
+		if secs := budget/ArticleMinRate + 1; secs < math.MaxInt64/int64(time.Second) {
+			bt = time.Duration(secs) * time.Second
+		}
+		if bt > d {
+			d = bt
+		}
+	}
+	return d
 }
 
 // pickDuration resolves a duration setting: 0 selects def, a negative value

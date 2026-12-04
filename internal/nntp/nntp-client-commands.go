@@ -109,6 +109,11 @@ func (c *BackendConn) GetArticle(messageID *string, bulkmode bool) (*models.Arti
 	}
 
 	c.lastUsed = time.Now()
+	// the whole exchange is bounded, not only each Read (BackendConfig.ArticleDeadline)
+	if d, dc := c.Backend.ArticleDeadline(), c.dconn; d > 0 && dc != nil {
+		dc.setHardDeadline(time.Now().Add(d))
+		defer dc.setHardDeadline(time.Time{})
+	}
 	id, err := c.sendCmd("ARTICLE %s", *messageID)
 	if err != nil {
 		return nil, fmt.Errorf("failed to send ARTICLE '%s' command: %w", *messageID, err)

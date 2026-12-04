@@ -65,13 +65,48 @@ var ErrNewsgroupNotFound = fmt.Errorf("newsgroup not found")
 var ErrArticleNotFound = fmt.Errorf("article not found")
 var ErrArticleRemoved = fmt.Errorf("article removed (DMCA)")
 
-// ErrNoConnection is wrapped by Pool.GetArticle when it had no connection to send ARTICLE on:
-// the pool is closed, it could not create a connection (dial, DNS, refused, TLS, greeting,
-// AUTHINFO, MODE READER, EOF at connect) or the wait for a free slot timed out. No ARTICLE
-// was sent, so it says nothing about the article: the fetcher stops the group run and keeps
-// the progress instead of recording the article for a retry. errors.Is still finds the
-// cause (e.g. ErrAuthRequired) as well.
+// ErrNoConnection is wrapped by Pool.GetArticle when it had no connection to send ARTICLE on
+// because the pool is closed or a connection could not be created (dial, DNS, refused, TLS,
+// greeting, AUTHINFO, MODE READER, EOF at connect). No ARTICLE was sent, so it says nothing
+// about the article. errors.Is still finds the cause (e.g. ErrAuthRequired) as well. A wait
+// for a free slot that timed out is ErrPoolWaitTimeout instead (all slots busy, not an
+// outage).
 var ErrNoConnection = errors.New("nntp: no connection to the provider")
+
+// ErrPoolWaitTimeout: Pool.Get waited PoolWaitTimeout for a free slot and every slot stayed
+// busy. Local back-pressure (other callers hold the connections), not a provider failure.
+var ErrPoolWaitTimeout = errors.New("timeout waiting for connection from pool")
+
+// ErrArticleTimeout is wrapped by Pool.GetArticle when the ARTICLE exchange timed out: a Read
+// got no data within the read timeout, or the whole exchange passed its total deadline
+// (BackendConfig.ArticleDeadline). The connection is closed.
+var ErrArticleTimeout = errors.New("nntp: ARTICLE timed out")
+
+// ErrArticleStopped: the stop channel of Pool.GetArticleStop was closed before or while the
+// ARTICLE ran; a running exchange had its connection closed.
+var ErrArticleStopped = errors.New("nntp: ARTICLE stopped by the caller")
+
+// isTimeout reports whether err is a read or write deadline error of a connection.
+func isTimeout(err error) bool {
+	if errors.Is(err, os.ErrDeadlineExceeded) {
+		return true
+	}
+	var ne interface{ Timeout() bool }
+	return errors.As(err, &ne) && ne.Timeout()
+}
+
+// isStopped reports whether stop (nil: never) is closed.
+func isStopped(stop <-chan struct{}) bool {
+	if stop == nil {
+		return false
+	}
+	select {
+	case <-stop:
+		return true
+	default:
+		return false
+	}
+}
 
 // noConnectionError wraps the error of a failed pool.Get with ErrNoConnection; its text is
 // the cause's text.
@@ -237,23 +272,64 @@ func (pool *Pool) streamXHdr(client *BackendConn, group string, header string, s
 	return nil
 }
 
-// GetArticle fetches one article by message-id over a pooled connection. An error before
-// ARTICLE was sent (no connection) wraps ErrNoConnection.
+// GetArticle fetches one article by message-id over a pooled connection
+// (GetArticleStop without a stop channel).
 func (pool *Pool) GetArticle(messageID *string, bulkmode bool) (*models.Article, error) {
+	return pool.GetArticleStop(messageID, bulkmode, nil)
+}
+
+// GetArticleStop fetches one article by message-id over a pooled connection. Errors before
+// ARTICLE was sent wrap ErrNoConnection (no connection could be made) or ErrPoolWaitTimeout
+// (all slots busy); a timed-out exchange wraps ErrArticleTimeout. When stop (nil: never) is
+// closed before the exchange it returns ErrArticleStopped without one; when it is closed
+// while the exchange runs, the connection's socket is closed at once (CloseNow), the read
+// fails and the error wraps ErrArticleStopped. Every failed exchange but 430/451 closes its
+// connection.
+func (pool *Pool) GetArticleStop(messageID *string, bulkmode bool, stop <-chan struct{}) (*models.Article, error) {
 	pool.mux.RLock()
 	if pool.closed {
 		pool.mux.RUnlock()
 		return nil, &noConnectionError{err: fmt.Errorf("connection pool is closed")}
 	}
 	pool.mux.RUnlock()
+	if isStopped(stop) {
+		return nil, ErrArticleStopped
+	}
 
 	// Get a connection from the pool
 	client, err := pool.Get(MODE_READER_MV)
+	if errors.Is(err, ErrPoolWaitTimeout) {
+		return nil, fmt.Errorf("failed to get connection: %w", err)
+	}
 	if err != nil {
 		return nil, &noConnectionError{err: fmt.Errorf("failed to get connection: %w", err)}
 	}
 
+	var stopped atomic.Bool
+	var watcher sync.WaitGroup
+	done := make(chan struct{})
+	if stop != nil {
+		watcher.Add(1)
+		go func() {
+			defer watcher.Done()
+			select {
+			case <-stop:
+				stopped.Store(true)
+				client.CloseNow() // the blocked read returns at once; never handed out again
+			case <-done:
+			}
+		}()
+	}
 	article, err := client.GetArticle(messageID, bulkmode)
+	close(done)
+	watcher.Wait() // no CloseNow after this point: the connection may go back to the pool
+	if stopped.Load() {
+		client.ForceCloseConn() // CloseNow did it already; keeps the rule explicit
+		if err == nil {
+			return article, nil // complete before the close: still a good article
+		}
+		return nil, fmt.Errorf("nntp-pool: GetArticle '%s' %w: %v", *messageID, ErrArticleStopped, err)
+	}
 	if errors.Is(err, ErrInvalidCommandArg) {
 		// refused before anything was written: the connection is healthy
 		pool.Put(client)
@@ -268,6 +344,9 @@ func (pool *Pool) GetArticle(messageID *string, bulkmode bool) (*models.Article,
 		} else {
 			client.ForceCloseConn()
 			log.Printf("[NNTP-POOL] Failed to get article %s: %v", *messageID, err)
+		}
+		if isTimeout(err) {
+			return nil, fmt.Errorf("nntp-pool: GetArticle failed to get article: %w (%w)", err, ErrArticleTimeout)
 		}
 		return nil, fmt.Errorf("nntp-pool: GetArticle failed to get article: %w", err)
 	}
@@ -428,7 +507,7 @@ newConn:
 	if wait > 0 {
 		remaining := time.Until(deadline)
 		if remaining <= 0 {
-			return nil, fmt.Errorf("timeout waiting for connection from pool after %v", wait)
+			return nil, fmt.Errorf("%w after %v", ErrPoolWaitTimeout, wait)
 		}
 		timer = time.NewTimer(remaining)
 		timeout = timer.C
@@ -483,7 +562,7 @@ newConn:
 		goto newConn
 	case <-timeout:
 		// Timeout waiting for a connection
-		return nil, fmt.Errorf("timeout waiting for connection from pool after %v", wait)
+		return nil, fmt.Errorf("%w after %v", ErrPoolWaitTimeout, wait)
 	case <-ctx.Done():
 		if timer != nil {
 			timer.Stop()

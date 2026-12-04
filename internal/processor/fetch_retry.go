@@ -20,7 +20,12 @@ type retryOutcome struct {
 	reason  string          // failure text (attempt+1); "" and not queued: the row is done
 	article *models.Article // fetched, not yet handed to intake
 	queued  bool            // handed to the batch writer: settled by the barrier, then looked up
+	local   bool            // a local failure (lookup, commit barrier): the row stays as it is
 }
+
+// errRetryLocal marks a retry failure of this side (a group DB lookup), not of the article:
+// it counts no attempt.
+var errRetryLocal = errors.New("local failure")
 
 // RetryFetchArticles services a small batch of due Message-IDs even when the
 // group's forward cursor is already caught up.
@@ -32,10 +37,14 @@ type retryOutcome struct {
 // database.FetchRetryBackoff, one refused by intake is dropped, one the provider does not
 // have (430/451) is dropped.
 //
-// No connection to the provider (nntp.ErrNoConnection) or an expired login (480) ends the
-// fetching: the row that hit it and the rows not tried yet stay as they are (no attempt is
-// counted: nothing was asked for), what was fetched before is still stored and finished, and
-// the error is returned.
+// No connection to the provider (nntp.ErrNoConnection), all pool slots busy
+// (nntp.ErrPoolWaitTimeout) or an expired login (480) ends the fetching: the row that hit it
+// and the rows not tried yet stay as they are (no attempt is counted: nothing was asked for),
+// what was fetched before is still stored and finished, and the error is returned. So does
+// downloadMaxConsecutiveTimeouts ARTICLE timeouts in a row (each of those rows counts its
+// attempt). A local failure (a message-id lookup, the commit barrier) counts no attempt
+// either: the row stays due. stop (closed on shutdown) also closes the connection of a
+// running ARTICLE, so the pass returns at once.
 func (proc *Processor) RetryFetchArticles(group string, progress *database.ProgressDB, stop <-chan struct{}) error {
 	provider := proc.Pool.Backend.Provider.Name
 	due, err := progress.DueFetchRetries(provider, group, time.Now(), fetchRetryBatch)
@@ -50,25 +59,39 @@ func (proc *Processor) RetryFetchArticles(group string, progress *database.Progr
 
 	// 1. fetch every due article; intake comes after, for all of them at once
 	outcomes := make([]retryOutcome, 0, len(due))
-	var stopErr error // no connection or an expired login: the rest is not tried
+	var stopErr error  // the rest is not tried
+	var timeoutRun int // ARTICLE timeouts since the last answered one
 	for _, retry := range due {
 		if fetchRetryStopped(stop) {
 			return fmt.Errorf("fetch retry interrupted")
 		}
-		article, err := proc.fetchRetryArticle(groupDB, retry.MessageID)
-		if fetchRetryStopped(stop) {
+		article, err := proc.fetchRetryArticle(groupDB, retry.MessageID, stop)
+		if fetchRetryStopped(stop) || errors.Is(err, nntp.ErrArticleStopped) {
 			return fmt.Errorf("fetch retry interrupted")
 		}
-		if errors.Is(err, nntp.ErrAuthRequired) || errors.Is(err, nntp.ErrNoConnection) {
+		if errors.Is(err, nntp.ErrAuthRequired) || errors.Is(err, nntp.ErrNoConnection) || errors.Is(err, nntp.ErrPoolWaitTimeout) {
 			stopErr = err // affects the whole group; this row stays untouched
 			log.Printf("[FETCHER] %s/%s retries stopped at %s: %v", provider, group, retry.MessageID, err)
 			break
 		}
 		o := retryOutcome{retry: retry, article: article}
-		if err != nil {
+		switch {
+		case errors.Is(err, errRetryLocal):
+			o.local = true
+		case err != nil:
 			o.reason = err.Error()
 		}
 		outcomes = append(outcomes, o)
+		if errors.Is(err, nntp.ErrArticleTimeout) {
+			timeoutRun++
+			if timeoutRun >= downloadMaxConsecutiveTimeouts {
+				stopErr = err
+				log.Printf("[FETCHER] %s/%s retries stopped after %d ARTICLE timeouts in a row: %v", provider, group, timeoutRun, err)
+				break
+			}
+		} else if err == nil {
+			timeoutRun = 0
+		}
 	}
 
 	// 2. hand the fetched articles to the batch writer together, behind one mark
@@ -106,13 +129,15 @@ func (proc *Processor) RetryFetchArticles(group string, progress *database.Progr
 				continue
 			}
 			if werr != nil {
-				o.reason = werr.Error()
+				o.local = true // the batch writer, not the article: no attempt, still due
+				log.Printf("[FETCHER] %s/%s retry of %s not committed, tried again next run: %v", provider, group, o.retry.MessageID, werr)
 				continue
 			}
 			stored, err := groupDB.LookupMsgIdInArticlesDB(o.retry.MessageID)
 			switch {
 			case err != nil:
-				o.reason = err.Error()
+				o.local = true
+				log.Printf("[FETCHER] %s/%s retry of %s: message-id lookup failed, tried again next run: %v", provider, group, o.retry.MessageID, err)
 			case !stored:
 				o.reason = fmt.Sprintf("article %s was not stored in %s", o.retry.MessageID, group)
 			}
@@ -121,6 +146,9 @@ func (proc *Processor) RetryFetchArticles(group string, progress *database.Progr
 
 	// 4. finish every row that was tried
 	for _, o := range outcomes {
+		if o.local {
+			continue // a local failure: the row stays as it is, still due
+		}
 		if o.reason != "" {
 			log.Printf("[FETCHER] %s/%s retry of %s failed (attempt %d), tried again in %v: %s", provider, group, o.retry.MessageID, o.retry.Attempts+1, database.FetchRetryBackoff(o.retry.Attempts+1), o.reason)
 		}
@@ -142,13 +170,16 @@ func fetchRetryStopped(stop <-chan struct{}) bool {
 
 // fetchRetryArticle fetches one retry article. It returns (nil, nil) when nothing is left to
 // do (already stored, or the provider answers 430/451) and the article when it must go to
-// intake.
-func (proc *Processor) fetchRetryArticle(groupDB *database.GroupDB, id string) (*models.Article, error) {
+// intake. A failed lookup wraps errRetryLocal; stop closes a running ARTICLE's connection.
+func (proc *Processor) fetchRetryArticle(groupDB *database.GroupDB, id string, stop <-chan struct{}) (*models.Article, error) {
 	stored, err := groupDB.LookupMsgIdInArticlesDB(id)
-	if err != nil || stored {
-		return nil, err
+	if err != nil {
+		return nil, fmt.Errorf("%w: message-id lookup of %s: %v", errRetryLocal, id, err)
 	}
-	article, err := proc.Pool.GetArticle(&id, true)
+	if stored {
+		return nil, nil
+	}
+	article, err := proc.Pool.GetArticleStop(&id, true, stop)
 	if errors.Is(err, nntp.ErrArticleNotFound) || errors.Is(err, nntp.ErrArticleRemoved) {
 		return nil, nil
 	}

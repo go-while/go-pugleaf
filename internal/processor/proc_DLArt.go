@@ -40,6 +40,10 @@ type BatchItem struct {
 	Article    *models.Article
 	Error      error
 	ReturnQ    chan *BatchItem // Channel to return processed items
+	// Stop is closed when the DownloadArticles run of the item returned (nil: never). The
+	// download worker passes it to Pool.GetArticleStop: an item of a run that is gone is not
+	// fetched, and one in flight has its connection closed, so no slot stays pinned.
+	Stop <-chan struct{}
 }
 
 var ErrUpToDate = fmt.Errorf("up2date")
@@ -56,48 +60,76 @@ var CommitWaitTimeout = 5 * time.Minute
 // limit actually used is downloadStallLimit. A var for the tests.
 var downloadStallFloor = 60 * time.Second
 
-// downloadStallMargin is added to the backend's read and connect timeouts in
-// downloadStallLimit: the time a worker may need besides the one read that hangs (taking the
-// item, the pool, writing the command).
+// downloadStallMargin is added in downloadStallLimit: the time a worker may need besides the
+// bounded steps (taking the item, writing the command, the hand-back).
 const downloadStallMargin = 30 * time.Second
+
+// downloadMaxConsecutiveNoConn: a run stops (progress kept, like an expired login) after this
+// many ARTICLE items in a row failed for lack of a connection (nntp.ErrNoConnection) with no
+// answered ARTICLE in between: the provider is down. A single failed connect among answered
+// ARTICLEs is recorded for a retry (no attempt counted) and the run goes on.
+const downloadMaxConsecutiveNoConn = 3
+
+// downloadMaxConsecutiveTimeouts: a run stops (progress kept, like an outage) after this many
+// ARTICLE exchanges in a row timed out (nntp.ErrArticleTimeout) with no answered ARTICLE in
+// between: the provider hangs on everything, and each hung article would cost a read timeout.
+// A few hung articles between answered ones (nntp.perl.org) are recorded for retries and the
+// run goes on. The retry pass (RetryFetchArticles) stops on the same count.
+const downloadMaxConsecutiveTimeouts = 3
+
+// satAdd adds non-negative durations, saturating at the largest Duration instead of
+// overflowing.
+func satAdd(ds ...time.Duration) time.Duration {
+	var sum time.Duration
+	for _, d := range ds {
+		if d > 0 && sum > time.Duration(math.MaxInt64)-d {
+			return time.Duration(math.MaxInt64)
+		}
+		sum += d
+	}
+	return sum
+}
 
 // downloadStuckLogEvery is how often a run without progress logs "Stuck?" after the first one.
 const downloadStuckLogEvery = 30 * time.Second
 
 // downloadStallLimit returns how long a DownloadArticles run over backend b may go without a
-// finished item before it gives up: the read timeout of b's connections (an idle read fails
-// after it) plus a re-dial (ConnectTimeout) plus downloadStallMargin, at least
-// downloadStallFloor.
+// finished item before it gives up without writing progress, or 0 for no limit.
 //
-// One ARTICLE whose reply never ends (a provider that sends 220 and the article but not the
-// terminating dot) holds its worker until the client's read timeout fails the read. Then the
-// connection is closed (Pool.GetArticle force-closes it on any error but 430/451), the item
-// comes back as a per-article error and is recorded in fetch_retries, and the run goes on and
-// writes its progress. With a stall limit below the read timeout the run was given up first,
-// without progress, and every later run fetched the same range again and hung on the same
-// article (seen with nntp.perl.org: 60 s limit, 2 min read timeout).
+// The limit is above the longest time one item can take while every step is bounded: the wait
+// for a pool slot (PoolWaitTimeout), a connect (ConnectTimeout per step, counted twice for the
+// greeting and the login), the whole ARTICLE exchange (BackendConfig.ArticleDeadline, which
+// also bounds a reply that drips below the read timeout) and downloadStallMargin, at least
+// downloadStallFloor; the sum saturates. So an article that hangs or drips ends as a
+// per-article error (nntp.ErrArticleTimeout, recorded in fetch_retries) and the run goes on
+// and writes its progress. With a limit below the read timeout the run was given up first,
+// and every later run fetched the same range again and hung on the same article (seen with
+// nntp.perl.org: 60 s limit, 2 min read timeout).
 //
-// Without a read timeout (ReadTimeout < 0) a hung read never ends and nothing is gained by
-// waiting: the floor applies.
+// A step configured without a deadline (ConnectTimeout < 0, PoolWaitTimeout < 0, no ARTICLE
+// deadline: ArticleTimeout < 0, or ReadTimeout < 0 with an unlimited article budget) may take
+// any time by configuration: then there is no limit (0) and the run waits for its items. A 0
+// setting means the client's default, as in the client.
 func downloadStallLimit(b *nntp.BackendConfig) time.Duration {
-	limit := downloadStallFloor
 	if b == nil {
-		return limit
+		return downloadStallFloor
 	}
+	ad := b.ArticleDeadline()
 	b.Mux.Lock() // Connect writes the ConnectTimeout default under it
-	rt, ct := b.ReadTimeout, b.ConnectTimeout
+	ct, pw := b.ConnectTimeout, b.PoolWaitTimeout
 	b.Mux.Unlock()
-	switch {
-	case rt == 0:
-		rt = nntp.DefaultClientReadTimeout
-	case rt < 0:
-		return limit
+	if ad <= 0 || ct < 0 || pw < 0 {
+		return 0
 	}
-	if ct <= 0 {
+	if ct == 0 {
 		ct = config.DefaultConnectTimeout
 	}
-	if l := rt + ct + downloadStallMargin; l > limit {
-		limit = l
+	if pw == 0 {
+		pw = nntp.DefaultPoolWaitTimeout
+	}
+	limit := satAdd(pw, ct, ct, ad, downloadStallMargin)
+	if limit < downloadStallFloor {
+		limit = downloadStallFloor
 	}
 	return limit
 }
@@ -372,6 +404,7 @@ func (proc *Processor) DownloadArticles(newsgroup string, DLParChan chan struct{
 				GroupName: proc.DB.Batch.GetNewsgroupPointer(newsgroup),
 				Article:   art,
 				ReturnQ:   groupBatch.ReturnQ,
+				Stop:      runDone, // a worker closes its connection when the run returns
 			}
 		}
 		queued, complete := feedDownloadRun(xhdrChan, runDone, feederStopped, groupBatch.ReturnQ, Batch.GetQ, prepare, &handed)
@@ -388,12 +421,13 @@ func (proc *Processor) DownloadArticles(newsgroup string, DLParChan chan struct{
 	var dups, lastDups, gots, lastGots, notf, lastNotf, errs, lastErrs int64
 	var failures map[string]string // temporary ARTICLE failures to save with the cursor
 	var mismatch int64             // articles the provider served under a foreign Message-ID
-	var runStopped error           // set when the provider's login expired or no connection: stops this group's run
+	var runStopped error           // set when the provider's login expired, it is down or hangs: stops this group's run
+	var noConnRun, timeoutRun int  // ErrNoConnection / ErrArticleTimeout items since the last answered ARTICLE
 	aliveCheck := 5 * time.Second
-	// A run without a finished item for stallLimit is given up. The limit is longer than one
-	// ARTICLE may take before the client's read timeout ends it: a hung article (a provider
-	// that never sends the terminating dot) returns as a per-article error and the run
-	// goes on, instead of the whole run being given up while the read is still waiting.
+	// A run without a finished item for stallLimit (0: no limit) is given up. The limit is
+	// longer than one item may take (downloadStallLimit): a hung or dripping article returns
+	// as a per-article error and the run goes on, instead of the whole run being given up
+	// while the exchange is still within its deadlines.
 	stallLimit := downloadStallLimit(proc.Pool.Backend)
 	ticker := time.NewTicker(100 * time.Millisecond)
 	defer ticker.Stop()
@@ -444,7 +478,7 @@ forProcessing:
 				log.Printf("DownloadArticles: '%s' Stuck? %d articles processed (%d dups, %d gots, %d notf, %d errs, gotQueued: %d) no progress for %v of %v (since Start=%v)", newsgroup, dups+gots+notf+errs, dups, gots, notf, errs, gotQueued, now.Sub(lastProgress).Round(time.Second), stallLimit, time.Since(startTime))
 				nextCheck = now.Add(downloadStuckLogEvery)
 			}
-			if stalled := now.Sub(lastProgress); stalled > stallLimit { // If we are stuck for too long
+			if stalled := now.Sub(lastProgress); stallLimit > 0 && stalled > stallLimit { // If we are stuck for too long
 				log.Printf("DownloadArticles: '%s' Timeout... stopping import: no progress for %v (limit %v)", newsgroup, stalled.Round(time.Second), stallLimit)
 				return fmt.Errorf("DownloadArticles: '%s' Timeout... %d articles processed (%d dups, %d got, %d errs)", newsgroup, dups+gots+notf+errs, dups, gots, errs)
 			}
@@ -468,8 +502,10 @@ forProcessing:
 						dups++
 					case nntp.ErrArticleNotFound:
 						notf++
+						noConnRun, timeoutRun = 0, 0 // answered
 					case nntp.ErrArticleRemoved:
 						notf++
+						noConnRun, timeoutRun = 0, 0 // answered
 					default:
 						// An expired login (480) hits every following article the same
 						// way: retrying the rest of the group only burns a re-dial and a
@@ -483,17 +519,37 @@ forProcessing:
 							log.Printf("DownloadArticles: '%s' provider authentication expired, stopping group run: %v", newsgroup, item.Error)
 							break forProcessing
 						}
-						// No connection (dial, DNS, refused, EOF at connect, pool wait
-						// timeout, pool closed): no ARTICLE was sent, so this says nothing
-						// about the article, and the following ones fail the same way.
-						// Like the 480: stop the group run once, keep the progress and
-						// record no retry; the next run fetches the range again.
+						// No connection (dial, DNS, refused, EOF at connect, pool closed):
+						// no ARTICLE was sent. downloadMaxConsecutiveNoConn of them in a row
+						// with no answered ARTICLE in between is an outage: like the 480,
+						// stop the group run once, keep the progress and record nothing;
+						// the next run fetches the range again. Fewer are recorded for a
+						// retry below (no attempt counted) and the run goes on.
 						if errors.Is(item.Error, nntp.ErrNoConnection) {
-							errs++
-							runStopped = item.Error
-							log.Printf("DownloadArticles: '%s' no connection to the provider, stopping group run: %v", newsgroup, item.Error)
-							break forProcessing
+							noConnRun++
+							if noConnRun >= downloadMaxConsecutiveNoConn {
+								errs++
+								runStopped = item.Error
+								log.Printf("DownloadArticles: '%s' no connection to the provider (%d in a row), stopping group run: %v", newsgroup, noConnRun, item.Error)
+								break forProcessing
+							}
 						}
+						// The same for ARTICLE exchanges that timed out (a reply that never
+						// ends or drips): downloadMaxConsecutiveTimeouts in a row with no
+						// answered ARTICLE in between stop the run, a few are retries.
+						if errors.Is(item.Error, nntp.ErrArticleTimeout) {
+							timeoutRun++
+							if timeoutRun >= downloadMaxConsecutiveTimeouts {
+								errs++
+								runStopped = item.Error
+								log.Printf("DownloadArticles: '%s' %d ARTICLE timeouts in a row, stopping group run: %v", newsgroup, timeoutRun, item.Error)
+								break forProcessing
+							}
+						}
+						// All slots busy (nntp.ErrPoolWaitTimeout: other groups, XHDR and
+						// retries share the pool) is local back-pressure, not a provider
+						// failure: the article is recorded for a retry like any failure (no
+						// attempt counted) and the run goes on.
 						if item.MessageID != nil {
 							if !errors.Is(item.Error, nntp.ErrInvalidCommandArg) {
 								if failures == nil {
@@ -512,6 +568,7 @@ forProcessing:
 					errs++
 				}
 			} else if item.Error == nil && item.Article != nil {
+				noConnRun, timeoutRun = 0, 0 // answered
 				// A provider whose overview is out of step with its articles answers
 				// ARTICLE <id> with another article. ProcessArticle rejects that too
 				// (A-intake-3), but once per article; a provider out of step does it for

@@ -16,6 +16,7 @@ package processor
 // No wall-clock assertion: testWait (PUGLEAF_TEST_DEADLINE) is only a hang guard.
 
 import (
+	"math"
 	"sort"
 	"strings"
 	"testing"
@@ -131,34 +132,39 @@ func waitHungClosed(t *testing.T, f *dlFake, want int64) {
 	}
 }
 
-// The stall limit of a run is above the backend's read timeout (plus a re-dial and a
-// margin), at least the floor; without a read timeout the floor applies.
+// The stall limit of a run is above everything one item may take: pool wait, connect (twice)
+// and the total ARTICLE deadline plus a margin, at least the floor, saturating; a step
+// configured without a deadline means no limit (0).
 func TestDownloadStallLimit(t *testing.T) {
 	floor := downloadStallFloor
+	defAD := (&nntp.BackendConfig{}).ArticleDeadline()
 	for _, c := range []struct {
 		name string
 		b    *nntp.BackendConfig
 		want time.Duration
 	}{
 		{"nil backend", nil, floor},
-		{"defaults", &nntp.BackendConfig{}, nntp.DefaultClientReadTimeout + config.DefaultConnectTimeout + downloadStallMargin},
-		{"configured", &nntp.BackendConfig{ReadTimeout: 5 * time.Minute, ConnectTimeout: 10 * time.Second}, 5*time.Minute + 10*time.Second + downloadStallMargin},
-		{"no connect timeout", &nntp.BackendConfig{ReadTimeout: 3 * time.Minute, ConnectTimeout: -1}, 3*time.Minute + config.DefaultConnectTimeout + downloadStallMargin},
-		{"short read timeout", &nntp.BackendConfig{ReadTimeout: time.Second, ConnectTimeout: time.Second}, floor},
-		{"no read timeout", &nntp.BackendConfig{ReadTimeout: -1}, floor},
+		{"defaults", &nntp.BackendConfig{}, nntp.DefaultPoolWaitTimeout + 2*config.DefaultConnectTimeout + defAD + downloadStallMargin},
+		{"configured", &nntp.BackendConfig{ArticleTimeout: 5 * time.Minute, ConnectTimeout: 10 * time.Second, PoolWaitTimeout: 20 * time.Second}, 20*time.Second + 20*time.Second + 5*time.Minute + downloadStallMargin},
+		{"short deadlines", &nntp.BackendConfig{ArticleTimeout: time.Second, ConnectTimeout: time.Second, PoolWaitTimeout: time.Second}, floor},
+		{"no read timeout: the article budget bounds it", &nntp.BackendConfig{ReadTimeout: -1}, nntp.DefaultPoolWaitTimeout + 2*config.DefaultConnectTimeout + defAD + downloadStallMargin},
+		{"no connect deadline", &nntp.BackendConfig{ConnectTimeout: -1}, 0},
+		{"no pool wait deadline", &nntp.BackendConfig{PoolWaitTimeout: -1}, 0},
+		{"no ARTICLE deadline", &nntp.BackendConfig{ArticleTimeout: -1}, 0},
+		{"no read timeout and no budget", &nntp.BackendConfig{ReadTimeout: -1, MaxArticleResponseBytes: -1}, 0},
+		{"saturating", &nntp.BackendConfig{ArticleTimeout: time.Duration(math.MaxInt64 - 1)}, time.Duration(math.MaxInt64)},
 	} {
 		got := downloadStallLimit(c.b)
 		if got != c.want {
 			t.Errorf("%s: downloadStallLimit = %v, want %v", c.name, got, c.want)
 		}
-		if c.b != nil && c.b.ReadTimeout >= 0 {
-			rt := c.b.ReadTimeout
-			if rt == 0 {
-				rt = nntp.DefaultClientReadTimeout
-			}
-			if got <= rt {
-				t.Errorf("%s: stall limit %v not above the read timeout %v", c.name, got, rt)
+		if c.b != nil && got > 0 && got != time.Duration(math.MaxInt64) {
+			if ad := c.b.ArticleDeadline(); got <= ad {
+				t.Errorf("%s: stall limit %v not above the ARTICLE deadline %v", c.name, got, ad)
 			}
 		}
+	}
+	if defAD <= nntp.DefaultClientReadTimeout {
+		t.Errorf("default ARTICLE deadline %v not above the read timeout %v", defAD, nntp.DefaultClientReadTimeout)
 	}
 }

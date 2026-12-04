@@ -123,6 +123,17 @@ type dlFake struct {
 	// refused counts them.
 	refuseFrom int
 	refused    atomic.Int64
+	// refuseIDs: these connections (accept order, from 1) are closed right after the
+	// greeting as well (single failed connects among working ones).
+	refuseIDs map[int]bool
+
+	// dripIDs: ARTICLE for these message-ids answers 220 and a header block, then one body
+	// line every dripEvery (well below the client's read timeout), never the terminating
+	// dot, until the client closes the connection or the deadline. dripClosed counts the
+	// dripping connections the client closed.
+	dripIDs    map[string]bool
+	dripEvery  time.Duration
+	dripClosed atomic.Int64
 
 	// deadline bounds the endless writer; 0: dlFakeDeadline.
 	deadline time.Duration
@@ -153,7 +164,7 @@ func dlFakeStart(t *testing.T, f *dlFake) *fakeserver.Server {
 
 // handle serves one connection: the subset of RFC 3977 that DownloadArticles uses.
 func (f *dlFake) handle(c *fakeserver.Conn) {
-	if f.refuseFrom > 0 && c.ID() >= f.refuseFrom {
+	if (f.refuseFrom > 0 && c.ID() >= f.refuseFrom) || f.refuseIDs[c.ID()] {
 		f.refused.Add(1)
 		return // the server closes the connection after the greeting
 	}
@@ -316,6 +327,15 @@ func (f *dlFake) article(c *fakeserver.Conn, group string, args []string) bool {
 		return true
 	}
 	id := args[0]
+	// a hung or dripping article answers so whatever the ARTICLE count (auth480From)
+	if f.hungIDs[id] {
+		f.hung(c, group, id)
+		return true
+	}
+	if f.dripIDs[id] {
+		f.drip(c, id)
+		return true
+	}
 	if f.auth480From > 0 && seen >= f.auth480From && f.auth480Left.Add(-1) >= 0 {
 		f.sent480.Add(1)
 		_ = c.WriteLines("480 login expired")
@@ -323,10 +343,6 @@ func (f *dlFake) article(c *fakeserver.Conn, group string, args []string) bool {
 	}
 	if f.endlessID != "" && id == f.endlessID {
 		f.endless(c, id)
-		return true
-	}
-	if f.hungIDs[id] {
-		f.hung(c, group, id)
 		return true
 	}
 	a, _, ok := f.st.ByMessageID(id)
@@ -397,6 +413,30 @@ func (f *dlFake) hung(c *fakeserver.Conn, group, id string) {
 			return
 		}
 		f.hungReused.Add(1) // a command on a connection whose reply never ended
+	}
+}
+
+// drip writes a 220 and a header block of id, then one body line every dripEvery and never
+// the terminating dot, until a write fails (the client closed the connection), the server is
+// closed or its deadline passes (dlFake.dripIDs).
+func (f *dlFake) drip(c *fakeserver.Conn, id string) {
+	if err := c.WriteLines("220 0 "+id, "Path: fake.provider.invalid!not-for-mail", "Message-ID: "+id, ""); err != nil {
+		f.dripClosed.Add(1)
+		return
+	}
+	every := f.dripEvery
+	if every <= 0 {
+		every = 50 * time.Millisecond
+	}
+	stop := time.Now().Add(f.deadline)
+	for i := 0; time.Now().Before(stop); i++ {
+		if !c.Sleep(every) {
+			return // the server is closed
+		}
+		if err := c.WriteLines(fmt.Sprintf("drip line %d", i)); err != nil {
+			f.dripClosed.Add(1)
+			return
+		}
 	}
 }
 
