@@ -124,7 +124,7 @@
                             <strong>📏 Article Size Limit:</strong>
                             <code>{{.WebPostMaxArticleSize}} bytes
                             <small class="text-muted">
-                                ({{if eq .WebPostMaxArticleSize "32768"}}32KB{{else if eq .WebPostMaxArticleSize "65536"}}64KB{{else}}{{.WebPostMaxArticleSize}} bytes{{end}})
+                                ({{if eq .WebPostMaxArticleSize "32768"}}32KB{{else if eq .WebPostMaxArticleSize "65536"}}64KB{{else if eq .WebPostMaxArticleSize "262144"}}256KB{{else}}{{.WebPostMaxArticleSize}} bytes{{end}})
                             </small>
                             </code>
                             <br>
@@ -134,7 +134,7 @@
                             <form action="/admin/settings" method="post" class="d-flex gap-1">
                                 <input type="hidden" name="setting" value="{{.FormFieldWebPostSize}}">
                                 <input type="number" class="form-control form-control-sm" name="{{.FormFieldWebPostSize}}"
-                                        placeholder="32768"
+                                        placeholder="262144"
                                         value="{{.WebPostMaxArticleSize}}" min="1024" max="16777216" style="min-width: 100px;">
                                 <button type="submit" class="btn btn-outline-secondary btn-sm">
                                     <i class="bi bi-gear"></i>

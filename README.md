@@ -210,7 +210,7 @@ commands, intake and the outgoing feed); POST and the ids this server generates 
 # -maxconnections int   maximum concurrent client connections (default: 500)
 # -readauth             require AUTHINFO before reader commands
 # -plaintextauth string AUTHINFO without TLS: accept (default), advertise or refuse
-# -maxartsize int       maximum article size in bytes (0 = config default 32768)
+# -maxartsize int       maximum article size in bytes (0 = config default 262144)
 # -xref string          Xref: header: off, partial (default) or full
 # -post-commit-wait d   wait for the commit of a POSTed article before 240 (default 5s, 0 = no wait)
 # -laxmid               accept and feed RFC 3977 message-ids without '@' (IHAVE/CHECK/TAKETHIS; POST stays strict; default: off)
