@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/go-while/go-pugleaf/internal/common"
+	"github.com/go-while/go-pugleaf/internal/config"
 	"github.com/go-while/go-pugleaf/internal/database"
 	"github.com/go-while/go-pugleaf/internal/history"
 	"github.com/go-while/go-pugleaf/internal/models"
@@ -49,6 +50,57 @@ var errIsDuplicateError = fmt.Errorf("isDup")
 // the progress is held back and the next run fetches the range again (stored articles are
 // skipped by the message-id lookup).
 var CommitWaitTimeout = 5 * time.Minute
+
+// downloadStallFloor is the shortest time a DownloadArticles run waits without a finished item
+// (stored, duplicate, not found or failed) before it gives up without writing progress. The
+// limit actually used is downloadStallLimit. A var for the tests.
+var downloadStallFloor = 60 * time.Second
+
+// downloadStallMargin is added to the backend's read and connect timeouts in
+// downloadStallLimit: the time a worker may need besides the one read that hangs (taking the
+// item, the pool, writing the command).
+const downloadStallMargin = 30 * time.Second
+
+// downloadStuckLogEvery is how often a run without progress logs "Stuck?" after the first one.
+const downloadStuckLogEvery = 30 * time.Second
+
+// downloadStallLimit returns how long a DownloadArticles run over backend b may go without a
+// finished item before it gives up: the read timeout of b's connections (an idle read fails
+// after it) plus a re-dial (ConnectTimeout) plus downloadStallMargin, at least
+// downloadStallFloor.
+//
+// One ARTICLE whose reply never ends (a provider that sends 220 and the article but not the
+// terminating dot) holds its worker until the client's read timeout fails the read. Then the
+// connection is closed (Pool.GetArticle force-closes it on any error but 430/451), the item
+// comes back as a per-article error and is recorded in fetch_retries, and the run goes on and
+// writes its progress. With a stall limit below the read timeout the run was given up first,
+// without progress, and every later run fetched the same range again and hung on the same
+// article (seen with nntp.perl.org: 60 s limit, 2 min read timeout).
+//
+// Without a read timeout (ReadTimeout < 0) a hung read never ends and nothing is gained by
+// waiting: the floor applies.
+func downloadStallLimit(b *nntp.BackendConfig) time.Duration {
+	limit := downloadStallFloor
+	if b == nil {
+		return limit
+	}
+	b.Mux.Lock() // Connect writes the ConnectTimeout default under it
+	rt, ct := b.ReadTimeout, b.ConnectTimeout
+	b.Mux.Unlock()
+	switch {
+	case rt == 0:
+		rt = nntp.DefaultClientReadTimeout
+	case rt < 0:
+		return limit
+	}
+	if ct <= 0 {
+		ct = config.DefaultConnectTimeout
+	}
+	if l := rt + ct + downloadStallMargin; l > limit {
+		limit = l
+	}
+	return limit
+}
 
 //var BatchItemDuplicateError = &BatchItem{Error: errIsDuplicateError}
 
@@ -338,12 +390,16 @@ func (proc *Processor) DownloadArticles(newsgroup string, DLParChan chan struct{
 	var mismatch int64             // articles the provider served under a foreign Message-ID
 	var authFailed error           // set when the provider's login expired: stops this group's run
 	aliveCheck := 5 * time.Second
-	maxDeathCounter := 12 // Maximum number of allowed "stuck" checks done every aliveCheck interval
+	// A run without a finished item for stallLimit is given up. The limit is longer than one
+	// ARTICLE may take before the client's read timeout ends it: a hung article (a provider
+	// that never sends the terminating dot) returns as a per-article error and the run
+	// goes on, instead of the whole run being given up while the read is still waiting.
+	stallLimit := downloadStallLimit(proc.Pool.Backend)
 	ticker := time.NewTicker(100 * time.Millisecond)
 	defer ticker.Stop()
 	startTime := time.Now()
+	lastProgress := startTime
 	nextCheck := startTime.Add(aliveCheck)
-	deathCounter := 0 // Counter to track if we are stuck
 	bulkmode := true
 	var gotQueued int64 = -1
 	if common.WantShutdown() {
@@ -370,26 +426,26 @@ forProcessing:
 				//log.Printf("OK-DA1: '%s' (dups: %d, gots: %d, notf: %d, errs: %d, gotQueued: %d)", newsgroup, dups, gots, notf, errs, gotQueued)
 				break forProcessing // Exit processing loop if all items are processed
 			}
+			now := time.Now()
 			if dups > lastDups || gots > lastGots || notf > lastNotf || errs > lastErrs {
-				nextCheck = time.Now().Add(aliveCheck) // Reset last check time
+				lastProgress = now
+				nextCheck = now.Add(aliveCheck) // Reset last check time
 				lastDups = dups
 				lastGots = gots
 				lastNotf = notf
 				lastErrs = errs
-				deathCounter = 0 // Reset death counter on progress
 			}
 
-			if nextCheck.Before(time.Now()) {
+			if nextCheck.Before(now) {
 				if common.WantShutdown() {
 					return fmt.Errorf("DownloadArticles: got common.WantShutdown() in group '%s'", newsgroup)
 				}
-				// If we haven't made progress in N seconds, log a warning
-				log.Printf("DownloadArticles: '%s' Stuck? %d articles processed (%d dups, %d gots, %d notf, %d errs, gotQueued: %d) (since Start=%v)", newsgroup, dups+gots+notf+errs, dups, gots, notf, errs, gotQueued, time.Since(startTime))
-				nextCheck = time.Now().Add(aliveCheck) // Reset last check time
-				deathCounter++
+				// No progress for a while: log a warning, then again every downloadStuckLogEvery
+				log.Printf("DownloadArticles: '%s' Stuck? %d articles processed (%d dups, %d gots, %d notf, %d errs, gotQueued: %d) no progress for %v of %v (since Start=%v)", newsgroup, dups+gots+notf+errs, dups, gots, notf, errs, gotQueued, now.Sub(lastProgress).Round(time.Second), stallLimit, time.Since(startTime))
+				nextCheck = now.Add(downloadStuckLogEvery)
 			}
-			if deathCounter > maxDeathCounter { // If we are stuck for too long
-				log.Printf("DownloadArticles: '%s' Timeout... stopping import deathCounter=%d", newsgroup, deathCounter)
+			if stalled := now.Sub(lastProgress); stalled > stallLimit { // If we are stuck for too long
+				log.Printf("DownloadArticles: '%s' Timeout... stopping import: no progress for %v (limit %v)", newsgroup, stalled.Round(time.Second), stallLimit)
 				return fmt.Errorf("DownloadArticles: '%s' Timeout... %d articles processed (%d dups, %d got, %d errs)", newsgroup, dups+gots+notf+errs, dups, gots, errs)
 			}
 

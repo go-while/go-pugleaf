@@ -1,0 +1,164 @@
+package processor
+
+// A provider that answers ARTICLE with 220 and the whole article but never sends the
+// terminating dot (seen with nntp.perl.org, colobus 3.0, for two articles of perl.perl4lib
+// whose last body line ends with a dot). The read of such an article fails only after the
+// client's read timeout. Before the fix the run was given up after a fixed 60 s without
+// progress, below the default read timeout of 2 min: the progress was never written and
+// every later run fetched the same range again and hung on the same articles.
+//
+// Pinned here: the run waits for the read timeout (the stall limit is above it), the hung
+// articles end as per-article errors in fetch_retries, every other article is stored, the
+// progress reaches the end of the range and the timed-out connections are closed, never
+// handed out again. downloadStallFloor (the former fixed limit) is set far below the read
+// timeout, so a stall limit that ignores the read timeout gives the run up.
+//
+// No wall-clock assertion: testWait (PUGLEAF_TEST_DEADLINE) is only a hang guard.
+
+import (
+	"sort"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/go-while/go-pugleaf/internal/config"
+	"github.com/go-while/go-pugleaf/internal/nntp"
+)
+
+func TestDLArtHungArticleIsPerArticleError(t *testing.T) {
+	const high = 40
+	hung := []int64{7, 8} // with two workers both connections can hang at once, as seen live
+	group := dlFakeNewGroup()
+	hungIDs := make(map[string]bool)
+	for _, n := range hung {
+		hungIDs[dlFakeMsgID(group, n)] = true
+	}
+	f := &dlFake{high: high, hungIDs: hungIDs}
+
+	saved := downloadStallFloor
+	downloadStallFloor = 10 * time.Millisecond
+	t.Cleanup(func() { downloadStallFloor = saved })
+
+	e := dlFakeSetup(t, group, f, func(cfg *nntp.BackendConfig) {
+		cfg.ReadTimeout = time.Second
+		cfg.ConnectTimeout = 5 * time.Second
+	})
+
+	if err := e.run(1, high); err != nil {
+		t.Fatalf("DownloadArticles gave the run up on a hung article: %v", err)
+	}
+	e.wantProgress(high)
+
+	got := e.stored()
+	if len(got) != high-len(hung) {
+		t.Errorf("%d articles stored, want %d (all but the hung ones)", len(got), high-len(hung))
+	}
+	for n := int64(1); n <= high; n++ {
+		id := dlFakeMsgID(group, n)
+		want := 1
+		if hungIDs[id] {
+			want = 0
+		}
+		if got[id] != want {
+			t.Errorf("article %d (%s) stored %d times, want %d", n, id, got[id], want)
+		}
+	}
+	if n := f.articles.Load(); n != high {
+		t.Errorf("%d ARTICLE commands, want %d (each hung article asked for once)", n, high)
+	}
+
+	// the hung articles are retries of the next run, nothing else
+	due, err := e.pdb.DueFetchRetries(dlFakeProvider, group, time.Now().Add(time.Hour), 16)
+	if err != nil {
+		t.Fatalf("DueFetchRetries: %v", err)
+	}
+	var dueIDs []string
+	for _, r := range due {
+		dueIDs = append(dueIDs, r.MessageID)
+		if r.Attempts != 0 {
+			t.Errorf("retry %s has %d attempts, want 0", r.MessageID, r.Attempts)
+		}
+	}
+	var wantIDs []string
+	for id := range hungIDs {
+		wantIDs = append(wantIDs, id)
+	}
+	sort.Strings(dueIDs)
+	sort.Strings(wantIDs)
+	if strings.Join(dueIDs, " ") != strings.Join(wantIDs, " ") {
+		t.Errorf("fetch_retries = %v, want %v", dueIDs, wantIDs)
+	}
+
+	// the timed-out connections were closed by the client and never used again
+	waitHungClosed(t, f, int64(len(hung)))
+	if n := f.hungReused.Load(); n != 0 {
+		t.Errorf("%d commands sent on a connection whose reply never ended, want 0", n)
+	}
+
+	// The retry of a hung article fails the same way and counts a failed attempt: the row is
+	// not due again right away (FetchRetryBackoff), but it stays.
+	if err := e.proc.RetryFetchArticles(group, e.pdb, e.stop); err != nil {
+		t.Fatalf("RetryFetchArticles: %v", err)
+	}
+	if dueNow, err := e.pdb.DueFetchRetries(dlFakeProvider, group, time.Now(), 16); err != nil || len(dueNow) != 0 {
+		t.Errorf("failed retries due again at once: %v, %v", dueNow, err)
+	}
+	later, err := e.pdb.DueFetchRetries(dlFakeProvider, group, time.Now().Add(2*time.Hour), 16)
+	if err != nil || len(later) != len(hung) {
+		t.Fatalf("retries after a failed try: %v, %v (want %d rows)", later, err, len(hung))
+	}
+	for _, r := range later {
+		if r.Attempts != 1 {
+			t.Errorf("retry %s has %d attempts after one failed try, want 1", r.MessageID, r.Attempts)
+		}
+	}
+	waitHungClosed(t, f, 2*int64(len(hung)))
+	if n := f.hungReused.Load(); n != 0 {
+		t.Errorf("%d commands sent on a connection whose reply never ended, want 0", n)
+	}
+}
+
+// waitHungClosed waits until the client closed want hung connections of f, at most testWait
+// (a hang guard: the pool closes a failed connection in the background).
+func waitHungClosed(t *testing.T, f *dlFake, want int64) {
+	t.Helper()
+	deadline := time.Now().Add(testWait)
+	for f.hungClosed.Load() < want {
+		if time.Now().After(deadline) {
+			t.Fatalf("%d hung connections closed by the client within %v, want %d", f.hungClosed.Load(), testWait, want)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+// The stall limit of a run is above the backend's read timeout (plus a re-dial and a
+// margin), at least the floor; without a read timeout the floor applies.
+func TestDownloadStallLimit(t *testing.T) {
+	floor := downloadStallFloor
+	for _, c := range []struct {
+		name string
+		b    *nntp.BackendConfig
+		want time.Duration
+	}{
+		{"nil backend", nil, floor},
+		{"defaults", &nntp.BackendConfig{}, nntp.DefaultClientReadTimeout + config.DefaultConnectTimeout + downloadStallMargin},
+		{"configured", &nntp.BackendConfig{ReadTimeout: 5 * time.Minute, ConnectTimeout: 10 * time.Second}, 5*time.Minute + 10*time.Second + downloadStallMargin},
+		{"no connect timeout", &nntp.BackendConfig{ReadTimeout: 3 * time.Minute, ConnectTimeout: -1}, 3*time.Minute + config.DefaultConnectTimeout + downloadStallMargin},
+		{"short read timeout", &nntp.BackendConfig{ReadTimeout: time.Second, ConnectTimeout: time.Second}, floor},
+		{"no read timeout", &nntp.BackendConfig{ReadTimeout: -1}, floor},
+	} {
+		got := downloadStallLimit(c.b)
+		if got != c.want {
+			t.Errorf("%s: downloadStallLimit = %v, want %v", c.name, got, c.want)
+		}
+		if c.b != nil && c.b.ReadTimeout >= 0 {
+			rt := c.b.ReadTimeout
+			if rt == 0 {
+				rt = nntp.DefaultClientReadTimeout
+			}
+			if got <= rt {
+				t.Errorf("%s: stall limit %v not above the read timeout %v", c.name, got, rt)
+			}
+		}
+	}
+}

@@ -164,10 +164,33 @@ func (p *ProgressDB) UpdateFetchProgress(provider, group string, end int64, fail
 	return nil
 }
 
-// FetchRetryDelay is how long a failed retry waits before the next run tries it again.
+// fetchRetryBackoff is the wait before the next try of a fetch_retries row after its n-th
+// failed retry (index n-1); from the last step on the wait stays at the cap.
+var fetchRetryBackoff = [...]time.Duration{
+	time.Minute,
+	10 * time.Minute,
+	time.Hour,
+	6 * time.Hour,
+	24 * time.Hour,
+}
+
+// FetchRetryBackoff returns how long a fetch_retries row waits after its attempts-th failed
+// retry before a run tries it again: 1 min, 10 min, 1 h, 6 h, then 24 h for every further
+// failure (attempts < 1 counts as the first).
+//
 // A retry is never given up: it stays in fetch_retries until the article is stored or the
-// provider answers that it does not have it.
-const FetchRetryDelay = time.Minute
+// provider answers that it does not have it. The growing wait keeps an article that fails
+// every time (a reply that never ends costs a connection for the client's read timeout on
+// each try) cheap.
+func FetchRetryBackoff(attempts int) time.Duration {
+	if attempts < 1 {
+		attempts = 1
+	}
+	if attempts > len(fetchRetryBackoff) {
+		attempts = len(fetchRetryBackoff)
+	}
+	return fetchRetryBackoff[attempts-1]
+}
 
 type FetchRetry struct {
 	MessageID string
@@ -211,12 +234,16 @@ func (p *ProgressDB) DueFetchRetries(provider, group string, now time.Time, limi
 	return retries, rows.Err()
 }
 
+// FinishFetchRetry ends one try of a retry row: reason "" (stored, or the provider does not
+// have it) deletes the row, any other reason counts a failed retry (attempts+1) and makes the
+// row due again after FetchRetryBackoff of the new count.
 func (p *ProgressDB) FinishFetchRetry(provider, group string, retry FetchRetry, reason string, now time.Time) error {
 	if reason == "" {
 		_, err := RetryableExec(p.db, "DELETE FROM fetch_retries WHERE backend_name=? AND newsgroup_name=? AND message_id=?", provider, group, retry.MessageID)
 		return err
 	}
-	next := now.Add(FetchRetryDelay).Unix()
+	// attempts counts the failed retries; this failure is retry.Attempts+1
+	next := now.Add(FetchRetryBackoff(retry.Attempts + 1)).Unix()
 	_, err := RetryableExec(p.db, `UPDATE fetch_retries SET attempts=attempts+1, next_attempt=?, last_error=?
  WHERE backend_name=? AND newsgroup_name=? AND message_id=? AND attempts=?`, next, reason, provider, group, retry.MessageID, retry.Attempts)
 	return err

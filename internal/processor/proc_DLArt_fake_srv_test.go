@@ -109,6 +109,15 @@ type dlFake struct {
 	auth480From int64
 	auth480Left atomic.Int64
 
+	// hungIDs: ARTICLE for these message-ids answers 220 and the whole article but never
+	// the terminating dot, and then stays silent until the client closes the connection
+	// (nntp.perl.org, colobus 3.0, for articles whose last body line ends with a dot).
+	// hungClosed counts the hung connections the client closed, hungReused the commands
+	// the client still sent on one.
+	hungIDs    map[string]bool
+	hungClosed atomic.Int64
+	hungReused atomic.Int64
+
 	// deadline bounds the endless writer; 0: dlFakeDeadline.
 	deadline time.Duration
 
@@ -306,6 +315,10 @@ func (f *dlFake) article(c *fakeserver.Conn, group string, args []string) bool {
 		f.endless(c, id)
 		return true
 	}
+	if f.hungIDs[id] {
+		f.hung(c, group, id)
+		return true
+	}
 	a, _, ok := f.st.ByMessageID(id)
 	if !ok {
 		_ = c.WriteLines("430 no such article")
@@ -347,6 +360,33 @@ func (f *dlFake) endless(c *fakeserver.Conn, id string) {
 		if i%1024 == 0 && time.Now().After(stop) {
 			return
 		}
+	}
+}
+
+// hung writes a 220 and the article of id with a body whose lines end with a dot, but no
+// terminating dot line, and then reads (and never answers) until the client closes the
+// connection or the server is closed (dlFake.hungIDs).
+func (f *dlFake) hung(c *fakeserver.Conn, group, id string) {
+	a, _, ok := f.st.ByMessageID(id)
+	if !ok {
+		_ = c.WriteLines("430 no such article")
+		return
+	}
+	a = a.WithDefaults(group)
+	out := []string{fmt.Sprintf("220 %d %s", a.Number, id)}
+	for _, h := range a.Headers {
+		out = append(out, dlFakeStuff(h))
+	}
+	out = append(out, "", "the reply of this article never ends", ">.", " .")
+	if err := c.WriteLines(out...); err != nil {
+		return
+	}
+	for {
+		if _, err := c.ReadLine(); err != nil {
+			f.hungClosed.Add(1)
+			return
+		}
+		f.hungReused.Add(1) // a command on a connection whose reply never ended
 	}
 }
 
