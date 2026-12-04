@@ -164,11 +164,13 @@ func TestDLArtManyHungStopsRun(t *testing.T) {
 }
 
 // G must not trip on a few scattered hung articles (nntp.perl.org, 2 connections: 1122, 1124
-// and 1125 hang, 1123 answers). Their timeouts can complete one after another with no answer
-// in between; the limit scales with the connections (downloadConsecutiveLimit), so the run
-// completes, the progress reaches the end and the three are retries.
+// and 1125 hang, 1123 answers). At the end of a range their timeouts complete one after
+// another with no answer in between (22 and 24 hang on both connections, 25 waits for the
+// first to free, nothing answers after them); the limit scales with the connections
+// (downloadConsecutiveLimit), so the run completes, the progress reaches the end and the
+// three are retries. With a fixed limit of 3 the run stopped.
 func TestDLArtScatteredHungCompletes(t *testing.T) {
-	const high = 30
+	const high = 25 // the hung articles end the range
 	group := dlFakeNewGroup()
 	hungIDs := map[string]bool{
 		dlFakeMsgID(group, 22): true, // 1122
