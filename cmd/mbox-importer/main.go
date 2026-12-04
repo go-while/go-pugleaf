@@ -84,7 +84,7 @@ func runWith(args []string, stopChan <-chan struct{}) (code int) {
 		commitTimeout   = fs.Duration("commit-timeout", 30*time.Minute, "per input: how long to wait until the batch writer committed its articles (0 = no limit)")
 		parallel        = fs.Int("parallel", 1, "inputs imported at the same time (1-32; each worker takes the next input in order)")
 		workers         = fs.Int("workers", defaultWorkers(), fmt.Sprintf("goroutines that parse and check the articles of one input while one goroutine hands them to the database in file order (1-%d; 1 = the reader does it all; default: GOMAXPROCS, at most 8)", maxWorkers))
-		maxBatch        = fs.Int("max-batch", 1000, "articles the batch writer commits per group database transaction (100-1000)")
+		maxBatch        = fs.Int("max-batch", 1000, fmt.Sprintf("articles the batch writer commits per group database transaction (%d-%d)", database.MinDBbatch, database.MaxDBbatchCap))
 		maxArtSize      = fs.Int("max-article-size", defaultMaxArticleSize, "skip articles larger than this many bytes, header and body, counted as too-big (0 = no limit)")
 		maxQueue        = fs.Int("max-queue", 0, "articles the batch writer may hold queued over all groups (16-100000; 0 = 2 x parallel x max-batch, at least 1280)")
 		noThreading     = fs.Bool("no-threading", false, "store articles without threading them (no threads, thread_cache or reply_count updates): faster bulk imports; the web view shows the new articles in threads only after recover-db -rebuild-threads (or -reorder-by-datesent) for each imported group")
@@ -216,8 +216,8 @@ func runWith(args []string, stopChan <-chan struct{}) (code int) {
 		fmt.Fprintf(fs.Output(), "mbox-importer: -workers %d is not in 1-%d\n", *workers, maxWorkers)
 		return 2
 	}
-	if *maxBatch < 100 || *maxBatch > 1000 {
-		fmt.Fprintf(fs.Output(), "mbox-importer: -max-batch %d is not in 100-1000\n", *maxBatch)
+	if *maxBatch < database.MinDBbatch || *maxBatch > database.MaxDBbatchCap {
+		fmt.Fprintf(fs.Output(), "mbox-importer: -max-batch %d is not in %d-%d\n", *maxBatch, database.MinDBbatch, database.MaxDBbatchCap)
 		return 2
 	}
 	if *maxQueue != 0 && (*maxQueue < minBatchQueue || *maxQueue > maxBatchQueue) {

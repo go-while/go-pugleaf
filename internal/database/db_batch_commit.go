@@ -35,8 +35,8 @@ var ErrBatchWaitStopped = errors.New("stopped while waiting for the batch writer
 // ErrBatchWaitTimeout: the articles were not settled within the timeout of WaitCommitted.
 var ErrBatchWaitTimeout = errors.New("timed out waiting for the batch writer")
 
-// commitFlushEvery is how often a waiting WaitCommitted asks the orchestrator again to flush
-// the pending batches (flushReq), so a waiter does not sit out BatchInterval.
+// commitFlushEvery is how often a waiting WaitCommitted asks the orchestrator again to write
+// its group (requestFlush), so a waiter does not sit out the batch wait.
 const commitFlushEvery = 125 * time.Millisecond
 
 // commitCounters are the barrier counts of one newsgroup (commitMu).
@@ -125,6 +125,27 @@ func (sq *SQ3batch) CommitMark(newsgroup string) CommitMark {
 	return CommitMark{group: newsgroup, dropped: sq.countersLocked(newsgroup).dropped}
 }
 
+// requestFlush asks orchestrator 1 to write the pending articles of group at its next tick
+// (rule (c) of BatchInterval). Only that group is written; a request for a group with nothing
+// pending, or one being written right now, is used up, and a waiter asks again.
+func (sq *SQ3batch) requestFlush(group string) {
+	sq.commitMu.Lock()
+	defer sq.commitMu.Unlock()
+	if sq.flushGroups == nil {
+		sq.flushGroups = make(map[string]struct{})
+	}
+	sq.flushGroups[group] = struct{}{}
+}
+
+// takeFlushRequests returns the groups requested since the last call and clears them.
+func (sq *SQ3batch) takeFlushRequests() map[string]struct{} {
+	sq.commitMu.Lock()
+	defer sq.commitMu.Unlock()
+	req := sq.flushGroups
+	sq.flushGroups = nil
+	return req
+}
+
 // WaitCommitted waits until every article counted by NoteCaptured for the group of m before
 // this call has been settled. It returns nil when all of them were committed, an error
 // wrapping ErrBatchDropped as soon as an article of the group was dropped since the mark,
@@ -133,7 +154,8 @@ func (sq *SQ3batch) CommitMark(newsgroup string) CommitMark {
 //
 // The count is per group, not per caller: other captures for the same group that settle
 // first can satisfy it (the fetcher runs one download per group at a time). While it waits
-// it asks the orchestrator to flush pending batches every commitFlushEvery (flushReq).
+// it asks the orchestrator every commitFlushEvery to write this group's pending articles
+// (requestFlush); the other groups keep their own batch wait.
 func (sq *SQ3batch) WaitCommitted(m CommitMark, stop <-chan struct{}, timeout time.Duration) error {
 	if sq == nil {
 		return nil
@@ -172,7 +194,7 @@ func (sq *SQ3batch) WaitCommitted(m CommitMark, stop <-chan struct{}, timeout ti
 		if settled >= target {
 			return nil
 		}
-		sq.flushReq.Store(true)
+		sq.requestFlush(m.group)
 		if ticker == nil {
 			ticker = time.NewTicker(commitFlushEvery)
 			defer ticker.Stop()

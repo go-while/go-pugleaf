@@ -52,15 +52,20 @@ func TestAdfOptFetchFeedStopsOnShutdown(t *testing.T) {
 	}
 }
 
-// TestAdfOptFetchClampFlags: decision D-O3. -max-batch is clamped to 10..1000.
+// TestAdfOptFetchClampFlags: decision D-O3. -max-batch is clamped to 10..10000 (the database's
+// MaxDBbatchCap).
 func TestAdfOptFetchClampFlags(t *testing.T) {
+	if fetcherMaxBatch != 10000 {
+		t.Errorf("fetcherMaxBatch = %d, want 10000", fetcherMaxBatch)
+	}
 	cases := []struct {
 		in, threads, queued, par         int
 		wantBatch, wantThr, wantQ, wantP int
 	}{
 		{1000, 4, 1280, 1, 1000, 4, 1280, 1},
-		{5000, 4, 1280, 1, fetcherMaxBatch, 4, 1280, 1},
-		{1001, 2000, 0, 0, fetcherMaxBatch, 1024, 1, 1},
+		{5000, 4, 1280, 1, 5000, 4, 1280, 1},
+		{20000, 4, 1280, 1, fetcherMaxBatch, 4, 1280, 1},
+		{10001, 2000, 0, 0, fetcherMaxBatch, 1024, 1, 1},
 		{1, 0, -5, -1, fetcherMinBatch, 1, 1, 1},
 		{500, 16, 10, 3, 500, 16, 10, 3},
 	}

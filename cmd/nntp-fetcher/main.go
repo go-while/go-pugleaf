@@ -82,11 +82,14 @@ func showUsageExamples() {
 	fmt.Println("  Without -group, or with '$all', it resets EVERY group in the database. Values <= 0 do nothing.")
 	fmt.Println()
 	fmt.Println("Tuning (defaults in brackets):")
-	fmt.Println("  -max-batch N           articles per group and run, clamped to 10-1000 [1000]")
+	fmt.Println("  -max-batch N           articles per group and run (and per database batch), clamped to 10-10000 [1000]")
 	fmt.Println("  -max-batch-threads N   newsgroup batches processed concurrently, 1-1024 [4]")
 	fmt.Println("  -no-threading          store articles without threading them (no threads, thread_cache or reply_count")
 	fmt.Println("                         updates); run recover-db -rebuild-threads per group later [false]")
-	fmt.Println("  -max-queue N           articles queued in db_batch over all groups [1280]")
+	fmt.Println("  -max-queue N           articles queued in db_batch over all groups; producers wait above 80 % [1280]")
+	fmt.Println("  -batch-wait D          longest a group's articles wait before they are written: each group is written")
+	fmt.Println("                         on its own when it has -max-batch articles, its oldest article waited D, or its")
+	fmt.Println("                         run ends; never because of the total over all groups; 0 = 3s, at most 4m [2m0s]")
 	fmt.Println("  -download-max-par N    groups downloaded in parallel [1]")
 	fmt.Println("  -history=false         do not use the message-id history index [true]")
 	fmt.Println("  -reuse-crossposts=false  download crossposts again instead of copying them (needs -history) [true]")
@@ -113,8 +116,9 @@ func main() {
 	var (
 		maxBatchThreads    = flag.Int("max-batch-threads", 4, "Limit how many newsgroup batches will be processed concurrently (1-1024); more can eat your memory and disk IO!")
 		noThreading        = flag.Bool("no-threading", false, "store articles without threading them (no threads, thread_cache or reply_count updates): less disk I/O during catch-up fetches; the web view shows the new articles in threads only after recover-db -rebuild-threads (or -reorder-by-datesent) for each fetched group")
-		maxBatch           = flag.Int("max-batch", 1000, "Maximum number of articles to process in a batch (10-1000; values above 1000 are clamped to 1000)")
-		maxQueued          = flag.Int("max-queue", 1280, "Limit db_batch to have max N articles queued over all newsgroups")
+		maxBatch           = flag.Int("max-batch", 1000, "Maximum number of articles to fetch per group and run and to write in one batch (10-10000; values above 10000 are clamped to 10000; the database writes at least 100 per batch)")
+		maxQueued          = flag.Int("max-queue", 1280, "Limit db_batch to have max N articles queued over all newsgroups (producers wait above 80 %)")
+		batchWait          = flag.Duration("batch-wait", 120*time.Second, "longest a group's fetched articles wait before they are written to its database: each group is written on its own when it has -max-batch articles, its oldest pending article waited this long, or its run ends (commit barrier), never because of the total over all groups (0 = the default batch wait of 3s; at most 4/5 of the 5m commit timeout)")
 		fetchNewsgroup     = flag.String("group", "", "Newsgroups to fetch: one or more patterns separated by space, ',' or ';', each a name, 'prefix.*' (final wildcard) or '$all' (default: empty = all groups once up to -max-batch)")
 		nntphostname       = flag.String("nntphostname", "", "Your NNTP hostname: required on the first run, later runs fall back to the value stored in the database")
 		useHistory         = flag.Bool("history", true, "maintain and use the message-id history index (<data>/history)")
@@ -201,6 +205,13 @@ func main() {
 	dbConfig.MaxDBbatch = *maxBatch
 	dbConfig.MaxDBthreads = *maxBatchThreads
 	dbConfig.MaxQueued = *maxQueued
+	dbConfig.BatchWait = clampBatchWait(*batchWait, processor.CommitWaitTimeout)
+	if dbConfig.BatchWait > 0 {
+		log.Printf("[FETCHER]: -batch-wait %v: a group is written when it has %d articles, its oldest article waited %v, or its run ends", dbConfig.BatchWait, *maxBatch, dbConfig.BatchWait)
+	}
+	if hint := batchWaitQueueHint(dbConfig.BatchWait, *maxQueued, *downloadMaxPar, *maxBatch); hint != "" {
+		log.Printf("[FETCHER]: %s", hint)
+	}
 	dbConfig.DisableThreading = *noThreading
 	if *noThreading {
 		log.Printf("[FETCHER]: -no-threading: articles are stored without threads; run recover-db -rebuild-threads for each fetched group afterwards")
@@ -1061,9 +1072,9 @@ func humanBytes(n int64) string {
 const (
 	fetcherMinBatch = 10
 	// fetcherMaxBatch is the upper bound of -max-batch: the database clamps its
-	// batch size (MaxDBbatch) to 1000 too (internal/database/db_batch.go), and a
+	// batch size (MaxDBbatch) to the same cap (database.MaxDBbatchCap, 10000), and a
 	// larger value only grows the per-group XOVER range and ReturnQ buffers.
-	fetcherMaxBatch = 1000
+	fetcherMaxBatch = database.MaxDBbatchCap
 )
 
 // startFetcherSignalHandler registers SIGINT/SIGTERM and turns the first one into
@@ -1112,6 +1123,37 @@ func clampFetcherFlags(maxBatch, maxBatchThreads, maxQueued, downloadMaxPar *int
 	if *maxQueued < 1 {
 		*maxQueued = 1
 	}
+}
+
+// clampBatchWait returns the batch wait for -batch-wait d: <= 0 is 0 (the database's default,
+// BatchInterval), and it stays at most 4/5 of commitTimeout (processor.CommitWaitTimeout). A
+// producer braked by -max-queue is released at the latest by the age flush after the batch
+// wait, and the commit barrier of a group run must not time out before that.
+func clampBatchWait(d, commitTimeout time.Duration) time.Duration {
+	if d <= 0 {
+		return 0
+	}
+	if limit := commitTimeout * 4 / 5; limit > 0 && d > limit {
+		log.Printf("[WARN] -batch-wait %v clamped to %v (4/5 of the %v commit timeout)", d, limit, commitTimeout)
+		return limit
+	}
+	return d
+}
+
+// batchWaitQueueHint returns a warning when -max-queue brakes the producers before every group
+// downloaded in parallel can hold a full batch: they then wait for the age flush of -batch-wait
+// instead of a full group being written. "" when the queue is large enough or the wait is the
+// short default.
+func batchWaitQueueHint(batchWait time.Duration, maxQueued, downloadMaxPar, maxBatch int) string {
+	if batchWait <= database.BatchInterval {
+		return ""
+	}
+	need := downloadMaxPar * maxBatch
+	if maxQueued*80/100 >= need {
+		return ""
+	}
+	return fmt.Sprintf("-max-queue %d brakes at %d queued articles, below -download-max-par %d x -max-batch %d: producers may wait up to -batch-wait %v; use -max-queue >= %d",
+		maxQueued, maxQueued*80/100, downloadMaxPar, maxBatch, batchWait, (need*100+79)/80)
 }
 
 // feedStats counts what feedCheckQueue queued and skipped.
