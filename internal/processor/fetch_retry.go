@@ -69,7 +69,7 @@ func (proc *Processor) RetryFetchArticles(group string, progress *database.Progr
 		if fetchRetryStopped(stop) {
 			return fmt.Errorf("fetch retry interrupted")
 		}
-		article, err := proc.fetchRetryArticle(groupDB, retry.MessageID, stop)
+		article, answered, err := proc.fetchRetryArticle(groupDB, retry.MessageID, stop)
 		if fetchRetryStopped(stop) || errors.Is(err, nntp.ErrArticleStopped) {
 			return fmt.Errorf("fetch retry interrupted")
 		}
@@ -93,8 +93,8 @@ func (proc *Processor) RetryFetchArticles(group string, progress *database.Progr
 				log.Printf("[FETCHER] %s/%s retries stopped after %d ARTICLE timeouts in a row: %v", provider, group, timeoutRun, err)
 				break
 			}
-		} else if err == nil {
-			timeoutRun = 0
+		} else if answered {
+			timeoutRun = 0 // only a real upstream answer, not an already stored row
 		}
 	}
 
@@ -181,29 +181,31 @@ func fetchRetryStopped(stop <-chan struct{}) bool {
 	}
 }
 
-// fetchRetryArticle fetches one retry article. It returns (nil, nil) when nothing is left to
-// do (already stored, or the provider answers 430/451) and the article when it must go to
-// intake. A failed lookup wraps errRetryLocal; stop closes a running ARTICLE's connection.
-func (proc *Processor) fetchRetryArticle(groupDB *database.GroupDB, id string, stop <-chan struct{}) (*models.Article, error) {
+// fetchRetryArticle fetches one retry article. It returns no article and no error when
+// nothing is left to do (already stored, or the provider answers 430/451) and the article
+// when it must go to intake. answered reports a real upstream ARTICLE answer (an article, or
+// 430/451), not an already stored row. A failed lookup wraps errRetryLocal; stop closes a
+// running ARTICLE's connection.
+func (proc *Processor) fetchRetryArticle(groupDB *database.GroupDB, id string, stop <-chan struct{}) (article *models.Article, answered bool, err error) {
 	stored, err := groupDB.LookupMsgIdInArticlesDB(id)
 	if err != nil {
-		return nil, fmt.Errorf("%w: message-id lookup of %s: %v", errRetryLocal, id, err)
+		return nil, false, fmt.Errorf("%w: message-id lookup of %s: %v", errRetryLocal, id, err)
 	}
 	if stored {
-		return nil, nil
+		return nil, false, nil // no upstream contact
 	}
-	article, err := proc.Pool.GetArticleStop(&id, true, stop)
+	article, err = proc.Pool.GetArticleStop(&id, true, stop)
 	if errors.Is(err, nntp.ErrArticleNotFound) || errors.Is(err, nntp.ErrArticleRemoved) {
-		return nil, nil
+		return nil, true, nil
 	}
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	if article == nil || article.MessageID != id {
-		return nil, fmt.Errorf("upstream did not return article %s", id)
+		return nil, true, fmt.Errorf("upstream did not return article %s", id)
 	}
 	if mid := fetchedMsgIDHeader(article.HeadersJSON); mid != "" && mid != id {
-		return nil, fmt.Errorf("upstream returned Message-ID %s for %s", mid, id)
+		return nil, true, fmt.Errorf("upstream returned Message-ID %s for %s", mid, id)
 	}
-	return article, nil
+	return article, true, nil
 }

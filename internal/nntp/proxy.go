@@ -32,16 +32,21 @@ func NewProxyDialer(config *BackendConfig) *ProxyDialer {
 
 // Dial establishes a connection to the target host, optionally through a proxy
 func (pd *ProxyDialer) Dial(network, address string) (net.Conn, error) {
+	return pd.DialContext(context.Background(), network, address)
+}
+
+// DialContext is Dial that also ends when ctx is done (the dial and the SOCKS negotiation).
+func (pd *ProxyDialer) DialContext(ctx context.Context, network, address string) (net.Conn, error) {
 	// If proxy is not enabled, use direct connection
 	if !pd.config.ProxyEnabled {
-		return pd.dialDirect(network, address)
+		return pd.dialDirect(ctx, network, address)
 	}
 
 	switch ProxyType(pd.config.ProxyType) {
 	case ProxyTypeSOCKS4:
-		return pd.dialSOCKS4(network, address)
+		return pd.dialSOCKS4(ctx, network, address)
 	case ProxyTypeSOCKS5:
-		return pd.dialSOCKS5(network, address)
+		return pd.dialSOCKS5(ctx, network, address)
 	default:
 		return nil, fmt.Errorf("unsupported proxy type: %s", pd.config.ProxyType)
 	}
@@ -49,18 +54,25 @@ func (pd *ProxyDialer) Dial(network, address string) (net.Conn, error) {
 
 // DialTLS establishes a TLS connection to the target host, optionally through a proxy
 func (pd *ProxyDialer) DialTLS(network, address string, tlsConfig *tls.Config) (net.Conn, error) {
+	return pd.DialTLSContext(context.Background(), network, address, tlsConfig)
+}
+
+// DialTLSContext is DialTLS that also ends when ctx is done (the dial, the SOCKS negotiation
+// and the TLS handshake).
+func (pd *ProxyDialer) DialTLSContext(parent context.Context, network, address string, tlsConfig *tls.Config) (net.Conn, error) {
 	// First establish the connection (direct or through proxy)
-	// pd.Dial() handles all the proxy logic internally
-	conn, err := pd.Dial(network, address)
+	// pd.DialContext() handles all the proxy logic internally
+	conn, err := pd.DialContext(parent, network, address)
 	if err != nil {
 		return nil, err
 	}
 
 	// Now wrap the connection (whether direct or proxied) with TLS
-	// The handshake is bounded by ConnectTimeout (none when <= 0).
-	ctx, cancel := context.Background(), context.CancelFunc(func() {})
+	// The handshake is bounded by ConnectTimeout (none when <= 0) and by parent.
+	ctx, cancel := context.WithCancel(parent)
 	if pd.config.ConnectTimeout > 0 {
-		ctx, cancel = context.WithTimeout(ctx, pd.config.ConnectTimeout)
+		cancel()
+		ctx, cancel = context.WithTimeout(parent, pd.config.ConnectTimeout)
 	}
 	defer cancel()
 	tlsConn := tls.Client(conn, tlsConfig)
@@ -76,16 +88,25 @@ func (pd *ProxyDialer) DialTLS(network, address string, tlsConfig *tls.Config) (
 }
 
 // dialDirect establishes a direct connection without proxy
-func (pd *ProxyDialer) dialDirect(network, address string) (net.Conn, error) {
+func (pd *ProxyDialer) dialDirect(ctx context.Context, network, address string) (net.Conn, error) {
 	dialer := &net.Dialer{
 		Timeout: pd.config.ConnectTimeout,
 	}
-	return dialer.Dial(network, address)
+	return dialer.DialContext(ctx, network, address)
+}
+
+// socksContext returns the context of a SOCKS negotiation: parent, bounded by ConnectTimeout
+// (none when <= 0).
+func (pd *ProxyDialer) socksContext(parent context.Context) (context.Context, context.CancelFunc) {
+	if pd.config.ConnectTimeout > 0 {
+		return context.WithTimeout(parent, pd.config.ConnectTimeout)
+	}
+	return context.WithCancel(parent)
 }
 
 // dialSOCKS4 establishes a connection through a SOCKS4 proxy
 // Note: golang.org/x/net/proxy doesn't have native SOCKS4 support, so we use SOCKS5 without auth
-func (pd *ProxyDialer) dialSOCKS4(network, address string) (net.Conn, error) {
+func (pd *ProxyDialer) dialSOCKS4(parent context.Context, network, address string) (net.Conn, error) {
 	proxyAddr := net.JoinHostPort(pd.config.ProxyHost, fmt.Sprintf("%d", pd.config.ProxyPort))
 
 	// SOCKS4 doesn't support authentication, so we use SOCKS5 without auth
@@ -99,10 +120,7 @@ func (pd *ProxyDialer) dialSOCKS4(network, address string) (net.Conn, error) {
 
 	// The SOCKS negotiation is bounded by ConnectTimeout too (none when <= 0).
 	if cd, ok := dialer.(proxy.ContextDialer); ok {
-		ctx, cancel := context.Background(), context.CancelFunc(func() {})
-		if pd.config.ConnectTimeout > 0 {
-			ctx, cancel = context.WithTimeout(ctx, pd.config.ConnectTimeout)
-		}
+		ctx, cancel := pd.socksContext(parent)
 		defer cancel()
 		return cd.DialContext(ctx, network, address)
 	}
@@ -110,7 +128,7 @@ func (pd *ProxyDialer) dialSOCKS4(network, address string) (net.Conn, error) {
 }
 
 // dialSOCKS5 establishes a connection through a SOCKS5 proxy (including Tor)
-func (pd *ProxyDialer) dialSOCKS5(network, address string) (net.Conn, error) {
+func (pd *ProxyDialer) dialSOCKS5(parent context.Context, network, address string) (net.Conn, error) {
 	proxyAddr := net.JoinHostPort(pd.config.ProxyHost, fmt.Sprintf("%d", pd.config.ProxyPort))
 
 	var auth *proxy.Auth
@@ -130,10 +148,7 @@ func (pd *ProxyDialer) dialSOCKS5(network, address string) (net.Conn, error) {
 
 	// The SOCKS negotiation is bounded by ConnectTimeout too (none when <= 0).
 	if cd, ok := dialer.(proxy.ContextDialer); ok {
-		ctx, cancel := context.Background(), context.CancelFunc(func() {})
-		if pd.config.ConnectTimeout > 0 {
-			ctx, cancel = context.WithTimeout(ctx, pd.config.ConnectTimeout)
-		}
+		ctx, cancel := pd.socksContext(parent)
 		defer cancel()
 		return cd.DialContext(ctx, network, address)
 	}

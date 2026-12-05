@@ -3,6 +3,7 @@ package nntp
 // nntp provides NNTP client functionality for go-pugleaf.
 
 import (
+	"context"
 	"crypto/tls"
 	"errors"
 	"fmt"
@@ -362,8 +363,9 @@ func (c *BackendConn) closeSock() {
 	}
 }
 
-// switchModeBounded runs SwitchMode on a connection that is still being set up (not shared
-// yet), with ConnectTimeout (> 0) as the total deadline of its reads, like Connect.
+// switchModeBounded runs SwitchMode on a connection no command is running on (being set up,
+// or taken from the pool by this caller), with ConnectTimeout (> 0) as the total deadline of
+// its reads, like Connect.
 func (c *BackendConn) switchModeBounded(mode int) error {
 	c.Backend.Mux.Lock()
 	ct := c.Backend.ConnectTimeout
@@ -375,10 +377,48 @@ func (c *BackendConn) switchModeBounded(mode int) error {
 	return c.SwitchMode(mode)
 }
 
+// switchModeCtx is switchModeBounded that also ends when ctx is done: a watcher closes the
+// socket (closeSock), the switch fails and the caller closes the connection. A cancel after a
+// successful switch is returned as ctx's error too (the socket may be closed already).
+func (c *BackendConn) switchModeCtx(ctx context.Context, mode int) error {
+	if ctx.Done() == nil {
+		return c.switchModeBounded(mode)
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	done := make(chan struct{})
+	var watch sync.WaitGroup
+	watch.Add(1)
+	go func() {
+		defer watch.Done()
+		select {
+		case <-ctx.Done():
+			c.closeSock()
+		case <-done:
+		}
+	}()
+	err := c.switchModeBounded(mode)
+	close(done)
+	watch.Wait()
+	if cerr := ctx.Err(); cerr != nil {
+		return fmt.Errorf("%w (mode switch: %v)", cerr, err)
+	}
+	return err
+}
+
 // Connect establishes connection to the NNTP server. The whole setup (dial, TLS, greeting,
 // AUTHINFO, COMPRESS) is bounded by ConnectTimeout in total (< 0: none), not only each Read:
 // a server that trickles its greeting below the per-Read deadline cannot hold it.
 func (c *BackendConn) Connect() error {
+	return c.ConnectContext(context.Background())
+}
+
+// ConnectContext is Connect that also ends when ctx is done: the dial, the SOCKS negotiation
+// and the TLS handshake take ctx, a cancel right after the dial aborts before the greeting,
+// and the sleep after a failed AUTHINFO returns on ctx. (A read of the greeting or the login
+// reply already running is ended by the caller closing the socket: Pool.createConnection.)
+func (c *BackendConn) ConnectContext(ctx context.Context) error {
 	setupStart := time.Now()
 	c.Backend.Mux.Lock()
 	if c.Backend.ConnectTimeout == 0 {
@@ -416,10 +456,10 @@ func (c *BackendConn) Connect() error {
 		}
 
 		// Use proxy-aware TLS dialer
-		conn, err = proxyDialer.DialTLS("tcp", serverAddr, tlsConfig)
+		conn, err = proxyDialer.DialTLSContext(ctx, "tcp", serverAddr, tlsConfig)
 	} else {
 		// Use proxy-aware dialer
-		conn, err = proxyDialer.Dial("tcp", serverAddr)
+		conn, err = proxyDialer.DialContext(ctx, "tcp", serverAddr)
 	}
 
 	if err != nil {
@@ -438,6 +478,11 @@ func (c *BackendConn) Connect() error {
 	// Until the connection is ready, every Read/Write (greeting, AUTHINFO) is
 	// bounded by ConnectTimeout; the idle timeouts are set at the end.
 	c.setSock(conn) // for CloseNow, which must not wait for c.mux
+	if err := ctx.Err(); err != nil {
+		// cancelled while dialing: a watcher that ran before setSock closed nothing
+		_ = conn.Close()
+		return fmt.Errorf("connect to %s: %w", serverAddr, err)
+	}
 	dc := newDeadlineConn(conn, c.Backend.ConnectTimeout, c.Backend.ConnectTimeout)
 	if ct := c.Backend.ConnectTimeout; ct > 0 {
 		dc.setHardDeadline(setupStart.Add(ct)) // the whole setup, the dial included
@@ -479,7 +524,12 @@ func (c *BackendConn) Connect() error {
 			log.Printf("[NNTP-AUTH] Authentication FAILED for user '%s' on %s:%d err: %v (sleep %v)", c.Backend.Username, c.Backend.Host, c.Backend.Port, err, backoff)
 			c.abortConnect() // close the socket before sleeping
 			if backoff > 0 {
-				time.Sleep(backoff)
+				timer := time.NewTimer(backoff)
+				select {
+				case <-timer.C:
+				case <-ctx.Done(): // the caller gave up: no reason to wait
+				}
+				timer.Stop()
 			}
 			return err
 		}

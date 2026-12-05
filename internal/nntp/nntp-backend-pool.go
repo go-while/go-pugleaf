@@ -453,10 +453,14 @@ func (pool *Pool) GetContext(ctx context.Context, wantMode int) (*BackendConn, e
 		}
 		pconn.mux.Lock()
 		if pconn.ModeStream && wantMode == MODE_READER_MV {
-			if err := pconn.SwitchMode(MODE_READER_MV); err != nil {
+			// bounded by ConnectTimeout and ended by ctx, like the switch of a new connection
+			if err := pconn.switchModeCtx(ctx, MODE_READER_MV); err != nil {
 				pconn.mux.Unlock()
 				pool.closeConn(pconn, true)
 				log.Printf("[NNTP-POOL] Failed to switch mode: provider='%s': %v", pool.Backend.providerLabel(), err)
+				if cerr := ctx.Err(); cerr != nil {
+					return nil, cerr
+				}
 				time.Sleep(time.Second)
 				goto newConn
 			} else {
@@ -543,11 +547,15 @@ newConn:
 		}
 		pconn.mux.Lock()
 		if pconn.ModeStream && wantMode == MODE_READER_MV {
-			if err := pconn.SwitchMode(MODE_READER_MV); err != nil {
+			// bounded by ConnectTimeout and ended by ctx, like the switch of a new connection
+			if err := pconn.switchModeCtx(ctx, MODE_READER_MV); err != nil {
 				pconn.mux.Unlock()
 				pool.closeConn(pconn, true)
-				time.Sleep(time.Second)
 				log.Printf("[NNTP-POOL] Failed to switch mode: provider='%s': %v", pool.Backend.providerLabel(), err)
+				if cerr := ctx.Err(); cerr != nil {
+					return nil, cerr
+				}
+				time.Sleep(time.Second)
 				goto newConn
 			} else {
 				pconn.mux.Unlock()
@@ -885,7 +893,7 @@ func (pool *Pool) createConnection(ctx context.Context) (*BackendConn, func(), e
 		})
 	}
 
-	if err := client.Connect(); err != nil {
+	if err := client.ConnectContext(ctx); err != nil {
 		stopWatch()
 		if ctx.Err() != nil {
 			err = fmt.Errorf("%w (%v)", ctx.Err(), err)
