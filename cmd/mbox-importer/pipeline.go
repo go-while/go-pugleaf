@@ -612,6 +612,9 @@ func (p *pipeline) runLookups() {
 			j.lookOK, j.found = ok, ok && present[j.parse.msgid]
 			close(j.lookDone)
 		}
+		// the jobs keep b (lookBatch): without this the first ones applied would keep the
+		// articles of the whole batch reachable. The submitter no longer reads b.jobs.
+		b.jobs = nil
 	}
 }
 
