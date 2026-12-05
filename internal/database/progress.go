@@ -177,6 +177,33 @@ func (p *ProgressDB) UpdateFetchProgress(provider, group string, end int64, fail
 	return nil
 }
 
+// CheckpointStalled is the checkpoint of a stalled range that passed only a part of itself (a
+// record-mode run stopped because the provider answered nothing): like UpdateFetchProgress it
+// records the failures and moves the cursor to end, and in the same transaction it starts the
+// fetch_stalls row of the rest at end+1 with stops already counted, so the next run of the rest
+// is in record mode at once. The row goes like any other when a completed run passes it.
+func (p *ProgressDB) CheckpointStalled(provider, group string, end int64, failures map[string]string, stops int, now time.Time) error {
+	err := RetryableTransactionExec(p.db, func(tx *sql.Tx) error {
+		if err := insertFetchRetries(tx, provider, group, failures); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(query_UpdateProgress, provider, group, end); err != nil {
+			return err
+		}
+		_, err := tx.Exec(`INSERT INTO fetch_stalls (backend_name,newsgroup_name,start_article,stops,last_stop)
+ VALUES (?,?,?,?,?)
+ ON CONFLICT(backend_name,newsgroup_name) DO UPDATE SET
+  start_article = excluded.start_article, stops = excluded.stops, last_stop = excluded.last_stop`,
+			provider, group, end+1, stops, now.Unix())
+		return err
+	})
+	if err != nil {
+		return fmt.Errorf("checkpoint stalled range: %w", err)
+	}
+	log.Printf("Updated progress: %s/%s -> article %d (%d failed ARTICLE requests recorded, the rest stays in record mode)", provider, group, end, len(failures))
+	return nil
+}
+
 // insertFetchRetries inserts failed ARTICLE requests as retry rows (0 attempts, due now); a row
 // that exists already is kept as it is.
 func insertFetchRetries(tx *sql.Tx, provider, group string, failures map[string]string) error {

@@ -76,4 +76,24 @@ func TestFetchStalls(t *testing.T) {
 		t.Fatal(err)
 	}
 	want(41, 0)
+
+	// CheckpointStalled: retries, cursor and the stall row of the rest in one go; the row goes
+	// when a completed run passes it
+	record(51, 1)
+	const failedID = "<stalled@test.invalid>"
+	if err := p.CheckpointStalled(provider, group, 70, map[string]string{failedID: "timeout"}, 3, now); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := p.GetLastArticle(provider, group); err != nil || got != 70 {
+		t.Fatalf("cursor after CheckpointStalled = %d, %v; want 70", got, err)
+	}
+	want(51, 0)
+	want(71, 3)
+	if due, err := p.DueFetchRetries(provider, group, now.Add(48*time.Hour), 10); err != nil || len(due) == 0 {
+		t.Fatalf("retry rows after CheckpointStalled: %v, %v", due, err)
+	}
+	if err := p.UpdateFetchProgress(provider, group, 80, nil); err != nil {
+		t.Fatal(err)
+	}
+	want(71, 0)
 }
