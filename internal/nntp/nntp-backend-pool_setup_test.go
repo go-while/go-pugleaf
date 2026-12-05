@@ -185,7 +185,9 @@ func TestPoolGetArticleStopDuringSOCKSDial(t *testing.T) {
 }
 
 // modeServer answers MODE STREAM with 203 and trickles its reply to MODE READER one byte every
-// 50 ms, never ending the line. readerAsked gets a value per MODE READER.
+// 50 ms, never ending the line. readerAsked gets a value per MODE READER. The trickle carries
+// no status code: the client's line reader hands a partial line on a deadline up as a line,
+// and a partial "200 ..." would pass as a good reply.
 func modeServer(t *testing.T) (*cliFakeServer, chan struct{}) {
 	t.Helper()
 	readerAsked := make(chan struct{}, 16)
@@ -200,7 +202,7 @@ func modeServer(t *testing.T) (*cliFakeServer, chan struct{}) {
 				_ = c.WriteLines("203 streaming permitted")
 			case "MODE READER":
 				readerAsked <- struct{}{}
-				msg := []byte("200 a reply that never ends ")
+				msg := []byte("a reply that never ends ")
 				for i := 0; ; i++ {
 					if _, err := c.Raw().Write(msg[i%len(msg) : i%len(msg)+1]); err != nil {
 						return
