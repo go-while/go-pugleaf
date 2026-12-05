@@ -135,6 +135,14 @@ type dlFake struct {
 	dripEvery  time.Duration
 	dripClosed atomic.Int64
 
+	// failIDs: ARTICLE for these message-ids answers "503 provider trouble" at once (a
+	// provider failure that is neither a timeout nor a missing connection).
+	failIDs map[string]bool
+
+	// xhdrOrder rewrites the article numbers (ascending, as the store has them) an XHDR reply
+	// lists, in the order it lists them: out of order, twice. nil: as they are.
+	xhdrOrder func(nums []int64) []int64
+
 	// deadline bounds the endless writer; 0: dlFakeDeadline.
 	deadline time.Duration
 
@@ -284,7 +292,11 @@ func (f *dlFake) xhdr(c *fakeserver.Conn, group string, args []string) {
 		return
 	}
 	lines := []string{"221 message-id fields follow"}
-	for _, n := range f.st.NumbersIn(group, from, to) {
+	nums := f.st.NumbersIn(group, from, to)
+	if f.xhdrOrder != nil {
+		nums = f.xhdrOrder(append([]int64(nil), nums...))
+	}
+	for _, n := range nums {
 		a, ok := f.st.Article(group, n)
 		if !ok {
 			continue
@@ -330,6 +342,10 @@ func (f *dlFake) article(c *fakeserver.Conn, group string, args []string) bool {
 	// a hung or dripping article answers so whatever the ARTICLE count (auth480From)
 	if f.hungIDs[id] {
 		f.hung(c, group, id)
+		return true
+	}
+	if f.failIDs[id] {
+		_ = c.WriteLines("503 provider trouble")
 		return true
 	}
 	if f.dripIDs[id] {

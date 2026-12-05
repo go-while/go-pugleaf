@@ -95,16 +95,29 @@ func TestRunHealthTimeouts(t *testing.T) {
 // limit 5, silent threshold downloadRecordSilentFactor x 5.
 func silentEnv(t *testing.T, high, hungTo int64) (*dlFakeEnv, *dlFake, map[string]bool) {
 	t.Helper()
+	return silentEnvWith(t, high, func(group string, f *dlFake) {
+		f.hungIDs = make(map[string]bool)
+		for n := int64(1); n <= hungTo; n++ {
+			f.hungIDs[dlFakeMsgID(group, n)] = true
+		}
+	}, nil)
+}
+
+// silentEnvWith is silentEnv with the faults set by setup (on the new group's fake) and the
+// backend config changed by tune (after the defaults: MaxConns 2, ReadTimeout 500 ms).
+func silentEnvWith(t *testing.T, high int64, setup func(group string, f *dlFake), tune func(cfg *nntp.BackendConfig)) (*dlFakeEnv, *dlFake, map[string]bool) {
+	t.Helper()
 	group := dlFakeNewGroup()
-	hungIDs := make(map[string]bool)
-	for n := int64(1); n <= hungTo; n++ {
-		hungIDs[dlFakeMsgID(group, n)] = true
-	}
-	f := &dlFake{high: high, hungIDs: hungIDs}
+	f := &dlFake{high: high}
+	setup(group, f)
+	hungIDs := f.hungIDs
 	e := dlFakeSetup(t, group, f, func(cfg *nntp.BackendConfig) {
 		cfg.MaxConns = 2
 		cfg.ReadTimeout = 500 * time.Millisecond
 		cfg.ConnectTimeout = 5 * time.Second
+		if tune != nil {
+			tune(cfg)
+		}
 	})
 	for i := 0; i < downloadStallRunsForRecord; i++ {
 		if _, err := e.pdb.RecordFetchStall(dlFakeProvider, group, 1, time.Now()); err != nil {
@@ -115,9 +128,10 @@ func silentEnv(t *testing.T, high, hungTo int64) (*dlFakeEnv, *dlFake, map[strin
 }
 
 // silentCheckpoint checks the state after a record-mode run stopped by the silent threshold:
-// the progress P moved past the part with outcomes (threshold - MaxConns <= P <= threshold,
-// the items in flight are not passed), every hung id up to P is a retry row with 0 attempts,
-// and the stall row is gone. It returns P.
+// the progress P moved past the part with outcomes (threshold - MaxConns <= P <= threshold +
+// MaxConns: the items in flight at the stop finish and are counted, the queued ones are
+// skipped), every hung id up to P is a retry row with 0 attempts, and the stall row is gone.
+// It returns P.
 func silentCheckpoint(t *testing.T, e *dlFakeEnv, err error) int64 {
 	t.Helper()
 	const maxConns = 2
@@ -126,8 +140,8 @@ func silentCheckpoint(t *testing.T, e *dlFakeEnv, err error) int64 {
 		t.Fatalf("record-mode run against a silent provider: %v, want a stop wrapping nntp.ErrArticleTimeout", err)
 	}
 	p := e.progress()
-	if p < threshold-maxConns || p > threshold {
-		t.Fatalf("progress after the silent stop = %d, want %d..%d (the part with outcomes)", p, threshold-maxConns, threshold)
+	if p < threshold-maxConns || p > threshold+maxConns {
+		t.Fatalf("progress after the silent stop = %d, want %d..%d (the part with outcomes)", p, threshold-maxConns, threshold+maxConns)
 	}
 	rows := e.dueRows()
 	got := make(map[string]int)
@@ -139,8 +153,8 @@ func silentCheckpoint(t *testing.T, e *dlFakeEnv, err error) int64 {
 			t.Errorf("hung article %d (below the checkpoint %d) is not a retry row with 0 attempts (%d)", n, p, a-1)
 		}
 	}
-	if int64(len(rows)) > threshold {
-		t.Errorf("%d retry rows, want at most the %d tried", len(rows), threshold)
+	if int64(len(rows)) > threshold+maxConns {
+		t.Errorf("%d retry rows, want at most the %d tried", len(rows), threshold+maxConns)
 	}
 	if n, err := e.pdb.FetchStalls(dlFakeProvider, e.group, 1); err != nil || n != 0 {
 		t.Errorf("stall row after the checkpoint: %d, %v; want gone", n, err)
@@ -200,6 +214,115 @@ func TestDLArtRecordModeHungPrefixPassed(t *testing.T) {
 	if len(rows) != len(hungIDs) {
 		t.Errorf("%d retry rows, want the %d hung articles", len(rows), len(hungIDs))
 	}
+}
+
+// silentNoPass checks a record-mode run stopped by the silent threshold that may pass nothing:
+// the cursor stays at 0 and the tried ids are retry rows with 0 attempts.
+func silentNoPass(t *testing.T, e *dlFakeEnv, err error) {
+	t.Helper()
+	if !errors.Is(err, nntp.ErrArticleTimeout) {
+		t.Fatalf("record-mode run against a silent provider: %v, want a stop wrapping nntp.ErrArticleTimeout", err)
+	}
+	e.wantProgress(0)
+	rows := e.dueRows()
+	if len(rows) == 0 {
+		t.Fatal("no retry rows: the tried ids were not recorded")
+	}
+	for _, r := range rows {
+		if r.Attempts != 0 {
+			t.Errorf("retry %s has %d attempts, want 0", r.MessageID, r.Attempts)
+		}
+	}
+}
+
+// An XHDR reply out of order (61-120, then 1-60; the high part hangs, the low part is healthy
+// and still queued behind it at the silent stop) must not let the checkpoint pass 1-60: the
+// listing is unordered, nothing is passed, the tried ids are rows.
+func TestDLArtRecordModeUnorderedListingPassesNothing(t *testing.T) {
+	const high = 120
+	e, _, _ := silentEnvWith(t, high, func(group string, f *dlFake) {
+		f.hungIDs = make(map[string]bool)
+		for n := int64(61); n <= high; n++ {
+			f.hungIDs[dlFakeMsgID(group, n)] = true
+		}
+		f.xhdrOrder = func(nums []int64) []int64 {
+			var hi, lo []int64
+			for _, n := range nums {
+				if n > 60 {
+					hi = append(hi, n)
+				} else {
+					lo = append(lo, n)
+				}
+			}
+			return append(hi, lo...)
+		}
+	}, nil)
+	silentNoPass(t, e, e.run(1, high))
+}
+
+// A listing that names a number twice is unordered as well: nothing is passed.
+func TestDLArtRecordModeDuplicateListingPassesNothing(t *testing.T) {
+	const high = 60
+	e, _, _ := silentEnvWith(t, high, func(group string, f *dlFake) {
+		f.hungIDs = make(map[string]bool)
+		for n := int64(1); n <= high; n++ {
+			f.hungIDs[dlFakeMsgID(group, n)] = true
+		}
+		f.xhdrOrder = func(nums []int64) []int64 {
+			out := make([]int64, 0, len(nums)+1)
+			for _, n := range nums {
+				out = append(out, n)
+				if n == 5 {
+					out = append(out, 5) // listed twice
+				}
+			}
+			return out
+		}
+	}, nil)
+	silentNoPass(t, e, e.run(1, high))
+}
+
+// A slow first article (a reply that drips until its total ARTICLE deadline) with fast
+// failures behind it: the silent threshold is reached while article 1 is still in flight. The
+// run drains, article 1 ends at its deadline as a recorded failure, and the cursor passes it.
+// Before, the checkpoint stopped below article 1 and every record-mode run repeated that.
+func TestDLArtRecordModeSlowFirstArticlePassed(t *testing.T) {
+	const high = 60
+	var slowID string
+	e, f, _ := silentEnvWith(t, high, func(group string, f *dlFake) {
+		slowID = dlFakeMsgID(group, 1)
+		f.dripIDs = map[string]bool{slowID: true}
+		f.dripEvery = 50 * time.Millisecond
+		f.failIDs = make(map[string]bool)
+		for n := int64(2); n <= high; n++ {
+			f.failIDs[dlFakeMsgID(group, n)] = true
+		}
+	}, func(cfg *nntp.BackendConfig) {
+		cfg.ReadTimeout = 10 * testWait // the drip never trips the per-Read deadline
+		cfg.ArticleTimeout = 3 * time.Second
+	})
+	err := e.run(1, high)
+	if err == nil {
+		t.Fatal("record-mode run against a provider that answers nothing returned nil")
+	}
+	p := e.progress()
+	if p < 1 {
+		t.Fatalf("progress after the silent stop = %d: the cursor did not pass the slow first article", p)
+	}
+	rows := e.dueRows()
+	inRows := make(map[string]bool)
+	for _, r := range rows {
+		inRows[r.MessageID] = true
+	}
+	if !inRows[slowID] {
+		t.Errorf("the slow first article %s is not a retry row", slowID)
+	}
+	for n := int64(1); n <= p; n++ {
+		if id := dlFakeMsgID(e.group, n); !inRows[id] {
+			t.Errorf("article %d below the checkpoint %d is not a retry row", n, p)
+		}
+	}
+	waitCount(t, "dripping connections closed by the client", f.dripClosed.Load, 1)
 }
 
 // A record-mode run that does not move the cursor (nothing listed in the range) keeps the

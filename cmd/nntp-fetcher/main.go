@@ -799,7 +799,7 @@ func runPass(proc *processor.Processor, pool *nntp.Pool, bq *processor.BatchQueu
 				}
 				/* disabled */
 				//log.Printf("DownloadArticles: Worker %d GetArticle group '%s' article (%s)", worker, *item.GroupName, *item.MessageID)
-				art, err := pool.GetArticleStop(item.MessageID, true, item.Stop) // Stop: the run is gone, close the connection
+				art, err := processor.FetchBatchItem(pool, item) // skipped while its run drains; closed when it returns
 				if err != nil || art == nil {
 					// Copy what the log lines need before the item is handed back: the
 					// consumer (DownloadArticles' processing loop or drainLateResults)

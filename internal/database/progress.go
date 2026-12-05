@@ -161,12 +161,8 @@ func (p *ProgressDB) UpdateProgress(backendName, newsgroupName string, lastArtic
 // the cursor reached, all in one transaction.
 func (p *ProgressDB) UpdateFetchProgress(provider, group string, end int64, failures map[string]string) error {
 	err := RetryableTransactionExec(p.db, func(tx *sql.Tx) error {
-		for id, reason := range failures {
-			if _, err := tx.Exec(`INSERT INTO fetch_retries
-        (backend_name,newsgroup_name,message_id,next_attempt,last_error)
-        VALUES (?,?,?,unixepoch(),?) ON CONFLICT DO NOTHING`, provider, group, id, reason); err != nil {
-				return err
-			}
+		if err := insertFetchRetries(tx, provider, group, failures); err != nil {
+			return err
 		}
 		if _, err := tx.Exec(query_UpdateProgress, provider, group, end); err != nil {
 			return err
@@ -178,6 +174,34 @@ func (p *ProgressDB) UpdateFetchProgress(provider, group string, end int64, fail
 		return fmt.Errorf("checkpoint fetch progress and retries: %w", err)
 	}
 	log.Printf("Updated progress: %s/%s -> article %d (%d failed ARTICLE requests recorded)", provider, group, end, len(failures))
+	return nil
+}
+
+// insertFetchRetries inserts failed ARTICLE requests as retry rows (0 attempts, due now); a row
+// that exists already is kept as it is.
+func insertFetchRetries(tx *sql.Tx, provider, group string, failures map[string]string) error {
+	for id, reason := range failures {
+		if _, err := tx.Exec(`INSERT INTO fetch_retries
+        (backend_name,newsgroup_name,message_id,next_attempt,last_error)
+        VALUES (?,?,?,unixepoch(),?) ON CONFLICT DO NOTHING`, provider, group, id, reason); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// RecordFetchFailures records failed ARTICLE requests as retry rows without moving the cursor
+// (a stopped run that cannot pass any part of its range), in one transaction.
+func (p *ProgressDB) RecordFetchFailures(provider, group string, failures map[string]string) error {
+	if len(failures) == 0 {
+		return nil
+	}
+	err := RetryableTransactionExec(p.db, func(tx *sql.Tx) error {
+		return insertFetchRetries(tx, provider, group, failures)
+	})
+	if err != nil {
+		return fmt.Errorf("record fetch retries: %w", err)
+	}
 	return nil
 }
 
