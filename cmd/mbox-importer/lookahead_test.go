@@ -483,3 +483,78 @@ func TestMboxCmdLookAheadReimport(t *testing.T) {
 		t.Errorf("counts differ:\n-workers 1: %s\n-workers 4: %s", sums[0], sums[1])
 	}
 }
+
+// lhBigText is article i of the main fixture with about 16 KiB more body.
+func lhBigText(i int) string {
+	return ppText(i, "") + strings.Repeat(fmt.Sprintf("padding line of article %d, filled up to make it large .......\n", i), 256)
+}
+
+// TestMboxLookAheadByteBound: with large articles the look-ahead stops at the byte bound
+// (aheadByteLimit, lowered here), not at its job count. The first lookup waits until the
+// submitter holds the bound, so the reader runs as far ahead as it may; the bytes held never
+// go past the bound by more than one article, and the import ends with the result of
+// -workers 1.
+func TestMboxLookAheadByteBound(t *testing.T) {
+	const n = 300
+	var mbox strings.Builder
+	largest := 0
+	for i := range n {
+		text := lhBigText(i)
+		largest = max(largest, len(text))
+		mbox.WriteString("From nobody Thu Dec  8 13:43:59 2016\n")
+		mbox.WriteString(text)
+		mbox.WriteString("\n")
+	}
+	in := miWrite(t, t.TempDir(), ppAlpha+".mbox", mbox.String())
+	const limit = 8 * 16 << 10 // eight articles, far below the job count of the look-ahead
+	oldLimit := aheadByteLimit
+	aheadByteLimit = limit
+	t.Cleanup(func() { aheadByteLimit, pipelineAheadHeld = oldLimit, nil })
+
+	s1 := newLHSink(lhSeed(n)...)
+	r1 := lhRun(t, []string{in}, runOptions{}, 1, s1, nil)
+
+	var peak atomic.Int64
+	full := make(chan struct{})
+	var fullOnce sync.Once
+	pipelineAheadHeld = func(held int) { // the submitter calls it: one goroutine
+		if int64(held) > peak.Load() {
+			peak.Store(int64(held))
+		}
+		if held >= limit {
+			fullOnce.Do(func() { close(full) })
+		}
+	}
+	var gaveUp atomic.Bool
+	s8 := newLHSink(lhSeed(n)...)
+	s8.onLookup = func(call int) error {
+		if call == 1 {
+			select {
+			case <-full:
+			case <-time.After(testWait): // hang guard only
+				gaveUp.Store(true)
+			}
+		}
+		return nil
+	}
+	r8 := lhRun(t, []string{in}, runOptions{}, 8, s8, nil)
+	pipelineAheadHeld = nil
+
+	if gaveUp.Load() {
+		t.Errorf("the submitter never held %d bytes while the first lookup waited (peak %d)", limit, peak.Load())
+	}
+	if p := peak.Load(); p < limit || p > int64(limit+largest) {
+		t.Errorf("peak bytes held %d, want between the bound %d and the bound plus one article (%d)", p, limit, limit+largest)
+	}
+	got1, _, _, _, _ := s1.snapshot()
+	got8, _, _, calls, _ := s8.snapshot()
+	if a, b := ppSummary(r1), ppSummary(r8); a != b {
+		t.Errorf("counts differ:\n-workers 1: %s\n-workers 8: %s", a, b)
+	}
+	if strings.Join(got1, "\n") != strings.Join(got8, "\n") {
+		t.Error("articles or answers differ between -workers 1 and 8")
+	}
+	if calls == 0 || r8.Total.Read != n || r8.Total.Present == 0 {
+		t.Errorf("calls=%d %s: want lookups ahead and every article read", calls, ppSummary(r8))
+	}
+}

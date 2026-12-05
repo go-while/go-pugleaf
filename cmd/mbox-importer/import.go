@@ -1193,7 +1193,9 @@ func (p *processorInput) handleChecked(msgid string, article *models.Article, ch
 }
 
 // ensureGroup creates group once per run (presenceSink): the pipeline calls it on its
-// submitter, in file order, before it looks up the first articles of the group.
+// submitter, in file order, before it looks up the first articles of the group. That can be
+// up to the pipeline's look-ahead before the first of them is handed over, so after a
+// shutdown signal a group created this way may stay without articles (pipeline.go).
 func (p *processorInput) ensureGroup(group string) error {
 	return p.sink.ensure(group)
 }
