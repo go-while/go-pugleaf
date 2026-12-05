@@ -235,20 +235,21 @@ func silentNoPass(t *testing.T, e *dlFakeEnv, err error) {
 	}
 }
 
-// An XHDR reply out of order (61-120, then 1-60; the high part hangs, the low part is healthy
-// and still queued behind it at the silent stop) must not let the checkpoint pass 1-60: the
-// listing is unordered, nothing is passed, the tried ids are rows.
+// An XHDR reply out of order (101-400, then 1-100; the high part hangs, the low part is
+// healthy and not even handed out at the silent stop: more than the download queue's 128
+// items come before it) must not let the checkpoint pass 1-100: the listing is unordered,
+// nothing is passed, the tried ids are rows. Before, the checkpoint passed 1-100 unfetched.
 func TestDLArtRecordModeUnorderedListingPassesNothing(t *testing.T) {
-	const high = 120
+	const high, split = 400, 100
 	e, _, _ := silentEnvWith(t, high, func(group string, f *dlFake) {
 		f.hungIDs = make(map[string]bool)
-		for n := int64(61); n <= high; n++ {
+		for n := int64(split + 1); n <= high; n++ {
 			f.hungIDs[dlFakeMsgID(group, n)] = true
 		}
 		f.xhdrOrder = func(nums []int64) []int64 {
 			var hi, lo []int64
 			for _, n := range nums {
-				if n > 60 {
+				if n > split {
 					hi = append(hi, n)
 				} else {
 					lo = append(lo, n)
