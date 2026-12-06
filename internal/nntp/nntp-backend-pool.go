@@ -145,25 +145,82 @@ func (pool *Pool) XOver(group string, start, end int64, enforceLimit bool) ([]Ov
 
 	// Perform the XOVER command
 	result, err := client.XOver(group, start, end, enforceLimit)
-	if err != nil {
-		if errors.Is(err, ErrInvalidCommandArg) {
-			// refused before anything was written: the connection is healthy
-			pool.Put(client)
-			return nil, err
-		}
-		if errors.Is(err, ErrNoArticlesInRange) {
-			// 423: the status line was read completely, the connection is healthy
-			pool.Put(client)
-			return nil, err
-		}
+	if !xoverKeepsConn(err) {
 		// Close connection on error
 		client.ForceCloseConn()
 		return nil, err
 	}
-
-	// Put back connection only if no error
+	// Put back connection only if no error (or a harmless one)
 	pool.Put(client)
+	if err != nil {
+		return nil, err
+	}
 	return result, nil
+}
+
+// xoverKeepsConn reports whether a connection stays usable after BackendConn.XOver returned
+// err: on success, an argument refused before anything was written (ErrInvalidCommandArg),
+// and a 423 (the status line was read completely). Every other error closes it.
+func xoverKeepsConn(err error) bool {
+	return err == nil || errors.Is(err, ErrInvalidCommandArg) || errors.Is(err, ErrNoArticlesInRange)
+}
+
+// HeldConn keeps one pooled connection for a series of commands of one caller (Pool.Hold), so
+// they all run on the same connection and its selected group is reused: a series of XOVER
+// windows on one group (the fetcher's start-by-date search) sends one GROUP, instead of one
+// per connection the pool hands out in between, where other groups' commands may have
+// selected another group. The connection is taken from the pool on the first command and
+// goes back on Release; a command whose error closed the connection takes a new one on the
+// next call. Not safe for concurrent use.
+type HeldConn struct {
+	pool *Pool
+	conn *BackendConn
+}
+
+// Hold returns a HeldConn of this pool; it takes no connection until its first command. The
+// caller must call Release when the series is done.
+func (pool *Pool) Hold() *HeldConn {
+	return &HeldConn{pool: pool}
+}
+
+// XOver is Pool.XOver on the held connection.
+func (h *HeldConn) XOver(group string, start, end int64, enforceLimit bool) ([]OverviewLine, error) {
+	if h.conn != nil && !h.pool.isConnectionValid(h.conn) {
+		h.pool.closeConn(h.conn, true) // closed or marked for close since the last command
+		h.conn = nil
+	}
+	if h.conn == nil {
+		h.pool.mux.RLock()
+		closed := h.pool.closed
+		h.pool.mux.RUnlock()
+		if closed {
+			return nil, fmt.Errorf("connection pool is closed")
+		}
+		client, err := h.pool.Get(MODE_READER_MV)
+		if err != nil {
+			return nil, fmt.Errorf("failed to get connection: %w", err)
+		}
+		h.conn = client
+	}
+	result, err := h.conn.XOver(group, start, end, enforceLimit)
+	if !xoverKeepsConn(err) {
+		h.conn.ForceCloseConn()
+		h.conn = nil
+		return nil, err
+	}
+	if err != nil {
+		return nil, err
+	}
+	return result, nil
+}
+
+// Release returns the held connection to the pool (if it holds one). The HeldConn may be
+// used again afterwards; it then takes a connection anew.
+func (h *HeldConn) Release() {
+	if h.conn != nil {
+		_ = h.pool.Put(h.conn)
+		h.conn = nil
+	}
 }
 
 func (pool *Pool) XHdr(group string, header string, start, end int64) ([]HeaderLine, error) {

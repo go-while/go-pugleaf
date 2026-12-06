@@ -1180,6 +1180,12 @@ func (proc *Processor) FindStartArticleByDate(groupName string, targetDate time.
 	// late (issues.md, "Date-start search assumes mostly rising Dates").
 	enforceLimit := true
 
+	// One connection for the whole search: its windows reuse the group it selected, so the
+	// search sends one GROUP (none at all when the pool hands out the connection the check
+	// selected the group on), not one per window on whichever connection is free.
+	ov := proc.Pool.Hold()
+	defer ov.Release()
+
 	// Every article up to FetchStart is before the target (by window evidence); FetchEnd is an
 	// upper bound of the start. Every step moves one of them strictly.
 	groupInfo.FetchStart = groupInfo.First - 1
@@ -1191,7 +1197,7 @@ func (proc *Processor) FindStartArticleByDate(groupName string, targetDate time.
 		mid := groupInfo.FetchStart + (groupInfo.FetchEnd-groupInfo.FetchStart)/2
 		upper := groupInfo.FetchEnd - 1
 
-		w, err := proc.probeDateRight(groupName, mid, upper, targetDate, enforceLimit)
+		w, err := proc.probeDateRight(ov, groupName, mid, upper, targetDate, enforceLimit)
 		if err != nil {
 			return 0, fmt.Errorf("FindStartArticleByDate: group '%s': articles from %d: %w", groupName, mid, err)
 		}
@@ -1202,7 +1208,7 @@ func (proc *Processor) FindStartArticleByDate(groupName string, targetDate time.
 
 		// mid..w.to holds no article. The numbers just below mid decide whether the hole may
 		// be crossed upward.
-		l, err := proc.probeDateLeft(groupName, groupInfo.FetchStart+1, mid-1, targetDate, enforceLimit)
+		l, err := proc.probeDateLeft(ov, groupName, groupInfo.FetchStart+1, mid-1, targetDate, enforceLimit)
 		if err != nil {
 			return 0, fmt.Errorf("FindStartArticleByDate: group '%s': articles below %d: %w", groupName, mid, err)
 		}
@@ -1228,7 +1234,7 @@ func (proc *Processor) FindStartArticleByDate(groupName string, targetDate time.
 			// empty around mid (or only a wide window below it, all before the target) and the
 			// range goes on (a purge, a stale low water mark): find the next articles above the
 			// hole and decide there
-			g, err := proc.probeDateFind(groupName, w.narrowTo+1, upper, targetDate, enforceLimit)
+			g, err := proc.probeDateFind(ov, groupName, w.narrowTo+1, upper, targetDate, enforceLimit)
 			if err != nil {
 				return 0, fmt.Errorf("FindStartArticleByDate: group '%s': articles above %d: %w", groupName, w.narrowTo, err)
 			}
@@ -1259,6 +1265,12 @@ const (
 	dateProbeWide   = 1000
 	dateMinReadable = 2
 )
+
+// overviewSource is where a date search reads its XOVER windows (a held pool connection,
+// nntp.HeldConn).
+type overviewSource interface {
+	XOver(group string, start, end int64, enforceLimit bool) ([]nntp.OverviewLine, error)
+}
 
 // dateWindow is what one XOVER window from..to showed, measured against the target date.
 type dateWindow struct {
@@ -1313,7 +1325,7 @@ func decideDateWindow(gi *nntp.GroupInfo, w dateWindow) {
 // probeDateWindow reads the overview of from..min(from+size-1, upTo). A 423 is an empty
 // window; any other XOVER failure (timeout, dropped connection, 4xx/5xx) is returned: the
 // caller must not take it for "nothing there".
-func (proc *Processor) probeDateWindow(groupName string, from, upTo, size int64, target time.Time, enforceLimit bool) (dateWindow, error) {
+func (proc *Processor) probeDateWindow(ov overviewSource, groupName string, from, upTo, size int64, target time.Time, enforceLimit bool) (dateWindow, error) {
 	size = dateWindowSize(size, enforceLimit) // XOver would cut the range there: never claim more than was read
 	to := from + size - 1
 	if to > upTo {
@@ -1323,7 +1335,7 @@ func (proc *Processor) probeDateWindow(groupName string, from, upTo, size int64,
 		to = from
 	}
 	w := dateWindow{from: from, to: to}
-	overviews, err := proc.Pool.XOver(groupName, from, to, enforceLimit)
+	overviews, err := ov.XOver(groupName, from, to, enforceLimit)
 	if err != nil {
 		if errors.Is(err, nntp.ErrNoArticlesInRange) {
 			return w, nil
@@ -1379,20 +1391,20 @@ func dateWindowSize(size int64, enforceLimit bool) int64 {
 
 // probeDateRight probes from upward: a dateProbeWindow window, and a dateProbeWide one when
 // that held fewer than dateMinReadable readable Dates.
-func (proc *Processor) probeDateRight(groupName string, from, upTo int64, target time.Time, enforceLimit bool) (dateWindow, error) {
-	w, err := proc.probeDateWindow(groupName, from, upTo, dateProbeWindow, target, enforceLimit)
+func (proc *Processor) probeDateRight(ov overviewSource, groupName string, from, upTo int64, target time.Time, enforceLimit bool) (dateWindow, error) {
+	w, err := proc.probeDateWindow(ov, groupName, from, upTo, dateProbeWindow, target, enforceLimit)
 	w.narrowTo = w.to
 	if err != nil || w.enough() || w.to >= upTo {
 		return w, err
 	}
-	wide, err := proc.probeDateWindow(groupName, from, upTo, dateProbeWide, target, enforceLimit)
+	wide, err := proc.probeDateWindow(ov, groupName, from, upTo, dateProbeWide, target, enforceLimit)
 	wide.narrowTo = w.to
 	return wide, err
 }
 
 // probeDateLeft probes the numbers just below hi (down to lo): a dateProbeWindow window, and
 // a dateProbeWide one when that held fewer than dateMinReadable readable Dates.
-func (proc *Processor) probeDateLeft(groupName string, lo, hi int64, target time.Time, enforceLimit bool) (dateWindow, error) {
+func (proc *Processor) probeDateLeft(ov overviewSource, groupName string, lo, hi int64, target time.Time, enforceLimit bool) (dateWindow, error) {
 	if hi < lo {
 		return dateWindow{from: lo, to: hi}, nil
 	}
@@ -1400,13 +1412,13 @@ func (proc *Processor) probeDateLeft(groupName string, lo, hi int64, target time
 	// what a returned window covers
 	size := dateWindowSize(dateProbeWindow, enforceLimit)
 	from := max(lo, hi-size+1)
-	w, err := proc.probeDateWindow(groupName, from, hi, size, target, enforceLimit)
+	w, err := proc.probeDateWindow(ov, groupName, from, hi, size, target, enforceLimit)
 	if err != nil || w.enough() || from <= lo {
 		return w, err
 	}
 	size = dateWindowSize(dateProbeWide, enforceLimit)
 	if wideFrom := max(lo, hi-size+1); wideFrom < from {
-		wide, err := proc.probeDateWindow(groupName, wideFrom, hi, size, target, enforceLimit)
+		wide, err := proc.probeDateWindow(ov, groupName, wideFrom, hi, size, target, enforceLimit)
 		wide.wide = true
 		return wide, err
 	}
@@ -1417,14 +1429,14 @@ func (proc *Processor) probeDateLeft(groupName string, lo, hi int64, target time
 // dateProbeWindow at from, from+1000, from+3000, ... (the step doubling); when a step passes
 // upTo it bisects between the last empty window and upTo. It returns the first window found
 // that holds any article, or an empty window when none was found.
-func (proc *Processor) probeDateFind(groupName string, from, upTo int64, target time.Time, enforceLimit bool) (dateWindow, error) {
+func (proc *Processor) probeDateFind(ov overviewSource, groupName string, from, upTo int64, target time.Time, enforceLimit bool) (dateWindow, error) {
 	empty := dateWindow{from: from, to: upTo}
 	lo, step := from, int64(dateProbeWide)
 	for lo <= upTo {
 		if common.WantShutdown() {
 			return empty, fmt.Errorf("probeDateFind: shutdown")
 		}
-		w, err := proc.probeDateWindow(groupName, lo, upTo, dateProbeWindow, target, enforceLimit)
+		w, err := proc.probeDateWindow(ov, groupName, lo, upTo, dateProbeWindow, target, enforceLimit)
 		if err != nil || w.existing {
 			return w, err
 		}
@@ -1445,7 +1457,7 @@ func (proc *Processor) probeDateFind(groupName string, from, upTo int64, target 
 				return empty, fmt.Errorf("probeDateFind: shutdown")
 			}
 			m := a + (b-a)/2
-			w, err := proc.probeDateWindow(groupName, m, b, dateProbeWindow, target, enforceLimit)
+			w, err := proc.probeDateWindow(ov, groupName, m, b, dateProbeWindow, target, enforceLimit)
 			if err != nil || w.existing {
 				return w, err
 			}

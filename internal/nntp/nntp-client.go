@@ -120,6 +120,14 @@ type BackendConn struct {
 
 	greetingCode int // the server's welcome code (200: posting allowed, 201: no posting)
 
+	// selected is what the last successful GROUP on this connection answered (nil: no group
+	// selected, or not known). Commands that only need a group selected (XOVER, XHDR) send
+	// GROUP only when another group (or none) is selected or the article numbers they ask
+	// for lie above its Last (selectGroupFor); an explicit SelectGroup always sends GROUP.
+	// It is cleared on every GROUP failure, a failed command after it, LISTGROUP, a MODE
+	// switch, a (re)connect and a force-close. Guarded by mux.
+	selected *GroupInfo
+
 	// counters hold the octets this connection moved in both directions, the
 	// raw (NNTP) stream and the wire stream; they differ only with COMPRESS
 	// DEFLATE (nntp-client-compress.go).
@@ -432,6 +440,7 @@ func (c *BackendConn) ConnectContext(ctx context.Context) error {
 		log.Printf("[NNTP-CONN] ERROR: Tried Connect() but this conn is already connected to %s:%d hasClosed=%d", c.Backend.Host, c.Backend.Port, len(c.hasClosed))
 		return fmt.Errorf("connection already established to %s:%d", c.Backend.Host, c.Backend.Port)
 	}
+	c.selected = nil // a new session has no group selected
 
 	// Check if this is a .onion address and automatically enable Tor if not already configured
 	if IsOnionAddress(c.Backend.Host) && !c.Backend.ProxyEnabled {
@@ -661,6 +670,7 @@ func (c *BackendConn) ForceCloseConn() {
 	go func() {
 		c.mux.Lock()
 		c.forceClose = true
+		c.selected = nil
 		c.mux.Unlock()
 		if c.Pool != nil {
 			_ = c.Pool.Put(c)
