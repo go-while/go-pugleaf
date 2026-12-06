@@ -31,6 +31,21 @@ func uatSuffix(path string) string {
 	return ""
 }
 
+// dropUATInputs returns inputs without the UAT archives (uatSuffix, the same test the
+// dispatch in importPlanned uses) and how many it left out: -skip-uat. A dropped input is
+// never stat'ed, opened, claimed or recorded in the tracking DB, so a later run without the
+// flag can still import it. The order of the kept inputs is unchanged.
+func dropUATInputs(inputs []plannedInput) ([]plannedInput, int) {
+	out := make([]plannedInput, 0, len(inputs))
+	for _, in := range inputs {
+		if uatSuffix(in.Path) != "" {
+			continue
+		}
+		out = append(out, in)
+	}
+	return out, len(inputs) - len(out)
+}
+
 // uatUnpackedName is the file name of the unpacked package of a .usenet.xz or .usenet.7z
 // archive: the archive's base name without ".done" and the compression suffix
 // (NAME.usenet.xz -> NAME.usenet); for 7z it is also the entry looked for.

@@ -198,6 +198,7 @@ type runSummary struct {
 	Pending                         int // planned inputs worth another look on the next scan
 	HashStopped                     int // -verify-md5: inputs whose hashing the signal ended
 	HeldByRun                       int // inputs another live run of the tracking DB holds
+	SkippedUAT                      int // -skip-uat: UAT archives left out, never opened or recorded
 	Scans                           int // scans of this run (1 without -follow)
 	Stopped                         bool
 	Total                           *counters
@@ -220,6 +221,7 @@ func (r *runSummary) addScan(o *runSummary) {
 	r.Pending += o.Pending
 	r.HashStopped += o.HashStopped
 	r.HeldByRun += o.HeldByRun
+	r.SkippedUAT += o.SkippedUAT
 	r.Stopped = r.Stopped || o.Stopped
 	r.PerInput = append(r.PerInput, o.PerInput...)
 	if o.Total != nil {
@@ -275,6 +277,7 @@ type runOptions struct {
 	sourceDir                          string // spool directory of the article file ("SPOOL/alt/test"), preferred the same way
 	foreignFile                        bool   // -foreign file: an article that does not list sourceGroup goes to its first group; false (skip): it is skipped as foreign (targetGroup)
 	spool                              bool   // -spool: a positional directory or .zip input is a news spool (disc.go)
+	skipUAT                            bool   // -skip-uat: UAT archives are left out of every scan (dropUATInputs)
 	history, dryRun, keepBinary        bool
 	markDone, strictMsgID              bool
 	tracked                            bool          // the tracking DB is on: it, not the rename, holds the import state
@@ -504,9 +507,16 @@ func importInputs(files []string, opts *runOptions, sink articleSink, stop <-cha
 // done (the same file) is counted as already imported and not read again, one another live
 // run holds is left to that run, and an input the importer cannot read is only recorded.
 // A nil track imports every input, as a run without the tracking DB does.
+//
+// With -skip-uat (opts.skipUAT) the UAT archives are left out before anything else: they are
+// only counted (SkippedUAT), never stat'ed, claimed, recorded or opened.
 func importPlanned(inputs []plannedInput, opts *runOptions, sink articleSink, stop <-chan struct{}, track *tracker) *runSummary {
+	skippedUAT := 0
+	if opts.skipUAT {
+		inputs, skippedUAT = dropUATInputs(inputs)
+	}
 	inputs = dedupePlanned(inputs)
-	res := &runSummary{Total: newCounters("")}
+	res := &runSummary{Total: newCounters(""), SkippedUAT: skippedUAT}
 	type outcome struct {
 		c                                                *counters
 		started, inputErr, stopped                       bool
@@ -648,9 +658,9 @@ feed:
 		res.Stopped = true
 		log.Printf("[MBOX-IMPORT] stopped by shutdown signal: %d inputs not started", notStarted)
 	}
-	if res.AlreadyImported > 0 || res.Unsupported > 0 || res.Pending > 0 || res.HeldByRun > 0 {
-		log.Printf("[MBOX-IMPORT] tracking: not imported: already-imported=%d pending=%d unsupported=%d held-by-another-run=%d",
-			res.AlreadyImported, res.Pending, res.Unsupported, res.HeldByRun)
+	if res.AlreadyImported > 0 || res.Unsupported > 0 || res.Pending > 0 || res.HeldByRun > 0 || res.SkippedUAT > 0 {
+		log.Printf("[MBOX-IMPORT] tracking: not imported: already-imported=%d pending=%d unsupported=%d held-by-another-run=%d%s",
+			res.AlreadyImported, res.Pending, res.Unsupported, res.HeldByRun, skipUATField(opts.skipUAT, res.SkippedUAT))
 	}
 	return res
 }
@@ -689,7 +699,7 @@ func importScans(first []plannedInput, scan scanFunc, opts *runOptions, sink art
 	planned := first
 	for round := 1; ; round++ {
 		if scan != nil {
-			logPlannedCounts(round, planned)
+			logPlannedCounts(round, planned, opts.skipUAT)
 		}
 		res := importPlanned(planned, opts, sink, stop, track)
 		if scan != nil {
@@ -738,12 +748,15 @@ func followScan(scan scanFunc, follow time.Duration, stop <-chan struct{}, scans
 // logPlannedCounts logs what a scan found before anything is imported: the inputs the
 // importer can read, the ones it will look at again on the next scan (pending: the file is
 // missing, has another size or failed -verify-md5) and the ones it cannot read at all, with
-// the count per reason in reason order.
-func logPlannedCounts(round int, planned []plannedInput) {
-	supported, pending, unsupported := 0, 0, 0
+// the count per reason in reason order. With skipUAT (-skip-uat) the UAT archives are counted
+// as skip-uat instead (importPlanned leaves them out, dropUATInputs).
+func logPlannedCounts(round int, planned []plannedInput, skipUAT bool) {
+	supported, pending, unsupported, skippedUAT := 0, 0, 0, 0
 	pendingBy, unsupportedBy := map[string]int{}, map[string]int{}
 	for _, in := range planned {
 		switch {
+		case skipUAT && uatSuffix(in.Path) != "":
+			skippedUAT++
 		case in.Supported:
 			supported++
 		case plannedPending(in):
@@ -754,14 +767,23 @@ func logPlannedCounts(round int, planned []plannedInput) {
 			unsupportedBy[in.Reason]++
 		}
 	}
-	log.Printf("[MBOX-IMPORT] scan %d: %d planned input(s): supported=%d pending=%d unsupported=%d",
-		round, len(planned), supported, pending, unsupported)
+	log.Printf("[MBOX-IMPORT] scan %d: %d planned input(s): supported=%d pending=%d unsupported=%d%s",
+		round, len(planned), supported, pending, unsupported, skipUATField(skipUAT, skippedUAT))
 	if pending > 0 {
 		log.Printf("[MBOX-IMPORT] scan %d: pending %s", round, countsByReason(pendingBy))
 	}
 	if unsupported > 0 {
 		log.Printf("[MBOX-IMPORT] scan %d: unsupported %s", round, countsByReason(unsupportedBy))
 	}
+}
+
+// skipUATField is the " skip-uat=N" field of the summary lines with -skip-uat, and "" without
+// the flag (the lines stay as they were).
+func skipUATField(skipUAT bool, n int) string {
+	if !skipUAT {
+		return ""
+	}
+	return fmt.Sprintf(" skip-uat=%d", n)
 }
 
 // countsByReason formats a reason histogram as "reason=count ..." in reason order.
