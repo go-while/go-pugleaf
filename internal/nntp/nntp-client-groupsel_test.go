@@ -11,6 +11,7 @@ package nntp
 // runs under cliQuirkRun (cliWait is a hang guard only, no wall-clock assertion).
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"maps"
@@ -18,6 +19,9 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
+
+	testkit "github.com/go-while/nntp-testkit"
 )
 
 // groupSelLines returns the client lines of s whose first word is one of verbs, in order.
@@ -73,6 +77,7 @@ func TestCliGroupSelXHdrWindowsOneGroup(t *testing.T) {
 		cfg := cliBackend(s)
 		cfg.MaxConns = 1 // one connection, as in the provider's log
 		cfg.AuthFailureBackoff = -1
+		cfg.IdleExpire = -1 // never expires: no Cleanup pass closes a connection mid-test
 		pool := NewPool(cfg)
 		t.Cleanup(func() { _ = pool.ClosePool() })
 		return s, pool
@@ -141,6 +146,7 @@ func TestCliGroupSelFullRunPerConnection(t *testing.T) {
 	cfg := cliBackend(s)
 	cfg.MaxConns = 3
 	cfg.AuthFailureBackoff = -1
+	cfg.IdleExpire = -1 // never expires: no Cleanup pass closes a connection mid-test
 	pool := NewPool(cfg)
 	t.Cleanup(func() { _ = pool.ClosePool() })
 
@@ -316,6 +322,7 @@ func TestCliGroupSelReconnectSelectsAgain(t *testing.T) {
 	cfg := cliBackend(s)
 	cfg.MaxConns = 1
 	cfg.AuthFailureBackoff = -1
+	cfg.IdleExpire = -1 // never expires: no Cleanup pass closes a connection mid-test
 	pool := NewPool(cfg)
 	t.Cleanup(func() { _ = pool.ClosePool() })
 	xover := func() error {
@@ -357,6 +364,7 @@ func TestCliGroupSelPoolWindows(t *testing.T) {
 	cfg := cliBackend(s)
 	cfg.MaxConns = 3
 	cfg.AuthFailureBackoff = -1
+	cfg.IdleExpire = -1 // never expires: no Cleanup pass closes a connection mid-test
 	pool := NewPool(cfg)
 	t.Cleanup(func() { _ = pool.ClosePool() })
 	window := func(from, to int64) ([]OverviewLine, error) {
@@ -549,6 +557,7 @@ func TestCliGroupSelPoolAffinity(t *testing.T) {
 	cfg := cliBackend(s)
 	cfg.MaxConns = 3
 	cfg.AuthFailureBackoff = -1
+	cfg.IdleExpire = -1 // never expires: no Cleanup pass closes a connection mid-test
 	pool := NewPool(cfg)
 	t.Cleanup(func() { _ = pool.ClosePool() })
 	check := func(g string) {
@@ -625,6 +634,7 @@ func TestCliGroupSelPoolParallelGroups(t *testing.T) {
 	cfg := cliBackend(s)
 	cfg.MaxConns = 3
 	cfg.AuthFailureBackoff = -1
+	cfg.IdleExpire = -1 // never expires: no Cleanup pass closes a connection mid-test
 	pool := NewPool(cfg)
 	t.Cleanup(func() { _ = pool.ClosePool() })
 
@@ -692,4 +702,212 @@ func TestCliGroupSelPoolParallelGroups(t *testing.T) {
 		t.Errorf("pool stats %+v: want at most 3 active, all idle at the end", st)
 	}
 	t.Logf("GROUP counts %v over %d connections", groupSelCounts(seq()), s.Accepted())
+}
+
+// Round-1 finding R1: the XHDR stream keeps one connection across its windows. A provider
+// that answers the continuation re-ask "XHDR message-id 221-1220" with a 423 and then a stray
+// "221 <x>" line and a "." left those lines unread; with the remembered selection the next
+// window "XHDR message-id 1221-2000" (no GROUP before it) would read them as an empty
+// success, and the stream would report the whole range listed. It now stops with
+// ErrStrayReply before that window, sends nothing more on the connection and the pool closes
+// it.
+func TestCliGroupSelXHdrStrayAfter423(t *testing.T) {
+	const g = "stray.cont"
+	st := cliFakeNewStore()
+	cliQuirkFill(st, g, 1, 220)
+	cliQuirkFillMore(st, g, 1221, 2000)
+	s := cliStoreServer(t, st, cliFakeStoreOpts{}, cliFakeFaults{
+		OverrideLine: map[string][]string{"XHDR message-id 221-1220": {"423 no articles in that range", "221 <x@stray.invalid>", "."}},
+	})
+	cfg := cliBackend(s)
+	cfg.MaxConns = 1
+	cfg.AuthFailureBackoff = -1
+	cfg.IdleExpire = -1
+	pool := NewPool(cfg)
+	t.Cleanup(func() { _ = pool.ClosePool() })
+
+	ch := make(chan HeaderLine, 64)
+	var got []HeaderLine
+	drained := make(chan struct{})
+	go func() {
+		defer close(drained)
+		for h := range ch {
+			got = append(got, h)
+		}
+	}()
+	err := cliQuirkRun(t, "XHdrFetchRange 1-2000", func() error { return pool.XHdrFetchRange(g, 1, 2000, ch, nil) })
+	<-drained
+	if !errors.Is(err, ErrStrayReply) {
+		t.Fatalf("XHdrFetchRange: err %v, want ErrStrayReply (the stream must not report the range listed)", err)
+	}
+	for _, h := range got {
+		if h.ArticleNum > 220 {
+			t.Fatalf("streamed article %d (%q): the stray lines were taken as a reply", h.ArticleNum, h.Value)
+		}
+	}
+	if len(got) != 220 {
+		t.Errorf("streamed %d records, want 220 (1-220 before the stray lines)", len(got))
+	}
+	want := []string{"GROUP " + g, "XHDR message-id 1-1000", "XHDR message-id 221-1220"}
+	if lines := groupSelLines(s, "GROUP", "XHDR"); !slices.Equal(lines, want) {
+		t.Errorf("GROUP/XHDR lines %q, want %q (nothing sent after the stray lines)", lines, want)
+	}
+	cliSessWaitStats(t, pool, "the stray connection closed", func(ps PoolStats) bool {
+		return ps.ActiveConnections == 0 && ps.TotalClosed == 1
+	})
+}
+
+// groupSelWaiters returns how many GetContext calls are queued in pool.
+func groupSelWaiters(pool *Pool) int {
+	pool.mux.Lock()
+	defer pool.mux.Unlock()
+	return len(pool.waiters)
+}
+
+// groupSelGet runs pool.getContext for group in a goroutine; its result arrives on the
+// returned channel.
+type groupSelGot struct {
+	c   *BackendConn
+	err error
+}
+
+func groupSelGet(ctx context.Context, pool *Pool, group string) <-chan groupSelGot {
+	out := make(chan groupSelGot, 1)
+	go func() {
+		c, err := pool.getContext(ctx, MODE_READER_MV, group)
+		out <- groupSelGot{c, err}
+	}()
+	return out
+}
+
+// groupSelWait receives the result of a groupSelGet under the hang guard.
+func groupSelWait(t *testing.T, what string, ch <-chan groupSelGot) groupSelGot {
+	t.Helper()
+	select {
+	case r := <-ch:
+		return r
+	case <-time.After(cliWait):
+		t.Fatalf("%s still waiting after %v", what, cliWait)
+		return groupSelGot{}
+	}
+}
+
+// Round-1 finding R2: a returned connection goes straight to a queued waiter, as the channel
+// pool handed it to a blocked receiver: the waiter for the connection's group first, else the
+// first waiter. Idle connections are not taken past queued waiters, and a waiter whose ctx
+// ends leaves the queue. Every step waits for the queue state it needs (barriers, no sleeps).
+func TestCliGroupSelPoolHandoff(t *testing.T) {
+	st := cliFakeNewStore()
+	cliQuirkFill(st, "hand.a", 1, 5)
+	cliQuirkFill(st, "hand.b", 1, 5)
+	s := cliStoreServer(t, st, cliFakeStoreOpts{}, cliFakeFaults{})
+	cfg := cliBackend(s)
+	cfg.MaxConns = 2
+	cfg.AuthFailureBackoff = -1
+	cfg.IdleExpire = -1
+	pool := NewPool(cfg)
+	t.Cleanup(func() { _ = pool.ClosePool() })
+
+	var c1, c2 *BackendConn
+	if err := cliQuirkRun(t, "two connections", func() error {
+		var err error
+		if c1, err = pool.Get(MODE_READER_MV); err != nil {
+			return err
+		}
+		c2, err = pool.Get(MODE_READER_MV)
+		return err
+	}); err != nil {
+		t.Fatalf("Get: %v", err)
+	}
+	waitQueued := func(n int) {
+		t.Helper()
+		testkit.WaitFor(t, cliWait, fmt.Sprintf("%d queued waiters", n), func() bool { return groupSelWaiters(pool) == n })
+	}
+
+	wA := groupSelGet(context.Background(), pool, "hand.a")
+	waitQueued(1)
+	wB := groupSelGet(context.Background(), pool, "hand.b")
+	waitQueued(2)
+
+	// c1 has hand.b selected: it goes to the hand.b waiter, although that one came second
+	if _, _, err := c1.SelectGroup("hand.b"); err != nil {
+		t.Fatalf("SelectGroup hand.b on c1: %v", err)
+	}
+	if err := pool.Put(c1); err != nil {
+		t.Fatalf("Put c1: %v", err)
+	}
+	if r := groupSelWait(t, "hand.b waiter", wB); r.err != nil || r.c != c1 {
+		t.Fatalf("hand.b waiter got %p err %v, want c1 %p handed over", r.c, r.err, c1)
+	}
+	// c2 has no group: the first waiter gets it
+	if err := pool.Put(c2); err != nil {
+		t.Fatalf("Put c2: %v", err)
+	}
+	if r := groupSelWait(t, "hand.a waiter", wA); r.err != nil || r.c != c2 {
+		t.Fatalf("hand.a waiter got %p err %v, want c2 %p handed over", r.c, r.err, c2)
+	}
+	if n := pool.Stats().IdleConnections; n != 0 {
+		t.Fatalf("%d idle connections, want 0: handed connections are never filed", n)
+	}
+
+	// a waiter whose ctx ends leaves the queue; the next returned connection is filed idle
+	ctx, cancel := context.WithCancel(context.Background())
+	wC := groupSelGet(ctx, pool, "hand.a")
+	waitQueued(1)
+	cancel()
+	if r := groupSelWait(t, "cancelled waiter", wC); !errors.Is(r.err, context.Canceled) || r.c != nil {
+		t.Fatalf("cancelled waiter: conn %p err %v, want context.Canceled", r.c, r.err)
+	}
+	if n := groupSelWaiters(pool); n != 0 {
+		t.Fatalf("%d waiters queued after the cancel, want 0", n)
+	}
+	if err := pool.Put(c2); err != nil {
+		t.Fatalf("Put c2 again: %v", err)
+	}
+	if err := pool.Put(c1); err != nil {
+		t.Fatalf("Put c1 again: %v", err)
+	}
+	if st := pool.Stats(); st.IdleConnections != 2 || st.ActiveConnections != 2 {
+		t.Fatalf("pool stats %+v, want 2 idle of 2", st)
+	}
+	if n := s.Accepted(); n != 2 {
+		t.Fatalf("server accepted %d connections, want 2", n)
+	}
+}
+
+// Round-1 finding R3: when the provider refuses another connection, a group command takes an
+// idle connection of another group (one GROUP switches it) instead of failing.
+func TestCliGroupSelCreateFailsFallsBack(t *testing.T) {
+	st := cliFakeNewStore()
+	cliQuirkFill(st, "fb.a", 1, 5)
+	cliQuirkFill(st, "fb.b", 1, 5)
+	s := newCliFakeServer(t, cliFakeOpts{Store: st, MaxConns: 1}) // the provider allows one connection
+	cfg := cliBackend(s)
+	cfg.MaxConns = 2
+	cfg.AuthFailureBackoff = -1
+	cfg.IdleExpire = -1
+	pool := NewPool(cfg)
+	t.Cleanup(func() { _ = pool.ClosePool() })
+
+	if err := cliQuirkRun(t, "SelectGroup fb.a", func() error { _, err := pool.SelectGroup("fb.a"); return err }); err != nil {
+		t.Fatalf("SelectGroup fb.a: %v", err)
+	}
+	var ovs []OverviewLine
+	if err := cliQuirkRun(t, "XOver fb.b", func() error {
+		var err error
+		ovs, err = pool.XOver("fb.b", 1, 5, false)
+		return err
+	}); err != nil {
+		t.Fatalf("XOver fb.b with the second connection refused: %v (no fallback to the idle connection)", err)
+	}
+	if len(ovs) != 5 {
+		t.Fatalf("XOver fb.b: %d lines, want 5", len(ovs))
+	}
+	want := []string{"GROUP fb.a", "GROUP fb.b", "XOVER 1-5"}
+	if got := groupSelLines(s, "GROUP", "XOVER"); !slices.Equal(got, want) {
+		t.Fatalf("GROUP/XOVER lines %q, want %q", got, want)
+	}
+	if st := pool.Stats(); st.ActiveConnections != 1 || st.IdleConnections != 1 {
+		t.Fatalf("pool stats %+v, want 1 connection, idle (the refused one freed its slot)", st)
+	}
 }

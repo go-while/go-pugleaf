@@ -143,6 +143,10 @@ type dlFake struct {
 	// lists, in the order it lists them: out of order, twice. nil: as they are.
 	xhdrOrder func(nums []int64) []int64
 
+	// xhdrReply: the reply lines (written in one write) of an XHDR whose arguments are the
+	// key, e.g. "message-id 221-1220" -> a 423 with stray lines after it. nil: the store's.
+	xhdrReply map[string][]string
+
 	// deadline bounds the endless writer; 0: dlFakeDeadline.
 	deadline time.Duration
 
@@ -280,6 +284,10 @@ func (f *dlFake) xhdr(c *fakeserver.Conn, group string, args []string) {
 	}
 	if len(args) != 2 {
 		_ = c.WriteLines("501 syntax error")
+		return
+	}
+	if r, ok := f.xhdrReply[strings.Join(args, " ")]; ok {
+		_ = c.WriteLines(r...)
 		return
 	}
 	if !strings.EqualFold(args[0], "message-id") {

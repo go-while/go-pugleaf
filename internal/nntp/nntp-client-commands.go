@@ -51,6 +51,11 @@ func authRequiredErr(cmd string, code int, message string) error {
 	return fmt.Errorf("%w: %s: %d %s", ErrAuthRequired, cmd, code, strings.TrimSpace(message))
 }
 
+// ErrStrayReply: server data sat unread after the last reply when an XOVER or XHDR was about
+// to start (selectGroupFor). The connection is out of step with its replies; nothing was sent
+// and the pool closes it.
+var ErrStrayReply = errors.New("nntp: stray reply lines on the connection")
+
 // ErrNoArticlesInRange is wrapped into the XOver error when the server answers
 // 423 (RFC 3977 §8.3.2: no articles in that range). The response line was read
 // completely; callers may treat the range as empty.
@@ -358,6 +363,14 @@ func (c *BackendConn) selectGroupFor(groupName string, need int64) (*GroupInfo, 
 	if !c.IsConnected() {
 		return nil, 0, fmt.Errorf("not connected")
 	}
+	if n := c.unreadReplyBytes(); n > 0 {
+		// The last reply had more lines than its command allows (a broken server: a 423
+		// and then a "221 ..." line and a "."). The next status read on this connection
+		// would be one of those lines: a reused selection would let the next XHDR take
+		// them as an empty success. Nothing more is sent; the caller closes it.
+		c.selected = nil
+		return nil, 0, fmt.Errorf("%w: %d unread bytes after the last reply before GROUP %s", ErrStrayReply, n, groupName)
+	}
 	if gi := c.selected; gi != nil && gi.Name == groupName && need <= gi.Last {
 		c.lastUsed = time.Now()
 		cp := *gi
@@ -483,16 +496,13 @@ const groupMismatchLogCap = 1000
 // logGroupNameMismatch logs, once per provider and group (at most groupMismatchLogCap
 // groups), that a GROUP reply named another group than the one asked for.
 func logGroupNameMismatch(provider, asked, answered string) {
-	if _, seen := groupMismatchLogged.Load(provider + "\x00" + asked); seen {
-		return
-	}
-	n := groupMismatchCount.Add(1)
-	if n > groupMismatchLogCap {
-		return
+	if groupMismatchCount.Load() >= groupMismatchLogCap {
+		return // the cap bounds the map as well
 	}
 	if _, seen := groupMismatchLogged.LoadOrStore(provider+"\x00"+asked, struct{}{}); seen {
 		return
 	}
+	n := groupMismatchCount.Add(1) // counted only for a group not logged before
 	log.Printf("[NNTP-CLIENT] provider '%s': GROUP %s answered with group '%s': selection not remembered, every XOVER/XHDR sends GROUP again", provider, asked, answered)
 	if n == groupMismatchLogCap {
 		log.Printf("[NNTP-CLIENT] %d GROUP name mismatches logged: further ones are not logged", n)

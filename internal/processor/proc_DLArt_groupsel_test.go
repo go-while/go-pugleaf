@@ -7,6 +7,7 @@ package processor
 // (127.0.0.1:0, never another host); no wall-clock assertion (testWait is a hang guard only).
 
 import (
+	"strings"
 	"testing"
 	"time"
 
@@ -32,6 +33,7 @@ func TestDateSearchOneGroup(t *testing.T) {
 				MaxConns:           3, // several connections: the search must stay on one
 				ConnectTimeout:     30 * time.Second,
 				AuthFailureBackoff: -1,
+				IdleExpire:         -1, // never expires: no Cleanup pass closes a connection mid-test
 				Provider:           &config.Provider{Name: "date-search-groupsel", Host: srv.Host(), Port: srv.Port()},
 			})
 			t.Cleanup(func() { _ = pool.ClosePool() })
@@ -90,6 +92,7 @@ func TestDateSearchStrayAfter423(t *testing.T) {
 		MaxConns:           2,
 		ConnectTimeout:     30 * time.Second,
 		AuthFailureBackoff: -1,
+		IdleExpire:         -1, // never expires: no Cleanup pass closes a connection mid-test
 		Provider:           &config.Provider{Name: "date-search-stray", Host: srv.Host(), Port: srv.Port()},
 	})
 	t.Cleanup(func() { _ = pool.ClosePool() })
@@ -121,6 +124,45 @@ func TestDateSearchStrayAfter423(t *testing.T) {
 	if n := srv.Count("GROUP"); n != 2 {
 		t.Errorf("GROUP sent %d times, want 2 (one per connection)", n)
 	}
+}
+
+// A broken provider answers a continuation re-ask of the XHDR stream with a 423 and then a
+// stray "221 <x>" line and a "." (round-1 finding R1). The stream keeps its connection across
+// windows; with the remembered selection the next window would send XHDR without a GROUP and
+// read the stray lines as an empty success, so the range would look complete and the progress
+// would pass articles 1221-2000 that were never listed. The stream now refuses to go on on a
+// connection with unread reply data: the run fails and writes no progress past the articles
+// it listed.
+func TestDLArtFakeStrayAfter423Continuation(t *testing.T) {
+	group := dlFakeNewGroup()
+	st := fakeserver.NewStore()
+	st.AddGenerated(group, "articles 1-220 and 1221-2000", fakeserver.Generator{
+		Low:  1,
+		High: 2000,
+		Article: func(g string, n int64) (fakeserver.Article, bool) {
+			if n >= 221 && n <= 1220 {
+				return fakeserver.Article{}, false
+			}
+			return dlFakeArticle(g, n)
+		},
+	})
+	f := &dlFake{st: st, high: 2000, xhdrReply: map[string][]string{
+		"message-id 221-1220": {"423 no articles in that range", "221 <x@stray.invalid>", "."},
+	}}
+	e := dlFakeSetup(t, group, f, nil)
+	err := e.run(1, 2000)
+	if err == nil {
+		t.Fatal("DownloadArticles succeeded: the window after the stray lines was taken as empty")
+	}
+	if p := e.progress(); p >= 1221 {
+		t.Errorf("progress %d after the failed listing, want below 1221 (1221-2000 were never listed)", p)
+	}
+	for _, l := range e.srv.Lines() {
+		if strings.HasPrefix(l, "XHDR message-id 1221-") {
+			t.Errorf("XHDR %q sent on the connection with the stray lines", l)
+		}
+	}
+	t.Logf("DownloadArticles: %v; progress %d", err, e.progress())
 }
 
 // dsRange returns the numbers from..to as a set.

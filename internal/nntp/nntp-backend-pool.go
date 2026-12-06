@@ -34,6 +34,10 @@ type Pool struct {
 	// on a group gets a connection that has it selected already and needs no GROUP (plan
 	// fetcher-fewer-group). Guarded by mux.
 	idle []idleConn
+	// waiters are the GetContext calls waiting for a connection, first come first. Put hands
+	// a returned connection to one of them (takeWaiterLocked) instead of filing it as idle, so
+	// idle is empty while a waiter is queued. Guarded by mux.
+	waiters []*poolWaiter
 	// done is closed by ClosePool: it wakes every GetContext waiting for a connection. nil in
 	// a Pool not made by NewPool.
 	done chan struct{}
@@ -62,11 +66,10 @@ type Pool struct {
 	liveConns map[*BackendConn]struct{}
 
 	// slotFree gets a token (non-blocking, capacity maxConns) whenever a slot is freed (a
-	// connection closed, a failed create) or a connection is filed into idle (Put, Cleanup).
-	// A GetContext waiting for a connection wakes on it and tries again: an idle connection
-	// first, else a new one in a free slot. A token whose connection another caller took
-	// first only makes a waiter look once more and wait again. nil in a Pool not made by
-	// NewPool: never signalled.
+	// connection closed, a failed create). A queued waiter wakes on it and creates a
+	// connection in the free slot; when another caller took the slot first, it stays queued
+	// in its place. Returned connections reach waiters by direct handoff (Put), not by this
+	// token. nil in a Pool not made by NewPool: never signalled.
 	slotFree chan struct{}
 }
 
@@ -491,11 +494,35 @@ func (pool *Pool) takeIdleLocked(group string, steal bool) *BackendConn {
 	return c
 }
 
+// poolWaiter is a GetContext waiting for a connection (Pool.waiters). Put hands a returned
+// connection to it on ch (buffered: the send never blocks) and removes it from the queue in
+// the same critical section.
+type poolWaiter struct {
+	group string
+	ch    chan *BackendConn
+}
+
+// removeWaiterLocked takes w out of the queue; false when Put took it out already (then a
+// connection is on w.ch or about to be). The caller holds pool.mux.
+func (pool *Pool) removeWaiterLocked(w *poolWaiter) bool {
+	for i, x := range pool.waiters {
+		if x == w {
+			pool.waiters = slices.Delete(pool.waiters, i, i+1)
+			return true
+		}
+	}
+	return false
+}
+
 // getContext is GetContext with the group of the command ("" none) that picks the idle
 // connection (takeIdleLocked). Order: an idle connection with the group selected (without a
 // group: one with no group selected, else any idle one), else one with no group selected,
 // else a new connection in a free slot, else (group commands) the oldest idle connection
-// with another group, else wait for a returned connection or a freed slot.
+// with another group, else it queues as a waiter: Put hands it the next returned connection
+// (one with its group selected first, takeWaiterLocked), and a freed slot lets it create
+// one. Idle connections are taken directly only while no waiter is queued, so a waiter is
+// never passed over by a newcomer. When creating a connection fails, it falls back once to
+// an idle connection of another group before it returns the error.
 func (pool *Pool) getContext(ctx context.Context, wantMode int, group string) (*BackendConn, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -506,6 +533,7 @@ func (pool *Pool) getContext(ctx context.Context, wantMode int, group string) (*
 	// preferNew: the idle connection taken last had to be closed (mode, expiry): create a
 	// new one in its slot before taking another idle one, as the channel pool did
 	preferNew := false
+	fellBack := false // the fallback to another group's idle connection after a failed create
 	for {
 		pool.mux.Lock()
 		if pool.closed {
@@ -513,21 +541,47 @@ func (pool *Pool) getContext(ctx context.Context, wantMode int, group string) (*
 			return nil, fmt.Errorf("connection pool is closed")
 		}
 		var pconn *BackendConn
-		if !preferNew {
+		queued := len(pool.waiters) > 0
+		if !preferNew && !queued {
 			pconn = pool.takeIdleLocked(group, false)
 		}
 		create := false
 		if pconn == nil && pool.activeConns < pool.maxConns {
 			pool.activeConns++
 			create = true
-		} else if pconn == nil {
+		} else if pconn == nil && !queued {
 			pconn = pool.takeIdleLocked(group, true)
+		}
+		var w *poolWaiter
+		if pconn == nil && !create {
+			w = &poolWaiter{group: group, ch: make(chan *BackendConn, 1)}
+			pool.waiters = append(pool.waiters, w)
 		}
 		pool.mux.Unlock()
 		preferNew = false
 
 		if create {
-			return pool.newConn(ctx, wantMode)
+			c, err := pool.newConn(ctx, wantMode)
+			if err == nil || fellBack || ctx.Err() != nil {
+				return c, err
+			}
+			// a provider that refuses another connection: an idle one of another group
+			// serves the command (its GROUP switches it) instead of failing it
+			fellBack = true
+			pool.mux.Lock()
+			if !pool.closed && len(pool.waiters) == 0 {
+				pconn = pool.takeIdleLocked(group, true)
+			}
+			pool.mux.Unlock()
+			if pconn == nil {
+				return nil, err
+			}
+			if ok, perr := pool.prepareIdle(ctx, pconn, wantMode); ok {
+				return pconn, nil
+			} else if perr != nil {
+				return nil, perr
+			}
+			return nil, err
 		}
 		if pconn != nil {
 			ok, err := pool.prepareIdle(ctx, pconn, wantMode)
@@ -541,35 +595,100 @@ func (pool *Pool) getContext(ctx context.Context, wantMode int, group string) (*
 			continue
 		}
 
-		// Wait for a connection to become available
-		var timeout <-chan time.Time // nil (blocks forever) when wait == 0: ctx only
-		var timer *time.Timer
-		if wait > 0 {
-			remaining := time.Until(deadline)
-			if remaining <= 0 {
-				return nil, fmt.Errorf("%w after %v", ErrPoolWaitTimeout, wait)
-			}
-			timer = time.NewTimer(remaining)
-			timeout = timer.C
+		c, err := pool.waitQueued(ctx, w, wait, deadline)
+		if err != nil {
+			return nil, err
 		}
-		select {
-		case <-pool.slotFree:
-			// a connection was returned or a slot freed: look again (another caller may have
-			// taken it first: then this one waits again, with the same deadline)
-		case <-pool.done:
-			// ClosePool: the next round returns "closed"
-		case <-timeout:
-			return nil, fmt.Errorf("%w after %v", ErrPoolWaitTimeout, wait)
-		case <-ctx.Done():
-			if timer != nil {
-				timer.Stop()
+		if c != nil {
+			ok, perr := pool.prepareIdle(ctx, c, wantMode)
+			if ok {
+				return c, nil
 			}
-			return nil, ctx.Err()
+			if perr != nil {
+				return nil, perr
+			}
+			preferNew = true // the handed connection was closed: its slot is free
 		}
-		if timer != nil {
-			timer.Stop()
+		// else a slot was freed: look again
+	}
+}
+
+// waitQueued waits as the queued waiter w until Put hands it a connection (returned), a slot
+// is freed (nil, nil: the caller tries again; w left the queue), the pool closes, ctx ends or
+// the deadline passes (error; w left the queue, and a connection handed to it meanwhile goes
+// back to the pool). While no slot is free a slot token keeps w queued in its place.
+func (pool *Pool) waitQueued(ctx context.Context, w *poolWaiter, wait time.Duration, deadline time.Time) (*BackendConn, error) {
+	var timeout <-chan time.Time // nil (blocks forever) when wait == 0: ctx only
+	var timer *time.Timer
+	if wait > 0 {
+		remaining := time.Until(deadline)
+		if remaining <= 0 {
+			remaining = 0
+		}
+		timer = time.NewTimer(remaining)
+		timeout = timer.C
+		defer timer.Stop()
+	}
+	// leave takes w out of the queue for good; a connection Put handed to it meanwhile goes
+	// back to the pool (Put hands it to the next waiter or files it)
+	leave := func() {
+		pool.mux.Lock()
+		removed := pool.removeWaiterLocked(w)
+		pool.mux.Unlock()
+		if !removed {
+			if hc := <-w.ch; hc != nil {
+				_ = pool.Put(hc)
+			}
 		}
 	}
+	for {
+		select {
+		case hc := <-w.ch:
+			return hc, nil
+		case <-pool.slotFree:
+			pool.mux.Lock()
+			if pool.closed || pool.activeConns < pool.maxConns {
+				removed := pool.removeWaiterLocked(w)
+				pool.mux.Unlock()
+				if !removed {
+					return <-w.ch, nil // handed in the meantime
+				}
+				return nil, nil
+			}
+			pool.mux.Unlock() // no slot (another caller took it): keep the place in the queue
+		case <-pool.done:
+			leave()
+			return nil, fmt.Errorf("connection pool is closed")
+		case <-timeout:
+			leave()
+			return nil, fmt.Errorf("%w after %v", ErrPoolWaitTimeout, wait)
+		case <-ctx.Done():
+			leave()
+			return nil, ctx.Err()
+		}
+	}
+}
+
+// takeWaiterLocked removes and returns the waiter a connection with group selected goes to:
+// the first queued waiter for that group, else the first queued waiter (its GROUP switches
+// the connection; a waiter without a group keeps it); nil when none is queued. The caller
+// holds pool.mux.
+func (pool *Pool) takeWaiterLocked(group string) *poolWaiter {
+	if len(pool.waiters) == 0 {
+		return nil
+	}
+	pick := 0
+	if group != "" {
+		for i, w := range pool.waiters {
+			if w.group == group {
+				pick = i
+				break
+			}
+		}
+	}
+	w := pool.waiters[pick]
+	pool.waiters = slices.Delete(pool.waiters, pick, pick+1)
+	return w
 }
 
 // prepareIdle makes an idle connection taken from the pool ready for wantMode. ok: hand it
@@ -683,9 +802,10 @@ func (pool *Pool) logStrayClose(n int) {
 		pool.Backend.Host, pool.Backend.Port, n, total)
 }
 
-// Put returns a connection to the pool. A healthy one is filed into idle under the group it
-// has selected (BackendConn.selected) and a waiter is woken; one marked for close,
-// disconnected or with unread reply bytes is closed.
+// Put returns a connection to the pool. A healthy one goes straight to a queued waiter (one
+// for the group it has selected first, takeWaiterLocked), else it is filed into idle under
+// that group (BackendConn.selected); one marked for close, disconnected or with unread reply
+// bytes is closed.
 func (pool *Pool) Put(conn *BackendConn) error {
 	if conn == nil {
 		return nil
@@ -720,6 +840,11 @@ func (pool *Pool) Put(conn *BackendConn) error {
 		pool.closeConn(conn, true)
 		return nil
 	}
+	if w := pool.takeWaiterLocked(group); w != nil {
+		w.ch <- conn // buffered, never blocks: handed straight to the waiter, as the channel did
+		pool.mux.Unlock()
+		return nil
+	}
 	if len(pool.idle) >= pool.maxConns {
 		pool.mux.Unlock()
 		log.Printf("[NNTP-POOL] ERROR: Pool is full or closed. Closing conn for %s:%d", pool.Backend.Host, pool.Backend.Port)
@@ -728,7 +853,6 @@ func (pool *Pool) Put(conn *BackendConn) error {
 	}
 	pool.idle = append(pool.idle, idleConn{conn: conn, group: group})
 	pool.mux.Unlock()
-	pool.signalSlotFree()
 	return nil
 }
 
@@ -979,7 +1103,8 @@ func (pool *Pool) Cleanup() {
 
 	// Take the idle connections out and check each for expiration (isConnectionValid takes
 	// the connection's lock: never under pool.mux). Meanwhile a Get finds none of them idle
-	// and waits or creates in a free slot, as when the channel pool drained its channel.
+	// and queues or creates in a free slot, as when the channel pool drained its channel; the
+	// valid ones go to such waiters first.
 	pool.mux.Lock()
 	idle := pool.idle
 	pool.idle = make([]idleConn, 0, max(pool.maxConns, 0))
@@ -996,8 +1121,8 @@ func (pool *Pool) Cleanup() {
 		return
 	}
 
-	// Put the valid ones back in front, with their groups: they are older than any connection
-	// returned meanwhile. A pool closed meanwhile closes them instead.
+	// Hand the valid ones to waiters or put them back in front, with their groups: they are
+	// older than any connection returned meanwhile. A pool closed meanwhile closes them.
 	pool.mux.Lock()
 	if pool.closed {
 		pool.mux.Unlock()
@@ -1007,11 +1132,16 @@ func (pool *Pool) Cleanup() {
 		}
 		return
 	}
-	pool.idle = append(keep, pool.idle...)
-	pool.mux.Unlock()
-	for range keep {
-		pool.signalSlotFree() // a waiter that found nothing during the check looks again
+	back := make([]idleConn, 0, len(keep))
+	for _, ic := range keep {
+		if w := pool.takeWaiterLocked(ic.group); w != nil {
+			w.ch <- ic.conn // a waiter queued while the connections were being checked
+			continue
+		}
+		back = append(back, ic)
 	}
+	pool.idle = append(back, pool.idle...)
+	pool.mux.Unlock()
 }
 
 // startCleanupWorker starts a goroutine that periodically cleans up expired connections
