@@ -67,11 +67,10 @@ func TestRouteCapsUnchanged(t *testing.T) {
 		{"news.eternal-september.org", 2, 2},
 		{ET_V4, 50, 3},
 		{ET_V6, 50, 3},
-		{"news.blueworldhosting.com", 50, 16},
-		{"news.blueworldhosting.com", 16, 16},
+		{"news.blueworldhosting.com", 50, 50}, // no cap since 2026-12-06
+		{"archive.usenet.blueworldhosting.com", 50, 50},
 		{"news.blueworldhosting.com", 8, 8},
-		{BW_V4_Prefix, 50, 16},
-		{BW_V4_Prefix + "6", 50, 16}, // prefix match, as before
+		{"24.182.239.6", 50, 50},
 		{"news.gmane.io", 50, 50},
 		{"157.180.91.227", 50, 50},
 	}

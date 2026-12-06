@@ -23,14 +23,14 @@ import (
 // routeLogFirst is how many group names a skip log line lists.
 const routeLogFirst = 10
 
-// capProviderConns returns the connection limit the fetcher uses for p: the hardcoded caps of
-// eternal-september (3) and blueworldhosting (16), p.MaxConns for every other provider. The
-// caps must not change (the user, 2026-10-15).
+// capProviderConns returns the connection limit the fetcher uses for p: the hardcoded cap of
+// eternal-september (3; must not change, the user, 2026-10-15), p.MaxConns for every other
+// provider. BlueWorldHosting's former cap of 16 is gone (the user, 2026-12-06: its operator
+// allows more connections for mirroring the archive and bans abusive clients himself); its
+// providers use their max_conns like any other.
 func capProviderConns(p *models.Provider) int {
 	if (strings.Contains(p.Host, "eternal-september") || p.Host == ET_V4 || p.Host == ET_V6) && p.MaxConns > 3 {
 		return 3
-	} else if (strings.Contains(p.Host, "blueworldhosting") || strings.HasPrefix(p.Host, BW_V4_Prefix)) && p.MaxConns > 16 {
-		return 16
 	}
 	return p.MaxConns
 }

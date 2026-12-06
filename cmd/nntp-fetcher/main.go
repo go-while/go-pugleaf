@@ -27,7 +27,6 @@ import (
 	"github.com/go-while/go-pugleaf/internal/processor"
 )
 
-const BW_V4_Prefix = "24.182.239.6"   // news.blueworldhosting.com.
 const ET_V4 = "157.180.91.226"        // news.eternal-september.org.
 const ET_V6 = "2a01:4f9:c012:f55a::1" // news.eternal-september.org.
 
