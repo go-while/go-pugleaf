@@ -558,3 +558,46 @@ func TestMboxLookAheadByteBound(t *testing.T) {
 		t.Errorf("calls=%d %s: want lookups ahead and every article read", calls, ppSummary(r8))
 	}
 }
+
+// TestMboxCmdLookAheadConvertPageSize: -convert-pagesize with -workers 4 converts every group
+// database the run opens, also with the lookups ahead running in several groups at once: the
+// submitter opens each new group's database itself, one after the other (only one VACUUM runs
+// at a time; a group opened while another converts would stay unconverted for the run).
+func TestMboxCmdLookAheadConvertPageSize(t *testing.T) {
+	miNeedDB(t)
+	miSetup(t)
+	const groups = 8
+	data := filepath.Join(t.TempDir(), "data")
+	name := func(g int) string { return fmt.Sprintf("t.lh.conv%d", g) }
+	var first, second strings.Builder
+	for g := range groups {
+		first.WriteString(miArticle(fmt.Sprintf("<lh-conv-a%d@lookahead.test.invalid>", g), name(g), "first"))
+	}
+	for k := range 3 { // the groups take turns, so their batches go out together
+		for g := range groups {
+			second.WriteString(miArticle(fmt.Sprintf("<lh-conv-b%d-%d@lookahead.test.invalid>", g, k), name(g), "second"))
+		}
+	}
+	oldPS := psOther(database.DefaultSQLitePageSize)
+	dir := t.TempDir()
+	in1 := miWrite(t, dir, "a.mbox", first.String())
+	if code, _ := miRun(t, "-data", data, "-sqlite-page-size", fmt.Sprint(oldPS), in1); code != 0 {
+		t.Fatalf("first run: exit %d", code)
+	}
+	for g := range groups {
+		if ps := psPageSize(t, database.GroupDBFile(data, name(g))); ps != oldPS {
+			t.Fatalf("first run: group %s has page size %d, want %d", name(g), ps, oldPS)
+		}
+	}
+	in2 := miWrite(t, dir, "b.mbox", second.String())
+	code, sum := miRun(t, "-data", data, "-convert-pagesize", "-convert-pagesize-min-mb", "0", "-workers", "4", in2)
+	if code != 0 {
+		t.Fatalf("second run: exit %d", code)
+	}
+	miCheck(t, sum, 3*groups, 3*groups, 0, 0, 0, "-")
+	for g := range groups {
+		if ps := psPageSize(t, database.GroupDBFile(data, name(g))); ps != database.DefaultSQLitePageSize {
+			t.Errorf("group %s has page size %d after -convert-pagesize -workers 4, want %d", name(g), ps, database.DefaultSQLitePageSize)
+		}
+	}
+}

@@ -1196,8 +1196,26 @@ func (p *processorInput) handleChecked(msgid string, article *models.Article, ch
 // submitter, in file order, before it looks up the first articles of the group. That can be
 // up to the pipeline's look-ahead before the first of them is handed over, so after a
 // shutdown signal a group created this way may stay without articles (pipeline.go).
+//
+// It also opens the group database here, on the submitter, as handleChecked's lookup did
+// before the lookups ran ahead: with -convert-pagesize the open converts the file, one at a
+// time per process, and a group opened while another one converts is not converted in this
+// run (convertGroupDBOnOpen). Opened by the lookup goroutines, several new groups would meet
+// that way. A failed open is not an error here: lookupPresent waits for the database or
+// reports the error, and the article then takes handleChecked's own lookup.
 func (p *processorInput) ensureGroup(group string) error {
-	return p.sink.ensure(group)
+	s := p.sink
+	if err := s.ensure(group); err != nil {
+		return err
+	}
+	groupDB, err := s.db.GetGroupDB(group)
+	if groupDB != nil {
+		groupDB.Return()
+	}
+	if err != nil {
+		log.Printf("[MBOX-IMPORT] group database '%s' not opened before its lookups: %v", group, err)
+	}
+	return nil
 }
 
 // lookupPresent returns the set of msgids that group stores (presenceSink), with one query

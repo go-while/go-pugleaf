@@ -133,8 +133,9 @@ type checkedSink interface {
 // each article over with the answer (handlePresent), in file order.
 type presenceSink interface {
 	checkedSink
-	// ensureGroup creates group when needed, as handleChecked does before its lookup; only
-	// the submitter calls it.
+	// ensureGroup creates group when needed, as handleChecked does before its lookup, and
+	// may open its database (processorInput: so -convert-pagesize converts the new groups
+	// one after the other, in file order); only the submitter calls it.
 	ensureGroup(group string) error
 	// lookupPresent returns the set of msgids that group stores; several goroutines call it
 	// at the same time.
