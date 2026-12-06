@@ -6,13 +6,12 @@ package main
 // provider's nnrpd log showed the same group selected several times a second; the fetcher's
 // XHDR stream had sent GROUP before every window of 1000 numbers and the start-by-date search
 // before every XOVER window. The GROUP sequence of every connection comes from the store's
-// GroupNumbers hook; GROUP, LISTGROUP and LIST ACTIVE call it, so LIST is answered by a fixed
-// Faults.Override (the fetcher only takes the group names from it) and the test checks that
-// the hook saw exactly the GROUP and LISTGROUP lines. Every case has its own scratch -data root
+// GroupNumbers hook; GROUP, LISTGROUP and LIST ACTIVE call it, so the fetcher's newsgroup list
+// cache (<data>/cache/<host>.list) is written beforehand and it sends no LIST, and the test
+// checks that the hook saw exactly the GROUP and LISTGROUP lines. Every case has its own scratch -data root
 // in t.TempDir(). Hang guards only (routeE2EWait): no step asserts a duration.
 
 import (
-	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -75,13 +74,7 @@ func gsE2EStart(t *testing.T, bin, host string, maxConns int, groups ...gsE2EGro
 		e.mu.Unlock()
 		return g
 	}
-	list := []string{"215 list of newsgroups follows"}
-	for _, g := range groups {
-		list = append(list, fmt.Sprintf("%s %d 1 y", g.name, g.n))
-	}
-	list = append(list, ".")
-	srv, err := fakeserver.Start(fakeserver.Options{Addr: "127.0.0.1:0", Store: st, StoreOpts: fakeserver.StoreOptions{GroupNumbers: nums},
-		Faults: fakeserver.Faults{Override: map[string][]string{"LIST": list}}, Deadline: routeE2EWait})
+	srv, err := fakeserver.Start(fakeserver.Options{Addr: "127.0.0.1:0", Store: st, StoreOpts: fakeserver.StoreOptions{GroupNumbers: nums}, Deadline: routeE2EWait})
 	if err != nil {
 		t.Skipf("fake provider: %v", err)
 	}
@@ -112,6 +105,19 @@ func gsE2EStart(t *testing.T, bin, host string, maxConns int, groups ...gsE2EGro
 			}
 		}
 	})
+	// the newsgroup list cache of FileCachedListNewsgroups (one name per line, fresh): no LIST,
+	// whose LIST ACTIVE would call the GroupNumbers hook for every group
+	var names []string
+	for _, g := range groups {
+		names = append(names, g.name)
+	}
+	cache := filepath.Join(e.data, "cache")
+	if err := os.MkdirAll(cache, 0o755); err != nil {
+		t.Fatalf("mkdir %s: %v", cache, err)
+	}
+	if err := os.WriteFile(filepath.Join(cache, "127.0.0.1.list"), []byte(strings.Join(names, "\n")+"\n"), 0o644); err != nil {
+		t.Fatalf("write the newsgroup list cache: %v", err)
+	}
 	return e
 }
 
