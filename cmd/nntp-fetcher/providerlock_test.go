@@ -4,6 +4,7 @@ package main
 
 import (
 	"errors"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -32,6 +33,20 @@ func TestProviderLock(t *testing.T) {
 		t.Fatalf("lock after release: %v", err)
 	}
 	again()
+
+	// a lock file another user made (here: made read-only) is still locked, read-only, and
+	// still exclusive (as root the chmod does not bind: the lock then opens read-write)
+	if err := os.Chmod(providerLockPath(data, "prov-a"), 0o444); err != nil {
+		t.Fatal(err)
+	}
+	ro, err := lockProvider(data, "prov-a")
+	if err != nil {
+		t.Fatalf("lock on a read-only lock file: %v", err)
+	}
+	if _, err := lockProvider(data, "prov-a"); !errors.Is(err, errProviderBusy) {
+		t.Fatalf("second lock while the read-only lock is held: %v, want errProviderBusy", err)
+	}
+	ro()
 
 	dir := filepath.Join(data, "progress.db")
 	seen := make(map[string]string)

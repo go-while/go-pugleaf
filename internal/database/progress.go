@@ -140,6 +140,16 @@ func (p *ProgressDB) EnableProviderCache() {
 	p.cacheMu.Unlock()
 }
 
+// DropProviderCache forgets the cached progress of provider: its next read loads the table
+// from the database again. The nntp-fetcher calls it before it releases the provider's lock,
+// so the map is only ever the truth while that lock is held. Call it when no read or write of
+// that provider is running (the fetcher: after its pass joined all workers).
+func (p *ProgressDB) DropProviderCache(provider string) {
+	p.cacheMu.Lock()
+	delete(p.caches, provider)
+	p.cacheMu.Unlock()
+}
+
 // providerCache returns the cache of provider (made on first use), or nil when the provider
 // cache is off.
 func (p *ProgressDB) providerCache(provider string) *providerProgress {

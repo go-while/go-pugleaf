@@ -72,10 +72,12 @@ func showUsageExamples() {
 	fmt.Println("  ./pugleaf-fetcher -fetch-articles-per-group 0   (fetch every group until it is caught up: one run, and")
 	fmt.Println("                                        a cron lock around it, can then stay busy for a long time)")
 	fmt.Println()
-	fmt.Println("Progress database (<data>/progress.db/progress.db, WAL mode, kept in the file): back it up together")
-	fmt.Println("with its -wal and -shm files; every process that opens it (fetcher, web) needs write access to that")
-	fmt.Println("directory. A fetch pass and -reset-progress hold a lock per provider there (fetch-provider-*.lock):")
-	fmt.Println("a second run of the same provider skips that provider's pass, -reset-progress exits with code 1.")
+	fmt.Println("Progress database (<data>/progress.db/progress.db, WAL mode, kept in the file): back it up with")
+	fmt.Println("sqlite3 progress.db \".backup copy.db\" or with the fetchers stopped, never by copying the files while")
+	fmt.Println("a fetcher runs; every process that opens it (fetcher, web) needs write access to that directory.")
+	fmt.Println("A fetch pass and -reset-progress hold a lock per provider there (fetch-provider-*.lock, flock; none")
+	fmt.Println("on platforms without flock): a second run of the same provider skips that provider's pass (logged,")
+	fmt.Println("the run still exits 0), -reset-progress exits with code 1.")
 	fmt.Println()
 	fmt.Println("Newsgroup list update (the primary or -provider; only groups that provider may serve")
 	fmt.Println("by the routing; new groups are added as inactive):")
@@ -541,6 +543,9 @@ func main() {
 		bq := processor.NewBatchQueue()
 		processor.Batch = bq
 		st := runPass(proc, ps.pool, bq, ps.groups, opts)
+		// runPass joined every worker: forget the provider's cached progress before the lock
+		// goes, so the map is never used without the lock
+		progressDB.DropProviderCache(ps.pool.Backend.Provider.Name)
 		unlockProvider()
 		closeFetchPools([]*nntp.Pool{ps.pool})
 		totals.add(st)

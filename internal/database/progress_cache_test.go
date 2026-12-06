@@ -231,6 +231,40 @@ func TestProgressCacheTwoProviders(t *testing.T) {
 	}
 }
 
+// DropProviderCache (the fetcher at the end of a pass, before it releases the provider lock):
+// the next read loads the table again and sees what another process wrote meanwhile; the
+// other provider's map stays.
+func TestProgressCacheDrop(t *testing.T) {
+	p, reads := progressCacheDB(t)
+	const group = "a.drop"
+	for _, prov := range []string{"prov-a", "prov-b"} {
+		if err := p.UpdateProgress(prov, group, 10); err != nil {
+			t.Fatal(err)
+		}
+	}
+	p.EnableProviderCache()
+	wantLast(t, p, "prov-a", group, 10)
+	wantLast(t, p, "prov-b", group, 10)
+	p.DropProviderCache("prov-a")
+	// written by another process (a -reset-progress) while nobody holds prov-a's lock
+	if _, err := p.db.Exec(`UPDATE progress SET last_article=3 WHERE backend_name='prov-a' AND newsgroup_name=?`, group); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := p.db.Exec(`INSERT INTO progress (backend_name, newsgroup_name, last_article) VALUES ('prov-a', 'a.new', 7)`); err != nil {
+		t.Fatal(err)
+	}
+	wantLast(t, p, "prov-a", group, 3)
+	wantLast(t, p, "prov-a", "a.new", 7) // a row made after the first load is not written over with 0
+	if n := reads.Load(); n != 3 {
+		t.Fatalf("%d progress reads, want 3 (prov-a, prov-b, prov-a again)", n)
+	}
+	wantLast(t, p, "prov-b", group, 10)
+	if n := reads.Load(); n != 3 {
+		t.Fatalf("%d progress reads after reading prov-b, want still 3", n)
+	}
+	p.DropProviderCache("never-loaded") // no-op
+}
+
 // Parallel reads and writes of many groups (the fetcher's check and download workers): one
 // load, and the map ends with each group's last committed cursor (run with -race).
 func TestProgressCacheConcurrent(t *testing.T) {

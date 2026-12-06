@@ -7,16 +7,25 @@ package main
 // exclusive, non-blocking advisory lock (flock) on a file per provider for as long as it uses
 // that provider's progress; a run that finds it held refuses that provider. The kernel drops
 // the lock when the process ends, so a crash never leaves a provider locked out.
+//
+// Every code path that writes a provider's progress (today: the fetch passes and -reset-progress)
+// must hold this lock. Platforms without flock have no lock (providerlock_other.go).
 
 import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io/fs"
+	"log"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 )
+
+// lockReadOnlyLogged remembers the lock files already logged as opened read-only.
+var lockReadOnlyLogged sync.Map
 
 // errProviderBusy is returned by lockProvider when another process (or another open of the
 // lock file) holds the provider's lock.
@@ -54,7 +63,19 @@ func lockProvider(dataDir, provider string) (func(), error) {
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return nil, fmt.Errorf("provider lock %s: %w", path, err)
 	}
+	writable := true
 	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o644)
+	if errors.Is(err, fs.ErrPermission) {
+		// the file was made by another user (a run as root): flock works on a read-only
+		// descriptor too, only the informational pid line is left out
+		f, err = os.Open(path)
+		writable = false
+		if err == nil {
+			if _, seen := lockReadOnlyLogged.LoadOrStore(path, true); !seen {
+				log.Printf("[FETCHER]: provider lock %s is not writable for this user: locked read-only (no pid line)", path)
+			}
+		}
+	}
 	if err != nil {
 		return nil, fmt.Errorf("provider lock %s: %w", path, err)
 	}
@@ -67,9 +88,11 @@ func lockProvider(dataDir, provider string) (func(), error) {
 		_ = f.Close()
 		return nil, fmt.Errorf("provider '%s' (lock %s): %w", provider, path, errProviderBusy)
 	}
-	// who holds it, for an admin who finds the file (informational only)
-	if err := f.Truncate(0); err == nil {
-		_, _ = fmt.Fprintf(f, "pid %d provider %q\n", os.Getpid(), provider)
+	// who holds it, for an admin who finds the file (informational only, best effort)
+	if writable {
+		if err := f.Truncate(0); err == nil {
+			_, _ = fmt.Fprintf(f, "pid %d provider %q\n", os.Getpid(), provider)
+		}
 	}
 	return func() {
 		funlock(f)

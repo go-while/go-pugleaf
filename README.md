@@ -165,10 +165,15 @@ lock around it, can stay busy for a long time.
 Like the webserver it needs `-nntphostname` on its first run and reads the
 databases below `-data` (default `./data`). `./pugleaf-fetcher -help` prints usage examples.
 The fetch progress lives in `<data>/progress.db/progress.db` in SQLite WAL mode (kept in the
-file): back it up together with its `-wal` and `-shm` files, and give every process that opens
-it (fetcher, webserver) write access to that directory. A fetch pass and `-reset-progress` hold a
-lock per provider there (`fetch-provider-*.lock`): a second fetcher of the same provider skips
-that provider's pass, and `-reset-progress` exits with code 1 while a run of that provider holds it.
+file, next to its `-wal` and `-shm` files). Back it up consistently: with SQLite's backup
+(`sqlite3 progress.db ".backup /path/to/copy.db"`) or with the fetchers stopped, never by
+copying the files while a fetcher runs. Every process that opens it (fetcher, webserver) needs
+write access to that directory. A fetch pass and `-reset-progress` hold a lock per provider there
+(`fetch-provider-*.lock`, flock; there is no such lock on platforms without flock, e.g. Windows):
+a second fetcher of the same provider skips that provider's pass (a `[FETCHER-ROUTE]` line names
+it, the run still exits 0), and `-reset-progress` exits with code 1 while a run of that provider
+holds it. Any new code that writes a provider's progress must take that lock too (`lockProvider`
+in `cmd/nntp-fetcher`): a fetch pass serves the progress from memory while it holds it.
 The fetched articles of a group are written to its database in one batch when the group's run
 ends, when it has `-max-batch` articles, or when its oldest article has waited `-batch-wait`
 (default 2 minutes), never because of the total over all groups (articles left over after a
