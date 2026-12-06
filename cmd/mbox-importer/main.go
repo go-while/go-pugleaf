@@ -75,6 +75,7 @@ func runWith(args []string, stopChan <-chan struct{}) (code int) {
 		discReader      = fs.String("disc-reader", discReaderAuto, "how a disc image is read: mount (fuseiso for .iso/.cdr, squashfuse for .sqsh, read in place), 7z (unpack into -tmpdir), auto (mount when the tool is installed and the mount works, else 7z)")
 		zstdProg        = fs.String("zstd", "zstd", "program used to read UAT archives (.usenet, .usenet.xz, .usenet.7z; name in PATH or a full path)")
 		xzProg          = fs.String("xz", "xz", "program used to unpack .usenet.xz inputs; when it is not found, -7z is used (7z e -txz)")
+		skipUAT         = fs.Bool("skip-uat", false, "never open or import UAT archives (.usenet, .usenet.xz, .usenet.7z), in every input mode (positional files, directories, -spool, -from-iafetch): they are counted once per scan as skip-uat=N in the \"not imported\" log line and get no row in the tracking database, so a later run without the flag still imports them")
 		tmpDir          = fs.String("tmpdir", "", "directory for the unpacked copy of a .usenet.xz / .usenet.7z input or of a disc image (as large as the unpacked contents) and the zstd dictionary (\"\" = system temp dir)")
 		spoolFlag       = fs.Bool("spool", false, "read a positional directory or .zip input as a news spool (one article per file, as on a CD image) instead of scanning the directory for *.mbox* files; disc images (.iso, .cdr, .sqsh, .img) are always read this way")
 		dryRun          = fs.Bool("dry-run", false, "parse, check and count only: no database is opened, no input is renamed; the processor's article-only checks run as in a real run, with the default crosspost limit (9) instead of the database setting, and no article is looked up as present (with -drop-empty-groups: list only, the databases are opened read-only)")
@@ -240,6 +241,7 @@ func runWith(args []string, stopChan <-chan struct{}) (code int) {
 		xz:              *xzProg,
 		tmpDir:          *tmpDir,
 		spool:           *spoolFlag,
+		skipUAT:         *skipUAT,
 		useShortHashLen: *useShortHashLen,
 		parallel:        *parallel,
 		workers:         *workers,
@@ -560,7 +562,7 @@ func usage(fs *flag.FlagSet) {
 	fmt.Fprintln(out, "       mbox-importer [flags] -status [-json]   (prints the tracking database, imports nothing)")
 	fmt.Fprintln(out, "       mbox-importer -data DIR [-dry-run] [-force-stale-runs] -drop-empty-groups FILE   (deletes the listed groups without articles, imports nothing)")
 	fmt.Fprintln(out, "  INPUT: NAME.mbox, NAME.bag, NAME.mbox.gz, NAME.mbox.zip, NAME.mbox.7z (via -7z),")
-	fmt.Fprintln(out, "         UAT archives NAME.usenet, NAME.usenet.xz (via -xz), NAME.usenet.7z (via -7z), all via -zstd,")
+	fmt.Fprintln(out, "         UAT archives NAME.usenet, NAME.usenet.xz (via -xz), NAME.usenet.7z (via -7z), all via -zstd (left out with -skip-uat),")
 	fmt.Fprintln(out, "         disc images IMAGE.iso, IMAGE.cdr, IMAGE.sqsh, IMAGE.img (news spools, unpacked into -tmpdir via -7z),")
 	fmt.Fprintln(out, "         a directory (its *.mbox* / *.bag* / *.usenet* files not ending in .done, sorted by name),")
 	fmt.Fprintln(out, "         or, with -spool, a directory or SPOOL.zip read as a news spool (one article per file)")
