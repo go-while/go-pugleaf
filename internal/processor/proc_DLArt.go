@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/go-while/go-pugleaf/internal/common"
+	"github.com/go-while/go-pugleaf/internal/config"
 	"github.com/go-while/go-pugleaf/internal/database"
 	"github.com/go-while/go-pugleaf/internal/history"
 	"github.com/go-while/go-pugleaf/internal/models"
@@ -39,6 +40,113 @@ type BatchItem struct {
 	Article    *models.Article
 	Error      error
 	ReturnQ    chan *BatchItem // Channel to return processed items
+	// Stop is closed when the DownloadArticles run of the item returned (nil: never). The
+	// download worker passes it to Pool.GetArticleStop: an item of a run that is gone is not
+	// fetched, and one in flight has its connection closed, so no slot stays pinned.
+	Stop <-chan struct{}
+	// Skip is closed when the run drains (a record-mode silent stop): a worker that takes the
+	// item afterwards does not fetch it (Skipped) and hands it back with nntp.ErrArticleStopped;
+	// items already in flight finish. nil: never.
+	Skip <-chan struct{}
+	// Reused: the article is a crosspost already stored in another group (reuseStoredArticle),
+	// not fetched from the provider: it says nothing about the provider's health.
+	Reused bool
+}
+
+// FetchBatchItem is what a download worker does with an item from Batch.GetQ: nothing when the
+// item's run drains (Skipped: nntp.ErrArticleStopped), else the ARTICLE through pool, ended
+// when the run returns (item.Stop).
+func FetchBatchItem(pool *nntp.Pool, item *BatchItem) (*models.Article, error) {
+	if item.Skipped() {
+		return nil, nntp.ErrArticleStopped
+	}
+	return pool.GetArticleStop(item.MessageID, true, item.Stop)
+}
+
+// Skipped reports whether the item's run drains and the item must not be fetched (Skip).
+func (it *BatchItem) Skipped() bool {
+	if it == nil || it.Skip == nil {
+		return false
+	}
+	select {
+	case <-it.Skip:
+		return true
+	default:
+		return false
+	}
+}
+
+// errDownloadLocal marks a DownloadArticles item failure of this side (a group DB lookup),
+// not of the provider.
+var errDownloadLocal = errors.New("local failure")
+
+// runHealth tracks the provider's answers during one DownloadArticles run (runHealth.failed):
+// failures of one kind in a row since the last real upstream answer, and the answers at all.
+type runHealth struct {
+	limit     int   // downloadConsecutiveLimit of the run
+	record    bool  // record mode: ARTICLE timeouts do not stop the run
+	noConn    int   // nntp.ErrNoConnection items since the last answer
+	timeouts  int   // nntp.ErrArticleTimeout items since the last answer
+	answers   int64 // upstream ARTICLE answers: an article, or 430/451
+	completed int64 // upstream ARTICLE items done: answers and provider failures
+}
+
+// healthVerdict is what runHealth.failed decides for the run.
+type healthVerdict int
+
+const (
+	healthGoOn         healthVerdict = iota // record the item for a retry, go on
+	healthOutage                            // limit failures without a connection in a row: the provider is down
+	healthHung                              // limit ARTICLE timeouts in a row: it hangs on everything
+	healthSilentRecord                      // record mode, no answer after downloadRecordSilentFactor x limit items
+)
+
+// downloadRecordSilentFactor: a record-mode run (downloadStallRunsForRecord) stops when the
+// provider answered none of the first downloadRecordSilentFactor x downloadConsecutiveLimit
+// ARTICLEs, instead of waiting out the whole range (range x read timeout / MaxConns, a row per
+// article). It records those failures and moves the cursor past the part of the range that
+// has its outcomes (silentAdvance), so a long hung prefix is passed chunk by chunk. Hung
+// articles among answered ones still complete the run.
+const downloadRecordSilentFactor = 4
+
+// answered counts a real upstream ARTICLE answer (an article, or 430/451).
+func (h *runHealth) answered() {
+	h.noConn, h.timeouts = 0, 0
+	h.answers++
+	h.completed++
+}
+
+// article counts a returned article: an upstream answer unless it was a locally reused
+// crosspost, which neither resets nor counts anything.
+func (h *runHealth) article(reused bool) {
+	if !reused {
+		h.answered()
+	}
+}
+
+// failed counts a failed item and decides for the run. A local failure (errDownloadLocal) or
+// all pool slots busy (nntp.ErrPoolWaitTimeout) is not about the provider and counts nothing.
+func (h *runHealth) failed(err error) healthVerdict {
+	if errors.Is(err, errDownloadLocal) || errors.Is(err, nntp.ErrPoolWaitTimeout) {
+		return healthGoOn
+	}
+	h.completed++
+	switch {
+	case errors.Is(err, nntp.ErrNoConnection):
+		h.noConn++
+		if h.noConn >= h.limit {
+			return healthOutage
+		}
+	case errors.Is(err, nntp.ErrArticleTimeout):
+		h.timeouts++
+		if h.timeouts >= h.limit && !h.record {
+			return healthHung
+		}
+	}
+	if h.record && h.answers == 0 && h.completed >= int64(downloadRecordSilentFactor*h.limit) {
+		return healthSilentRecord
+	}
+	return healthGoOn
 }
 
 var ErrUpToDate = fmt.Errorf("up2date")
@@ -49,6 +157,322 @@ var errIsDuplicateError = fmt.Errorf("isDup")
 // the progress is held back and the next run fetches the range again (stored articles are
 // skipped by the message-id lookup).
 var CommitWaitTimeout = 5 * time.Minute
+
+// downloadStallFloor is the shortest time a DownloadArticles run waits without a finished item
+// (stored, duplicate, not found or failed) before it gives up without writing progress. The
+// limit actually used is downloadStallLimit. A var for the tests.
+var downloadStallFloor = 60 * time.Second
+
+// downloadStallMargin is added in downloadStallLimit: the time a worker may need besides the
+// bounded steps (taking the item, writing the command, the hand-back).
+const downloadStallMargin = 30 * time.Second
+
+// downloadConsecutiveMin is the smallest limit of downloadConsecutiveLimit (one fetcher at a
+// time, as in the retry pass).
+const downloadConsecutiveMin = 3
+
+// downloadNotRequested reports whether an item failed before its ARTICLE was sent: no
+// connection, an expired login (480) or all pool slots busy.
+func downloadNotRequested(err error) bool {
+	return errors.Is(err, nntp.ErrNoConnection) || errors.Is(err, nntp.ErrAuthRequired) || errors.Is(err, nntp.ErrPoolWaitTimeout)
+}
+
+// runOutcomes tracks, for a record-mode silent stop, every article number the XHDR listing of
+// a DownloadArticles run named (listed, recorded by the listing tee before the feeder sees
+// it) and which of them have their outcome (done: the processing loop received the item:
+// stored, duplicate, 430/451, failed and recorded, rejected; not a skipped item and not one
+// that was never requested). A number listed twice marks the listing a duplicate. Both sets
+// are bounded by the range of one run (at most MaxBatchSize numbers, the fetcher's batch);
+// only record-mode runs keep them (enabled), a normal run never checkpoints partially.
+type runOutcomes struct {
+	mu        sync.Mutex
+	enabled   bool
+	listedSet map[int64]struct{}
+	doneSet   map[int64]struct{}
+	duplicate bool
+	count     int64 // numbers listed so far (listing progress for waitListing)
+}
+
+func newRunOutcomes(enabled bool) *runOutcomes {
+	r := &runOutcomes{enabled: enabled}
+	if enabled {
+		r.listedSet, r.doneSet = make(map[int64]struct{}), make(map[int64]struct{})
+	}
+	return r
+}
+
+// listed records n as named by the listing (the tee).
+func (r *runOutcomes) listed(n int64) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.count++
+	if !r.enabled {
+		return
+	}
+	if _, ok := r.listedSet[n]; ok {
+		r.duplicate = true
+	}
+	r.listedSet[n] = struct{}{}
+}
+
+// listedCount returns how many numbers the listing named so far.
+func (r *runOutcomes) listedCount() int64 {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.count
+}
+
+// done records that n has its outcome. n <= 0 is ignored.
+func (r *runOutcomes) done(n int64) {
+	if n <= 0 || !r.enabled {
+		return
+	}
+	r.mu.Lock()
+	r.doneSet[n] = struct{}{}
+	r.mu.Unlock()
+}
+
+// checkpoint returns how far a silent stop may move the cursor of the range start..listEnd
+// whose listing is complete (every listed number is known, in whatever order it came): to
+// just below the smallest listed number without an outcome, or to listEnd when all have one.
+// A listing that named a number twice gets no partial checkpoint (start-1): which of its items
+// has the outcome is not clear. A run without the sets (not record mode) gets none either.
+func (r *runOutcomes) checkpoint(start, listEnd int64) int64 {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.duplicate || !r.enabled {
+		return start - 1
+	}
+	cp := listEnd
+	for n := range r.listedSet {
+		if _, ok := r.doneSet[n]; !ok && n-1 < cp {
+			cp = n - 1
+		}
+	}
+	if cp < start-1 {
+		cp = start - 1
+	}
+	return cp
+}
+
+// effectiveReadTimeout returns the per-Read timeout of b's connections: ReadTimeout, 0 for
+// the client default, and 0 for none when it is < 0.
+func effectiveReadTimeout(b *nntp.BackendConfig) time.Duration {
+	if b == nil {
+		return nntp.DefaultClientReadTimeout
+	}
+	b.Mux.Lock()
+	rt := b.ReadTimeout
+	b.Mux.Unlock()
+	switch {
+	case rt == 0:
+		return nntp.DefaultClientReadTimeout
+	case rt < 0:
+		return 0
+	}
+	return rt
+}
+
+// waitListing waits until stop for the XHDR listing of a run to end: the listing tee is done
+// (teeDone: every listed number is recorded) and the XHDR result arrived on errChan. It gives
+// up when the listing makes no progress (progress, the numbers listed so far, does not grow)
+// for idle (the read timeout of the connection: XHDR itself fails after it; <= 0: no read
+// timeout, no bound but stop). It returns the end of the listed range (end, or the last
+// number of an XHDR continuation limit) and whether the listing is complete.
+func waitListing(teeDone <-chan struct{}, errChan <-chan error, end int64, idle time.Duration, progress func() int64, stop <-chan struct{}) (int64, bool) {
+	tick := time.NewTicker(100 * time.Millisecond)
+	defer tick.Stop()
+	last, lastChange := progress(), time.Now()
+	idleOver := func() bool {
+		if n := progress(); n != last {
+			last, lastChange = n, time.Now()
+			return false
+		}
+		return idle > 0 && time.Since(lastChange) > idle
+	}
+	teeOpen := true
+	var err error
+wait:
+	for {
+		if teeOpen {
+			select {
+			case <-teeDone:
+				teeOpen = false
+				continue
+			case <-tick.C:
+			case <-stop:
+				return end, false
+			}
+		} else {
+			select {
+			case err = <-errChan:
+				break wait
+			case <-tick.C:
+			case <-stop:
+				return end, false
+			}
+		}
+		if idleOver() {
+			return end, false
+		}
+	}
+	var limited *nntp.XHdrContinuationLimit
+	switch {
+	case err == nil:
+		return end, true
+	case errors.As(err, &limited):
+		return limited.Last, true
+	}
+	return end, false
+}
+
+// silentAdvance is the checkpoint of a record-mode run stopped by healthSilentRecord (the
+// provider answered nothing): after the commit barrier for the articles this run queued, it
+// records the run's failures (the timed-out ids, 0 attempts, normal backoff) and moves the
+// cursor to checkpoint, the end of the part of the range whose items all have their outcome,
+// in one transaction (CheckpointStalled), which also starts the stall row of the rest at
+// checkpoint+1 with downloadStallRunsForRecord stops, so the next run continues in record mode.
+// So a hung prefix of a range is passed chunk by chunk instead of stopping every record-mode
+// run at the same place, and a provider that hangs on everything costs about
+// downloadRecordSilentFactor x limit rows per record-mode run. When checkpoint does not pass
+// start (an incomplete listing, a number listed twice, or the first item without an outcome),
+// only the failures are recorded and the cursor stays. After a
+// shutdown signal nothing is written. Errors are logged.
+func (proc *Processor) silentAdvance(newsgroup, providerName string, mark database.CommitMark, progressDB *database.ProgressDB, checkpoint, start, gots int64, stop <-chan struct{}, failures map[string]string) {
+	if common.WantShutdown() {
+		return // like the normal path: no progress after a shutdown signal
+	}
+	if checkpoint < start {
+		if err := progressDB.RecordFetchFailures(providerName, newsgroup, failures); err != nil {
+			log.Printf("DownloadArticles: '%s' record mode: recording %d failures failed: %v", newsgroup, len(failures), err)
+		}
+		log.Printf("DownloadArticles: '%s' record mode: no part of the range from %d can be passed, progress kept (%d retries recorded)", newsgroup, start, len(failures))
+		return
+	}
+	if gots > 0 {
+		var sq *database.SQ3batch
+		if proc.DB != nil {
+			sq = proc.DB.Batch
+		}
+		if werr := downloadWaitCommitted(sq, mark, stop, CommitWaitTimeout); werr != nil {
+			log.Printf("DownloadArticles: '%s' record mode: articles not committed, progress kept: %v", newsgroup, werr)
+			return
+		}
+	}
+	// the rest of the range stays in record mode: the next chunk of a long hung part is passed
+	// by the next run, not after downloadStallRunsForRecord more stopped runs
+	if err := progressDB.CheckpointStalled(providerName, newsgroup, checkpoint, failures, downloadStallRunsForRecord, time.Now()); err != nil {
+		log.Printf("DownloadArticles: '%s' record mode: checkpoint to %d failed: %v", newsgroup, checkpoint, err)
+		return
+	}
+	log.Printf("DownloadArticles: '%s' record mode: provider answered nothing, progress moved past the part with outcomes to %d (%d retries recorded)", newsgroup, checkpoint, len(failures))
+}
+
+// downloadConsecutiveLimit returns how many failures of one kind in a row, with no answered
+// ARTICLE (an article, or 430/451) in between, stop a run of parallel concurrent fetchers:
+// max(downloadConsecutiveMin, 2 x parallel + 1). Kinds: no connection (nntp.ErrNoConnection:
+// the provider is down) and ARTICLE timeouts (nntp.ErrArticleTimeout: it hangs on
+// everything). The run then stops like an expired login: progress kept, nothing recorded.
+// Fewer are recorded for retries (forward rows count no attempt) and the run goes on.
+//
+// The count is in completion order. With parallel fetchers, up to parallel articles are in
+// flight when the last answer comes, and timeouts complete a read timeout after their start,
+// so a few scattered hung articles can complete one after another with no answer between
+// them (nntp.perl.org, 2 connections: 1122, 1124 and 1125 hang, 1123 answers; the three
+// timeouts complete in a row). Scaling with the parallelism keeps such ranges completing: a
+// row of 2 x parallel + 1 completions without an answer needs more than parallel hung
+// articles in a row in the order they were handed out (all fetchers busy on hung articles,
+// at least twice over), which is what a provider that hangs on everything does.
+func downloadConsecutiveLimit(parallel int) int {
+	k := 2*parallel + 1
+	if k < downloadConsecutiveMin {
+		k = downloadConsecutiveMin
+	}
+	return k
+}
+
+// downloadStallRunsForRecord: after this many runs stopped at the same range start for
+// consecutive ARTICLE timeouts (database fetch_stalls), the next run of that range is in
+// record mode: timeouts are per-article failures (fetch_retries, with the retry backoff), the
+// run does not stop for them, completes and moves the progress. So a long run of hung
+// articles inside a good group costs a few stopped runs, not the group's cursor for good.
+const downloadStallRunsForRecord = 3
+
+// downloadRecordMode reports whether the run of provider/group from start is in record mode
+// (downloadStallRunsForRecord stops counted at start) and logs it once. A nil progressDB or a
+// read error means no record mode.
+func (proc *Processor) downloadRecordMode(progressDB *database.ProgressDB, provider, group string, start, end int64) bool {
+	if progressDB == nil {
+		return false
+	}
+	stops, err := progressDB.FetchStalls(provider, group, start)
+	if err != nil {
+		log.Printf("DownloadArticles: '%s' %v", group, err)
+		return false
+	}
+	if stops < downloadStallRunsForRecord {
+		return false
+	}
+	log.Printf("DownloadArticles: provider '%s' group '%s' range %d-%d in record mode after %d stopped runs: ARTICLE timeouts are recorded as retries", provider, group, start, end, stops)
+	return true
+}
+
+// satAdd adds non-negative durations, saturating at the largest Duration instead of
+// overflowing.
+func satAdd(ds ...time.Duration) time.Duration {
+	var sum time.Duration
+	for _, d := range ds {
+		if d > 0 && sum > time.Duration(math.MaxInt64)-d {
+			return time.Duration(math.MaxInt64)
+		}
+		sum += d
+	}
+	return sum
+}
+
+// downloadStuckLogEvery is how often a run without progress logs "Stuck?" after the first one.
+const downloadStuckLogEvery = 30 * time.Second
+
+// downloadStallLimit returns how long a DownloadArticles run over backend b may go without a
+// finished item before it gives up without writing progress, or 0 for no limit.
+//
+// The limit is above the longest time one item can take while every step is bounded: the wait
+// for a pool slot (PoolWaitTimeout), a connect (ConnectTimeout per step, counted twice for the
+// greeting and the login), the whole ARTICLE exchange (BackendConfig.ArticleDeadline, which
+// also bounds a reply that drips below the read timeout) and downloadStallMargin, at least
+// downloadStallFloor; the sum saturates. So an article that hangs or drips ends as a
+// per-article error (nntp.ErrArticleTimeout, recorded in fetch_retries) and the run goes on
+// and writes its progress. With a limit below the read timeout the run was given up first,
+// and every later run fetched the same range again and hung on the same article (seen with
+// nntp.perl.org: 60 s limit, 2 min read timeout).
+//
+// A step configured without a deadline (ConnectTimeout < 0, PoolWaitTimeout < 0, no ARTICLE
+// deadline: ArticleTimeout < 0, or ReadTimeout < 0 with an unlimited article budget) may take
+// any time by configuration: then there is no limit (0) and the run waits for its items. A 0
+// setting means the client's default, as in the client.
+func downloadStallLimit(b *nntp.BackendConfig) time.Duration {
+	if b == nil {
+		return downloadStallFloor
+	}
+	ad := b.ArticleDeadline()
+	b.Mux.Lock() // Connect writes the ConnectTimeout default under it
+	ct, pw := b.ConnectTimeout, b.PoolWaitTimeout
+	b.Mux.Unlock()
+	if ad <= 0 || ct < 0 || pw < 0 {
+		return 0
+	}
+	if ct == 0 {
+		ct = config.DefaultConnectTimeout
+	}
+	if pw == 0 {
+		pw = nntp.DefaultPoolWaitTimeout
+	}
+	limit := satAdd(pw, ct, ct, ad, downloadStallMargin)
+	if limit < downloadStallFloor {
+		limit = downloadStallFloor
+	}
+	return limit
+}
 
 //var BatchItemDuplicateError = &BatchItem{Error: errIsDuplicateError}
 
@@ -82,7 +506,7 @@ func newDownloadRun() *GroupBatch {
 // a fresh BatchQueue. A new sender on Batch.GetQ, or a DownloadArticles path that returns
 // without waiting for stopped, breaks that close (send on closed channel); see
 // TestDLArtPassSwapFeederJoined.
-func feedDownloadRun(xhdrChan <-chan nntp.HeaderLine, runDone <-chan struct{}, stopped chan<- struct{}, returnQ, getQ chan<- *BatchItem, prepare func(messageID string) *BatchItem, handed *atomic.Int64) (queued int64, complete bool) {
+func feedDownloadRun(xhdrChan <-chan nntp.HeaderLine, runDone <-chan struct{}, stopped chan<- struct{}, returnQ, getQ chan<- *BatchItem, prepare func(hdr nntp.HeaderLine) *BatchItem, handed *atomic.Int64) (queued int64, complete bool) {
 	defer func() {
 		for range xhdrChan {
 			// discard: the run is gone, only unblock the XHDR reader
@@ -109,7 +533,7 @@ func feedDownloadRun(xhdrChan <-chan nntp.HeaderLine, runDone <-chan struct{}, s
 			return queued, false // never call prepare (group DB) after runDone
 		default:
 		}
-		item := prepare(hdr.Value)
+		item := prepare(hdr)
 		if item == nil {
 			continue
 		}
@@ -236,11 +660,19 @@ func (proc *Processor) DownloadArticles(newsgroup string, DLParChan chan struct{
 	// the feeder stops queueing and no longer touches groupDB, and the results still owed to this
 	// run (handed - received) are drained in the background (A-intake-11).
 	runDone := make(chan struct{})
+	// feedStop stops the feeder (at a record-mode silent stop, or when the run returns); skip
+	// makes the download workers skip the items still queued (BatchItem.Skip) while the ones
+	// in flight finish (the silent stop's drain).
+	feedStop, skip := make(chan struct{}), make(chan struct{})
+	var feedStopOnce, skipOnce sync.Once
+	stopFeeding := func() { feedStopOnce.Do(func() { close(feedStop) }) }
+	skipQueued := func() { skipOnce.Do(func() { close(skip) }) }
 	var feederStopped chan struct{} // closed by the feeder once it stops queueing; nil until it starts
 	var handed atomic.Int64         // items given to Batch.GetQ or groupBatch.ReturnQ by the feeder
 	var received int64              // items taken from groupBatch.ReturnQ by the processing loop
 	defer func() {
 		close(runDone)
+		stopFeeding()
 		if feederStopped == nil {
 			return
 		}
@@ -270,10 +702,34 @@ func (proc *Processor) DownloadArticles(newsgroup string, DLParChan chan struct{
 	var reused atomic.Int64 // written by the xhdr goroutine, read at the end
 	xhdrChan := make(chan nntp.HeaderLine, MaxBatchSize)
 	errChan := make(chan error, 1)
+	providerName := ""
+	if p := proc.Pool.Backend.Provider; p != nil {
+		providerName = p.Name
+	}
+	// record mode: this range start was stopped downloadStallRunsForRecord times for ARTICLE
+	// timeouts in a row; this run records timeouts as retries instead of stopping again
+	recordMode := proc.downloadRecordMode(progressDB, providerName, newsgroup, start, end)
+	// the listed article numbers and the ones with an outcome: kept for record mode only
+	outcomes := newRunOutcomes(recordMode)
+	// The listing passes a tee that records every listed number (runOutcomes.listed) before
+	// the feeder sees it, so a record-mode silent stop knows the whole listing. listIn has its
+	// own buffer: XHDR completes even while the feeder waits for the download workers. The
+	// tee closes xhdrChan when the listing ends (teeDone); the feeder drains xhdrChan until
+	// then in every case, so the tee never blocks for good.
+	listIn := make(chan nntp.HeaderLine, MaxBatchSize)
+	teeDone := make(chan struct{})
+	go func() {
+		defer close(teeDone)
+		defer close(xhdrChan)
+		for hdr := range listIn {
+			outcomes.listed(hdr.ArticleNum)
+			xhdrChan <- hdr
+		}
+	}()
 	//log.Printf("Launch XHdrStreamed: '%s' toFetch=%d start=%d end=%d", newsgroup, toFetch, start, end)
 	go func() {
 		// returns once the stream ended: a cut-off stream is an error, not a complete range
-		errChan <- proc.Pool.XHdrFetchRange(newsgroup, start, end, xhdrChan, shutdownChan)
+		errChan <- proc.Pool.XHdrFetchRange(newsgroup, start, end, listIn, shutdownChan)
 	}()
 
 	//log.Printf("DownloadArticles: XHDR is fetching %d msgIds ng: '%s' (%d to %d)", len(messageIDs), newsgroup, start, end)
@@ -283,7 +739,7 @@ func (proc *Processor) DownloadArticles(newsgroup string, DLParChan chan struct{
 	go func() {
 		// launch to background and feed queue
 		//log.Printf("DownloadArticles: Fetching %d articles for group '%s' using %d goroutines", toFetch, newsgroup, proc.Pool.Backend.MaxConns)
-		prepare := func(messageID string) *BatchItem {
+		prepareItem := func(messageID string) *BatchItem {
 			/*
 				if !CheckMessageIdFormat(messageID) {
 					log.Printf("[FETCHER]: Invalid message ID format: '%s'", messageID)
@@ -295,7 +751,7 @@ func (proc *Processor) DownloadArticles(newsgroup string, DLParChan chan struct{
 			stored, err := groupDB.LookupMsgIdInArticlesDB(messageID)
 			if err != nil {
 				// MessageID set: the consumer records it for a retry like an ARTICLE failure
-				return &BatchItem{MessageID: &messageID, Error: fmt.Errorf("message-id lookup of '%s' in '%s': %w", messageID, newsgroup, err)}
+				return &BatchItem{MessageID: &messageID, Error: fmt.Errorf("%w: message-id lookup of '%s' in '%s': %w", errDownloadLocal, messageID, newsgroup, err)}
 			}
 			if stored {
 				return &BatchItem{Error: errIsDuplicateError}
@@ -319,10 +775,18 @@ func (proc *Processor) DownloadArticles(newsgroup string, DLParChan chan struct{
 				MessageID: &msgIdItem.MessageId, // Use pointer to avoid copying
 				GroupName: proc.DB.Batch.GetNewsgroupPointer(newsgroup),
 				Article:   art,
+				Reused:    art != nil, // no upstream ARTICLE: says nothing about the provider
 				ReturnQ:   groupBatch.ReturnQ,
+				Stop:      runDone, // a worker closes its connection when the run returns
+				Skip:      skip,    // a worker skips it once the run drains (silent stop)
 			}
 		}
-		queued, complete := feedDownloadRun(xhdrChan, runDone, feederStopped, groupBatch.ReturnQ, Batch.GetQ, prepare, &handed)
+		prepare := func(hdr nntp.HeaderLine) *BatchItem {
+			item := prepareItem(hdr.Value)
+			item.ArticleNum = hdr.ArticleNum
+			return item
+		}
+		queued, complete := feedDownloadRun(xhdrChan, feedStop, feederStopped, groupBatch.ReturnQ, Batch.GetQ, prepare, &handed)
 		if !complete {
 			return // run returned or shutdown: nobody waits for the counts
 		}
@@ -336,14 +800,32 @@ func (proc *Processor) DownloadArticles(newsgroup string, DLParChan chan struct{
 	var dups, lastDups, gots, lastGots, notf, lastNotf, errs, lastErrs int64
 	var failures map[string]string // temporary ARTICLE failures to save with the cursor
 	var mismatch int64             // articles the provider served under a foreign Message-ID
-	var authFailed error           // set when the provider's login expired: stops this group's run
+	var runStopped error           // set when the provider's login expired, it is down or hangs: stops this group's run
+	// the download workers fetch with up to MaxConns connections at once (cmd/nntp-fetcher)
+	health := runHealth{limit: downloadConsecutiveLimit(proc.Pool.Backend.MaxConns), record: recordMode}
+	var timeoutStop bool // runStopped by consecutive ARTICLE timeouts (counted in fetch_stalls)
+	var silentStop bool  // runStopped by healthSilentRecord: the part with outcomes is checkpointed
+	var draining bool    // after a silent stop: no new items, the ones in flight finish
+	// drained reports whether every item the (stopped) feeder handed out came back
+	drained := func() bool {
+		select {
+		case <-feederStopped:
+		default:
+			return false
+		}
+		return received >= handed.Load()
+	}
 	aliveCheck := 5 * time.Second
-	maxDeathCounter := 12 // Maximum number of allowed "stuck" checks done every aliveCheck interval
+	// A run without a finished item for stallLimit (0: no limit) is given up. The limit is
+	// longer than one item may take (downloadStallLimit): a hung or dripping article returns
+	// as a per-article error and the run goes on, instead of the whole run being given up
+	// while the exchange is still within its deadlines.
+	stallLimit := downloadStallLimit(proc.Pool.Backend)
 	ticker := time.NewTicker(100 * time.Millisecond)
 	defer ticker.Stop()
 	startTime := time.Now()
+	lastProgress := startTime
 	nextCheck := startTime.Add(aliveCheck)
-	deathCounter := 0 // Counter to track if we are stuck
 	bulkmode := true
 	var gotQueued int64 = -1
 	if common.WantShutdown() {
@@ -366,35 +848,55 @@ forProcessing:
 			}
 			*/
 			// Periodically check if we are done or stuck
+			if draining && drained() {
+				break forProcessing // the silent stop's drain is complete
+			}
 			if gotQueued > 0 && gots+errs+notf == gotQueued {
 				//log.Printf("OK-DA1: '%s' (dups: %d, gots: %d, notf: %d, errs: %d, gotQueued: %d)", newsgroup, dups, gots, notf, errs, gotQueued)
 				break forProcessing // Exit processing loop if all items are processed
 			}
+			now := time.Now()
 			if dups > lastDups || gots > lastGots || notf > lastNotf || errs > lastErrs {
-				nextCheck = time.Now().Add(aliveCheck) // Reset last check time
+				lastProgress = now
+				nextCheck = now.Add(aliveCheck) // Reset last check time
 				lastDups = dups
 				lastGots = gots
 				lastNotf = notf
 				lastErrs = errs
-				deathCounter = 0 // Reset death counter on progress
 			}
 
-			if nextCheck.Before(time.Now()) {
+			if nextCheck.Before(now) {
 				if common.WantShutdown() {
 					return fmt.Errorf("DownloadArticles: got common.WantShutdown() in group '%s'", newsgroup)
 				}
-				// If we haven't made progress in N seconds, log a warning
-				log.Printf("DownloadArticles: '%s' Stuck? %d articles processed (%d dups, %d gots, %d notf, %d errs, gotQueued: %d) (since Start=%v)", newsgroup, dups+gots+notf+errs, dups, gots, notf, errs, gotQueued, time.Since(startTime))
-				nextCheck = time.Now().Add(aliveCheck) // Reset last check time
-				deathCounter++
+				// No progress for a while: log a warning, then again every downloadStuckLogEvery
+				log.Printf("DownloadArticles: '%s' Stuck? %d articles processed (%d dups, %d gots, %d notf, %d errs, gotQueued: %d) no progress for %v of %v (since Start=%v)", newsgroup, dups+gots+notf+errs, dups, gots, notf, errs, gotQueued, now.Sub(lastProgress).Round(time.Second), stallLimit, time.Since(startTime))
+				nextCheck = now.Add(downloadStuckLogEvery)
 			}
-			if deathCounter > maxDeathCounter { // If we are stuck for too long
-				log.Printf("DownloadArticles: '%s' Timeout... stopping import deathCounter=%d", newsgroup, deathCounter)
+			if stalled := now.Sub(lastProgress); stallLimit > 0 && stalled > stallLimit { // If we are stuck for too long
+				log.Printf("DownloadArticles: '%s' Timeout... stopping import: no progress for %v (limit %v)", newsgroup, stalled.Round(time.Second), stallLimit)
 				return fmt.Errorf("DownloadArticles: '%s' Timeout... %d articles processed (%d dups, %d got, %d errs)", newsgroup, dups+gots+notf+errs, dups, gots, errs)
 			}
 
 		case item := <-groupBatch.ReturnQ:
 			received++
+			if item != nil && errors.Is(item.Error, nntp.ErrArticleStopped) {
+				// skipped while the run drains: no outcome, nothing recorded
+				resetLateMsgID(item.MessageID)
+				item.Article, item.MessageID, item.GroupName, item.Error, item.ReturnQ = nil, nil, nil, nil, nil
+				errs++
+				if draining && drained() {
+					break forProcessing
+				}
+				continue
+			}
+			// every other received item has its outcome, except one never requested while the
+			// run drains (outcomes.done after the classification below)
+			var itemNum int64
+			hasOutcome := item != nil
+			if item != nil {
+				itemNum = item.ArticleNum
+			}
 			//log.Printf("DEBUG-RETURN: received item: Error=%v, Article=%v", item != nil && item.Error != nil, item != nil && item.Article != nil)
 			if item == nil || item.Error != nil || item.Article == nil {
 				if item != nil {
@@ -412,21 +914,72 @@ forProcessing:
 						dups++
 					case nntp.ErrArticleNotFound:
 						notf++
+						health.answered() // 430: the provider answered
 					case nntp.ErrArticleRemoved:
 						notf++
+						health.answered() // 451: the provider answered
 					default:
+						// While the run drains after a silent stop, an item that was never
+						// requested (no connection, expired login, all slots busy) has no
+						// outcome: no row, and the checkpoint stays below it.
+						if draining && downloadNotRequested(item.Error) {
+							hasOutcome = false
+							errs++
+							log.Printf("DownloadArticles: '%s' article %d not requested while draining, the checkpoint stays below it: %v", newsgroup, itemNum, item.Error)
+							break // the switch: nothing recorded
+						}
 						// An expired login (480) hits every following article the same
 						// way: retrying the rest of the group only burns a re-dial and a
 						// re-login per article and would move the progress past articles
 						// that were never fetched. Stop the group run once, keep the
 						// progress and let the next run fetch the range again
 						// (plan fetcher-hostile-peer, design point 2).
-						if errors.Is(item.Error, nntp.ErrAuthRequired) {
+						// (While the run drains after a silent stop every other failure is
+						// recorded.)
+						if !draining && errors.Is(item.Error, nntp.ErrAuthRequired) {
 							errs++
-							authFailed = item.Error
+							runStopped = item.Error
 							log.Printf("DownloadArticles: '%s' provider authentication expired, stopping group run: %v", newsgroup, item.Error)
 							break forProcessing
 						}
+						// The provider is down (no connection), hangs on everything (ARTICLE
+						// timeouts) or, in record mode, answers nothing at all: stop the
+						// group run once like the 480, keep the progress and record nothing;
+						// the next run fetches the range again (runHealth). Otherwise the
+						// item is recorded for a retry below (no attempt counted) and the
+						// run goes on.
+						verdict := health.failed(item.Error)
+						if draining {
+							verdict = healthGoOn
+						}
+						switch verdict {
+						case healthOutage:
+							errs++
+							runStopped = item.Error
+							log.Printf("DownloadArticles: '%s' no connection to the provider (%d in a row), stopping group run: %v", newsgroup, health.noConn, item.Error)
+							break forProcessing
+						case healthHung:
+							errs++
+							runStopped = item.Error
+							timeoutStop = true
+							log.Printf("DownloadArticles: '%s' %d ARTICLE timeouts in a row, stopping group run: %v", newsgroup, health.timeouts, item.Error)
+							break forProcessing
+						case healthSilentRecord:
+							// Record mode and nothing answered: do not wait out the range. The
+							// run drains: no new items are handed out, the queued ones are
+							// skipped, the ones in flight finish (each bounded by its ARTICLE
+							// deadline, a timeout is recorded like this item below). Then the
+							// part of the range with outcomes is passed (silentAdvance).
+							runStopped = fmt.Errorf("record mode: no ARTICLE answered after %d tries: %w", health.completed, item.Error)
+							silentStop, draining = true, true
+							stopFeeding()
+							skipQueued()
+							log.Printf("DownloadArticles: '%s' record mode: the provider answered none of %d ARTICLEs, draining the run, then passing the part with outcomes: %v", newsgroup, health.completed, item.Error)
+						}
+						// All slots busy (nntp.ErrPoolWaitTimeout: other groups, XHDR and
+						// retries share the pool) is local back-pressure, not a provider
+						// failure: the article is recorded for a retry like any failure (no
+						// attempt counted) and the run goes on.
 						if item.MessageID != nil {
 							if !errors.Is(item.Error, nntp.ErrInvalidCommandArg) {
 								if failures == nil {
@@ -445,6 +998,7 @@ forProcessing:
 					errs++
 				}
 			} else if item.Error == nil && item.Article != nil {
+				health.article(item.Reused) // a reused crosspost is no upstream answer
 				// A provider whose overview is out of step with its articles answers
 				// ARTICLE <id> with another article. ProcessArticle rejects that too
 				// (A-intake-3), but once per article; a provider out of step does it for
@@ -476,20 +1030,46 @@ forProcessing:
 				log.Printf("LOST CASE IN DownloadArticles item='%#v'", item)
 				errs++
 			}
+			if hasOutcome {
+				outcomes.done(itemNum)
+			}
 			item.Article = nil
 			item.MessageID = nil
 			item.GroupName = nil
 			item.Error = nil
 			item.ReturnQ = nil
+			if draining && drained() {
+				break forProcessing // the silent stop's drain is complete
+			}
 			if gotQueued > 0 && gots+errs+notf == gotQueued {
 				//log.Printf("OK-DA2: '%s' (dups: %d, gots: %d, notf: %d, errs: %d, gotQueued: %d)", newsgroup, dups, gots, notf, errs, gotQueued)
 				break forProcessing // Exit processing loop if all items are processed
 			}
 		}
 	} // end for processing routine (counts only)
-	if authFailed != nil {
+	if runStopped != nil {
 		// the progress stays where it was: the rest of the range was never fetched
-		return fmt.Errorf("DownloadArticles: '%s' %d-%d stopped: %w", newsgroup, start, end, authFailed)
+		if timeoutStop && progressDB != nil {
+			// counted per range start: downloadStallRunsForRecord stops switch it to record mode
+			// (an outage, ErrNoConnection, is not counted: it keeps its quick stop for good)
+			if stops, err := progressDB.RecordFetchStall(providerName, newsgroup, start, time.Now()); err != nil {
+				log.Printf("DownloadArticles: '%s' %v", newsgroup, err)
+			} else {
+				log.Printf("DownloadArticles: '%s' range from %d stopped for ARTICLE timeouts %d time(s) (record mode from %d)", newsgroup, start, stops, downloadStallRunsForRecord)
+			}
+		}
+		if silentStop && progressDB != nil {
+			// the checkpoint needs the whole listing: wait for it (bounded); an incomplete
+			// listing passes nothing (silentAdvance then records the failures only)
+			checkpoint := start - 1
+			if listEnd, complete := waitListing(teeDone, errChan, end, effectiveReadTimeout(proc.Pool.Backend), outcomes.listedCount, shutdownChan); complete {
+				checkpoint = outcomes.checkpoint(start, listEnd)
+			} else {
+				log.Printf("DownloadArticles: '%s' record mode: the listing of %d-%d did not complete, no part of it is passed", newsgroup, start, end)
+			}
+			proc.silentAdvance(newsgroup, providerName, commitMark, progressDB, checkpoint, start, gots, shutdownChan, failures)
+		}
+		return fmt.Errorf("DownloadArticles: '%s' %d-%d stopped: %w", newsgroup, start, end, runStopped)
 	}
 	if common.WantShutdown() {
 		return fmt.Errorf("DownloadArticles: common.WantShutdown() group '%s'", newsgroup)
@@ -509,8 +1089,15 @@ forProcessing:
 	if common.WantShutdown() {
 		return fmt.Errorf("DownloadArticles: common.WantShutdown() group '%s'", newsgroup)
 	}
-	if err := proc.commitThenProgress(newsgroup, proc.Pool.Backend.Provider.Name, commitMark, progressDB, end, gots, gotQueued, dups, shutdownChan, failures); err != nil {
+	if err := proc.commitThenProgress(newsgroup, providerName, commitMark, progressDB, end, gots, gotQueued, dups, shutdownChan, failures); err != nil {
 		return err
+	}
+	// commitThenProgress moves the cursor only when something was queued or found as duplicate
+	if cursorMoved := gotQueued > 0 || dups > 0; recordMode && cursorMoved && progressDB != nil {
+		// the stalled range is done (the checkpoint past its start deleted the row already)
+		if err := progressDB.ClearFetchStall(providerName, newsgroup); err != nil {
+			log.Printf("DownloadArticles: '%s' %v", newsgroup, err)
+		}
 	}
 	// threading.go:296: GroupCounter.Increment(newsgroup) // Increment the group counter
 	groupCnt := GroupCounter.GetReset(newsgroup)

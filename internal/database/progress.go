@@ -84,6 +84,15 @@ CREATE TABLE IF NOT EXISTS fetch_retries (
 ) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS idx_fetch_retries_due ON fetch_retries(backend_name, next_attempt)
 WHERE next_attempt IS NOT NULL;
+
+CREATE TABLE IF NOT EXISTS fetch_stalls (
+ backend_name TEXT NOT NULL,
+ newsgroup_name TEXT NOT NULL,
+ start_article INTEGER NOT NULL,
+ stops INTEGER NOT NULL DEFAULT 0,
+ last_stop INTEGER NOT NULL,
+ PRIMARY KEY (backend_name, newsgroup_name)
+) WITHOUT ROWID;
 `
 
 // initSchema creates the progress tracking table
@@ -129,7 +138,13 @@ ON CONFLICT(backend_name, newsgroup_name) DO UPDATE SET
 	updated_at = excluded.updated_at
 `
 
-// UpdateProgress updates the fetching progress for a newsgroup on a backend
+// query_clearPassedStall deletes the fetch_stalls row of a group whose cursor a completed run
+// moved to or past its start article (the range that stalled is done).
+const query_clearPassedStall = `DELETE FROM fetch_stalls WHERE backend_name=? AND newsgroup_name=? AND start_article<=?`
+
+// UpdateProgress updates the fetching progress for a newsgroup on a backend. It is also used to
+// set or restore a cursor (a date rescan), so it leaves fetch_stalls alone: only the checkpoint
+// of a completed run (UpdateFetchProgress) ends a stall.
 func (p *ProgressDB) UpdateProgress(backendName, newsgroupName string, lastArticle int64) error {
 	//p.mux.Lock()
 	//defer p.mux.Unlock()
@@ -141,20 +156,18 @@ func (p *ProgressDB) UpdateProgress(backendName, newsgroupName string, lastArtic
 	return nil
 }
 
-// UpdateFetchProgress records failed ARTICLE requests in the same transaction as the cursor.
+// UpdateFetchProgress is the checkpoint of a completed download run: it records the failed
+// ARTICLE requests, moves the cursor to end and deletes a fetch_stalls row whose range start
+// the cursor reached, all in one transaction.
 func (p *ProgressDB) UpdateFetchProgress(provider, group string, end int64, failures map[string]string) error {
-	if len(failures) == 0 {
-		return p.UpdateProgress(provider, group, end)
-	}
 	err := RetryableTransactionExec(p.db, func(tx *sql.Tx) error {
-		for id, reason := range failures {
-			if _, err := tx.Exec(`INSERT INTO fetch_retries
-        (backend_name,newsgroup_name,message_id,next_attempt,last_error)
-        VALUES (?,?,?,unixepoch(),?) ON CONFLICT DO NOTHING`, provider, group, id, reason); err != nil {
-				return err
-			}
+		if err := insertFetchRetries(tx, provider, group, failures); err != nil {
+			return err
 		}
-		_, err := tx.Exec(query_UpdateProgress, provider, group, end)
+		if _, err := tx.Exec(query_UpdateProgress, provider, group, end); err != nil {
+			return err
+		}
+		_, err := tx.Exec(query_clearPassedStall, provider, group, end)
 		return err
 	})
 	if err != nil {
@@ -164,10 +177,140 @@ func (p *ProgressDB) UpdateFetchProgress(provider, group string, end int64, fail
 	return nil
 }
 
-// FetchRetryDelay is how long a failed retry waits before the next run tries it again.
+// CheckpointStalled is the checkpoint of a stalled range that passed only a part of itself (a
+// record-mode run stopped because the provider answered nothing): like UpdateFetchProgress it
+// records the failures and moves the cursor to end, and in the same transaction it starts the
+// fetch_stalls row of the rest at end+1 with stops already counted, so the next run of the rest
+// is in record mode at once. The row goes like any other when a completed run passes it.
+func (p *ProgressDB) CheckpointStalled(provider, group string, end int64, failures map[string]string, stops int, now time.Time) error {
+	err := RetryableTransactionExec(p.db, func(tx *sql.Tx) error {
+		if err := insertFetchRetries(tx, provider, group, failures); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(query_UpdateProgress, provider, group, end); err != nil {
+			return err
+		}
+		_, err := tx.Exec(`INSERT INTO fetch_stalls (backend_name,newsgroup_name,start_article,stops,last_stop)
+ VALUES (?,?,?,?,?)
+ ON CONFLICT(backend_name,newsgroup_name) DO UPDATE SET
+  start_article = excluded.start_article, stops = excluded.stops, last_stop = excluded.last_stop`,
+			provider, group, end+1, stops, now.Unix())
+		return err
+	})
+	if err != nil {
+		return fmt.Errorf("checkpoint stalled range: %w", err)
+	}
+	log.Printf("Updated progress: %s/%s -> article %d (%d failed ARTICLE requests recorded, the rest stays in record mode)", provider, group, end, len(failures))
+	return nil
+}
+
+// insertFetchRetries inserts failed ARTICLE requests as retry rows (0 attempts, due now); a row
+// that exists already is kept as it is.
+func insertFetchRetries(tx *sql.Tx, provider, group string, failures map[string]string) error {
+	for id, reason := range failures {
+		if _, err := tx.Exec(`INSERT INTO fetch_retries
+        (backend_name,newsgroup_name,message_id,next_attempt,last_error)
+        VALUES (?,?,?,unixepoch(),?) ON CONFLICT DO NOTHING`, provider, group, id, reason); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// RecordFetchFailures records failed ARTICLE requests as retry rows without moving the cursor
+// (a stopped run that cannot pass any part of its range), in one transaction.
+func (p *ProgressDB) RecordFetchFailures(provider, group string, failures map[string]string) error {
+	if len(failures) == 0 {
+		return nil
+	}
+	err := RetryableTransactionExec(p.db, func(tx *sql.Tx) error {
+		return insertFetchRetries(tx, provider, group, failures)
+	})
+	if err != nil {
+		return fmt.Errorf("record fetch retries: %w", err)
+	}
+	return nil
+}
+
+// fetch_stalls counts, per provider and group, the runs that were stopped at the same range
+// start because the provider hung on ARTICLE after ARTICLE (the fetcher's consecutive-timeout
+// stop). A range that stalls again and again is then fetched in record mode, so a long run of
+// hung articles cannot freeze a group's cursor for good. One row per group: a stop at another
+// start begins the count again; the row goes when the cursor reaches its start
+// (UpdateFetchProgress, the checkpoint of a completed run; never a plain UpdateProgress, which
+// also restores cursors) or by ClearFetchStall.
+
+// RecordFetchStall counts one stopped run of provider/group at range start start and returns
+// the stops counted at that start so far (1 after the first, or after a stop at another start).
+func (p *ProgressDB) RecordFetchStall(provider, group string, start int64, now time.Time) (int, error) {
+	var stops int
+	err := RetryableTransactionExec(p.db, func(tx *sql.Tx) error {
+		if _, err := tx.Exec(`INSERT INTO fetch_stalls (backend_name,newsgroup_name,start_article,stops,last_stop)
+ VALUES (?,?,?,1,?)
+ ON CONFLICT(backend_name,newsgroup_name) DO UPDATE SET
+  stops = CASE WHEN fetch_stalls.start_article = excluded.start_article THEN fetch_stalls.stops+1 ELSE 1 END,
+  start_article = excluded.start_article,
+  last_stop = excluded.last_stop`, provider, group, start, now.Unix()); err != nil {
+			return err
+		}
+		return tx.QueryRow(`SELECT stops FROM fetch_stalls WHERE backend_name=? AND newsgroup_name=?`, provider, group).Scan(&stops)
+	})
+	if err != nil {
+		return 0, fmt.Errorf("record fetch stall %s/%s at %d: %w", provider, group, start, err)
+	}
+	return stops, nil
+}
+
+// FetchStalls returns the stopped runs counted for provider/group at range start start (0 when
+// none, or when the row counts another start).
+func (p *ProgressDB) FetchStalls(provider, group string, start int64) (int, error) {
+	var stops int
+	err := RetryableQueryRowScan(p.db, `SELECT stops FROM fetch_stalls WHERE backend_name=? AND newsgroup_name=? AND start_article=?`,
+		[]interface{}{provider, group, start}, &stops)
+	if err == sql.ErrNoRows {
+		return 0, nil
+	}
+	if err != nil {
+		return 0, fmt.Errorf("fetch stalls %s/%s at %d: %w", provider, group, start, err)
+	}
+	return stops, nil
+}
+
+// ClearFetchStall deletes the fetch_stalls row of provider/group.
+func (p *ProgressDB) ClearFetchStall(provider, group string) error {
+	if _, err := RetryableExec(p.db, `DELETE FROM fetch_stalls WHERE backend_name=? AND newsgroup_name=?`, provider, group); err != nil {
+		return fmt.Errorf("clear fetch stall %s/%s: %w", provider, group, err)
+	}
+	return nil
+}
+
+// fetchRetryBackoff is the wait before the next try of a fetch_retries row after its n-th
+// failed retry (index n-1); from the last step on the wait stays at the cap.
+var fetchRetryBackoff = [...]time.Duration{
+	time.Minute,
+	10 * time.Minute,
+	time.Hour,
+	6 * time.Hour,
+	24 * time.Hour,
+}
+
+// FetchRetryBackoff returns how long a fetch_retries row waits after its attempts-th failed
+// retry before a run tries it again: 1 min, 10 min, 1 h, 6 h, then 24 h for every further
+// failure (attempts < 1 counts as the first).
+//
 // A retry is never given up: it stays in fetch_retries until the article is stored or the
-// provider answers that it does not have it.
-const FetchRetryDelay = time.Minute
+// provider answers that it does not have it. The growing wait keeps an article that fails
+// every time (a reply that never ends costs a connection for the client's read timeout on
+// each try) cheap.
+func FetchRetryBackoff(attempts int) time.Duration {
+	if attempts < 1 {
+		attempts = 1
+	}
+	if attempts > len(fetchRetryBackoff) {
+		attempts = len(fetchRetryBackoff)
+	}
+	return fetchRetryBackoff[attempts-1]
+}
 
 type FetchRetry struct {
 	MessageID string
@@ -211,12 +354,16 @@ func (p *ProgressDB) DueFetchRetries(provider, group string, now time.Time, limi
 	return retries, rows.Err()
 }
 
+// FinishFetchRetry ends one try of a retry row: reason "" (stored, or the provider does not
+// have it) deletes the row, any other reason counts a failed retry (attempts+1) and makes the
+// row due again after FetchRetryBackoff of the new count.
 func (p *ProgressDB) FinishFetchRetry(provider, group string, retry FetchRetry, reason string, now time.Time) error {
 	if reason == "" {
 		_, err := RetryableExec(p.db, "DELETE FROM fetch_retries WHERE backend_name=? AND newsgroup_name=? AND message_id=?", provider, group, retry.MessageID)
 		return err
 	}
-	next := now.Add(FetchRetryDelay).Unix()
+	// attempts counts the failed retries; this failure is retry.Attempts+1
+	next := now.Add(FetchRetryBackoff(retry.Attempts + 1)).Unix()
 	_, err := RetryableExec(p.db, `UPDATE fetch_retries SET attempts=attempts+1, next_attempt=?, last_error=?
  WHERE backend_name=? AND newsgroup_name=? AND message_id=? AND attempts=?`, next, reason, provider, group, retry.MessageID, retry.Attempts)
 	return err

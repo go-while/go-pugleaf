@@ -85,9 +85,9 @@ func (h TestIntakeDLHelper) startFeeder(xhdrCap int, returnQ, getQ chan *BatchIt
 		stopped: make(chan struct{}),
 		done:    make(chan struct{}),
 	}
-	counted := func(id string) *BatchItem {
+	counted := func(hdr nntp.HeaderLine) *BatchItem {
 		f.prepared.Add(1)
-		return prepare(id)
+		return prepare(hdr.Value)
 	}
 	go func() {
 		defer close(f.done)

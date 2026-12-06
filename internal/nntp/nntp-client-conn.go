@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"math"
 	"net"
 	"sync/atomic"
 	"time"
@@ -35,6 +36,11 @@ type deadlineConn struct {
 	readTimeout  atomic.Int64 // nanoseconds; <= 0: no read deadline
 	writeTimeout atomic.Int64 // nanoseconds; <= 0: no write deadline
 	maxLine      atomic.Int64 // response line cap in bytes; <= 0: no cap
+
+	// hardDeadline (UnixNano; 0: none) caps every read deadline of one exchange in total
+	// (setHardDeadline): the idle deadline is re-armed per Read, so a reply that drips
+	// below the read timeout would never end without it.
+	hardDeadline atomic.Int64
 
 	// ctr counts the octets of both directions (nil: no accounting). What
 	// passes through deadlineConn is the raw stream; the wire octets are
@@ -68,6 +74,35 @@ func (dc *deadlineConn) setTimeouts(rd, wr time.Duration) {
 	if wr <= 0 {
 		_ = dc.Conn.SetWriteDeadline(time.Time{})
 	}
+}
+
+// setHardDeadline caps the read deadlines from now on at t (the total deadline of one
+// exchange); a zero t removes the cap and, without a read timeout, the deadline armed for it.
+// Call it while no Read is in progress (the command holds c.mux).
+func (dc *deadlineConn) setHardDeadline(t time.Time) {
+	if t.IsZero() {
+		dc.hardDeadline.Store(0)
+		if dc.readTimeout.Load() <= 0 {
+			_ = dc.Conn.SetReadDeadline(time.Time{})
+		}
+		return
+	}
+	dc.hardDeadline.Store(hardDeadlineNanos(t))
+}
+
+// maxDeadline is the latest time a UnixNano int64 holds (year 2262).
+var maxDeadline = time.Unix(0, math.MaxInt64)
+
+// hardDeadlineNanos returns t as UnixNano, saturated: a t after year 2262 (a huge timeout
+// added to now) would wrap into the past and time out at once.
+func hardDeadlineNanos(t time.Time) int64 {
+	if t.After(maxDeadline) {
+		return math.MaxInt64
+	}
+	if n := t.UnixNano(); n > 0 {
+		return n
+	}
+	return 1 // before 1970: already passed, but never 0 (0 means none)
 }
 
 // setMaxLine sets the response line cap (bytes before the '\n'); n <= 0
@@ -116,8 +151,17 @@ func (dc *deadlineConn) Read(p []byte) (int, error) {
 	if dc.lineErr != nil {
 		return 0, dc.lineErr
 	}
+	var deadline time.Time
 	if t := time.Duration(dc.readTimeout.Load()); t > 0 {
-		if err := dc.Conn.SetReadDeadline(time.Now().Add(t)); err != nil {
+		deadline = time.Now().Add(t)
+	}
+	if h := dc.hardDeadline.Load(); h != 0 {
+		if hd := time.Unix(0, h); deadline.IsZero() || hd.Before(deadline) {
+			deadline = hd
+		}
+	}
+	if !deadline.IsZero() {
+		if err := dc.Conn.SetReadDeadline(deadline); err != nil {
 			return 0, err
 		}
 	}

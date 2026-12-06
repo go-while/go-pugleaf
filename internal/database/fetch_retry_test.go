@@ -35,8 +35,9 @@ func TestFetchProgressAndRetryAreAtomic(t *testing.T) {
 	if err := p.UpdateFetchProgress(provider, group, 20, failures); err != nil {
 		t.Fatal(err)
 	}
-	// a failed retry is never given up: after FetchRetryDelay it is due again, every time
-	const failedRuns = 5
+	// a failed retry is never given up: after FetchRetryBackoff of its failure count it is
+	// due again, every time, also past the cap of the backoff
+	const failedRuns = 7
 	for i := 0; i < failedRuns; i++ {
 		got, err := p.DueFetchRetries(provider, group, now, 1)
 		if err != nil || len(got) != 1 || got[0] != (FetchRetry{MessageID: id, Attempts: i}) {
@@ -45,10 +46,14 @@ func TestFetchProgressAndRetryAreAtomic(t *testing.T) {
 		if err := p.FinishFetchRetry(provider, group, got[0], "still unavailable", now); err != nil {
 			t.Fatal(err)
 		}
+		wait := FetchRetryBackoff(i + 1)
 		if got, err := p.DueFetchRetries(provider, group, now, 1); err != nil || len(got) != 0 {
 			t.Fatalf("retry ignored the delay: %v, %v", got, err)
 		}
-		now = now.Add(FetchRetryDelay)
+		if got, err := p.DueFetchRetries(provider, group, now.Add(wait-time.Second), 1); err != nil || len(got) != 0 {
+			t.Fatalf("after failure %d the retry is due before its backoff %v: %v, %v", i+1, wait, got, err)
+		}
+		now = now.Add(wait)
 	}
 	if got, err := p.DueFetchRetryGroups(provider, now); err != nil || !got[group] {
 		t.Fatalf("failed retry no longer due: %v, %v", got, err)
@@ -83,5 +88,28 @@ func TestFetchRetriesArePerProvider(t *testing.T) {
 	}
 	if got, err := p.DueFetchRetryGroups("provider-a", now); err != nil || !got[group] {
 		t.Fatalf("provider-a retry groups = %v, err %v, want %s", got, err, group)
+	}
+}
+
+// FetchRetryBackoff grows with the failed retries and stays at its cap: an article that fails
+// on every try costs a try once a day, but is never given up.
+func TestFetchRetryBackoff(t *testing.T) {
+	for _, c := range []struct {
+		attempts int
+		want     time.Duration
+	}{
+		{-1, time.Minute},
+		{0, time.Minute},
+		{1, time.Minute},
+		{2, 10 * time.Minute},
+		{3, time.Hour},
+		{4, 6 * time.Hour},
+		{5, 24 * time.Hour},
+		{6, 24 * time.Hour},
+		{1000, 24 * time.Hour},
+	} {
+		if got := FetchRetryBackoff(c.attempts); got != c.want {
+			t.Errorf("FetchRetryBackoff(%d) = %v, want %v", c.attempts, got, c.want)
+		}
 	}
 }

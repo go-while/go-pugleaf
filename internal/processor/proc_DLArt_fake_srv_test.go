@@ -109,6 +109,40 @@ type dlFake struct {
 	auth480From int64
 	auth480Left atomic.Int64
 
+	// hungIDs: ARTICLE for these message-ids answers 220 and the whole article but never
+	// the terminating dot, and then stays silent until the client closes the connection
+	// (nntp.perl.org, colobus 3.0, for articles whose last body line ends with a dot).
+	// hungClosed counts the hung connections the client closed, hungReused the commands
+	// the client still sent on one.
+	hungIDs    map[string]bool
+	hungClosed atomic.Int64
+	hungReused atomic.Int64
+
+	// refuseFrom > 0: from the refuseFrom-th connection on (accept order, from 1) the
+	// provider closes every connection right after the greeting (an EOF at connect).
+	// refused counts them.
+	refuseFrom int
+	refused    atomic.Int64
+	// refuseIDs: these connections (accept order, from 1) are closed right after the
+	// greeting as well (single failed connects among working ones).
+	refuseIDs map[int]bool
+
+	// dripIDs: ARTICLE for these message-ids answers 220 and a header block, then one body
+	// line every dripEvery (well below the client's read timeout), never the terminating
+	// dot, until the client closes the connection or the deadline. dripClosed counts the
+	// dripping connections the client closed.
+	dripIDs    map[string]bool
+	dripEvery  time.Duration
+	dripClosed atomic.Int64
+
+	// failIDs: ARTICLE for these message-ids answers "503 provider trouble" at once (a
+	// provider failure that is neither a timeout nor a missing connection).
+	failIDs map[string]bool
+
+	// xhdrOrder rewrites the article numbers (ascending, as the store has them) an XHDR reply
+	// lists, in the order it lists them: out of order, twice. nil: as they are.
+	xhdrOrder func(nums []int64) []int64
+
 	// deadline bounds the endless writer; 0: dlFakeDeadline.
 	deadline time.Duration
 
@@ -138,6 +172,10 @@ func dlFakeStart(t *testing.T, f *dlFake) *fakeserver.Server {
 
 // handle serves one connection: the subset of RFC 3977 that DownloadArticles uses.
 func (f *dlFake) handle(c *fakeserver.Conn) {
+	if (f.refuseFrom > 0 && c.ID() >= f.refuseFrom) || f.refuseIDs[c.ID()] {
+		f.refused.Add(1)
+		return // the server closes the connection after the greeting
+	}
 	authOK := f.user == ""
 	group := ""
 	for {
@@ -254,7 +292,11 @@ func (f *dlFake) xhdr(c *fakeserver.Conn, group string, args []string) {
 		return
 	}
 	lines := []string{"221 message-id fields follow"}
-	for _, n := range f.st.NumbersIn(group, from, to) {
+	nums := f.st.NumbersIn(group, from, to)
+	if f.xhdrOrder != nil {
+		nums = f.xhdrOrder(append([]int64(nil), nums...))
+	}
+	for _, n := range nums {
 		a, ok := f.st.Article(group, n)
 		if !ok {
 			continue
@@ -297,6 +339,19 @@ func (f *dlFake) article(c *fakeserver.Conn, group string, args []string) bool {
 		return true
 	}
 	id := args[0]
+	// a hung or dripping article answers so whatever the ARTICLE count (auth480From)
+	if f.hungIDs[id] {
+		f.hung(c, group, id)
+		return true
+	}
+	if f.failIDs[id] {
+		_ = c.WriteLines("503 provider trouble")
+		return true
+	}
+	if f.dripIDs[id] {
+		f.drip(c, id)
+		return true
+	}
 	if f.auth480From > 0 && seen >= f.auth480From && f.auth480Left.Add(-1) >= 0 {
 		f.sent480.Add(1)
 		_ = c.WriteLines("480 login expired")
@@ -345,6 +400,57 @@ func (f *dlFake) endless(c *fakeserver.Conn, id string) {
 			return
 		}
 		if i%1024 == 0 && time.Now().After(stop) {
+			return
+		}
+	}
+}
+
+// hung writes a 220 and the article of id with a body whose lines end with a dot, but no
+// terminating dot line, and then reads (and never answers) until the client closes the
+// connection or the server is closed (dlFake.hungIDs).
+func (f *dlFake) hung(c *fakeserver.Conn, group, id string) {
+	a, _, ok := f.st.ByMessageID(id)
+	if !ok {
+		_ = c.WriteLines("430 no such article")
+		return
+	}
+	a = a.WithDefaults(group)
+	out := []string{fmt.Sprintf("220 %d %s", a.Number, id)}
+	for _, h := range a.Headers {
+		out = append(out, dlFakeStuff(h))
+	}
+	out = append(out, "", "the reply of this article never ends", ">.", " .")
+	if err := c.WriteLines(out...); err != nil {
+		return
+	}
+	for {
+		if _, err := c.ReadLine(); err != nil {
+			f.hungClosed.Add(1)
+			return
+		}
+		f.hungReused.Add(1) // a command on a connection whose reply never ended
+	}
+}
+
+// drip writes a 220 and a header block of id, then one body line every dripEvery and never
+// the terminating dot, until a write fails (the client closed the connection), the server is
+// closed or its deadline passes (dlFake.dripIDs).
+func (f *dlFake) drip(c *fakeserver.Conn, id string) {
+	if err := c.WriteLines("220 0 "+id, "Path: fake.provider.invalid!not-for-mail", "Message-ID: "+id, ""); err != nil {
+		f.dripClosed.Add(1)
+		return
+	}
+	every := f.dripEvery
+	if every <= 0 {
+		every = 50 * time.Millisecond
+	}
+	stop := time.Now().Add(f.deadline)
+	for i := 0; time.Now().Before(stop); i++ {
+		if !c.Sleep(every) {
+			return // the server is closed
+		}
+		if err := c.WriteLines(fmt.Sprintf("drip line %d", i)); err != nil {
+			f.dripClosed.Add(1)
 			return
 		}
 	}

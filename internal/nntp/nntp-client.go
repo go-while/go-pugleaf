@@ -3,10 +3,12 @@ package nntp
 // nntp provides NNTP client functionality for go-pugleaf.
 
 import (
+	"context"
 	"crypto/tls"
 	"errors"
 	"fmt"
 	"log"
+	"math"
 	"net"
 	"net/textproto"
 	"strconv"
@@ -186,6 +188,9 @@ type BackendConfig struct {
 	ReadTimeout time.Duration
 	// WriteTimeout is the idle timeout per Write after connect; 0 = DefaultClientWriteTimeout, <0 = none.
 	WriteTimeout time.Duration
+	// ArticleTimeout bounds one ARTICLE exchange in total (ReadTimeout only bounds each Read);
+	// 0 = derived (ArticleDeadline), <0 = none.
+	ArticleTimeout time.Duration
 	// AuthFailureBackoff is the sleep after a failed AUTHINFO; 0 = DefaultAuthFailureBackoff, <0 = none.
 	AuthFailureBackoff time.Duration
 	// IdleExpire is the idle expiry of pooled connections; 0 = DefaultConnExpire, <0 = never expire.
@@ -209,6 +214,62 @@ type BackendConfig struct {
 	ProxyUsername string // proxy authentication username
 	ProxyPassword string // proxy authentication password
 	Mux           sync.Mutex
+}
+
+// ArticleTimeoutReadFactor and ArticleMinRate derive the default total deadline of one
+// ARTICLE exchange (BackendConfig.ArticleDeadline).
+const (
+	// ArticleTimeoutReadFactor: the default total deadline is at least this many read timeouts.
+	ArticleTimeoutReadFactor = 4
+	// ArticleMinRate (bytes per second): the default total deadline is at least the time the
+	// article octet budget (MaxArticleResponseBytes) takes at this rate, so a large article
+	// on a slow but working link is not cut.
+	ArticleMinRate = 64 << 10
+)
+
+// ArticleDeadline returns the total deadline of one ARTICLE exchange (0: none):
+// ArticleTimeout when set (> 0; < 0: none), else the larger of ArticleTimeoutReadFactor x the
+// read timeout and the article octet budget at ArticleMinRate (plus one second). Without a
+// read timeout the budget alone counts, without a budget the read timeouts alone; with
+// neither there is none. With the defaults (2 min, 64 MiB) it is 1025 s.
+//
+// The idle read timeout is re-armed on every Read, so a reply that drips a line now and then
+// without ever ending would hold its connection forever without this deadline. When it
+// passes, the read fails with a timeout and Pool.GetArticle closes the connection.
+func (b *BackendConfig) ArticleDeadline() time.Duration {
+	b.Mux.Lock()
+	at, rt, budget := b.ArticleTimeout, b.ReadTimeout, b.MaxArticleResponseBytes
+	b.Mux.Unlock()
+	switch {
+	case at > 0:
+		return at
+	case at < 0:
+		return 0
+	}
+	rt = pickDuration(rt, DefaultClientReadTimeout) // 0: none
+	switch {
+	case budget == 0:
+		budget = DefaultClientMaxArticleBytes
+	case budget < 0:
+		budget = 0 // unlimited
+	}
+	var d time.Duration
+	if rt > 0 {
+		d = rt * ArticleTimeoutReadFactor
+		if d/ArticleTimeoutReadFactor != rt { // overflow
+			d = time.Duration(math.MaxInt64)
+		}
+	}
+	if budget > 0 {
+		bt := time.Duration(math.MaxInt64)
+		if secs := budget/ArticleMinRate + 1; secs < math.MaxInt64/int64(time.Second) {
+			bt = time.Duration(secs) * time.Second
+		}
+		if bt > d {
+			d = bt
+		}
+	}
+	return d
 }
 
 // pickDuration resolves a duration setting: 0 selects def, a negative value
@@ -291,8 +352,74 @@ func NewConn(backend *BackendConfig) *BackendConn {
 	}
 }
 
-// Connect establishes connection to the NNTP server
+// closeSock closes the dialed socket without taking c.mux (nil: nothing dialed yet) and
+// without the pool bookkeeping of CloseNow: a setup read blocked on it fails at once.
+func (c *BackendConn) closeSock() {
+	c.sockMux.Lock()
+	s := c.sock
+	c.sockMux.Unlock()
+	if s != nil {
+		_ = s.Close()
+	}
+}
+
+// switchModeBounded runs SwitchMode on a connection no command is running on (being set up,
+// or taken from the pool by this caller), with ConnectTimeout (> 0) as the total deadline of
+// its reads, like Connect.
+func (c *BackendConn) switchModeBounded(mode int) error {
+	c.Backend.Mux.Lock()
+	ct := c.Backend.ConnectTimeout
+	c.Backend.Mux.Unlock()
+	if dc := c.dconn; dc != nil && ct > 0 {
+		dc.setHardDeadline(time.Now().Add(ct))
+		defer dc.setHardDeadline(time.Time{})
+	}
+	return c.SwitchMode(mode)
+}
+
+// switchModeCtx is switchModeBounded that also ends when ctx is done: a watcher closes the
+// socket (closeSock), the switch fails and the caller closes the connection. A cancel after a
+// successful switch is returned as ctx's error too (the socket may be closed already).
+func (c *BackendConn) switchModeCtx(ctx context.Context, mode int) error {
+	if ctx.Done() == nil {
+		return c.switchModeBounded(mode)
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	done := make(chan struct{})
+	var watch sync.WaitGroup
+	watch.Add(1)
+	go func() {
+		defer watch.Done()
+		select {
+		case <-ctx.Done():
+			c.closeSock()
+		case <-done:
+		}
+	}()
+	err := c.switchModeBounded(mode)
+	close(done)
+	watch.Wait()
+	if cerr := ctx.Err(); cerr != nil {
+		return fmt.Errorf("%w (mode switch: %v)", cerr, err)
+	}
+	return err
+}
+
+// Connect establishes connection to the NNTP server. The whole setup (dial, TLS, greeting,
+// AUTHINFO, COMPRESS) is bounded by ConnectTimeout in total (< 0: none), not only each Read:
+// a server that trickles its greeting below the per-Read deadline cannot hold it.
 func (c *BackendConn) Connect() error {
+	return c.ConnectContext(context.Background())
+}
+
+// ConnectContext is Connect that also ends when ctx is done: the dial, the SOCKS negotiation
+// and the TLS handshake take ctx, a cancel right after the dial aborts before the greeting,
+// and the sleep after a failed AUTHINFO returns on ctx. (A read of the greeting or the login
+// reply already running is ended by the caller closing the socket: Pool.createConnection.)
+func (c *BackendConn) ConnectContext(ctx context.Context) error {
+	setupStart := time.Now()
 	c.Backend.Mux.Lock()
 	if c.Backend.ConnectTimeout == 0 {
 		c.Backend.ConnectTimeout = config.DefaultConnectTimeout
@@ -329,10 +456,10 @@ func (c *BackendConn) Connect() error {
 		}
 
 		// Use proxy-aware TLS dialer
-		conn, err = proxyDialer.DialTLS("tcp", serverAddr, tlsConfig)
+		conn, err = proxyDialer.DialTLSContext(ctx, "tcp", serverAddr, tlsConfig)
 	} else {
 		// Use proxy-aware dialer
-		conn, err = proxyDialer.Dial("tcp", serverAddr)
+		conn, err = proxyDialer.DialContext(ctx, "tcp", serverAddr)
 	}
 
 	if err != nil {
@@ -351,7 +478,15 @@ func (c *BackendConn) Connect() error {
 	// Until the connection is ready, every Read/Write (greeting, AUTHINFO) is
 	// bounded by ConnectTimeout; the idle timeouts are set at the end.
 	c.setSock(conn) // for CloseNow, which must not wait for c.mux
+	if err := ctx.Err(); err != nil {
+		// cancelled while dialing: a watcher that ran before setSock closed nothing
+		_ = conn.Close()
+		return fmt.Errorf("connect to %s: %w", serverAddr, err)
+	}
 	dc := newDeadlineConn(conn, c.Backend.ConnectTimeout, c.Backend.ConnectTimeout)
+	if ct := c.Backend.ConnectTimeout; ct > 0 {
+		dc.setHardDeadline(setupStart.Add(ct)) // the whole setup, the dial included
+	}
 	maxLine := c.Backend.MaxResponseLineBytes // < 0: unlimited (setMaxLine treats <= 0 as no cap)
 	if maxLine == 0 {
 		maxLine = DefaultClientMaxLineBytes
@@ -389,7 +524,12 @@ func (c *BackendConn) Connect() error {
 			log.Printf("[NNTP-AUTH] Authentication FAILED for user '%s' on %s:%d err: %v (sleep %v)", c.Backend.Username, c.Backend.Host, c.Backend.Port, err, backoff)
 			c.abortConnect() // close the socket before sleeping
 			if backoff > 0 {
-				time.Sleep(backoff)
+				timer := time.NewTimer(backoff)
+				select {
+				case <-timer.C:
+				case <-ctx.Done(): // the caller gave up: no reason to wait
+				}
+				timer.Stop()
 			}
 			return err
 		}
@@ -409,6 +549,7 @@ func (c *BackendConn) Connect() error {
 		}
 	}
 
+	dc.setHardDeadline(time.Time{}) // setup done
 	dc.setTimeouts(pickDuration(c.Backend.ReadTimeout, DefaultClientReadTimeout), pickDuration(c.Backend.WriteTimeout, DefaultClientWriteTimeout))
 	c.isConnected <- struct{}{}
 	return nil

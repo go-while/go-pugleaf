@@ -51,11 +51,69 @@ type Pool struct {
 	// A connection is added when it is created and removed (its counters
 	// added to the totals) when it is closed. Guarded by mux.
 	liveConns map[*BackendConn]struct{}
+
+	// slotFree gets a token (non-blocking, capacity maxConns) whenever a slot is freed
+	// without a connection coming back on connections (a connection closed, a failed
+	// create). GetContext waiting for a slot wakes on it and tries to create one: without
+	// it a waiter slept until a connection was returned or its wait timed out, although a
+	// slot was free (a force-closed connection after a read timeout). nil in a Pool not
+	// made by NewPool: never signalled.
+	slotFree chan struct{}
 }
 
 var ErrNewsgroupNotFound = fmt.Errorf("newsgroup not found")
 var ErrArticleNotFound = fmt.Errorf("article not found")
 var ErrArticleRemoved = fmt.Errorf("article removed (DMCA)")
+
+// ErrNoConnection is wrapped by Pool.GetArticle when it had no connection to send ARTICLE on
+// because the pool is closed or a connection could not be created (dial, DNS, refused, TLS,
+// greeting, AUTHINFO, MODE READER, EOF at connect). No ARTICLE was sent, so it says nothing
+// about the article. errors.Is still finds the cause (e.g. ErrAuthRequired) as well. A wait
+// for a free slot that timed out is ErrPoolWaitTimeout instead (all slots busy, not an
+// outage).
+var ErrNoConnection = errors.New("nntp: no connection to the provider")
+
+// ErrPoolWaitTimeout: Pool.Get waited PoolWaitTimeout for a free slot and every slot stayed
+// busy. Local back-pressure (other callers hold the connections), not a provider failure.
+var ErrPoolWaitTimeout = errors.New("timeout waiting for connection from pool")
+
+// ErrArticleTimeout is wrapped by Pool.GetArticle when the ARTICLE exchange timed out: a Read
+// got no data within the read timeout, or the whole exchange passed its total deadline
+// (BackendConfig.ArticleDeadline). The connection is closed.
+var ErrArticleTimeout = errors.New("nntp: ARTICLE timed out")
+
+// ErrArticleStopped: the stop channel of Pool.GetArticleStop was closed before or while the
+// ARTICLE ran; a running exchange had its connection closed.
+var ErrArticleStopped = errors.New("nntp: ARTICLE stopped by the caller")
+
+// isTimeout reports whether err is a read or write deadline error of a connection.
+func isTimeout(err error) bool {
+	if errors.Is(err, os.ErrDeadlineExceeded) {
+		return true
+	}
+	var ne interface{ Timeout() bool }
+	return errors.As(err, &ne) && ne.Timeout()
+}
+
+// isStopped reports whether stop (nil: never) is closed.
+func isStopped(stop <-chan struct{}) bool {
+	if stop == nil {
+		return false
+	}
+	select {
+	case <-stop:
+		return true
+	default:
+		return false
+	}
+}
+
+// noConnectionError wraps the error of a failed pool.Get with ErrNoConnection; its text is
+// the cause's text.
+type noConnectionError struct{ err error }
+
+func (e *noConnectionError) Error() string   { return e.err.Error() }
+func (e *noConnectionError) Unwrap() []error { return []error{ErrNoConnection, e.err} }
 
 // NewPool creates a new connection pool
 func NewPool(cfg *BackendConfig) *Pool {
@@ -65,6 +123,7 @@ func NewPool(cfg *BackendConfig) *Pool {
 		maxConns:    cfg.MaxConns,
 		idleTimeout: pickDuration(cfg.IdleExpire, DefaultConnExpire), // 0 (IdleExpire < 0): never expire
 		liveConns:   make(map[*BackendConn]struct{}, cfg.MaxConns),
+		slotFree:    make(chan struct{}, max(cfg.MaxConns, 1)),
 	}
 	go pool.startCleanupWorker()
 	return pool
@@ -213,21 +272,79 @@ func (pool *Pool) streamXHdr(client *BackendConn, group string, header string, s
 	return nil
 }
 
+// GetArticle fetches one article by message-id over a pooled connection
+// (GetArticleStop without a stop channel).
 func (pool *Pool) GetArticle(messageID *string, bulkmode bool) (*models.Article, error) {
+	return pool.GetArticleStop(messageID, bulkmode, nil)
+}
+
+// GetArticleStop fetches one article by message-id over a pooled connection. Errors before
+// ARTICLE was sent wrap ErrNoConnection (no connection could be made) or ErrPoolWaitTimeout
+// (all slots busy); a timed-out exchange wraps ErrArticleTimeout. When stop (nil: never) is
+// closed before the exchange it returns ErrArticleStopped without one; when it is closed
+// while the exchange runs, the connection's socket is closed at once (CloseNow), the read
+// fails and the error wraps ErrArticleStopped. Every failed exchange but 430/451 closes its
+// connection.
+func (pool *Pool) GetArticleStop(messageID *string, bulkmode bool, stop <-chan struct{}) (*models.Article, error) {
 	pool.mux.RLock()
 	if pool.closed {
 		pool.mux.RUnlock()
-		return nil, fmt.Errorf("connection pool is closed")
+		return nil, &noConnectionError{err: fmt.Errorf("connection pool is closed")}
 	}
 	pool.mux.RUnlock()
-
-	// Get a connection from the pool
-	client, err := pool.Get(MODE_READER_MV)
-	if err != nil {
-		return nil, fmt.Errorf("failed to get connection: %w", err)
+	if isStopped(stop) {
+		return nil, ErrArticleStopped
 	}
 
+	// Get a connection from the pool. stop also ends the wait for a slot and a connection
+	// setup in progress (GetContext closes the socket being set up).
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	if stop != nil {
+		go func() {
+			select {
+			case <-stop:
+				cancel()
+			case <-ctx.Done(): // this call returned
+			}
+		}()
+	}
+	client, err := pool.GetContext(ctx, MODE_READER_MV)
+	if err != nil && isStopped(stop) {
+		return nil, fmt.Errorf("nntp-pool: GetArticle '%s' %w while getting a connection: %v", *messageID, ErrArticleStopped, err)
+	}
+	if errors.Is(err, ErrPoolWaitTimeout) {
+		return nil, fmt.Errorf("failed to get connection: %w", err)
+	}
+	if err != nil {
+		return nil, &noConnectionError{err: fmt.Errorf("failed to get connection: %w", err)}
+	}
+
+	var stopped atomic.Bool
+	var watcher sync.WaitGroup
+	done := make(chan struct{})
+	if stop != nil {
+		watcher.Add(1)
+		go func() {
+			defer watcher.Done()
+			select {
+			case <-stop:
+				stopped.Store(true)
+				client.CloseNow() // the blocked read returns at once; never handed out again
+			case <-done:
+			}
+		}()
+	}
 	article, err := client.GetArticle(messageID, bulkmode)
+	close(done)
+	watcher.Wait() // no CloseNow after this point: the connection may go back to the pool
+	if stopped.Load() {
+		client.ForceCloseConn() // CloseNow did it already; keeps the rule explicit
+		if err == nil {
+			return article, nil // complete before the close: still a good article
+		}
+		return nil, fmt.Errorf("nntp-pool: GetArticle '%s' %w: %v", *messageID, ErrArticleStopped, err)
+	}
 	if errors.Is(err, ErrInvalidCommandArg) {
 		// refused before anything was written: the connection is healthy
 		pool.Put(client)
@@ -242,6 +359,9 @@ func (pool *Pool) GetArticle(messageID *string, bulkmode bool) (*models.Article,
 		} else {
 			client.ForceCloseConn()
 			log.Printf("[NNTP-POOL] Failed to get article %s: %v", *messageID, err)
+		}
+		if isTimeout(err) {
+			return nil, fmt.Errorf("nntp-pool: GetArticle failed to get article: %w (%w)", err, ErrArticleTimeout)
 		}
 		return nil, fmt.Errorf("nntp-pool: GetArticle failed to get article: %w", err)
 	}
@@ -333,10 +453,14 @@ func (pool *Pool) GetContext(ctx context.Context, wantMode int) (*BackendConn, e
 		}
 		pconn.mux.Lock()
 		if pconn.ModeStream && wantMode == MODE_READER_MV {
-			if err := pconn.SwitchMode(MODE_READER_MV); err != nil {
+			// bounded by ConnectTimeout and ended by ctx, like the switch of a new connection
+			if err := pconn.switchModeCtx(ctx, MODE_READER_MV); err != nil {
 				pconn.mux.Unlock()
 				pool.closeConn(pconn, true)
 				log.Printf("[NNTP-POOL] Failed to switch mode: provider='%s': %v", pool.Backend.providerLabel(), err)
+				if cerr := ctx.Err(); cerr != nil {
+					return nil, cerr
+				}
 				time.Sleep(time.Second)
 				goto newConn
 			} else {
@@ -369,7 +493,7 @@ newConn:
 	if pool.activeConns < pool.maxConns {
 		pool.activeConns++
 		pool.mux.Unlock()
-		pconn, err := pool.createConnection()
+		pconn, stopWatch, err := pool.createConnection(ctx)
 		if err != nil {
 			// Connect closed its socket on every error path (abortConnect)
 			pool.failSlot()
@@ -382,7 +506,13 @@ newConn:
 		pool.totalCreated++
 		pool.trackConnLocked(pconn)
 		pool.mux.Unlock()
-		err = pconn.SwitchMode(wantMode)
+		// the mode switch is part of the setup: bounded by ConnectTimeout in total, like
+		// Connect, and still watched for ctx
+		err = pconn.switchModeBounded(wantMode)
+		stopWatch()
+		if err == nil && ctx.Err() != nil {
+			err = ctx.Err() // cancelled after the switch: the watcher closed the socket
+		}
 		if err != nil {
 			pool.closeConn(pconn, true) // frees the slot
 			pool.mux.Lock()
@@ -402,7 +532,7 @@ newConn:
 	if wait > 0 {
 		remaining := time.Until(deadline)
 		if remaining <= 0 {
-			return nil, fmt.Errorf("timeout waiting for connection from pool after %v", wait)
+			return nil, fmt.Errorf("%w after %v", ErrPoolWaitTimeout, wait)
 		}
 		timer = time.NewTimer(remaining)
 		timeout = timer.C
@@ -417,11 +547,15 @@ newConn:
 		}
 		pconn.mux.Lock()
 		if pconn.ModeStream && wantMode == MODE_READER_MV {
-			if err := pconn.SwitchMode(MODE_READER_MV); err != nil {
+			// bounded by ConnectTimeout and ended by ctx, like the switch of a new connection
+			if err := pconn.switchModeCtx(ctx, MODE_READER_MV); err != nil {
 				pconn.mux.Unlock()
 				pool.closeConn(pconn, true)
-				time.Sleep(time.Second)
 				log.Printf("[NNTP-POOL] Failed to switch mode: provider='%s': %v", pool.Backend.providerLabel(), err)
+				if cerr := ctx.Err(); cerr != nil {
+					return nil, cerr
+				}
+				time.Sleep(time.Second)
 				goto newConn
 			} else {
 				pconn.mux.Unlock()
@@ -442,9 +576,22 @@ newConn:
 		// Connection expired, close and create new one
 		pool.closeConn(pconn, true)
 		goto newConn
+	case <-pool.slotFree:
+		// a slot was freed (a connection closed): create a connection in it. Another
+		// caller may have taken it first: then this one waits again, with the same deadline.
+		if timer != nil {
+			timer.Stop()
+		}
+		pool.mux.RLock()
+		closed := pool.closed
+		pool.mux.RUnlock()
+		if closed {
+			return nil, fmt.Errorf("connection pool is closed")
+		}
+		goto newConn
 	case <-timeout:
 		// Timeout waiting for a connection
-		return nil, fmt.Errorf("timeout waiting for connection from pool after %v", wait)
+		return nil, fmt.Errorf("%w after %v", ErrPoolWaitTimeout, wait)
 	case <-ctx.Done():
 		if timer != nil {
 			timer.Stop()
@@ -459,6 +606,17 @@ func (pool *Pool) failSlot() {
 	pool.activeConns--
 	pool.failedConns++
 	pool.mux.Unlock()
+	pool.signalSlotFree()
+}
+
+// signalSlotFree tells one waiting GetContext that a slot was freed (slotFree). A token
+// nobody takes stays for a later waiter, which then re-checks the slots; when the channel is
+// full there are enough tokens already.
+func (pool *Pool) signalSlotFree() {
+	select {
+	case pool.slotFree <- struct{}{}:
+	default:
+	}
 }
 
 // strayLogEvery is the shortest gap between two log lines about connections Put closed for
@@ -549,6 +707,7 @@ func (pool *Pool) closeConn(client *BackendConn, lock bool) error {
 		// taken over into the pool totals before the connection is dropped.
 		pool.collectBytesLocked(client)
 		pool.mux.Unlock()
+		pool.signalSlotFree()
 	}
 	return nil
 }
@@ -703,17 +862,53 @@ type PoolStats struct {
 }
 
 // createConnection creates a new NNTP client connection
-func (pool *Pool) createConnection() (*BackendConn, error) {
+// createConnection dials and sets up a new connection. While the setup runs, a watcher closes
+// the connection's socket when ctx is done, so a server that trickles its greeting or login
+// reply cannot hold the caller after it gave up (Connect itself is bounded by ConnectTimeout
+// in total). The returned stopWatch ends the watcher; the caller calls it once after the rest
+// of the setup (the mode switch). On an error the watcher is already stopped.
+func (pool *Pool) createConnection(ctx context.Context) (*BackendConn, func(), error) {
 	//log.Printf("[NNTP-POOL] Creating new connection to %s:%d", pool.Backend.Host, pool.Backend.Port)
 	client := NewConn(pool.Backend)
 	client.Pool = pool // Set the pool reference BEFORE calling Connect()
 
-	if err := client.Connect(); err != nil {
+	done := make(chan struct{})
+	var watch sync.WaitGroup
+	if ctx.Done() != nil {
+		watch.Add(1)
+		go func() {
+			defer watch.Done()
+			select {
+			case <-ctx.Done():
+				client.closeSock() // the blocked setup read fails at once
+			case <-done:
+			}
+		}()
+	}
+	var once sync.Once
+	stopWatch := func() {
+		once.Do(func() {
+			close(done)
+			watch.Wait()
+		})
+	}
+
+	if err := client.ConnectContext(ctx); err != nil {
+		stopWatch()
+		if ctx.Err() != nil {
+			err = fmt.Errorf("%w (%v)", ctx.Err(), err)
+		}
 		log.Printf("[NNTP-POOL] Failed to create connection to %s:%d: %v", pool.Backend.Host, pool.Backend.Port, err)
-		return nil, fmt.Errorf("failed to create connection: %w", err)
+		return nil, nil, fmt.Errorf("failed to create connection: %w", err)
+	}
+	if ctx.Err() != nil {
+		// done before the socket was dialed: the watcher had nothing to close yet
+		stopWatch()
+		client.closeFromPool() // not tracked by the pool yet: the caller frees the slot
+		return nil, nil, fmt.Errorf("failed to create connection: %w", ctx.Err())
 	}
 	log.Printf("[NNTP-POOL] Successfully created connection to %s:%d", pool.Backend.Host, pool.Backend.Port)
-	return client, nil
+	return client, stopWatch, nil
 }
 
 // isConnectionValid checks if a connection is still valid and not expired
