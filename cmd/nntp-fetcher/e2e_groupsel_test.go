@@ -1,15 +1,18 @@
 package main
 
 // End-to-end test of plan fetcher-fewer-group: the real nntp-fetcher binary against one fake
-// provider (kit fakeserver in Store mode, 127.0.0.1:0) sends GROUP at most once per group and
-// connection. A provider's nnrpd log showed the same group selected several times a second;
-// the fetcher's XHDR stream had sent GROUP before every window of 1000 numbers and the
-// start-by-date search before every XOVER window. GROUP is counted per connection and group by
-// the store's GroupNumbers hook (GROUP, LISTGROUP and LIST ACTIVE report numbers; the test
-// checks the hook saw exactly the GROUP and LISTGROUP lines). Every case has its own scratch
-// -data root in t.TempDir(). Hang guards only (routeE2EWait): no step asserts a duration.
+// provider (kit fakeserver in Store mode, 127.0.0.1:0) never sends a redundant GROUP: a
+// connection selects a group again only after it selected another group in between. A
+// provider's nnrpd log showed the same group selected several times a second; the fetcher's
+// XHDR stream had sent GROUP before every window of 1000 numbers and the start-by-date search
+// before every XOVER window. The GROUP sequence of every connection comes from the store's
+// GroupNumbers hook; GROUP, LISTGROUP and LIST ACTIVE call it, so LIST is answered by a fixed
+// Faults.Override (the fetcher only takes the group names from it) and the test checks that
+// the hook saw exactly the GROUP and LISTGROUP lines. Every case has its own scratch -data root
+// in t.TempDir(). Hang guards only (routeE2EWait): no step asserts a duration.
 
 import (
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -40,7 +43,7 @@ type gsE2EEnv struct {
 	srv                  *fakeserver.Server
 
 	mu      sync.Mutex
-	perConn map[int]map[string]int // connection → group → GROUP/LISTGROUP/LIST ACTIVE reports
+	perConn map[int][]string // connection → the groups it selected, in order
 }
 
 // gsE2EStart starts the provider with groups (MaxConns maxConns) and seeds a fresh data root
@@ -49,7 +52,7 @@ func gsE2EStart(t *testing.T, bin, host string, maxConns int, groups ...gsE2EGro
 	t.Helper()
 	tmp := t.TempDir()
 	e := &gsE2EEnv{bin: bin, host: host, data: filepath.Join(tmp, "data-test-e2e-groupsel"), run: filepath.Join(tmp, "run"),
-		perConn: make(map[int]map[string]int)}
+		perConn: make(map[int][]string)}
 	for _, d := range []string{e.data, e.run} {
 		if err := os.MkdirAll(d, 0o755); err != nil {
 			t.Fatalf("mkdir %s: %v", d, err)
@@ -68,14 +71,17 @@ func gsE2EStart(t *testing.T, bin, host string, maxConns int, groups ...gsE2EGro
 	}
 	nums := func(conn int, g fakeserver.Group) fakeserver.Group {
 		e.mu.Lock()
-		if e.perConn[conn] == nil {
-			e.perConn[conn] = make(map[string]int)
-		}
-		e.perConn[conn][g.Name]++
+		e.perConn[conn] = append(e.perConn[conn], g.Name)
 		e.mu.Unlock()
 		return g
 	}
-	srv, err := fakeserver.Start(fakeserver.Options{Addr: "127.0.0.1:0", Store: st, StoreOpts: fakeserver.StoreOptions{GroupNumbers: nums}, Deadline: routeE2EWait})
+	list := []string{"215 list of newsgroups follows"}
+	for _, g := range groups {
+		list = append(list, fmt.Sprintf("%s %d 1 y", g.name, g.n))
+	}
+	list = append(list, ".")
+	srv, err := fakeserver.Start(fakeserver.Options{Addr: "127.0.0.1:0", Store: st, StoreOpts: fakeserver.StoreOptions{GroupNumbers: nums},
+		Faults: fakeserver.Faults{Override: map[string][]string{"LIST": list}}, Deadline: routeE2EWait})
 	if err != nil {
 		t.Skipf("fake provider: %v", err)
 	}
@@ -121,25 +127,25 @@ func (e *gsE2EEnv) fetch(t *testing.T, extra ...string) string {
 }
 
 // selects returns the GROUP count of every group (all connections) and fails the test for a
-// connection that selected a group more than once.
+// connection that selected a group twice in a row (a redundant GROUP).
 func (e *gsE2EEnv) selects(t *testing.T) map[string]int {
 	t.Helper()
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	total, hook := make(map[string]int), 0
-	for conn, groups := range e.perConn {
-		for g, n := range groups {
-			hook += n
-			total[g] += n
-			if n > 1 {
-				t.Errorf("connection %d selected %s %d times, want at most once", conn, g, n)
+	for conn, seq := range e.perConn {
+		for i, g := range seq {
+			hook++
+			total[g]++
+			if i > 0 && seq[i-1] == g {
+				t.Errorf("connection %d selected %s twice in a row (its GROUP sequence: %v)", conn, g, seq)
 			}
 		}
 	}
 	if lines := e.srv.Count("GROUP") + e.srv.Count("LISTGROUP"); lines != hook {
-		t.Fatalf("%d GROUP/LISTGROUP lines but %d group-number reports (a LIST ACTIVE?): the per-connection count is off", lines, hook)
+		t.Fatalf("%d GROUP/LISTGROUP lines but %d group-number reports: the per-connection sequence is off", lines, hook)
 	}
-	t.Logf("GROUP per connection and group: %v (%d connections)", e.perConn, e.srv.Accepted())
+	t.Logf("GROUP sequence per connection: %v (%d connections)", e.perConn, e.srv.Accepted())
 	return total
 }
 
