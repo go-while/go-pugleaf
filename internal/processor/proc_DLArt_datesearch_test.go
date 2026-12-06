@@ -44,6 +44,7 @@ type dsFake struct {
 	// stray423 > 0: that many 423 replies get a stray block after them in the same write (a
 	// broken server; plan fetcher-fewer-group)
 	stray423 atomic.Int64
+	n423     atomic.Int64 // 423 replies served
 }
 
 func (f *dsFake) last() int64 {
@@ -113,6 +114,7 @@ func (f *dsFake) handle(c *fakeserver.Conn) {
 				lines = append(lines, fmt.Sprintf("%d\tsubject %d\tds@test.invalid\t%s\t<%d@ds.invalid>\t\t100\t5", n, n, date, n))
 			}
 			if len(lines) == 1 {
+				f.n423.Add(1)
 				if f.stray423.Add(-1) >= 0 {
 					_ = c.WriteLines("423 no articles in that range", "stray line", ".")
 					continue

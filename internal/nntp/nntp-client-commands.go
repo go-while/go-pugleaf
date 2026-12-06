@@ -402,12 +402,21 @@ func (c *BackendConn) settleGroup(err *error) {
 }
 
 // keepsGroup reports whether the connection's selected group stays known after an XOVER or
-// XHDR that needed it returned err: on success, and on a 423 (the status line was read, the
-// selection is unchanged). Every other error of these commands forgets it (the pool closes
-// such a connection anyway; this keeps the state right for a caller that does not). Commands
-// by message-id do not touch the selection (see BackendConn.selected).
+// XHDR that needed it returned err: only on success. Every error forgets it, a 423 as well
+// (round-2 finding A): a broken server may follow a 423 with lines no 423 has, written later
+// in a second segment, which neither Put nor selectGroupFor sees in the buffer yet. Without
+// the remembered selection the next XOVER/XHDR on the connection sends GROUP first, and the
+// stray line read as its reply fails the 211 check instead of passing as an empty 221/224.
+// A 423 thus costs one GROUP more (an empty window of the date search, a re-ask of the XHDR
+// stream that finds nothing). Commands by message-id do not touch the selection (see
+// BackendConn.selected).
+//
+// Accepted (council round 2): stray data after a complete 221/224 reply (after its
+// terminator) that arrives in a later segment is caught only by the buffer checks of Put and
+// selectGroupFor; before the remembered selection, the GROUP in front of every window
+// caught it too.
 func keepsGroup(err error) bool {
-	return err == nil || errors.Is(err, ErrNoArticlesInRange)
+	return err == nil
 }
 
 // selectGroupLocked sends GROUP and remembers the answer as the connection's selected group;

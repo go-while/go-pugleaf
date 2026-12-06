@@ -227,7 +227,8 @@ func TestCliGroupSelEmptyGroupOneGroup(t *testing.T) {
 }
 
 // What makes a connection select again: another group, a failed GROUP (411), numbers above the
-// Last of its GROUP, LISTGROUP and a MODE READER switch. A 423 keeps the selection.
+// Last of its GROUP, a 423 (stray lines after it may still be on the way: keepsGroup),
+// LISTGROUP and a MODE READER switch.
 func TestCliGroupSelReselect(t *testing.T) {
 	const g = "resel.group"
 	st := cliFakeNewStore()
@@ -266,35 +267,35 @@ func TestCliGroupSelReselect(t *testing.T) {
 	step("first XOVER", func() error { return xover(g, 1, 5) }, nil, 1)
 	step("second XOVER, same group", func() error { return xover(g, 6, 9) }, nil, 1)
 	step("XOVER over a hole (423)", func() error { return xover(g, 10, 15) }, ErrNoArticlesInRange, 1)
-	step("XOVER after the 423", func() error { return xover(g, 16, 20) }, nil, 1)
-	step("XHDR, same group", func() error { _, err := c.XHdr(g, "Subject", 1, 5); return err }, nil, 1)
-	step("XOVER, other group", func() error { return xover("other.group", 1, 5) }, nil, 2)
-	step("XOVER, back to the first group", func() error { return xover(g, 1, 5) }, nil, 3)
+	step("XOVER after the 423", func() error { return xover(g, 16, 20) }, nil, 2)
+	step("XHDR, same group", func() error { _, err := c.XHdr(g, "Subject", 1, 5); return err }, nil, 2)
+	step("XOVER, other group", func() error { return xover("other.group", 1, 5) }, nil, 3)
+	step("XOVER, back to the first group", func() error { return xover(g, 1, 5) }, nil, 4)
 	step("GROUP of a missing group (411)", func() error {
 		_, code, err := c.SelectGroup("no.such.group")
 		if code != 411 {
 			return fmt.Errorf("GROUP no.such.group: code %d err %v, want 411", code, err)
 		}
 		return nil
-	}, nil, 4)
+	}, nil, 5)
 	if c.selected != nil {
 		t.Fatalf("selected group %+v after a 411, want none", c.selected)
 	}
-	step("XOVER after the 411", func() error { return xover(g, 1, 5) }, nil, 5)
+	step("XOVER after the 411", func() error { return xover(g, 1, 5) }, nil, 6)
 
 	// articles 21-25 arrive: a range above the Last of the last GROUP (20) selects again
 	cliQuirkFillMore(st, g, 21, 25)
-	step("XOVER above Last", func() error { return xover(g, 21, 25) }, nil, 6)
-	step("XOVER within the new Last", func() error { return xover(g, 22, 25) }, nil, 6)
+	step("XOVER above Last", func() error { return xover(g, 21, 25) }, nil, 7)
+	step("XOVER within the new Last", func() error { return xover(g, 22, 25) }, nil, 7)
 
-	step("LISTGROUP", func() error { _, err := c.ListGroup(g, 0, 0); return err }, nil, 6)
-	step("XOVER after LISTGROUP", func() error { return xover(g, 1, 5) }, nil, 7)
+	step("LISTGROUP", func() error { _, err := c.ListGroup(g, 0, 0); return err }, nil, 7)
+	step("XOVER after LISTGROUP", func() error { return xover(g, 1, 5) }, nil, 8)
 
 	c.ModeReader = false // the next SwitchToModeReader sends MODE READER again
 	if err := cliQuirkRun(t, "MODE READER", c.SwitchToModeReader); err != nil {
 		t.Fatalf("SwitchToModeReader: %v", err)
 	}
-	step("XOVER after MODE READER", func() error { return xover(g, 1, 5) }, nil, 8)
+	step("XOVER after MODE READER", func() error { return xover(g, 1, 5) }, nil, 9)
 }
 
 // cliQuirkFillMore adds articles from..to to an existing group of st.
@@ -406,8 +407,8 @@ func TestCliGroupSelPoolWindows(t *testing.T) {
 	}
 }
 
-// settleGroup keeps the selection after success and a 423, and clears it after any other
-// error and after a panic (which it passes on unchanged).
+// settleGroup keeps the selection only after success; it clears it after any error, a 423
+// included, and after a panic (which it passes on unchanged).
 func TestCliGroupSelSettle(t *testing.T) {
 	sel := &GroupInfo{Name: "g", First: 1, Last: 5}
 	run := func(err error, doPanic bool) (selected *GroupInfo, recovered any) {
@@ -426,8 +427,8 @@ func TestCliGroupSelSettle(t *testing.T) {
 	if got, _ := run(nil, false); got != sel {
 		t.Errorf("after success: selected %+v, want kept", got)
 	}
-	if got, _ := run(fmt.Errorf("x: %w", ErrNoArticlesInRange), false); got != sel {
-		t.Errorf("after a 423: selected %+v, want kept", got)
+	if got, _ := run(fmt.Errorf("x: %w", ErrNoArticlesInRange), false); got != nil {
+		t.Errorf("after a 423: selected %+v, want none", got)
 	}
 	if got, _ := run(errors.New("read: connection reset"), false); got != nil {
 		t.Errorf("after an error: selected %+v, want none", got)
@@ -449,10 +450,10 @@ func TestCliGroupSelReplyNamesOtherGroup(t *testing.T) {
 		s := newCliFakeServer(t, cliFakeOpts{Script: []cliFakeStep{
 			{Expect: "GROUP asked.group", Reply: []string{"211 3 1 3 other.group"}},
 			{Expect: "GROUP asked.group", Reply: []string{"211 3 1 3 other.group"}},
-			{Expect: "XOVER 1-3", Reply: []string{"423 no articles in that range"}},
+			{Expect: "XOVER 1-3", Reply: []string{"224 overview follows", "."}},
 			{Expect: "GROUP asked.group", Reply: []string{"211 3 1 3 asked.group"}},
-			{Expect: "XOVER 1-3", Reply: []string{"423 no articles in that range"}},
-			{Expect: "XOVER 1-3", Reply: []string{"423 no articles in that range"}},
+			{Expect: "XOVER 1-3", Reply: []string{"224 overview follows", "."}},
+			{Expect: "XOVER 1-3", Reply: []string{"224 overview follows", "."}},
 		}})
 		c, err := cliDial(t, s, nil)
 		if err != nil {
@@ -470,8 +471,8 @@ func TestCliGroupSelReplyNamesOtherGroup(t *testing.T) {
 		}
 		xover := func() {
 			t.Helper()
-			if err := cliQuirkRun(t, "XOver", func() error { _, err := c.XOver("asked.group", 1, 3, false); return err }); !errors.Is(err, ErrNoArticlesInRange) {
-				t.Fatalf("XOver: err %v, want ErrNoArticlesInRange", err)
+			if err := cliQuirkRun(t, "XOver", func() error { _, err := c.XOver("asked.group", 1, 3, false); return err }); err != nil {
+				t.Fatalf("XOver: %v", err)
 			}
 		}
 		xover() // GROUP again (other.group again: not remembered), XOVER
@@ -909,5 +910,85 @@ func TestCliGroupSelCreateFailsFallsBack(t *testing.T) {
 	}
 	if st := pool.Stats(); st.ActiveConnections != 1 || st.IdleConnections != 1 {
 		t.Fatalf("pool stats %+v, want 1 connection, idle (the refused one freed its slot)", st)
+	}
+}
+
+// Round-2 finding B: a queued waiter that takes a slot token and finds that Put handed it a
+// connection in the meantime passes the token on, so another queued waiter still learns of the
+// free slot. Driven by holding pool.mux: the waiter takes the token, then blocks on the lock
+// while the test does what Put does (dequeue it, hand it a connection).
+func TestCliGroupSelWaiterPassesSlotToken(t *testing.T) {
+	pool := NewPool(&BackendConfig{Host: "127.0.0.1", Port: 1, MaxConns: 2, IdleExpire: -1})
+	t.Cleanup(func() { _ = pool.ClosePool() })
+	handed := NewConn(pool.Backend) // never connected: only passed around
+	w := &poolWaiter{group: "tok.a", ch: make(chan *BackendConn, 1)}
+
+	pool.mux.Lock()
+	pool.waiters = []*poolWaiter{w}
+	pool.activeConns = 1 // one slot free
+	pool.signalSlotFree()
+	got := make(chan *BackendConn, 1)
+	go func() {
+		c, err := pool.waitQueued(context.Background(), w, 0, time.Time{})
+		if err != nil {
+			t.Errorf("waitQueued: %v", err)
+		}
+		got <- c
+	}()
+	testkit.WaitFor(t, cliWait, "the waiter takes the slot token", func() bool { return len(pool.slotFree) == 0 })
+	if !pool.removeWaiterLocked(w) { // as Put does
+		pool.mux.Unlock()
+		t.Fatal("waiter not queued")
+	}
+	w.ch <- handed
+	pool.mux.Unlock()
+
+	select {
+	case c := <-got:
+		if c != handed {
+			t.Fatalf("waiter returned %p, want the handed connection %p", c, handed)
+		}
+	case <-time.After(cliWait):
+		t.Fatalf("waiter still blocked after %v", cliWait)
+	}
+	if n := len(pool.slotFree); n != 1 {
+		t.Fatalf("%d slot tokens after the waiter took a handed connection, want 1 (passed on)", n)
+	}
+	pool.mux.Lock()
+	pool.activeConns = 0 // the fake slot: nothing to close
+	pool.mux.Unlock()
+}
+
+// Round-2 finding C: the group preference of takeWaiterLocked passes the oldest waiter over at
+// most maxWaiterBypass times; then it gets the next connection whatever its group.
+func TestCliGroupSelWaiterBypassBounded(t *testing.T) {
+	pool := NewPool(&BackendConfig{Host: "127.0.0.1", Port: 1, MaxConns: 1, IdleExpire: -1})
+	t.Cleanup(func() { _ = pool.ClosePool() })
+	newW := func(g string) *poolWaiter { return &poolWaiter{group: g, ch: make(chan *BackendConn, 1)} }
+	oldest := newW("byp.b")
+	pool.mux.Lock()
+	defer pool.mux.Unlock()
+	pool.waiters = []*poolWaiter{oldest}
+	for i := 0; i < maxWaiterBypass; i++ {
+		pool.waiters = append(pool.waiters, newW("byp.a")) // group A waiters keep queueing
+		if w := pool.takeWaiterLocked("byp.a"); w == oldest || w.group != "byp.a" {
+			t.Fatalf("return %d of a byp.a connection went to %q, want a byp.a waiter", i+1, w.group)
+		}
+	}
+	pool.waiters = append(pool.waiters, newW("byp.a"))
+	if w := pool.takeWaiterLocked("byp.a"); w != oldest {
+		t.Fatalf("after %d bypasses the byp.a connection went to %q, want the oldest waiter (byp.b)", maxWaiterBypass, w.group)
+	}
+	// a waiter without a group is the oldest: the same bound applies
+	pool.waiters = nil
+	none := newW("")
+	pool.waiters = []*poolWaiter{none}
+	for i := 0; i < maxWaiterBypass; i++ {
+		pool.waiters = append(pool.waiters, newW("byp.a"))
+		pool.takeWaiterLocked("byp.a")
+	}
+	pool.waiters = append(pool.waiters, newW("byp.a"))
+	if w := pool.takeWaiterLocked("byp.a"); w != none {
+		t.Fatalf("after %d bypasses the connection went to %q, want the oldest waiter (no group)", maxWaiterBypass, w.group)
 	}
 }

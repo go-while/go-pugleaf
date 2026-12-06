@@ -498,9 +498,16 @@ func (pool *Pool) takeIdleLocked(group string, steal bool) *BackendConn {
 // connection to it on ch (buffered: the send never blocks) and removes it from the queue in
 // the same critical section.
 type poolWaiter struct {
-	group string
-	ch    chan *BackendConn
+	group  string
+	ch     chan *BackendConn
+	passed int // how often Put gave a connection to a later waiter of another group (takeWaiterLocked)
 }
+
+// maxWaiterBypass bounds how often the oldest waiter is passed over for a later waiter whose
+// group matches the returned connection: after that the next connection goes to it whatever
+// its group (round-2 finding C: a steady stream of one group's connections could otherwise
+// keep it waiting until its deadline).
+const maxWaiterBypass = 4
 
 // removeWaiterLocked takes w out of the queue; false when Put took it out already (then a
 // connection is on w.ch or about to be). The caller holds pool.mux.
@@ -520,9 +527,11 @@ func (pool *Pool) removeWaiterLocked(w *poolWaiter) bool {
 // else a new connection in a free slot, else (group commands) the oldest idle connection
 // with another group, else it queues as a waiter: Put hands it the next returned connection
 // (one with its group selected first, takeWaiterLocked), and a freed slot lets it create
-// one. Idle connections are taken directly only while no waiter is queued, so a waiter is
-// never passed over by a newcomer. When creating a connection fails, it falls back once to
-// an idle connection of another group before it returns the error.
+// one. Idle connections are taken directly only while no waiter is queued, so a newcomer never
+// takes a returned connection past a waiter; a newcomer may still create a connection in a
+// free slot while waiters are queued (they are woken for that slot too and the first to lock
+// takes it). When creating a connection fails, it falls back once to an idle connection of
+// another group before it returns the error.
 func (pool *Pool) getContext(ctx context.Context, wantMode int, group string) (*BackendConn, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -651,7 +660,10 @@ func (pool *Pool) waitQueued(ctx context.Context, w *poolWaiter, wait time.Durat
 				removed := pool.removeWaiterLocked(w)
 				pool.mux.Unlock()
 				if !removed {
-					return <-w.ch, nil // handed in the meantime
+					// handed a connection in the meantime: the slot token is not this
+					// waiter's to use, so pass it on to the next queued waiter
+					pool.signalSlotFree()
+					return <-w.ch, nil
 				}
 				return nil, nil
 			}
@@ -671,19 +683,23 @@ func (pool *Pool) waitQueued(ctx context.Context, w *poolWaiter, wait time.Durat
 
 // takeWaiterLocked removes and returns the waiter a connection with group selected goes to:
 // the first queued waiter for that group, else the first queued waiter (its GROUP switches
-// the connection; a waiter without a group keeps it); nil when none is queued. The caller
-// holds pool.mux.
+// the connection; a waiter without a group keeps it); nil when none is queued. The oldest
+// waiter is passed over at most maxWaiterBypass times, then it gets the connection. The
+// caller holds pool.mux.
 func (pool *Pool) takeWaiterLocked(group string) *poolWaiter {
 	if len(pool.waiters) == 0 {
 		return nil
 	}
 	pick := 0
-	if group != "" {
+	if group != "" && pool.waiters[0].group != group && pool.waiters[0].passed < maxWaiterBypass {
 		for i, w := range pool.waiters {
 			if w.group == group {
 				pick = i
 				break
 			}
+		}
+		if pick > 0 {
+			pool.waiters[0].passed++
 		}
 	}
 	w := pool.waiters[pick]

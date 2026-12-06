@@ -57,8 +57,13 @@ func TestDateSearchOneGroup(t *testing.T) {
 			if xovers < 3 {
 				t.Fatalf("%d XOVER windows, want several (the test needs a multi-window search)", xovers)
 			}
-			if got := srv.Count("GROUP"); got != 1 {
-				t.Errorf("GROUP sent %d times for %d XOVER windows, want 1", got, xovers)
+			// one GROUP, plus one after each empty (423) window: a 423 forgets the selection
+			// (stray lines after it may still be on the way, nntp keepsGroup)
+			if got, want := srv.Count("GROUP"), 1+int(tc.f.n423.Load()); got > want || got < 1 {
+				t.Errorf("GROUP sent %d times for %d XOVER windows (%d of them 423), want 1 to %d", got, xovers, tc.f.n423.Load(), want)
+			}
+			if tc.f.n423.Load() == 0 && srv.Count("GROUP") != 1 {
+				t.Errorf("GROUP sent %d times for %d XOVER windows without a 423, want 1", srv.Count("GROUP"), xovers)
 			}
 			if got := srv.Accepted(); got != 1 {
 				t.Errorf("server accepted %d connections, want 1 (the windows run one after another on the idle connection)", got)
@@ -66,7 +71,7 @@ func TestDateSearchOneGroup(t *testing.T) {
 			if st := pool.Stats(); st.IdleConnections != st.ActiveConnections {
 				t.Errorf("pool stats %+v after the search: a connection was not returned", st)
 			}
-			t.Logf("%d XOVER windows, %d GROUP", xovers, srv.Count("GROUP"))
+			t.Logf("%d XOVER windows (%d of them 423), %d GROUP", xovers, tc.f.n423.Load(), srv.Count("GROUP"))
 		})
 	}
 }
@@ -121,8 +126,9 @@ func TestDateSearchStrayAfter423(t *testing.T) {
 	if n := srv.Accepted(); n != 2 {
 		t.Errorf("server accepted %d connections, want 2 (the stray connection closed, one fresh)", n)
 	}
-	if n := srv.Count("GROUP"); n != 2 {
-		t.Errorf("GROUP sent %d times, want 2 (one per connection)", n)
+	// one per connection, plus one after each further 423 window on the same connection
+	if n, most := srv.Count("GROUP"), 2+int(f.n423.Load()); n < 2 || n > most {
+		t.Errorf("GROUP sent %d times, want 2 to %d (one per connection, one after each 423)", n, most)
 	}
 }
 
@@ -161,6 +167,40 @@ func TestDLArtFakeStrayAfter423Continuation(t *testing.T) {
 		if strings.HasPrefix(l, "XHDR message-id 1221-") {
 			t.Errorf("XHDR %q sent on the connection with the stray lines", l)
 		}
+	}
+	t.Logf("DownloadArticles: %v; progress %d", err, e.progress())
+}
+
+// Round-2 finding A: the stray lines after the 423 of a continuation re-ask arrive in a second
+// segment, after the client already sent its next command (the fake writes them only when it
+// reads that command), so no buffer check can see them. The 423 forgets the remembered
+// selection, the next window sends GROUP first, and the stray "221 <x>" read as the GROUP
+// reply fails its 211 check: the run fails and no progress passes the unlisted articles.
+// Before, the next window's XHDR took the stray lines as an empty success.
+func TestDLArtFakeStrayAfter423SecondSegment(t *testing.T) {
+	group := dlFakeNewGroup()
+	st := fakeserver.NewStore()
+	st.AddGenerated(group, "articles 1-220 and 1221-2000", fakeserver.Generator{
+		Low:  1,
+		High: 2000,
+		Article: func(g string, n int64) (fakeserver.Article, bool) {
+			if n >= 221 && n <= 1220 {
+				return fakeserver.Article{}, false
+			}
+			return dlFakeArticle(g, n)
+		},
+	})
+	f := &dlFake{st: st, high: 2000,
+		xhdrReply: map[string][]string{"message-id 221-1220": {"423 no articles in that range"}},
+		xhdrLate:  map[string][]string{"message-id 221-1220": {"221 <x@stray.invalid>", "."}},
+	}
+	e := dlFakeSetup(t, group, f, nil)
+	err := e.run(1, 2000)
+	if err == nil {
+		t.Fatal("DownloadArticles succeeded: the window after the late stray lines was taken as empty")
+	}
+	if p := e.progress(); p >= 1221 {
+		t.Errorf("progress %d after the failed listing, want below 1221 (1221-2000 were never listed)", p)
 	}
 	t.Logf("DownloadArticles: %v; progress %d", err, e.progress())
 }
