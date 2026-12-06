@@ -924,6 +924,12 @@ func TestCliGroupSelWaiterPassesSlotToken(t *testing.T) {
 	w := &poolWaiter{group: "tok.a", ch: make(chan *BackendConn, 1)}
 
 	pool.mux.Lock()
+	held := true // a failing WaitFor/Fatal must not leave pool.mux locked for ClosePool
+	defer func() {
+		if held {
+			pool.mux.Unlock()
+		}
+	}()
 	pool.waiters = []*poolWaiter{w}
 	pool.activeConns = 1 // one slot free
 	pool.signalSlotFree()
@@ -937,10 +943,10 @@ func TestCliGroupSelWaiterPassesSlotToken(t *testing.T) {
 	}()
 	testkit.WaitFor(t, cliWait, "the waiter takes the slot token", func() bool { return len(pool.slotFree) == 0 })
 	if !pool.removeWaiterLocked(w) { // as Put does
-		pool.mux.Unlock()
 		t.Fatal("waiter not queued")
 	}
 	w.ch <- handed
+	held = false
 	pool.mux.Unlock()
 
 	select {
