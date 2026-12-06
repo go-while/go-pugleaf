@@ -339,167 +339,96 @@ func TestCliGroupSelReconnectSelectsAgain(t *testing.T) {
 	}
 }
 
-// A HeldConn keeps its connection between commands: its XOVER windows on one group select the
-// group once although another caller works on another group over the same pool in between.
-// After an error that closed the held connection the next window takes a new connection and
-// selects again. Release returns the connection to the pool.
-func TestCliGroupSelHeldConn(t *testing.T) {
+// Sequential XOVER windows through the pool (the start-by-date search) reuse the one idle
+// connection, which has the group selected: one GROUP for all windows, although the pool may
+// open three connections. A stray block after a 423 window makes Put close that connection;
+// the next window runs on a fresh one, which selects the group once, and reads its own reply.
+func TestCliGroupSelPoolWindows(t *testing.T) {
+	const g = "win.group"
 	st := cliFakeNewStore()
-	cliQuirkFill(st, "held.group", 1, 40)
-	cliQuirkFill(st, "busy.group", 1, 40)
+	cliQuirkFill(st, g, 1, 100)
+	for n := int64(41); n <= 50; n++ {
+		st.RemoveArticle(g, n)
+	}
 	s := cliStoreServer(t, st, cliFakeStoreOpts{}, cliFakeFaults{
-		OverrideLine: map[string][]string{"XOVER 31-35": {"503 overview temporarily unavailable"}},
+		OverrideLine: map[string][]string{"XOVER 41-50": {"423 no articles in that range", "stray line", "."}},
 	})
 	cfg := cliBackend(s)
-	cfg.MaxConns = 2
+	cfg.MaxConns = 3
 	cfg.AuthFailureBackoff = -1
 	pool := NewPool(cfg)
 	t.Cleanup(func() { _ = pool.ClosePool() })
-
-	h := pool.Hold()
-	held := func(from, to int64) error {
+	window := func(from, to int64) ([]OverviewLine, error) {
 		t.Helper()
-		return cliQuirkRun(t, fmt.Sprintf("held XOver %d-%d", from, to), func() error {
-			_, err := h.XOver("held.group", from, to, false)
+		var ovs []OverviewLine
+		err := cliQuirkRun(t, fmt.Sprintf("pool.XOver %d-%d", from, to), func() error {
+			var err error
+			ovs, err = pool.XOver(g, from, to, false)
 			return err
 		})
+		return ovs, err
 	}
-	busy := func(from, to int64) {
-		t.Helper()
-		if err := cliQuirkRun(t, "busy XOver", func() error { _, err := pool.XOver("busy.group", from, to, false); return err }); err != nil {
-			t.Fatalf("pool.XOver busy.group: %v", err)
+	for from := int64(1); from <= 31; from += 10 {
+		if ovs, err := window(from, from+9); err != nil || len(ovs) != 10 {
+			t.Fatalf("window %d-%d: %d lines, err %v", from, from+9, len(ovs), err)
 		}
 	}
-	for i, r := range [][2]int64{{1, 5}, {6, 10}, {11, 15}, {16, 20}} {
-		if err := held(r[0], r[1]); err != nil {
-			t.Fatalf("held window %d: %v", i, err)
-		}
-		busy(r[0], r[1])
+	if n := len(cliQuirkCmdLines(s, "GROUP")); n != 1 {
+		t.Fatalf("GROUP sent %d times for 4 sequential windows, want 1", n)
 	}
-	sel := func(g string) int {
-		n := 0
-		for _, l := range cliQuirkCmdLines(s, "GROUP") {
-			if l == "GROUP "+g {
-				n++
-			}
-		}
-		return n
+	if n := s.Accepted(); n != 1 {
+		t.Fatalf("server accepted %d connections, want 1", n)
 	}
-	if n := sel("held.group"); n != 1 {
-		t.Fatalf("GROUP held.group sent %d times for 4 held windows, want 1", n)
-	}
-	if n := sel("busy.group"); n != 1 {
-		t.Fatalf("GROUP busy.group sent %d times, want 1 (the other connection)", n)
-	}
-	if err := held(31, 35); err == nil {
-		t.Fatal("held window 31-35: no error, want the 503")
-	}
-	if err := held(36, 40); err != nil {
-		t.Fatalf("held window after the 503: %v", err)
-	}
-	if n := sel("held.group"); n != 2 {
-		t.Fatalf("GROUP held.group sent %d times after the reconnect, want 2", n)
-	}
-	h.Release()
-	cliSessWaitStats(t, pool, "every connection idle after Release", func(ps PoolStats) bool {
-		return ps.ActiveConnections > 0 && ps.IdleConnections == ps.ActiveConnections
-	})
-}
 
-// A held connection whose reply had stray lines after it (a block after a 423, a line after
-// the XOVER terminator) is closed as Put would close it: the next held window takes a fresh
-// connection, selects the group there and reads its own reply. Before, the held connection
-// was reused and the next window read the leftover lines as its reply.
-func TestCliGroupSelHeldConnStrayLines(t *testing.T) {
-	for _, tc := range []struct {
-		name     string
-		lines    []string
-		from, to int64
-		want     error
-	}{
-		{"block after a 423", []string{"423 no articles in that range", "stray line", "."}, 10, 20, ErrNoArticlesInRange},
-		{"line after the terminator", []string{"224 overview follows",
-			"1\tsubject 1\tstray@test.invalid\tMon, 02 Jan 2006 15:04:05 +0000\t<1.stray.reply@fakeserver.invalid>\t\t100\t5",
-			".", "stray line"}, 1, 1, nil},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			// only the first window's exact line is faulted (a fault per command would hit the
-			// fresh connection's first XOVER as well)
-			st := cliFakeNewStore()
-			cliQuirkFill(st, strayGroup, 1, 3)
-			s := cliStoreServer(t, st, cliFakeStoreOpts{}, cliFakeFaults{
-				OverrideLine: map[string][]string{fmt.Sprintf("XOVER %d-%d", tc.from, tc.to): tc.lines},
-			})
-			pool := strayPool(t, s)
-			h := pool.Hold()
-			defer h.Release()
-			err := cliQuirkRun(t, "held XOver with the stray lines", func() error {
-				_, err := h.XOver(strayGroup, tc.from, tc.to, false)
-				return err
-			})
-			if (tc.want == nil && err != nil) || (tc.want != nil && !errors.Is(err, tc.want)) {
-				t.Fatalf("held XOver with the stray lines: err %v, want %v", err, tc.want)
-			}
-			var ovs []OverviewLine
-			if err := cliQuirkRun(t, "held XOver after the stray lines", func() error {
-				var err error
-				ovs, err = h.XOver(strayGroup, 1, 3, false)
-				return err
-			}); err != nil {
-				t.Fatalf("held XOver after the stray lines: %v (the connection read the leftover lines)", err)
-			}
-			if got := cliQuirkNums(ovs); !slices.Equal(got, []int64{1, 2, 3}) {
-				t.Fatalf("held XOver after the stray lines: articles %v, want [1 2 3]", got)
-			}
-			strayWantNewConn(t, pool, 2)
-			if got := len(cliQuirkCmdLines(s, "GROUP")); got != 2 {
-				t.Fatalf("%d GROUP commands, want 2 (one per connection)", got)
-			}
-		})
+	if _, err := window(41, 50); !errors.Is(err, ErrNoArticlesInRange) {
+		t.Fatalf("window 41-50 (423 with a stray block): err %v, want ErrNoArticlesInRange", err)
+	}
+	for from := int64(51); from <= 91; from += 10 {
+		ovs, err := window(from, from+9)
+		if err != nil || len(ovs) != 10 || ovs[0].ArticleNum != from {
+			t.Fatalf("window %d-%d after the stray block: %d lines, err %v (the connection read the leftover lines?)", from, from+9, len(ovs), err)
+		}
+	}
+	if n := len(cliQuirkCmdLines(s, "GROUP")); n != 2 {
+		t.Fatalf("GROUP sent %d times, want 2 (one per connection)", n)
+	}
+	if n := s.Accepted(); n != 2 {
+		t.Fatalf("server accepted %d connections, want 2 (the stray connection closed, one fresh)", n)
 	}
 }
 
-// Release twice is harmless (the second does nothing), and a HeldConn whose pool was closed
-// while it held a connection closes that connection on Release and refuses further commands.
-func TestCliGroupSelHeldConnRelease(t *testing.T) {
-	st := cliFakeNewStore()
-	cliQuirkFill(st, "rel.group", 1, 5)
-	s := cliStoreServer(t, st, cliFakeStoreOpts{}, cliFakeFaults{})
-	pool := cliQuirkPool(t, s)
-	held := func(h *HeldConn) error {
-		t.Helper()
-		return cliQuirkRun(t, "held XOver", func() error { _, err := h.XOver("rel.group", 1, 5, false); return err })
+// settleGroup keeps the selection after success and a 423, and clears it after any other
+// error and after a panic (which it passes on unchanged).
+func TestCliGroupSelSettle(t *testing.T) {
+	sel := &GroupInfo{Name: "g", First: 1, Last: 5}
+	run := func(err error, doPanic bool) (selected *GroupInfo, recovered any) {
+		c := NewConn(&BackendConfig{})
+		c.selected = sel
+		func() {
+			defer func() { recovered = recover() }()
+			e := err
+			defer c.settleGroup(&e)
+			if doPanic {
+				panic("boom")
+			}
+		}()
+		return c.selected, recovered
 	}
-
-	h := pool.Hold()
-	h.Release() // nothing held yet
-	if err := held(h); err != nil {
-		t.Fatalf("held XOver: %v", err)
+	if got, _ := run(nil, false); got != sel {
+		t.Errorf("after success: selected %+v, want kept", got)
 	}
-	h.Release()
-	h.Release()
-	cliSessWaitStats(t, pool, "one idle connection after a double Release", func(ps PoolStats) bool {
-		return ps.ActiveConnections == 1 && ps.IdleConnections == 1
-	})
-
-	// the pool is closed while h2 holds a connection
-	h2 := pool.Hold()
-	if err := held(h2); err != nil {
-		t.Fatalf("held XOver before the close: %v", err)
+	if got, _ := run(fmt.Errorf("x: %w", ErrNoArticlesInRange), false); got != sel {
+		t.Errorf("after a 423: selected %+v, want kept", got)
 	}
-	if err := cliQuirkRun(t, "ClosePool", pool.ClosePool); err != nil {
-		t.Fatalf("ClosePool: %v", err)
+	if got, _ := run(errors.New("read: connection reset"), false); got != nil {
+		t.Errorf("after an error: selected %+v, want none", got)
 	}
-	h2.Release()
-	h2.Release()
-	cliSessWaitStats(t, pool, "no connection left after Release on the closed pool", func(ps PoolStats) bool {
-		return ps.ActiveConnections == 0
-	})
-	if err := held(h2); err == nil {
-		t.Fatal("held XOver on the closed pool: no error")
+	got, rec := run(nil, true)
+	if got != nil {
+		t.Errorf("after a panic: selected %+v, want none", got)
 	}
-	if err := held(h); err == nil {
-		t.Fatal("held XOver of a released HeldConn on the closed pool: no error")
+	if rec != "boom" {
+		t.Errorf("recovered %v, want the original panic value boom", rec)
 	}
 }
 

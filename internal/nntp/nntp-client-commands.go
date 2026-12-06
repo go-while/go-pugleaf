@@ -374,6 +374,20 @@ func (c *BackendConn) forgetGroup() {
 	c.mux.Unlock()
 }
 
+// settleGroup is deferred by XOVER/XHDR after their group is selected: it forgets the
+// selected group when the command failed (keepsGroup) or panicked. A panic leaves the named
+// error nil, so it is recovered here, the selection is cleared and the panic goes on
+// unchanged (xhdrStreamed turns it into an error further up; elsewhere it stays a crash).
+func (c *BackendConn) settleGroup(err *error) {
+	if r := recover(); r != nil {
+		c.forgetGroup()
+		panic(r)
+	}
+	if !keepsGroup(*err) {
+		c.forgetGroup()
+	}
+}
+
 // keepsGroup reports whether the connection's selected group stays known after an XOVER or
 // XHDR that needed it returned err: on success, and on a 423 (the status line was read, the
 // selection is unchanged). Every other error of these commands forgets it (the pool closes
@@ -515,11 +529,7 @@ func (c *BackendConn) XOver(groupName string, start, end int64, enforceLimit boo
 		return nil, fmt.Errorf("failed to select group '%s': code=%d err=%w", groupName, code, err)
 	}
 	_ = groupInfo // groupInfo is not used further, but we keep it for clarity
-	defer func() {
-		if !keepsGroup(err) {
-			c.forgetGroup()
-		}
-	}()
+	defer c.settleGroup(&err)
 	c.lastUsed = time.Now()
 
 	// The server may not return more lines than numbers requested (as XHdrStreamed checks): a broken or
@@ -613,11 +623,7 @@ func (c *BackendConn) XHdr(groupName, field string, start, end int64) (_ []Heade
 		return nil, fmt.Errorf("failed to select group '%s': code=%d err=%w", groupName, code, err)
 	}
 	_ = groupInfo // groupInfo is not used further, but we keep it for clarity
-	defer func() {
-		if !keepsGroup(err) {
-			c.forgetGroup()
-		}
-	}()
+	defer c.settleGroup(&err)
 	c.lastUsed = time.Now()
 	log.Printf("XHdr group '%s' field '%s' start=%d end=%d", groupName, field, start, end)
 	var id uint
@@ -842,11 +848,7 @@ func (c *BackendConn) xhdrStreamedBatch(groupName, field string, start, end int6
 	if end > groupInfo.Last {
 		return highest, ErrOutOfRange
 	}
-	defer func() {
-		if !keepsGroup(err) {
-			c.forgetGroup()
-		}
-	}()
+	defer c.settleGroup(&err)
 	c.lastUsed = time.Now()
 	//log.Printf("XHdrStreamed group '%s' field '%s' start=%d end=%d", groupName, field, start, end)
 
@@ -1860,7 +1862,10 @@ func (c *BackendConn) SwitchToModeReader() error {
 	}
 
 	c.lastUsed = time.Now()
-	c.selected = nil // innd hands a MODE READER connection to a fresh nnrpd: nothing selected
+	// innd hands a MODE READER connection to a fresh nnrpd: nothing selected. Written without
+	// c.mux like ModeReader below: the caller owns the connection while it switches (the pool
+	// holds c.mux around the switch of an idle connection; a new one is not shared yet).
+	c.selected = nil
 
 	// Send MODE READER command
 	id, err := c.sendCmd("MODE READER")
@@ -1907,7 +1912,9 @@ func (c *BackendConn) ModeStreamCode() (int, error) {
 	}
 
 	c.lastUsed = time.Now()
-	c.selected = nil // a mode switch ends what the reader session had selected
+	// a mode switch ends what the reader session had selected; written without c.mux like
+	// ModeStream below (the caller owns the connection, see SwitchToModeReader)
+	c.selected = nil
 
 	// Send MODE STREAM command
 	id, err := c.sendCmd("MODE STREAM")

@@ -145,94 +145,25 @@ func (pool *Pool) XOver(group string, start, end int64, enforceLimit bool) ([]Ov
 
 	// Perform the XOVER command
 	result, err := client.XOver(group, start, end, enforceLimit)
-	if !xoverKeepsConn(err) {
+	if err != nil {
+		if errors.Is(err, ErrInvalidCommandArg) {
+			// refused before anything was written: the connection is healthy
+			pool.Put(client)
+			return nil, err
+		}
+		if errors.Is(err, ErrNoArticlesInRange) {
+			// 423: the status line was read completely, the connection is healthy
+			pool.Put(client)
+			return nil, err
+		}
 		// Close connection on error
 		client.ForceCloseConn()
 		return nil, err
 	}
-	// Put back connection only if no error (or a harmless one)
+
+	// Put back connection only if no error
 	pool.Put(client)
-	if err != nil {
-		return nil, err
-	}
 	return result, nil
-}
-
-// xoverKeepsConn reports whether a connection stays usable after BackendConn.XOver returned
-// err: on success, an argument refused before anything was written (ErrInvalidCommandArg),
-// and a 423 (the status line was read completely). Every other error closes it.
-func xoverKeepsConn(err error) bool {
-	return err == nil || errors.Is(err, ErrInvalidCommandArg) || errors.Is(err, ErrNoArticlesInRange)
-}
-
-// HeldConn keeps one pooled connection for a series of commands of one caller (Pool.Hold), so
-// they all run on the same connection and its selected group is reused: a series of XOVER
-// windows on one group (the fetcher's start-by-date search) sends one GROUP, instead of one
-// per connection the pool hands out in between, where other groups' commands may have
-// selected another group. The connection is taken from the pool on the first command and
-// goes back on Release; a command whose error closed the connection takes a new one on the
-// next call. Not safe for concurrent use.
-type HeldConn struct {
-	pool *Pool
-	conn *BackendConn
-}
-
-// Hold returns a HeldConn of this pool; it takes no connection until its first command. The
-// caller must call Release when the series is done.
-func (pool *Pool) Hold() *HeldConn {
-	return &HeldConn{pool: pool}
-}
-
-// XOver is Pool.XOver on the held connection. Between commands the held connection gets the
-// checks Put gives a returned one (connReusable): one with unread reply data after its last
-// reply (a broken server's stray lines after a 423 or after the terminator) is closed and the
-// next command takes a fresh connection, which selects the group again.
-func (h *HeldConn) XOver(group string, start, end int64, enforceLimit bool) ([]OverviewLine, error) {
-	h.pool.mux.RLock()
-	closed := h.pool.closed
-	h.pool.mux.RUnlock()
-	if closed {
-		h.Release() // Put closes it on a closed pool
-		return nil, fmt.Errorf("connection pool is closed")
-	}
-	if h.conn != nil && !h.pool.isConnectionValid(h.conn) {
-		h.drop() // closed, marked for close or idle too long since the last command
-	}
-	if h.conn == nil {
-		client, err := h.pool.Get(MODE_READER_MV)
-		if err != nil {
-			return nil, fmt.Errorf("failed to get connection: %w", err)
-		}
-		h.conn = client
-	}
-	result, err := h.conn.XOver(group, start, end, enforceLimit)
-	if !xoverKeepsConn(err) {
-		h.drop()
-		return nil, err
-	}
-	if !h.pool.connReusable(h.conn) {
-		h.drop() // stray lines after the reply: the reply itself was complete
-	}
-	if err != nil {
-		return nil, err
-	}
-	return result, nil
-}
-
-// drop closes the held connection (ForceCloseConn: Put closes it and frees its slot) and
-// forgets it; the next command takes a fresh one.
-func (h *HeldConn) drop() {
-	h.conn.ForceCloseConn()
-	h.conn = nil
-}
-
-// Release returns the held connection to the pool (if it holds one). The HeldConn may be
-// used again afterwards; it then takes a connection anew.
-func (h *HeldConn) Release() {
-	if h.conn != nil {
-		_ = h.pool.Put(h.conn)
-		h.conn = nil
-	}
 }
 
 func (pool *Pool) XHdr(group string, header string, start, end int64) ([]HeaderLine, error) {
@@ -708,31 +639,22 @@ func (pool *Pool) logStrayClose(n int) {
 		pool.Backend.Host, pool.Backend.Port, n, total)
 }
 
-// connReusable reports whether conn may run another command: it is not marked for close and
-// still connected, and no server data sits unread after its last reply. The last reply had
-// more lines than its command allows when there is (e.g. a block after a 430, 411 or 423): the
-// next command on this connection would read them as its own reply and every later reply
-// would be off by one, so the connection must be closed; that case is counted and logged
-// (logStrayClose). Used by Put and by HeldConn between its commands.
-func (pool *Pool) connReusable(conn *BackendConn) bool {
-	conn.mux.Lock()
-	defer conn.mux.Unlock()
-	if conn.forceClose || conn.closing.Load() || !conn.IsConnected() {
-		return false
-	}
-	if n := conn.unreadReplyBytes(); n > 0 {
-		pool.logStrayClose(n)
-		return false
-	}
-	return true
-}
-
 // Put returns a connection to the pool
 func (pool *Pool) Put(conn *BackendConn) error {
 	forceClose := false
 	// Check if connection should be closed
-	if conn != nil && !pool.connReusable(conn) {
-		forceClose = true
+	if conn != nil {
+		conn.mux.Lock()
+		if conn.forceClose || conn.closing.Load() || !conn.IsConnected() {
+			forceClose = true
+		} else if n := conn.unreadReplyBytes(); n > 0 {
+			// The last reply had more lines than its command allows (e.g. a block after a
+			// 430, 411 or 423): the next command on this connection would read them as its
+			// own reply and every later reply would be off by one. Close it instead.
+			pool.logStrayClose(n)
+			forceClose = true
+		}
+		conn.mux.Unlock()
 	}
 
 	pool.mux.RLock()

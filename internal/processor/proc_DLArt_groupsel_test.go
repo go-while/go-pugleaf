@@ -1,9 +1,9 @@
 package processor
 
 // One GROUP for the start-by-date search (plan fetcher-fewer-group): FindStartArticleByDate
-// reads many XOVER windows of one group. It now holds one pool connection for the whole search
-// (nntp.HeldConn) and the connection remembers its selected group, so the search sends one
-// GROUP; before, every window sent its own GROUP. The fake is dsFake of the date-search tests
+// reads many XOVER windows of one group, one Pool.XOver each. A connection now remembers its
+// selected group, and a sequential caller gets the same idle connection back, so the search
+// sends one GROUP; before, every window sent its own GROUP. The fake is dsFake of the date-search tests
 // (127.0.0.1:0, never another host); no wall-clock assertion (testWait is a hang guard only).
 
 import (
@@ -59,21 +59,20 @@ func TestDateSearchOneGroup(t *testing.T) {
 				t.Errorf("GROUP sent %d times for %d XOVER windows, want 1", got, xovers)
 			}
 			if got := srv.Accepted(); got != 1 {
-				t.Errorf("server accepted %d connections, want 1 (one held connection)", got)
+				t.Errorf("server accepted %d connections, want 1 (the windows run one after another on the idle connection)", got)
 			}
 			if st := pool.Stats(); st.IdleConnections != st.ActiveConnections {
-				t.Errorf("pool stats %+v after the search: the held connection was not released", st)
+				t.Errorf("pool stats %+v after the search: a connection was not returned", st)
 			}
 			t.Logf("%d XOVER windows, %d GROUP", xovers, srv.Count("GROUP"))
 		})
 	}
 }
 
-// A broken server sends a stray block after a 423 window of the date search: the held
-// connection is closed (as Put closes a returned one), the next window runs on a fresh
-// connection (one GROUP there) and the search ends at the same start as against a clean
-// server. Before, the held connection was reused and the next window read the stray lines as
-// its reply, so the search failed.
+// A broken server sends a stray block after a 423 window of the date search: Put closes that
+// connection, the next window runs on a fresh connection (one GROUP there; the remembered
+// selection does not outlive the connection) and the search ends at the same start as against
+// a clean server.
 func TestDateSearchStrayAfter423(t *testing.T) {
 	newFake := func() *dsFake { return &dsFake{high: 400, holes: dsRange(100, 300)} }
 	target := dsDay(350)
