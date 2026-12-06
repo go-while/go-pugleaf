@@ -318,9 +318,28 @@ file order and does the rest as before: the counts, the group, the duplicate loo
 reservation and the hand-over to the batch writer. A shutdown signal drops the articles not
 handed over yet (they are not counted as read, and the input is not marked done).
 
+The duplicate lookup ("is this Message-ID already in its target group?") does not wait for the
+hand-over goroutine: with `-workers 2` or more the parsed articles are collected per target group
+in batches of up to 128 Message-IDs, and N lookup goroutines check one batch per query, several at
+once, while the hand-over goroutine goes on in file order with the answers. Re-reading an archive
+whose articles are mostly present no longer does one database read per article on one goroutine.
+For that the hand-over goroutine holds up to 256 × N parsed articles (at most 4096), and never
+more than about 64 MiB of them, besides the queue below. Two side effects:
+
+- A target group is created when its first article is queued for the lookup, before that article
+  is handed over. After a shutdown signal the articles still waiting are dropped, so such a group
+  can stay without articles (as it could before when the signal came during the history
+  admission wait).
+- The answer of a batch can be a little older than a lookup at hand-over time. A second copy of
+  an article (from another `-parallel` input, or far back in the same input) whose first copy was
+  committed in between then counts as `stored` instead of `present`. Only the count differs: the
+  article is never stored twice. Copies close together in one input (within 4 × the look-ahead)
+  are looked up again at hand-over time and count as before.
+
 Memory: each input holds at most 4 × N + 2 articles read ahead (a queue of 4 × N, the article
 the hand-over goroutine is at and the one the reader is queueing; the articles the workers parse
-are among them), on top of what the batch writer holds (`-max-queue`). Each one is a whole
+are among them), plus the duplicate-lookup look-ahead above (at most about 64 MiB per input), on
+top of what the batch writer holds (`-max-queue`). Each one is a whole
 article, up to `-max-article-size` (1 MiB by default; with `-max-article-size 0` there is no
 limit per article). This multiplies with `-parallel`: `-workers 64` can hold 258 articles per
 input, several hundred MiB with large articles, and `-parallel 4` four times that.

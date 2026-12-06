@@ -1189,6 +1189,60 @@ func (p *processorInput) checkArticle(article *models.Article) error {
 // touches the shared state (the reject memory, the group, the commit mark, the lookup, the
 // history reservation and ProcessImportedArticle), so only one goroutine of an input calls it.
 func (p *processorInput) handleChecked(msgid string, article *models.Article, checkErr error, group string) (bool, bool, error) {
+	return p.handle(msgid, article, checkErr, group, nil)
+}
+
+// ensureGroup creates group once per run (presenceSink): the pipeline calls it on its
+// submitter, in file order, before it looks up the first articles of the group. That can be
+// up to the pipeline's look-ahead before the first of them is handed over, so after a
+// shutdown signal a group created this way may stay without articles (pipeline.go).
+//
+// It also opens the group database here, on the submitter, as handleChecked's lookup did
+// before the lookups ran ahead: with -convert-pagesize the open converts the file, one at a
+// time per process, and a group opened while another one converts is not converted in this
+// run (convertGroupDBOnOpen). Opened by the lookup goroutines, several new groups would meet
+// that way. A failed open is not an error here: lookupPresent waits for the database or
+// reports the error, and the article then takes handleChecked's own lookup.
+func (p *processorInput) ensureGroup(group string) error {
+	s := p.sink
+	if err := s.ensure(group); err != nil {
+		return err
+	}
+	groupDB, err := s.db.GetGroupDB(group)
+	if groupDB != nil {
+		groupDB.Return()
+	}
+	if err != nil {
+		log.Printf("[MBOX-IMPORT] group database '%s' not opened before its lookups: %v", group, err)
+	}
+	return nil
+}
+
+// lookupPresent returns the set of msgids that group stores (presenceSink), with one query
+// per chunk (GroupDB.LookupMsgIdsInArticlesDB) and the same wait as handleChecked's lookup
+// while the group database is temporarily unavailable. The pipeline's lookup goroutines call
+// it at the same time, for groups ensureGroup created.
+func (p *processorInput) lookupPresent(group string, msgids []string) (map[string]bool, error) {
+	var present map[string]bool
+	err := p.sink.groupDBLookup(group, func(groupDB *database.GroupDB) (err error) {
+		present, err = groupDB.LookupMsgIdsInArticlesDB(msgids)
+		return err
+	})
+	if err != nil {
+		return nil, err
+	}
+	return present, nil
+}
+
+// handlePresent is handleChecked (checkErr nil) with the lookup done ahead (presenceSink):
+// found says whether the group stores the article.
+func (p *processorInput) handlePresent(msgid string, article *models.Article, group string, found bool) (bool, bool, error) {
+	return p.handle(msgid, article, nil, group, &found)
+}
+
+// handle is handleChecked and handlePresent: known is the answer of a lookup done ahead, nil
+// to look the message-id up here.
+func (p *processorInput) handle(msgid string, article *models.Article, checkErr error, group string, known *bool) (bool, bool, error) {
 	s := p.sink
 	if checkErr != nil {
 		// ProcessArticle refuses it the same way and remembers the id as rejected, so a
@@ -1207,25 +1261,18 @@ func (p *processorInput) handleChecked(msgid string, article *models.Article, ch
 
 	// while the group database is converted (-convert-pagesize, by another input or another
 	// process) the open or the lookup fails for a while: wait for it, not an article error
-	found, err := retryGroupDB(s.stop, group, func() (bool, error) {
-		groupDB, err := s.db.GetGroupDB(group)
+	if known == nil {
+		var found bool
+		err := s.groupDBLookup(group, func(groupDB *database.GroupDB) (err error) {
+			found, err = groupDB.LookupMsgIdInArticlesDB(msgid)
+			return err
+		})
 		if err != nil {
-			if groupDB != nil {
-				groupDB.Return()
-			}
-			return false, fmt.Errorf("open group database: %w", err)
+			return false, false, err
 		}
-		found, err := groupDB.LookupMsgIdInArticlesDB(msgid)
-		groupDB.Return()
-		if err != nil {
-			return false, fmt.Errorf("message-id lookup: %w", err)
-		}
-		return found, nil
-	})
-	if err != nil {
-		return false, false, err
+		known = &found
 	}
-	if found {
+	if *known {
 		return false, true, nil
 	}
 
@@ -1248,6 +1295,28 @@ func (p *processorInput) handleChecked(msgid string, article *models.Article, ch
 		return false, false, fmt.Errorf("process (case %d): %w", res, err)
 	}
 	return false, false, fmt.Errorf("process: unexpected case %d", res)
+}
+
+// groupDBLookup runs lookup on the database of group, waiting while it is temporarily
+// unavailable (retryGroupDB): its open fails as "open group database", lookup as
+// "message-id lookup".
+func (s *processorSink) groupDBLookup(group string, lookup func(*database.GroupDB) error) error {
+	_, err := retryGroupDB(s.stop, group, func() (bool, error) {
+		groupDB, err := s.db.GetGroupDB(group)
+		if err != nil {
+			if groupDB != nil {
+				groupDB.Return()
+			}
+			return false, fmt.Errorf("open group database: %w", err)
+		}
+		err = lookup(groupDB)
+		groupDB.Return()
+		if err != nil {
+			return false, fmt.Errorf("message-id lookup: %w", err)
+		}
+		return true, nil
+	})
+	return err
 }
 
 // retryGroupDBEvery is the pause between two attempts of retryGroupDB.

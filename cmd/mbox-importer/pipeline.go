@@ -10,15 +10,46 @@ package main
 //     (parseArticle, checkedSink.checkArticle). A worker writes only into its job.
 //   - ONE submitter takes the jobs in file order, waits until each one is parsed, and does
 //     everything that touches shared state as handleLines does it: the counts, the reject
-//     memory, the group, the commit mark, the duplicate lookup, the history reservation and
-//     ProcessImportedArticle. So the articles reach the processor in file order, as without
-//     a pipeline.
+//     memory, the group, the commit mark, the duplicate lookup (with a presenceSink: its
+//     answer, see below), the history reservation and ProcessImportedArticle. So the
+//     articles reach the processor in file order, as without a pipeline.
 //
 // Both queues are bounded, so a slow sink stops the reader. The input's import function
 // drains the pipeline (drainPipeline) before it reads a count, waits for the commits or
 // writes the summary. -workers 1 makes no pipeline: the reader runs handleLines itself.
+//
+// Presence lookups ahead (presenceSink, the real run's processorInput): the lookup whether
+// the target group already stores an article does not run on the submitter one article at a
+// time. The submitter holds up to lookAhead jobs taken off the order queue, at most about
+// maxAheadBytes of articles (taking more whenever it waits) and, as soon as one is parsed and
+// will reach the sink's lookup, adds
+// its message-id to a batch of its target group, creating the group first (ensureGroup, in
+// file order, as handleChecked does before its lookup). A batch goes to the lookup
+// goroutines (as many as workers) when it holds lookupBatchSize ids, or when the submitter
+// needs the answer for the job it is at; each batch is one query per chunk
+// (GroupDB.LookupMsgIdsInArticlesDB), several batches run at once. The submitter still
+// hands the jobs to the sink one by one in file order (handlePresent with the answer), so
+// the commit marks, the history reservation, ProcessImportedArticle (and so the article
+// numbers) and the counts stay where they were. A job without an answer (its lookup failed,
+// or the stop came) and a job whose message-id this input stored in the same group a short
+// while before (recentStored: the answer may predate that store) take the sink's own
+// lookup instead (handleChecked), as without the batches.
+//
+// Two effects of looking up ahead, both harmless to the stored data:
+//   - After the shutdown signal the jobs still in ahead are dropped, but their groups may
+//     have been created already (ensureGroup runs when a job is queued for its lookup, up to
+//     lookAhead jobs before it is handed over): such a group can stay without articles, as a
+//     group could before when the stop came in the history admission wait.
+//   - Counts only: an answer may be older than the lookup without batches would have been.
+//     A copy of an article that another -parallel input, or this input further back than
+//     recentStored remembers, handed over shortly before can get "not stored" although the
+//     first copy was committed meanwhile; it then counts as stored instead of present. It is
+//     never stored twice: ProcessImportedArticle looks it up again, and the batch writer
+//     inserts with INSERT OR IGNORE. Without batches the same could happen when the first
+//     copy was not committed yet at the lookup.
 
 import (
+	"errors"
 	"fmt"
 	"log"
 	"runtime"
@@ -35,16 +66,49 @@ const maxWorkers = 64
 // pipelineQueuePerWorker sizes both queues of a pipeline (work and order: 4 × workers each).
 // The reader waits when the order queue is full, so an input holds at most 4 × workers + 2
 // articles read but not handed to the sink: the order queue, the job the submitter is at and
-// the one the reader is queueing. A job a worker holds is always one of these.
+// the one the reader is queueing. A job a worker holds is always one of these. With a
+// presenceSink the submitter holds up to lookAhead jobs more, at most about maxAheadBytes of
+// articles (lookAheadPerWorker).
 const pipelineQueuePerWorker = 4
 
-// pipelineGoroutines counts the worker and submitter goroutines of all pipelines that have
-// not returned yet; tests read it to find a pipeline that was not drained.
+// lookupBatchSize is the most message-ids of one group that go into one presence lookup.
+const lookupBatchSize = 128
+
+// lookAheadPerWorker sizes the look-ahead of a pipeline with a presenceSink: its submitter
+// holds up to lookAheadPerWorker × workers jobs (at most maxLookAhead) besides the queues,
+// two full batches per lookup goroutine, so the lookups go on while it applies the answers.
+// maxAheadBytes bounds the same jobs by size: the submitter takes no further job while the
+// articles it holds add up to maxAheadBytes or more (header and body lines as read, one byte
+// per line end), so large articles (-max-article-size up to 1 MiB, or 0: no limit) cut the
+// look-ahead short instead of holding gigabytes per input. It always takes a job when it
+// holds none, so an article larger than the bound still goes through.
+const (
+	lookAheadPerWorker = 2 * lookupBatchSize
+	maxLookAhead       = 4096
+	maxAheadBytes      = 64 << 20
+)
+
+// aheadByteLimit is maxAheadBytes; tests lower it.
+var aheadByteLimit = maxAheadBytes
+
+// recentStoredFactor: the submitter remembers the group and message-id of every article it
+// stored for recentStoredFactor × lookAhead jobs (recentStored). A later copy of the article
+// within them is looked up again on the submitter, even when the answer of its batch says
+// "not stored": the batch may have been looked up before the first copy was committed, where
+// the lookup without batches would run after it.
+const recentStoredFactor = 4
+
+// pipelineGoroutines counts the worker, submitter and lookup goroutines of all pipelines
+// that have not returned yet; tests read it to find a pipeline that was not drained.
 var pipelineGoroutines atomic.Int64
 
 // Test hooks, nil outside tests: pipelineHoldJob runs in a worker before it parses the job
 // with sequence number seq (a test holds one there), pipelineJobParsed after it parsed it.
 var pipelineHoldJob, pipelineJobParsed func(seq int)
+
+// pipelineAheadHeld is a test hook, nil outside tests: the submitter calls it with the bytes
+// it holds in ahead each time it took a job.
+var pipelineAheadHeld func(held int)
 
 // defaultWorkers is the default of -workers: GOMAXPROCS (the CPUs the process may use, a
 // container's CPU limit included), at most 8.
@@ -61,6 +125,30 @@ type checkedSink interface {
 	checkArticle(article *models.Article) error
 	// handleChecked is the rest of Handle, with checkErr the result of checkArticle.
 	handleChecked(msgid string, article *models.Article, checkErr error, group string) (stored, present bool, err error)
+}
+
+// presenceSink is a checkedSink that can look up ahead whether a group already stores an
+// article (processorInput). The pipeline's submitter creates the group (ensureGroup), its
+// lookup goroutines look up batches of message-ids (lookupPresent) and the submitter hands
+// each article over with the answer (handlePresent), in file order.
+type presenceSink interface {
+	checkedSink
+	// ensureGroup creates group when needed, as handleChecked does before its lookup, and
+	// may open its database (processorInput: so -convert-pagesize converts the new groups
+	// one after the other, in file order); only the submitter calls it.
+	ensureGroup(group string) error
+	// lookupPresent returns the set of msgids that group stores; several goroutines call it
+	// at the same time.
+	lookupPresent(group string, msgids []string) (map[string]bool, error)
+	// handlePresent is handleChecked (checkErr nil) with found the answer of lookupPresent.
+	handlePresent(msgid string, article *models.Article, group string, found bool) (stored, present bool, err error)
+}
+
+// lookupBatch is the message-ids of one group that one lookupPresent call looks up.
+type lookupBatch struct {
+	group string
+	jobs  []*parseJob
+	sent  bool // handed to the lookup goroutines (submitter only)
 }
 
 // parseJob is one article on its way through the pipeline, or a flush marker.
@@ -85,16 +173,34 @@ type parseJob struct {
 	article  *models.Article
 	buildErr error
 	checkErr error
+
+	// presence lookup ahead (presenceSink); the submitter sets the fields up to lookDone
+	// before the batch goes to a lookup goroutine, which sets lookOK and found and then
+	// closes lookDone
+	size      int           // bytes of the article as read (presenceSink only; maxAheadBytes)
+	pos       int           // the job's place among the jobs the submitter took (pipeline.popped)
+	lookTried bool          // the submitter considered the job for a lookup (queueLookup)
+	lookBatch *lookupBatch  // the batch the message-id is in; nil: no lookup ahead
+	lookDone  chan struct{} // closed when lookOK and found are set
+	lookOK    bool          // the lookup ran without an error
+	found     bool          // the group stores the message-id
+}
+
+// wantsLookup reports whether a prepared job reaches the sink's presence lookup: it goes to
+// the sink, was built and passed the article-only checks.
+func (j *parseJob) wantsLookup() bool {
+	return j.prepared && j.bodyErr == "" && j.parse.skip == skipNone && j.buildErr == nil && j.checkErr == nil
 }
 
 // pipeline is the parallel parser of one input. It is an inputSink only so the readers can
 // take it where they take the sink; handleLines hands it the articles (submit).
 type pipeline struct {
-	in      inputSink
-	checker checkedSink // in as a checkedSink, nil when it is none
-	stop    <-chan struct{}
-	work    chan *parseJob // to the workers
-	order   chan *parseJob // to the submitter, in file order
+	in       inputSink
+	checker  checkedSink  // in as a checkedSink, nil when it is none
+	presence presenceSink // in as a presenceSink, nil when it is none (no lookups ahead)
+	stop     <-chan struct{}
+	work     chan *parseJob // to the workers
+	order    chan *parseJob // to the submitter, in file order
 	// mu guards the counters the submitter writes (Skipped, own, routed, Stored, Present,
 	// Rejected, Errors, admissionStopped) while the pipeline runs: the reader takes it when it
 	// writes or logs one of them (lockCounters). The reader's own counts (Read, Files, ...)
@@ -111,6 +217,29 @@ type pipeline struct {
 	readerTooBig int
 	cut          bool
 	cutTooBig    int
+
+	// the submitter's own state: the jobs it took off the order queue and has not applied
+	// yet, in file order (ahead; 1 job at a time without a presenceSink), and, with one, the
+	// lookups ahead
+	ahead        []*parseJob
+	aheadBytes   int                     // sum of size over ahead (maxAheadBytes)
+	lookAhead    int                     // most jobs in ahead
+	orderOpen    bool                    // the order queue is not closed yet
+	popped       int                     // jobs taken off ahead so far
+	cursor       int                     // ahead[:cursor] were considered for a lookup (scan)
+	batchSize    int                     // lookupBatchSize
+	pending      map[string]*lookupBatch // per group: the batch being filled
+	lookups      chan *lookupBatch       // to the lookup goroutines
+	lookupers    sync.WaitGroup
+	recentKeep   int            // recentStoredFactor × lookAhead
+	recentStored map[string]int // group + "\x00" + msgid -> pos of the last job that stored it
+	recentFIFO   []recentEntry  // the entries of recentStored, oldest first
+}
+
+// recentEntry is one store recentStored remembers.
+type recentEntry struct {
+	key string
+	pos int
 }
 
 // startPipeline returns the sink the reader of an input hands its articles to: a pipeline
@@ -128,9 +257,24 @@ func startPipeline(in inputSink, workers int, stop <-chan struct{}) inputSink {
 		finished: make(chan struct{}),
 	}
 	p.checker, _ = in.(checkedSink)
-	pipelineGoroutines.Add(int64(workers) + 1)
+	p.presence, _ = in.(presenceSink)
+	p.lookAhead, p.orderOpen = 1, true
+	lookupers := 0
+	if p.presence != nil {
+		lookupers = workers
+		p.lookAhead = min(workers*lookAheadPerWorker, maxLookAhead)
+		p.batchSize = lookupBatchSize
+		p.pending = make(map[string]*lookupBatch)
+		p.lookups = make(chan *lookupBatch, lookupers)
+		p.recentKeep = recentStoredFactor * p.lookAhead
+		p.recentStored = make(map[string]int)
+	}
+	pipelineGoroutines.Add(int64(workers+lookupers) + 1)
 	for range workers {
 		p.workers.Go(p.runWorker)
+	}
+	for range lookupers {
+		p.lookupers.Go(p.runLookups)
 	}
 	go p.runSubmitter()
 	return p
@@ -198,6 +342,14 @@ func flushCounters(sink inputSink) {
 func (p *pipeline) submit(c *counters, rawHead, body []string, isBinary bool, opts *runOptions) {
 	j := &parseJob{c: c, seq: p.submitted, tooBigSeen: p.readerTooBig, rawHead: rawHead, body: body, isBinary: isBinary,
 		opts: *opts, done: make(chan struct{})}
+	if p.presence != nil {
+		for _, l := range rawHead {
+			j.size += len(l) + 1
+		}
+		for _, l := range body {
+			j.size += len(l) + 1
+		}
+	}
 	p.submitted++
 	p.work <- j
 	p.order <- j
@@ -305,20 +457,245 @@ func (j *parseJob) prepare(checker checkedSink) {
 func (p *pipeline) runSubmitter() {
 	defer close(p.finished)
 	defer pipelineGoroutines.Add(-1) // before finished is closed
-	for j := range p.order {
-		if j.flushed != nil {
-			close(j.flushed)
-			continue
+	if p.presence != nil {
+		defer p.endLookups() // runs first: finish returns only after the lookup goroutines
+	}
+	for p.fill() {
+		j := p.ahead[0]
+		p.ahead[0] = nil
+		p.ahead = p.ahead[1:]
+		p.aheadBytes -= j.size
+		if p.cursor > 0 {
+			p.cursor--
 		}
-		<-j.done
-		// the stop is checked after the worker is done: a worker that saw it left the job
-		// unprepared, and the submitter sees it as well
-		if !j.prepared || p.stopped() || j.c.admissionStopped {
-			p.cutAt(j)
-			p.cancelled++
-			continue
+		j.pos = p.popped
+		p.popped++
+		p.submitOne(j)
+	}
+}
+
+// fill takes the jobs queued on the order queue into ahead, as far as canTake allows, without
+// waiting; it waits only while ahead is empty. It returns false once the order queue is closed
+// and every job was taken off ahead.
+func (p *pipeline) fill() bool {
+	for p.canTake() {
+		var j *parseJob
+		ok := true
+		if len(p.ahead) == 0 {
+			j, ok = <-p.order
+		} else {
+			select {
+			case j, ok = <-p.order:
+			default:
+				return true
+			}
 		}
-		p.apply(j)
+		if !ok {
+			p.orderOpen = false
+			break
+		}
+		p.take(j)
+	}
+	return len(p.ahead) > 0
+}
+
+// canTake reports whether the submitter takes another job off the order queue into ahead:
+// the queue is open, ahead holds fewer than lookAhead jobs and, unless it holds none, fewer
+// than aheadByteLimit bytes (maxAheadBytes). Not taking more never stalls the submitter: the
+// job it waits for is parsed by a worker and looked up by a lookup goroutine either way.
+func (p *pipeline) canTake() bool {
+	return p.orderOpen && len(p.ahead) < p.lookAhead && (len(p.ahead) == 0 || p.aheadBytes < aheadByteLimit)
+}
+
+// take appends j to ahead.
+func (p *pipeline) take(j *parseJob) {
+	p.ahead = append(p.ahead, j)
+	p.aheadBytes += j.size
+	if pipelineAheadHeld != nil {
+		pipelineAheadHeld(p.aheadBytes)
+	}
+}
+
+// submitOne applies the job taken off ahead: a flush marker is released, a job after the stop
+// dropped, any other job counted and handed to the sink, with the answer of its lookup ahead
+// when it has one.
+func (p *pipeline) submitOne(j *parseJob) {
+	if j.flushed != nil {
+		close(j.flushed)
+		return
+	}
+	p.waitFor(j.done)
+	// the stop is checked after the worker is done: a worker that saw it left the job
+	// unprepared, and the submitter sees it as well
+	if !j.prepared || p.stopped() || j.c.admissionStopped {
+		p.cutAt(j)
+		p.cancelled++
+		return
+	}
+	if p.presence != nil && j.wantsLookup() {
+		if !j.lookTried {
+			p.queueLookup(j) // taken off ahead before scan reached it
+		}
+		if j.lookBatch != nil {
+			if !j.lookBatch.sent {
+				p.dispatchAll(j.lookBatch)
+			}
+			p.waitFor(j.lookDone)
+			if p.stopped() { // the stop came during the lookup: cut here, as above
+				p.cutAt(j)
+				p.cancelled++
+				return
+			}
+		}
+	}
+	p.apply(j)
+}
+
+// waitFor waits until ch is closed. With a presenceSink it goes on meanwhile taking jobs off
+// the order queue and queueing the lookups of the parsed ones, so neither the reader nor the
+// lookup goroutines wait for the submitter.
+func (p *pipeline) waitFor(ch <-chan struct{}) {
+	if p.presence == nil {
+		<-ch
+		return
+	}
+	for {
+		p.scan()
+		var order chan *parseJob // nil: ahead is full or the queue closed, never ready
+		if p.canTake() {
+			order = p.order
+		}
+		var parsed chan struct{} // the job scan stopped at (not parsed yet)
+		if p.cursor < len(p.ahead) {
+			parsed = p.ahead[p.cursor].done
+		}
+		select {
+		case <-ch:
+			return
+		case j, ok := <-order:
+			if !ok {
+				p.orderOpen = false
+				continue
+			}
+			p.take(j)
+		case <-parsed:
+		}
+	}
+}
+
+// scan considers the jobs of ahead from the cursor on, in file order, for a lookup ahead, up
+// to the first one that is not parsed yet.
+func (p *pipeline) scan() {
+	for p.cursor < len(p.ahead) {
+		j := p.ahead[p.cursor]
+		if j.flushed == nil {
+			select {
+			case <-j.done:
+			default:
+				return
+			}
+			if !j.lookTried && j.wantsLookup() && !p.stopped() {
+				p.queueLookup(j)
+			}
+		}
+		p.cursor++
+	}
+}
+
+// queueLookup adds the message-id of a parsed job to the batch of its target group, creating
+// the group first when the batch is new; a full batch goes to the lookup goroutines. When
+// the group cannot be created the job gets no lookup ahead: handleChecked tries again and
+// reports the error as it always did. The group is created before the job is handed over:
+// when the stop drops the job, the group may stay without articles (see the top of the file).
+func (p *pipeline) queueLookup(j *parseJob) {
+	j.lookTried = true
+	group := j.parse.group
+	b := p.pending[group]
+	if b == nil {
+		if err := p.presence.ensureGroup(group); err != nil {
+			return
+		}
+		b = &lookupBatch{group: group}
+		p.pending[group] = b
+	}
+	j.lookBatch, j.lookDone = b, make(chan struct{})
+	b.jobs = append(b.jobs, j)
+	if len(b.jobs) >= p.batchSize {
+		p.dispatch(b)
+	}
+}
+
+// dispatch hands batch b to the lookup goroutines.
+func (p *pipeline) dispatch(b *lookupBatch) {
+	b.sent = true
+	delete(p.pending, b.group)
+	p.lookups <- b
+}
+
+// dispatchAll hands first, then every other batch still being filled, to the lookup
+// goroutines: the submitter needs the answer of first now.
+func (p *pipeline) dispatchAll(first *lookupBatch) {
+	p.dispatch(first)
+	for _, b := range p.pending {
+		p.dispatch(b)
+	}
+}
+
+// endLookups closes the lookup queue and waits for the lookup goroutines.
+func (p *pipeline) endLookups() {
+	close(p.lookups)
+	p.lookupers.Wait()
+}
+
+// runLookups looks up the batches it gets until the lookup queue is closed. After the stop it
+// leaves them unanswered: the submitter drops their jobs anyway.
+func (p *pipeline) runLookups() {
+	defer pipelineGoroutines.Add(-1)
+	for b := range p.lookups {
+		var present map[string]bool
+		ok := false
+		if !p.stopped() {
+			ids := make([]string, len(b.jobs))
+			for i, j := range b.jobs {
+				ids[i] = j.parse.msgid
+			}
+			var err error
+			present, err = p.presence.lookupPresent(b.group, ids)
+			ok = err == nil
+			if err != nil && !errors.Is(err, errStopped) {
+				log.Printf("[MBOX-IMPORT] lookup of %d message-id(s) in group=%s failed, each is looked up on its own: %v", len(ids), b.group, err)
+			}
+		}
+		for _, j := range b.jobs {
+			j.lookOK, j.found = ok, ok && present[j.parse.msgid]
+			close(j.lookDone)
+		}
+		// the jobs keep b (lookBatch): without this the first ones applied would keep the
+		// articles of the whole batch reachable. The submitter no longer reads b.jobs.
+		b.jobs = nil
+	}
+}
+
+// storedRecently reports whether this input stored the message-id of j in its group within
+// the last recentKeep jobs (recentStoredFactor).
+func (p *pipeline) storedRecently(j *parseJob) bool {
+	_, ok := p.recentStored[j.parse.group+"\x00"+j.parse.msgid]
+	return ok
+}
+
+// noteStored remembers that j was stored (storedRecently) and forgets the stores older than
+// recentKeep jobs.
+func (p *pipeline) noteStored(j *parseJob) {
+	key := j.parse.group + "\x00" + j.parse.msgid
+	p.recentStored[key] = j.pos
+	p.recentFIFO = append(p.recentFIFO, recentEntry{key: key, pos: j.pos})
+	for len(p.recentFIFO) > 0 && p.recentFIFO[0].pos < j.pos-p.recentKeep {
+		e := p.recentFIFO[0]
+		if p.recentStored[e.key] == e.pos {
+			delete(p.recentStored, e.key)
+		}
+		p.recentFIFO[0] = recentEntry{}
+		p.recentFIFO = p.recentFIFO[1:]
 	}
 }
 
@@ -349,6 +726,9 @@ func (p *pipeline) apply(j *parseJob) {
 		return
 	}
 	stored, present, err := p.handle(j) // not under mu: the sink may wait (history, batch queue)
+	if p.presence != nil && stored && err == nil {
+		p.noteStored(j)
+	}
 	p.mu.Lock()
 	countHandled(c, r.msgid, r.group, stored, present, err)
 	refused := c.admissionStopped
@@ -367,6 +747,11 @@ func (p *pipeline) handle(j *parseJob) (bool, bool, error) {
 	}
 	if j.buildErr != nil {
 		return false, false, fmt.Errorf("%w: %v", errRejected, j.buildErr)
+	}
+	// the answer of the lookup ahead, unless it failed or may predate a store of the same
+	// message-id by this input (then the sink looks it up itself, as without lookups ahead)
+	if j.lookBatch != nil && j.lookOK && (j.found || !p.storedRecently(j)) {
+		return p.presence.handlePresent(j.parse.msgid, j.article, j.parse.group, j.found)
 	}
 	return p.checker.handleChecked(j.parse.msgid, j.article, j.checkErr, j.parse.group)
 }
