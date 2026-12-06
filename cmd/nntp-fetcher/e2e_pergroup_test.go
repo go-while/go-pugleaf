@@ -1,0 +1,240 @@
+package main
+
+// End-to-end test of -fetch-articles-per-group: the real nntp-fetcher binary against one fake
+// provider (kit fakeserver in Store mode) whose group has 40 articles, with -max-batch 10 (the
+// smallest range) in place of 1000. The ranges a run fetched are the XHDR commands the provider
+// got; the progress comes from the progress database. Every case has its own scratch -data
+// root in t.TempDir(). Hang guards only (routeE2EWait): no step asserts a duration.
+
+import (
+	"bytes"
+	"context"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"slices"
+	"strings"
+	"sync"
+	"syscall"
+	"testing"
+	"time"
+
+	"github.com/go-while/go-pugleaf/internal/database"
+	"github.com/go-while/go-pugleaf/internal/models"
+	"github.com/go-while/nntp-testkit/fakeserver"
+	"github.com/go-while/nntp-testkit/proc"
+)
+
+const (
+	pgE2EProvider = "e2e-pergroup"
+	pgE2EGroup    = "alt.ranges"
+	pgE2EArticles = 40
+)
+
+// pgE2EEnv is one case: its data root, run directory and fake provider.
+type pgE2EEnv struct {
+	bin, host, data, run string
+	srv                  *fakeserver.Server
+}
+
+// pgE2EStart starts the fake provider (hdrLines: StoreOptions.HdrLines, may be nil) and seeds a
+// fresh data root with it as the only enabled provider and the active group pgE2EGroup.
+func pgE2EStart(t *testing.T, bin, host string, hdrLines func(conn int, group, field string, lines []string) []string) *pgE2EEnv {
+	t.Helper()
+	tmp := t.TempDir()
+	e := &pgE2EEnv{bin: bin, host: host, data: filepath.Join(tmp, "data-test-e2e-pergroup"), run: filepath.Join(tmp, "run")}
+	for _, d := range []string{e.data, e.run} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatalf("mkdir %s: %v", d, err)
+		}
+	}
+	st := fakeserver.NewStore()
+	st.AddGroup(pgE2EGroup, "per-group e2e")
+	for i := 1; i <= pgE2EArticles; i++ {
+		st.AddArticle(pgE2EGroup, routeE2EArticle("p", pgE2EGroup, i))
+	}
+	srv, err := fakeserver.Start(fakeserver.Options{Addr: "127.0.0.1:0", Store: st, StoreOpts: fakeserver.StoreOptions{HdrLines: hdrLines}, Deadline: routeE2EWait})
+	if err != nil {
+		t.Skipf("fake provider: %v", err)
+	}
+	t.Cleanup(srv.Close)
+	e.srv = srv
+	routeE2EWithDB(t, e.data, func(db *database.Database) {
+		existing, err := db.GetProviders()
+		if err != nil {
+			t.Fatalf("GetProviders: %v", err)
+		}
+		for _, p := range existing {
+			if p.Enabled {
+				p.Enabled = false
+				if err := db.SetProvider(p); err != nil {
+					t.Fatalf("disable provider %s: %v", p.Name, err)
+				}
+			}
+		}
+		if err := db.AddProvider(&models.Provider{
+			Name: pgE2EProvider, Grp: "e2e", Host: "127.0.0.1", Port: srv.Port(), SSL: false, MaxConns: 2,
+			Enabled: true, Priority: 1,
+		}); err != nil {
+			t.Fatalf("AddProvider: %v", err)
+		}
+		if err := db.InsertNewsgroup(&models.Newsgroup{Name: pgE2EGroup, Active: true, Status: "y", LowWater: 1}); err != nil {
+			t.Fatalf("InsertNewsgroup: %v", err)
+		}
+	})
+	return e
+}
+
+// args returns the fetcher arguments of a case: the scratch root, the host name, -max-batch 10.
+func (e *pgE2EEnv) args(extra ...string) []string {
+	return append([]string{"-data", e.data, "-nntphostname", e.host, "-max-batch", "10", "-group", pgE2EGroup}, extra...)
+}
+
+// fetch runs the fetcher and fails the test unless it exits with want.
+func (e *pgE2EEnv) fetch(t *testing.T, want int, extra ...string) string {
+	t.Helper()
+	out, code := proc.Run(t, proc.RunOptions{Path: e.bin, Args: e.args(extra...), Dir: e.run, Timeout: routeE2EWait})
+	if code != want {
+		t.Fatalf("nntp-fetcher %s: exit %d, want %d\n%s", strings.Join(extra, " "), code, want, routeE2ETail(out, 60))
+	}
+	return out
+}
+
+// ranges returns the article ranges of the XHDR commands the provider got, in order.
+func (e *pgE2EEnv) ranges() []string {
+	var out []string
+	for _, l := range e.srv.Lines() {
+		f := strings.Fields(l)
+		if len(f) >= 3 && strings.EqualFold(f[0], "XHDR") {
+			out = append(out, f[2])
+		}
+	}
+	return out
+}
+
+// progress returns the stored progress of the group.
+func (e *pgE2EEnv) progress(t *testing.T) int64 {
+	t.Helper()
+	return routeE2EProgress(t, e.data)[pgE2EProvider+"|"+pgE2EGroup]
+}
+
+func TestE2EFetchArticlesPerGroup(t *testing.T) {
+	if testing.Short() {
+		t.Skip("-short: builds and runs the fetcher binary")
+	}
+	if euid := os.Geteuid(); euid >= 0 && euid < 1000 {
+		t.Skipf("skipping: OpenDatabase refuses euid %d (< 1000)", euid)
+	}
+	if _, err := exec.LookPath("go"); err != nil {
+		t.Skipf("go tool not found: %v", err)
+	}
+	bin := proc.GoBuild(t, "", "github.com/go-while/go-pugleaf/cmd/nntp-fetcher", "-X main.appVersion=e2e-test")
+
+	t.Run("negative-refused", func(t *testing.T) {
+		e := pgE2EStart(t, bin, "example.org", nil)
+		out := e.fetch(t, 2, "-fetch-articles-per-group", "-1")
+		routeE2EContains(t, out, "-fetch-articles-per-group -1: must be 0")
+		if n := e.srv.Accepted(); n != 0 {
+			t.Errorf("the refused run connected to the provider %d times", n)
+		}
+	})
+
+	host, hostErr := routeE2EHostname()
+	if hostErr != nil {
+		t.Skipf("no usable -nntphostname (set PUGLEAF_E2E_HOST): %v", hostErr)
+	}
+	for _, c := range []struct {
+		name   string
+		extra  []string
+		ranges []string
+		last   int64
+	}{
+		{"unset-one-range", nil, []string{"1-10"}, 10},
+		{"25-three-ranges", []string{"-fetch-articles-per-group", "25"}, []string{"1-10", "11-20", "21-25"}, 25},
+		{"5-one-short-range", []string{"-fetch-articles-per-group", "5"}, []string{"1-5"}, 5},
+		{"0-until-caught-up", []string{"-fetch-articles-per-group", "0"}, []string{"1-10", "11-20", "21-30", "31-40"}, 40},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			e := pgE2EStart(t, bin, host, nil)
+			out := e.fetch(t, 0, c.extra...)
+			if got := e.ranges(); !slices.Equal(got, c.ranges) {
+				t.Errorf("XHDR ranges %v, want %v\noutput tail:\n%s", got, c.ranges, routeE2ETail(out, 40))
+			}
+			if got := e.progress(t); got != c.last {
+				t.Errorf("progress %d, want %d", got, c.last)
+			}
+			if got, want := e.srv.Count("ARTICLE"), int(c.last); got != want {
+				t.Errorf("%d ARTICLE commands, want %d", got, want)
+			}
+		})
+	}
+
+	// the next run continues where the budget stopped the last one
+	t.Run("next-run-continues", func(t *testing.T) {
+		e := pgE2EStart(t, bin, host, nil)
+		e.fetch(t, 0, "-fetch-articles-per-group", "15")
+		e.fetch(t, 0, "-fetch-articles-per-group", "15")
+		if got, want := e.ranges(), []string{"1-10", "11-15", "16-25", "26-30"}; !slices.Equal(got, want) {
+			t.Errorf("XHDR ranges %v, want %v", got, want)
+		}
+		if got := e.progress(t); got != 30 {
+			t.Errorf("progress %d, want 30", got)
+		}
+	})
+
+	// SIGTERM while the second range is listed: the run ends after that range, no third one
+	// starts, and the progress stands at the end of a committed range
+	t.Run("shutdown-after-current-range", func(t *testing.T) {
+		var (
+			once    sync.Once
+			started = make(chan *os.Process, 1)
+			signals = make(chan error, 1) // the result of the one SIGTERM
+		)
+		hook := func(conn int, group, field string, lines []string) []string {
+			if len(lines) > 0 && strings.HasPrefix(lines[0], "11 ") {
+				once.Do(func() {
+					select {
+					case p := <-started:
+						signals <- p.Signal(syscall.SIGTERM)
+					case <-time.After(routeE2EWait):
+						signals <- fmt.Errorf("the fetcher process was not handed over within %v", routeE2EWait)
+					}
+				})
+			}
+			return lines
+		}
+		e := pgE2EStart(t, bin, host, hook)
+		ctx, cancel := context.WithTimeout(context.Background(), routeE2EWait)
+		defer cancel()
+		cmd := exec.CommandContext(ctx, e.bin, e.args("-fetch-articles-per-group", "0")...)
+		cmd.Dir = e.run
+		var out bytes.Buffer
+		cmd.Stdout, cmd.Stderr = &out, &out
+		if err := cmd.Start(); err != nil {
+			t.Fatalf("start the fetcher: %v", err)
+		}
+		started <- cmd.Process
+		werr := cmd.Wait()
+		if ctx.Err() != nil {
+			t.Fatalf("the fetcher did not end within %v after SIGTERM\n%s", routeE2EWait, routeE2ETail(out.String(), 60))
+		}
+		select {
+		case err := <-signals:
+			if err != nil {
+				t.Fatalf("SIGTERM: %v", err)
+			}
+		case <-time.After(routeE2EWait):
+			t.Fatalf("the second range was never listed (no SIGTERM sent)\n%s", routeE2ETail(out.String(), 60))
+		}
+		t.Logf("fetcher exit after SIGTERM: %v", werr)
+		routeE2EContains(t, out.String(), "sigChan received shutdown signal")
+		got := e.ranges()
+		if len(got) != 2 || got[0] != "1-10" || got[1] != "11-20" {
+			t.Errorf("XHDR ranges %v, want [1-10 11-20] (no range after the shutdown)\n%s", got, routeE2ETail(out.String(), 40))
+		}
+		if p := e.progress(t); p != 10 && p != 20 {
+			t.Errorf("progress %d, want 10 or 20 (the end of a committed range)", p)
+		}
+	})
+}

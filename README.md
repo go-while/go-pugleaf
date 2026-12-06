@@ -156,7 +156,10 @@ Choose one method:
 
 For backfilling disable the cron job first and run `pugleaf-fetcher` directly. Each run fetches
 at most `-max-batch` articles (10-10000, default 1000) per group and then exits, so repeat it until
-the backfill is done. Like the webserver it needs `-nntphostname` on its first run and reads the
+the backfill is done, or give `-fetch-articles-per-group N`: a run then fetches up to N articles of
+each group in ranges of `-max-batch` (each range committed with its progress before the next; the
+groups take turns), `0` until every group is caught up; an N below `-max-batch` caps the one range.
+Like the webserver it needs `-nntphostname` on its first run and reads the
 databases below `-data` (default `./data`). `./pugleaf-fetcher -help` prints usage examples.
 The fetched articles of a group are written to its database in one batch when the group's run
 ends, when it has `-max-batch` articles, or when its oldest article has waited `-batch-wait`
@@ -169,6 +172,9 @@ downloads; it logs the raised value.
 ```bash
 # Initial backfill from specific date
 ./pugleaf-fetcher -group "news.*" -download-start-date 1980-01-01   # there is no end-date flag; use -max-batch to pace
+
+# Catch up a big backlog in one run: up to 1M articles per group, in ranges of -max-batch
+./pugleaf-fetcher -group "news.*" -fetch-articles-per-group 1000000
 
 # Continuous fetching (run after initial fetch)
 ./pugleaf-fetcher -group "news.*"

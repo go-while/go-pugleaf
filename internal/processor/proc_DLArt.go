@@ -1465,8 +1465,19 @@ var ErrIsEmptyGroup = fmt.Errorf("isEmptyGroup")
 // DownloadArticlesFromDate fetches articles starting from a specific date
 // Uses special progress tracking: sets progress to startArticle-1, or -1 if starting from article 1
 // This prevents DownloadArticles from using "no progress detected" logic for existing groups
+//
+// The range is at most MaxBatchSize articles, or fewer when the caller's groupInfo.FetchStart-
+// FetchEnd is a smaller range (the fetcher's -fetch-articles-per-group below -max-batch). When
+// it returns, groupInfo.FetchStart-FetchEnd is the range it fetched (or tried), so the caller
+// can continue from there.
 func (proc *Processor) DownloadArticlesFromDate(groupName string, startDate time.Time, DLParChan chan struct{}, progressDB *database.ProgressDB, groupInfo *nntp.GroupInfo, shutdownChan <-chan struct{}) error {
 	//log.Printf("DownloadArticlesFromDate: Starting download from date %s for group '%s'", startDate.Format("2006-01-02"), groupName)
+
+	// the range size, read before FindStartArticleByDate uses FetchStart/FetchEnd for its search
+	rangeSize := MaxBatchSize
+	if groupInfo.FetchStart > 0 && groupInfo.FetchEnd >= groupInfo.FetchStart && groupInfo.FetchEnd-groupInfo.FetchStart+1 < rangeSize {
+		rangeSize = groupInfo.FetchEnd - groupInfo.FetchStart + 1
+	}
 
 	// Find the starting article number based on date
 	startArticle, err := proc.FindStartArticleByDate(groupName, startDate, groupInfo)
@@ -1520,10 +1531,11 @@ func (proc *Processor) DownloadArticlesFromDate(groupName string, startDate time
 
 	// Calculate download range: start from found article, end at current group last or startArticle + MaxBatch
 	downloadStart := startArticle
-	downloadEnd := startArticle + MaxBatchSize - 1
+	downloadEnd := startArticle + rangeSize - 1
 	if downloadEnd > groupInfo.Last {
 		downloadEnd = groupInfo.Last
 	}
+	groupInfo.FetchStart, groupInfo.FetchEnd = downloadStart, downloadEnd // the range of this run, for the caller
 	if common.WantShutdown() {
 		log.Printf("DownloadArticlesFromDate: common.WantShutdown(): stopping")
 		return fmt.Errorf("shutdown requested")
