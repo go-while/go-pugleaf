@@ -405,3 +405,167 @@ func TestCliGroupSelHeldConn(t *testing.T) {
 		return ps.ActiveConnections > 0 && ps.IdleConnections == ps.ActiveConnections
 	})
 }
+
+// A held connection whose reply had stray lines after it (a block after a 423, a line after
+// the XOVER terminator) is closed as Put would close it: the next held window takes a fresh
+// connection, selects the group there and reads its own reply. Before, the held connection
+// was reused and the next window read the leftover lines as its reply.
+func TestCliGroupSelHeldConnStrayLines(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		lines    []string
+		from, to int64
+		want     error
+	}{
+		{"block after a 423", []string{"423 no articles in that range", "stray line", "."}, 10, 20, ErrNoArticlesInRange},
+		{"line after the terminator", []string{"224 overview follows",
+			"1\tsubject 1\tstray@test.invalid\tMon, 02 Jan 2006 15:04:05 +0000\t<1.stray.reply@fakeserver.invalid>\t\t100\t5",
+			".", "stray line"}, 1, 1, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// only the first window's exact line is faulted (a fault per command would hit the
+			// fresh connection's first XOVER as well)
+			st := cliFakeNewStore()
+			cliQuirkFill(st, strayGroup, 1, 3)
+			s := cliStoreServer(t, st, cliFakeStoreOpts{}, cliFakeFaults{
+				OverrideLine: map[string][]string{fmt.Sprintf("XOVER %d-%d", tc.from, tc.to): tc.lines},
+			})
+			pool := strayPool(t, s)
+			h := pool.Hold()
+			defer h.Release()
+			err := cliQuirkRun(t, "held XOver with the stray lines", func() error {
+				_, err := h.XOver(strayGroup, tc.from, tc.to, false)
+				return err
+			})
+			if (tc.want == nil && err != nil) || (tc.want != nil && !errors.Is(err, tc.want)) {
+				t.Fatalf("held XOver with the stray lines: err %v, want %v", err, tc.want)
+			}
+			var ovs []OverviewLine
+			if err := cliQuirkRun(t, "held XOver after the stray lines", func() error {
+				var err error
+				ovs, err = h.XOver(strayGroup, 1, 3, false)
+				return err
+			}); err != nil {
+				t.Fatalf("held XOver after the stray lines: %v (the connection read the leftover lines)", err)
+			}
+			if got := cliQuirkNums(ovs); !slices.Equal(got, []int64{1, 2, 3}) {
+				t.Fatalf("held XOver after the stray lines: articles %v, want [1 2 3]", got)
+			}
+			strayWantNewConn(t, pool, 2)
+			if got := len(cliQuirkCmdLines(s, "GROUP")); got != 2 {
+				t.Fatalf("%d GROUP commands, want 2 (one per connection)", got)
+			}
+		})
+	}
+}
+
+// Release twice is harmless (the second does nothing), and a HeldConn whose pool was closed
+// while it held a connection closes that connection on Release and refuses further commands.
+func TestCliGroupSelHeldConnRelease(t *testing.T) {
+	st := cliFakeNewStore()
+	cliQuirkFill(st, "rel.group", 1, 5)
+	s := cliStoreServer(t, st, cliFakeStoreOpts{}, cliFakeFaults{})
+	pool := cliQuirkPool(t, s)
+	held := func(h *HeldConn) error {
+		t.Helper()
+		return cliQuirkRun(t, "held XOver", func() error { _, err := h.XOver("rel.group", 1, 5, false); return err })
+	}
+
+	h := pool.Hold()
+	h.Release() // nothing held yet
+	if err := held(h); err != nil {
+		t.Fatalf("held XOver: %v", err)
+	}
+	h.Release()
+	h.Release()
+	cliSessWaitStats(t, pool, "one idle connection after a double Release", func(ps PoolStats) bool {
+		return ps.ActiveConnections == 1 && ps.IdleConnections == 1
+	})
+
+	// the pool is closed while h2 holds a connection
+	h2 := pool.Hold()
+	if err := held(h2); err != nil {
+		t.Fatalf("held XOver before the close: %v", err)
+	}
+	if err := cliQuirkRun(t, "ClosePool", pool.ClosePool); err != nil {
+		t.Fatalf("ClosePool: %v", err)
+	}
+	h2.Release()
+	h2.Release()
+	cliSessWaitStats(t, pool, "no connection left after Release on the closed pool", func(ps PoolStats) bool {
+		return ps.ActiveConnections == 0
+	})
+	if err := held(h2); err == nil {
+		t.Fatal("held XOver on the closed pool: no error")
+	}
+	if err := held(h); err == nil {
+		t.Fatal("held XOver of a released HeldConn on the closed pool: no error")
+	}
+}
+
+// A 211 that names another group than the one asked for returns its counts as before, but the
+// selection is not remembered: the next XOVER sends GROUP again. A 211 without the group name
+// is an error as before and is not remembered either.
+func TestCliGroupSelReplyNamesOtherGroup(t *testing.T) {
+	t.Run("other group", func(t *testing.T) {
+		s := newCliFakeServer(t, cliFakeOpts{Script: []cliFakeStep{
+			{Expect: "GROUP asked.group", Reply: []string{"211 3 1 3 other.group"}},
+			{Expect: "GROUP asked.group", Reply: []string{"211 3 1 3 other.group"}},
+			{Expect: "XOVER 1-3", Reply: []string{"423 no articles in that range"}},
+			{Expect: "GROUP asked.group", Reply: []string{"211 3 1 3 asked.group"}},
+			{Expect: "XOVER 1-3", Reply: []string{"423 no articles in that range"}},
+			{Expect: "XOVER 1-3", Reply: []string{"423 no articles in that range"}},
+		}})
+		c, err := cliDial(t, s, nil)
+		if err != nil {
+			t.Fatalf("dial: %v", err)
+		}
+		var gi *GroupInfo
+		if err := cliQuirkRun(t, "SelectGroup", func() error { var err error; gi, _, err = c.SelectGroup("asked.group"); return err }); err != nil {
+			t.Fatalf("SelectGroup: %v", err)
+		}
+		if gi.Name != "asked.group" || gi.Count != 3 || gi.First != 1 || gi.Last != 3 {
+			t.Fatalf("SelectGroup: %+v, want the counts 3 1-3 under the asked name", gi)
+		}
+		if c.selected != nil {
+			t.Fatalf("selected %+v after a 211 naming another group, want none", c.selected)
+		}
+		xover := func() {
+			t.Helper()
+			if err := cliQuirkRun(t, "XOver", func() error { _, err := c.XOver("asked.group", 1, 3, false); return err }); !errors.Is(err, ErrNoArticlesInRange) {
+				t.Fatalf("XOver: err %v, want ErrNoArticlesInRange", err)
+			}
+		}
+		xover() // GROUP again (other.group again: not remembered), XOVER
+		xover() // GROUP again, now the asked group: remembered
+		xover() // no GROUP
+		if m := s.Mismatches(); len(m) != 0 {
+			t.Fatalf("Mismatches() = %q", m)
+		}
+	})
+	t.Run("no group name", func(t *testing.T) {
+		s := newCliFakeServer(t, cliFakeOpts{Script: []cliFakeStep{
+			{Expect: "GROUP asked.group", Reply: []string{"211 3 1 3"}},
+			{Expect: "GROUP asked.group", Reply: []string{"211 3 1 3 asked.group"}},
+		}})
+		c, err := cliDial(t, s, nil)
+		if err != nil {
+			t.Fatalf("dial: %v", err)
+		}
+		if err := cliQuirkRun(t, "SelectGroup", func() error { _, _, err := c.SelectGroup("asked.group"); return err }); err == nil {
+			t.Fatal("SelectGroup with a 211 without group name: no error")
+		}
+		if c.selected != nil {
+			t.Fatalf("selected %+v after a 211 without group name, want none", c.selected)
+		}
+		if err := cliQuirkRun(t, "SelectGroup", func() error { _, _, err := c.SelectGroup("asked.group"); return err }); err != nil {
+			t.Fatalf("SelectGroup: %v", err)
+		}
+		if c.selected == nil || c.selected.Name != "asked.group" {
+			t.Fatalf("selected %+v after a matching 211, want asked.group", c.selected)
+		}
+		if m := s.Mismatches(); len(m) != 0 {
+			t.Fatalf("Mismatches() = %q", m)
+		}
+	})
+}

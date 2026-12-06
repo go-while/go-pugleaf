@@ -124,8 +124,11 @@ type BackendConn struct {
 	// selected, or not known). Commands that only need a group selected (XOVER, XHDR) send
 	// GROUP only when another group (or none) is selected or the article numbers they ask
 	// for lie above its Last (selectGroupFor); an explicit SelectGroup always sends GROUP.
-	// It is cleared on every GROUP failure, a failed command after it, LISTGROUP, a MODE
-	// switch, a (re)connect and a force-close. Guarded by mux.
+	// It is set only when the 211 names the group that was asked for. It is cleared on every
+	// GROUP failure, a failed XOVER/XHDR (except a 423), LISTGROUP, a MODE switch, a
+	// (re)connect and a force-close. Commands by message-id (ARTICLE, HEAD, BODY, STAT) leave
+	// it as it is, failed or not: they do not change the selected group (RFC 3977 6.2), and
+	// the pool closes a connection whose reply could not be read. Guarded by mux.
 	selected *GroupInfo
 
 	// counters hold the octets this connection moved in both directions, the

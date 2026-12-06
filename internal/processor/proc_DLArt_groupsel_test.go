@@ -69,6 +69,61 @@ func TestDateSearchOneGroup(t *testing.T) {
 	}
 }
 
+// A broken server sends a stray block after a 423 window of the date search: the held
+// connection is closed (as Put closes a returned one), the next window runs on a fresh
+// connection (one GROUP there) and the search ends at the same start as against a clean
+// server. Before, the held connection was reused and the next window read the stray lines as
+// its reply, so the search failed.
+func TestDateSearchStrayAfter423(t *testing.T) {
+	newFake := func() *dsFake { return &dsFake{high: 400, holes: dsRange(100, 300)} }
+	target := dsDay(350)
+	want, err := dsFind(t, newFake(), target)
+	if err != nil {
+		t.Fatalf("clean search: %v", err)
+	}
+
+	f := newFake()
+	f.stray423.Store(1)
+	srv := fakeserver.New(t, fakeserver.Options{Deadline: testWait, Handler: f.handle})
+	pool := nntp.NewPool(&nntp.BackendConfig{
+		Host:               srv.Host(),
+		Port:               srv.Port(),
+		MaxConns:           2,
+		ConnectTimeout:     30 * time.Second,
+		AuthFailureBackoff: -1,
+		Provider:           &config.Provider{Name: "date-search-stray", Host: srv.Host(), Port: srv.Port()},
+	})
+	t.Cleanup(func() { _ = pool.ClosePool() })
+	proc := &Processor{Pool: pool}
+	gi := &nntp.GroupInfo{Name: dsGroup, Count: f.last() - int64(len(f.holes)), First: 1, Last: f.last()}
+	done := make(chan struct{})
+	var got int64
+	go func() {
+		defer close(done)
+		got, err = proc.FindStartArticleByDate(dsGroup, target, gi)
+	}()
+	select {
+	case <-done:
+	case <-time.After(testWait):
+		t.Fatalf("FindStartArticleByDate still running after %v", testWait)
+	}
+	if err != nil {
+		t.Fatalf("FindStartArticleByDate with a stray block after a 423: %v", err)
+	}
+	if f.stray423.Load() >= 0 {
+		t.Fatal("no 423 window was served: the test needs one")
+	}
+	if got != want {
+		t.Errorf("start %d, want %d (as against the clean server)", got, want)
+	}
+	if n := srv.Accepted(); n != 2 {
+		t.Errorf("server accepted %d connections, want 2 (the stray connection closed, one fresh)", n)
+	}
+	if n := srv.Count("GROUP"); n != 2 {
+		t.Errorf("GROUP sent %d times, want 2 (one per connection)", n)
+	}
+}
+
 // dsRange returns the numbers from..to as a set.
 func dsRange(from, to int64) map[int64]bool {
 	m := make(map[int64]bool, to-from+1)

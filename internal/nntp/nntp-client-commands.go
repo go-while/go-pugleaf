@@ -11,6 +11,8 @@ import (
 	"net/textproto"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/go-while/go-pugleaf/internal/common"
@@ -372,20 +374,25 @@ func (c *BackendConn) forgetGroup() {
 	c.mux.Unlock()
 }
 
-// keepsGroup reports whether the connection's selected group stays known after a command
-// that needed it returned err: on success, and on a 423 (the status line was read, the
-// selection is unchanged). Every other error forgets it (the pool closes such a connection
-// anyway; this keeps the state right for a caller that does not).
+// keepsGroup reports whether the connection's selected group stays known after an XOVER or
+// XHDR that needed it returned err: on success, and on a 423 (the status line was read, the
+// selection is unchanged). Every other error of these commands forgets it (the pool closes
+// such a connection anyway; this keeps the state right for a caller that does not). Commands
+// by message-id do not touch the selection (see BackendConn.selected).
 func keepsGroup(err error) bool {
 	return err == nil || errors.Is(err, ErrNoArticlesInRange)
 }
 
 // selectGroupLocked sends GROUP and remembers the answer as the connection's selected group;
-// on any failure the selected group is cleared. The caller holds c.mux.
+// on any failure the selected group is cleared. A 211 that names another group than the one
+// asked for (compared exactly: RFC 3977 newsgroup names are case-sensitive) still returns its
+// counts as before, but is not remembered: the next XOVER/XHDR sends GROUP again. The caller
+// holds c.mux.
 func (c *BackendConn) selectGroupLocked(groupName string) (gi *GroupInfo, code int, err error) {
 	c.selected = nil // until a 211 is parsed: a failed or unreadable GROUP leaves it unknown
+	remember := false
 	defer func() {
-		if err == nil && gi != nil {
+		if remember && err == nil && gi != nil {
 			cp := *gi
 			c.selected = &cp
 		}
@@ -435,6 +442,12 @@ func (c *BackendConn) selectGroupLocked(groupName string) (gi *GroupInfo, code i
 
 	//log.Printf("Selected group '%s' with %d articles (range: %d-%d)", groupName, count, first, last)
 
+	if parts[3] == groupName {
+		remember = true
+	} else {
+		logGroupNameMismatch(c.Backend.providerLabel(), groupName, parts[3])
+	}
+
 	return &GroupInfo{
 		Name:  groupName,
 		Count: count,
@@ -442,6 +455,34 @@ func (c *BackendConn) selectGroupLocked(groupName string) (gi *GroupInfo, code i
 		Last:  last,
 		//PostingOK: true, // Assume posting is OK unless we know otherwise
 	}, code, nil
+}
+
+// groupMismatchLogged holds "provider\x00group" of the 211 replies with another group name
+// that were logged already (once per provider and group); groupMismatchLogCap bounds it.
+var (
+	groupMismatchLogged sync.Map
+	groupMismatchCount  atomic.Int64
+)
+
+const groupMismatchLogCap = 1000
+
+// logGroupNameMismatch logs, once per provider and group (at most groupMismatchLogCap
+// groups), that a GROUP reply named another group than the one asked for.
+func logGroupNameMismatch(provider, asked, answered string) {
+	if _, seen := groupMismatchLogged.Load(provider + "\x00" + asked); seen {
+		return
+	}
+	n := groupMismatchCount.Add(1)
+	if n > groupMismatchLogCap {
+		return
+	}
+	if _, seen := groupMismatchLogged.LoadOrStore(provider+"\x00"+asked, struct{}{}); seen {
+		return
+	}
+	log.Printf("[NNTP-CLIENT] provider '%s': GROUP %s answered with group '%s': selection not remembered, every XOVER/XHDR sends GROUP again", provider, asked, answered)
+	if n == groupMismatchLogCap {
+		log.Printf("[NNTP-CLIENT] %d GROUP name mismatches logged: further ones are not logged", n)
+	}
 }
 
 // XOver retrieves overview data for a range of articles
