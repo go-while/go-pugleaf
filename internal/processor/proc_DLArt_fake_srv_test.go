@@ -143,6 +143,14 @@ type dlFake struct {
 	// lists, in the order it lists them: out of order, twice. nil: as they are.
 	xhdrOrder func(nums []int64) []int64
 
+	// xhdrReply: the reply lines (written in one write) of an XHDR whose arguments are the
+	// key, e.g. "message-id 221-1220" -> a 423 with stray lines after it. nil: the store's.
+	xhdrReply map[string][]string
+	// xhdrLate: lines written after the reply of an XHDR with these arguments, only when the
+	// next command of the connection has been read (before its reply): stray lines that
+	// arrive in a later segment, after the client sent its next command.
+	xhdrLate map[string][]string
+
 	// deadline bounds the endless writer; 0: dlFakeDeadline.
 	deadline time.Duration
 
@@ -178,10 +186,15 @@ func (f *dlFake) handle(c *fakeserver.Conn) {
 	}
 	authOK := f.user == ""
 	group := ""
+	var late []string // xhdrLate lines due before the next reply
 	for {
 		line, err := c.ReadLine()
 		if err != nil {
 			return
+		}
+		if late != nil {
+			_ = c.WriteLines(late...)
+			late = nil
 		}
 		fields := strings.Fields(line)
 		if len(fields) == 0 {
@@ -213,6 +226,9 @@ func (f *dlFake) handle(c *fakeserver.Conn) {
 			group = f.group(c, args, group)
 		case "XHDR":
 			f.xhdr(c, group, args)
+			if l, ok := f.xhdrLate[strings.Join(args, " ")]; ok {
+				late = l
+			}
 		case "ARTICLE":
 			if !f.article(c, group, args) {
 				authOK = false // the 480 ended this connection's login
@@ -280,6 +296,10 @@ func (f *dlFake) xhdr(c *fakeserver.Conn, group string, args []string) {
 	}
 	if len(args) != 2 {
 		_ = c.WriteLines("501 syntax error")
+		return
+	}
+	if r, ok := f.xhdrReply[strings.Join(args, " ")]; ok {
+		_ = c.WriteLines(r...)
 		return
 	}
 	if !strings.EqualFold(args[0], "message-id") {
