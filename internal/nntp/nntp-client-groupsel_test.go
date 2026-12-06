@@ -13,6 +13,7 @@ package nntp
 import (
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 	"sync"
@@ -497,4 +498,197 @@ func TestCliGroupSelReplyNamesOtherGroup(t *testing.T) {
 			t.Fatalf("Mismatches() = %q", m)
 		}
 	})
+}
+
+// groupSelAffinityServer is a store server with groups (5 articles each) whose GROUP sequence
+// per connection is recorded (the GroupNumbers hook; only GROUP and LISTGROUP call it here).
+func groupSelAffinityServer(t *testing.T, groups ...string) (*cliFakeServer, func() map[int][]string) {
+	t.Helper()
+	var mu sync.Mutex
+	seq := make(map[int][]string)
+	st := cliFakeNewStore()
+	for _, g := range groups {
+		cliQuirkFill(st, g, 1, 5)
+	}
+	nums := cliFakeGroupNums(func(conn int, g cliFakeGroup) cliFakeGroup {
+		mu.Lock()
+		seq[conn] = append(seq[conn], g.Name)
+		mu.Unlock()
+		return g
+	})
+	s := cliStoreServer(t, st, cliFakeStoreOpts{GroupNumbers: nums}, cliFakeFaults{})
+	return s, func() map[int][]string {
+		mu.Lock()
+		defer mu.Unlock()
+		out := make(map[int][]string, len(seq))
+		for k, v := range seq {
+			out[k] = append([]string(nil), v...)
+		}
+		return out
+	}
+}
+
+// groupSelCounts returns how often each group was selected, over all connections.
+func groupSelCounts(seq map[int][]string) map[string]int {
+	out := make(map[string]int)
+	for _, gs := range seq {
+		for _, g := range gs {
+			out[g]++
+		}
+	}
+	return out
+}
+
+// The pool hands a group command the idle connection that has the group selected: the check
+// of three groups (one connection each, while slots are free) and then their XOVER/XHDR need
+// no further GROUP. With every slot taken, a fourth group takes the least recently returned
+// idle connection and switches it with one GROUP; the group it replaced is selected again on
+// its next command (on the then least recently returned connection).
+func TestCliGroupSelPoolAffinity(t *testing.T) {
+	s, seq := groupSelAffinityServer(t, "aff.a", "aff.b", "aff.c", "aff.d")
+	cfg := cliBackend(s)
+	cfg.MaxConns = 3
+	cfg.AuthFailureBackoff = -1
+	pool := NewPool(cfg)
+	t.Cleanup(func() { _ = pool.ClosePool() })
+	check := func(g string) {
+		t.Helper()
+		if err := cliQuirkRun(t, "SelectGroup "+g, func() error { _, err := pool.SelectGroup(g); return err }); err != nil {
+			t.Fatalf("SelectGroup %s: %v", g, err)
+		}
+	}
+	xover := func(g string) {
+		t.Helper()
+		if err := cliQuirkRun(t, "XOver "+g, func() error { _, err := pool.XOver(g, 1, 5, false); return err }); err != nil {
+			t.Fatalf("XOver %s: %v", g, err)
+		}
+	}
+	for _, g := range []string{"aff.a", "aff.b", "aff.c"} {
+		check(g)
+	}
+	groupSelStream(t, pool, "aff.a", 1, 5)
+	xover("aff.b")
+	xover("aff.c")
+	xover("aff.a")
+	if got := groupSelCounts(seq()); !maps.Equal(got, map[string]int{"aff.a": 1, "aff.b": 1, "aff.c": 1}) {
+		t.Fatalf("GROUP counts %v, want one per group (sequences %v)", got, seq())
+	}
+	if n := s.Accepted(); n != 3 {
+		t.Fatalf("server accepted %d connections, want 3 (one per group while slots are free)", n)
+	}
+
+	// idle now, oldest first: b, c, a. d takes b's connection; b then takes c's.
+	check("aff.d")
+	xover("aff.b")
+	xover("aff.d")
+	xover("aff.a")
+	want := map[string]int{"aff.a": 1, "aff.b": 2, "aff.c": 1, "aff.d": 1}
+	if got := groupSelCounts(seq()); !maps.Equal(got, want) {
+		t.Fatalf("GROUP counts %v, want %v (sequences %v)", got, want, seq())
+	}
+	if n := s.Accepted(); n != 3 {
+		t.Fatalf("server accepted %d connections, want 3 (MaxConns)", n)
+	}
+}
+
+// A command that needs no group (ARTICLE by message-id) takes an idle connection and leaves
+// its selection as it is: the group's next XOVER on it sends no GROUP.
+func TestCliGroupSelPoolArticleKeepsSelection(t *testing.T) {
+	s, seq := groupSelAffinityServer(t, "keep.a")
+	pool := cliQuirkPool(t, s)
+	xover := func(what string) {
+		t.Helper()
+		if err := cliQuirkRun(t, what, func() error { _, err := pool.XOver("keep.a", 1, 5, false); return err }); err != nil {
+			t.Fatalf("%s: %v", what, err)
+		}
+	}
+	xover("XOver")
+	id := "<2.keep.a@fakeserver.invalid>"
+	if err := cliQuirkRun(t, "GetArticle", func() error { _, err := pool.GetArticle(&id, false); return err }); err != nil {
+		t.Fatalf("GetArticle %s: %v", id, err)
+	}
+	xover("XOver after ARTICLE")
+	if got := groupSelCounts(seq()); got["keep.a"] != 1 {
+		t.Fatalf("GROUP keep.a sent %d times, want 1 (sequences %v)", got["keep.a"], seq())
+	}
+	if n := s.Accepted(); n != 1 {
+		t.Fatalf("server accepted %d connections, want 1", n)
+	}
+}
+
+// Six groups worked on in parallel over three connections (one check each, then rounds of
+// XHDR stream, XOVER windows and ARTICLE): connections switch groups, but no connection ever
+// selects the group it has selected already, and at most MaxConns connections are open.
+func TestCliGroupSelPoolParallelGroups(t *testing.T) {
+	groups := []string{"par.a", "par.b", "par.c", "par.d", "par.e", "par.f"}
+	s, seq := groupSelAffinityServer(t, groups...)
+	cfg := cliBackend(s)
+	cfg.MaxConns = 3
+	cfg.AuthFailureBackoff = -1
+	pool := NewPool(cfg)
+	t.Cleanup(func() { _ = pool.ClosePool() })
+
+	errs := make(chan error, len(groups))
+	var wg sync.WaitGroup
+	for _, g := range groups {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			// the check: SelectGroup always sends GROUP, once per group as in a fetcher pass
+			if _, err := pool.SelectGroup(g); err != nil {
+				errs <- fmt.Errorf("SelectGroup %s: %w", g, err)
+				return
+			}
+			for round := 0; round < 3; round++ {
+				ch := make(chan HeaderLine, 8)
+				done := make(chan struct{})
+				var ids []string
+				go func() {
+					defer close(done)
+					for h := range ch {
+						ids = append(ids, h.Value)
+					}
+				}()
+				err := pool.XHdrFetchRange(g, 1, 5, ch, nil)
+				<-done
+				if err != nil {
+					errs <- fmt.Errorf("XHdrFetchRange %s: %w", g, err)
+					return
+				}
+				for w := int64(1); w <= 5; w += 2 {
+					if _, err := pool.XOver(g, w, w+1, false); err != nil {
+						errs <- fmt.Errorf("XOver %s: %w", g, err)
+						return
+					}
+				}
+				for _, id := range ids[:2] {
+					if _, err := pool.GetArticle(&id, false); err != nil {
+						errs <- fmt.Errorf("GetArticle %s: %w", id, err)
+						return
+					}
+				}
+			}
+		}()
+	}
+	if err := cliQuirkRun(t, "parallel groups", func() error { wg.Wait(); return nil }); err != nil {
+		t.Fatal(err)
+	}
+	close(errs)
+	for err := range errs {
+		t.Error(err)
+	}
+	for conn, gs := range seq() {
+		for i := 1; i < len(gs); i++ {
+			if gs[i] == gs[i-1] {
+				t.Errorf("connection %d selected %s twice in a row (sequence %v)", conn, gs[i], gs)
+			}
+		}
+	}
+	if n := s.MaxOpen(); n > 3 {
+		t.Errorf("%d connections open at once, want at most 3 (MaxConns)", n)
+	}
+	if st := pool.Stats(); st.ActiveConnections > 3 || st.IdleConnections != st.ActiveConnections {
+		t.Errorf("pool stats %+v: want at most 3 active, all idle at the end", st)
+	}
+	t.Logf("GROUP counts %v over %d connections", groupSelCounts(seq()), s.Accepted())
 }

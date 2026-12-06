@@ -185,8 +185,9 @@ func TestE2EFetchOneGroupPerConnection(t *testing.T) {
 	// The shape of the provider's trace: one range of 2269 numbers (-max-batch 15000,
 	// -fetch-articles-per-group 0) listed in XHDR windows of 1000, then the ARTICLEs; and two
 	// empty groups whose check finds nothing to fetch.
-	// Before the fix every XHDR window sent its own GROUP (4 GROUP alt.fan.pst on two
-	// connections at least, 3 of them on the XHDR connection).
+	// Before the fix every XHDR window sent its own GROUP (4 GROUP alt.fan.pst, 3 of them in a
+	// row on the XHDR connection). The pool hands the XHDR stream the idle connection the check
+	// selected the group on, so every group is selected exactly once.
 	t.Run("ranges", func(t *testing.T) {
 		e := gsE2EStart(t, bin, host, 3,
 			gsE2EGroup{name: "alt.fan.pst", n: 2269},
@@ -202,9 +203,9 @@ func TestE2EFetchOneGroupPerConnection(t *testing.T) {
 			t.Errorf("%d ARTICLE commands, want 2269", got)
 		}
 		sel := e.selects(t)
-		// one GROUP by the check, at most one more on the connection the XHDR stream got
-		if n := sel["alt.fan.pst"]; n < 1 || n > 2 {
-			t.Errorf("GROUP alt.fan.pst sent %d times, want 1 or 2 (check, XHDR connection)", n)
+		// the check selects it; the XHDR stream gets that connection back from the pool
+		if n := sel["alt.fan.pst"]; n != 1 {
+			t.Errorf("GROUP alt.fan.pst sent %d times, want exactly 1 (the check; the XHDR stream reuses its connection)", n)
 		}
 		for _, g := range []string{"alt.fan.pst.d", "alt.fan.porkins"} {
 			if n := sel[g]; n != 1 {
@@ -230,8 +231,8 @@ func TestE2EFetchOneGroupPerConnection(t *testing.T) {
 			t.Fatalf("%d XOVER windows, want several (the test needs a multi-window search)\noutput tail:\n%s", xovers, routeE2ETail(out, 40))
 		}
 		sel := e.selects(t)
-		if got := sel["alt.dated"]; got < 1 || got > 3 {
-			t.Errorf("GROUP alt.dated sent %d times for %d XOVER windows and the XHDR range, want 1 to 3 (check, search connection, XHDR connection)", got, xovers)
+		if got := sel["alt.dated"]; got != 1 {
+			t.Errorf("GROUP alt.dated sent %d times for %d XOVER windows and the XHDR range, want exactly 1 (the check; search and XHDR reuse its connection)", got, xovers)
 		}
 		if got := routeE2EProgress(t, e.data)[gsE2EProvider+"|alt.dated"]; got != n {
 			t.Errorf("progress of alt.dated %d, want %d", got, n)
@@ -240,5 +241,28 @@ func TestE2EFetchOneGroupPerConnection(t *testing.T) {
 			t.Errorf("%d ARTICLE commands, want at least %d (from the start date on)", got, n-200+1)
 		}
 		t.Logf("%d XOVER windows, %d GROUP, %d ARTICLE", xovers, sel["alt.dated"], e.srv.Count("ARTICLE"))
+	})
+
+	// Five groups downloaded in parallel (-download-max-par 4) over three connections, two
+	// ranges each: a connection may switch groups (more groups than connections), but never
+	// selects the group it has selected already (selects checks that per connection).
+	t.Run("parallel-groups", func(t *testing.T) {
+		groups := []gsE2EGroup{{name: "par.a", n: 150}, {name: "par.b", n: 150}, {name: "par.c", n: 150}, {name: "par.d", n: 150}, {name: "par.e", n: 150}}
+		e := gsE2EStart(t, bin, host, 3, groups...)
+		e.fetch(t, "-max-batch", "100", "-fetch-articles-per-group", "0", "-download-max-par", "4", "-group", "par.*")
+		sel := e.selects(t)
+		prog := routeE2EProgress(t, e.data)
+		for _, g := range groups {
+			if sel[g.name] < 1 {
+				t.Errorf("GROUP %s never sent", g.name)
+			}
+			if got := prog[gsE2EProvider+"|"+g.name]; got != int64(g.n) {
+				t.Errorf("progress of %s %d, want %d", g.name, got, g.n)
+			}
+		}
+		if got := e.srv.Count("ARTICLE"); got != 5*150 {
+			t.Errorf("%d ARTICLE commands, want %d", got, 5*150)
+		}
+		t.Logf("GROUP per group: %v", sel)
 	})
 }
