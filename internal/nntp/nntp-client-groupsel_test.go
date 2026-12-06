@@ -655,8 +655,9 @@ func TestCliGroupSelPoolParallelGroups(t *testing.T) {
 					errs <- fmt.Errorf("XHdrFetchRange %s: %w", g, err)
 					return
 				}
+				// windows within Last (5): a window above it selects again for fresh counts
 				for w := int64(1); w <= 5; w += 2 {
-					if _, err := pool.XOver(g, w, w+1, false); err != nil {
+					if _, err := pool.XOver(g, w, min(w+1, 5), false); err != nil {
 						errs <- fmt.Errorf("XOver %s: %w", g, err)
 						return
 					}
