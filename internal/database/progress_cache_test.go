@@ -1,11 +1,28 @@
 package database
 
 import (
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 )
+
+// progressDSN never yields a URI authority ("file://host/..."): a path starting with "//" is
+// cleaned to one slash; '?' and '#' in the path are escaped.
+func TestProgressDSNPath(t *testing.T) {
+	for path, wantPrefix := range map[string]string{
+		"//srv/data/progress.db/progress.db": "file:/srv/data/progress.db/progress.db?",
+		"/var/lib//x/progress.db":            "file:/var/lib/x/progress.db?",
+		"data/progress.db/progress.db":       "file:data/progress.db/progress.db?",
+		"/tmp/a?b#c/progress.db":             "file:/tmp/a%3Fb%23c/progress.db?",
+	} {
+		got := progressDSN(path)
+		if !strings.HasPrefix(got, wantPrefix) || strings.HasPrefix(got, "file://") {
+			t.Errorf("progressDSN(%q) = %q, want prefix %q", path, got, wantPrefix)
+		}
+	}
+}
 
 // progress.db is opened with WAL, a busy timeout, synchronous=NORMAL on every connection of
 // its pool (the fetcher's many parallel groups and processes no longer get SQLITE_BUSY at once).

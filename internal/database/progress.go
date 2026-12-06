@@ -102,9 +102,11 @@ const progressMaxConns = 4
 // SQLite instead of failing at once into the app-level retry), synchronous=NORMAL (safe with
 // WAL) and _txlock=immediate (every transaction takes the write lock at BEGIN, so two writers
 // never deadlock on a lock upgrade). The mattn driver hands every "file:" DSN to SQLite's
-// URI parser, so the path is escaped (as queueDSN of internal/feed does).
+// URI parser, so the path is escaped (as queueDSN of internal/feed does), and cleaned first: a
+// path starting with "//" (a -data of "//srv/data") would read as "file://srv/..." with "srv"
+// as the URI authority, which SQLite refuses.
 func progressDSN(path string) string {
-	return "file:" + (&url.URL{Path: path}).EscapedPath() +
+	return "file:" + (&url.URL{Path: filepath.Clean(path)}).EscapedPath() +
 		"?_busy_timeout=30000&_journal_mode=WAL&_synchronous=NORMAL&_txlock=immediate"
 }
 
@@ -125,10 +127,10 @@ func (p *ProgressDB) clock() time.Time {
 // tables are not cached.
 //
 // Once loaded, the map is the truth for its provider: this assumes that no other process
-// writes the same provider's progress while this one runs (the fetcher runs from cron under
-// a flock; a -reset-progress run or a second fetcher of the same provider must not overlap
-// it). Call it before the progress database is used concurrently; the nntp-fetcher calls it
-// right after opening.
+// writes the same provider's progress while this one uses it. The nntp-fetcher enforces that
+// with a per-provider lock file held by every fetch pass and every -reset-progress (its
+// lockProvider); a caller without such a lock must not enable the cache. Call it before the
+// progress database is used concurrently; the nntp-fetcher calls it right after opening.
 func (p *ProgressDB) EnableProviderCache() {
 	p.cacheMu.Lock()
 	p.cacheOn = true

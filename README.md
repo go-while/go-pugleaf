@@ -156,11 +156,19 @@ Choose one method:
 
 For backfilling disable the cron job first and run `pugleaf-fetcher` directly. Each run fetches
 at most `-max-batch` articles (10-10000, default 1000) per group and then exits, so repeat it until
-the backfill is done, or give `-fetch-articles-per-group N`: a run then fetches up to N articles of
-each group in ranges of `-max-batch` (each range committed with its progress before the next; the
-groups take turns), `0` until every group is caught up; an N below `-max-batch` caps the one range.
+the backfill is done, or give `-fetch-articles-per-group N`: a run then covers at most N article
+numbers of each group (numbers without an article count too) in ranges of `-max-batch` (each range
+committed with its progress before the next; the groups take turns), `0` until every group is
+caught up; an N below `-max-batch` caps the one range. Unset it is `-max-batch` (one range; a range
+cut short by an XHDR continuation limit gets a second, short one). With `0` one run, and the cron
+lock around it, can stay busy for a long time.
 Like the webserver it needs `-nntphostname` on its first run and reads the
 databases below `-data` (default `./data`). `./pugleaf-fetcher -help` prints usage examples.
+The fetch progress lives in `<data>/progress.db/progress.db` in SQLite WAL mode (kept in the
+file): back it up together with its `-wal` and `-shm` files, and give every process that opens
+it (fetcher, webserver) write access to that directory. A fetch pass and `-reset-progress` hold a
+lock per provider there (`fetch-provider-*.lock`): a second fetcher of the same provider skips
+that provider's pass, and `-reset-progress` exits with code 1 while a run of that provider holds it.
 The fetched articles of a group are written to its database in one batch when the group's run
 ends, when it has `-max-batch` articles, or when its oldest article has waited `-batch-wait`
 (default 2 minutes), never because of the total over all groups (articles left over after a

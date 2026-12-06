@@ -7,11 +7,16 @@ import (
 	"github.com/go-while/go-pugleaf/internal/nntp"
 )
 
-// -fetch-articles-per-group: how many articles of a group one run covers. A run fetches a group
-// in ranges of at most -max-batch articles; every range writes its progress after its commit
-// barrier as before. Unset it is -max-batch (one range per group and run, the old behaviour),
-// 0 means until the group is caught up, a larger N gives several ranges until N articles are
-// covered, a smaller N caps the single range at N.
+// -fetch-articles-per-group: how many article NUMBERS of a group one run covers (numbers the
+// provider has no article for count too). A run fetches a group in ranges of at most -max-batch
+// numbers; every range writes its progress after its commit barrier as before. Unset it is
+// -max-batch (one range per group and run, the old behaviour; a range cut short by an XHDR
+// continuation limit is followed by a second, short range up to -max-batch numbers), 0 means
+// until the group is caught up, a larger N gives several ranges until N numbers are covered, a
+// smaller N caps the single range at N.
+
+// rangeLogEvery: a group that gets many ranges in one run logs its progress every this many.
+const rangeLogEvery = 10
 
 // articlesPerGroup returns the per-group budget of a run from -fetch-articles-per-group (set
 // tells whether it was given) and the clamped -max-batch, or an error for a negative value.
@@ -66,12 +71,16 @@ func nextGroupRange(start, cursor, last, covered, perGroup, maxBatch int64) (nSt
 // groupWork hands the download workers of a pass their next range: the groups the check
 // workers queue on todo (TodoQ) and the follow-up ranges the workers hand back with Done.
 //
-// Follow-up ranges go to the tail of a FIFO, and todo is always tried first: every group of
-// the pass gets its first range before any group gets a second one while the check workers
-// still queue groups, and the follow-ups then take turns. A big group (or many with
-// -fetch-articles-per-group 0) therefore never holds a download worker for the whole run while
-// other groups wait, and each range is still at most -max-batch. The FIFO holds at most one
-// entry per group (a group's next range is queued only after its range ended).
+// Follow-up ranges go to the tail of a FIFO, and todo is always tried first: a worker takes a
+// follow-up only when no newly checked group is waiting on todo at that moment. So while the
+// check workers keep todo filled, new groups go first; when todo runs empty (the check side is
+// slower, or it finished queuing) the follow-ups run, in turns. "Every group gets its first
+// range before any group gets a second" is therefore not promised; first ranges only win when
+// they are already on todo.
+// A big group (or many with -fetch-articles-per-group 0) therefore never holds a download
+// worker for the whole run while other groups wait, and each range is still at most
+// -max-batch. The FIFO holds at most one entry per group (a group's next range is queued only
+// after its range ended).
 //
 // Next returns false once todo is closed and drained, the FIFO is empty and no handed-out range
 // can queue a follow-up any more (or stop is closed), so the download workers end exactly as

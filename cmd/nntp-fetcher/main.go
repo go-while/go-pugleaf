@@ -67,9 +67,15 @@ func showUsageExamples() {
 	fmt.Println("                                        (rescan from that date, ignoring the stored progress)")
 	fmt.Println("  ./pugleaf-fetcher -fetch-active-only=false   (download ONLY the inactive groups)")
 	fmt.Println("  ./pugleaf-fetcher -group alt.test -fetch-articles-per-group 100000")
-	fmt.Println("                                        (catch up faster: up to 100000 articles of each group in this run,")
-	fmt.Println("                                        in ranges of -max-batch, each committed with its progress)")
-	fmt.Println("  ./pugleaf-fetcher -fetch-articles-per-group 0   (fetch every group until it is caught up)")
+	fmt.Println("                                        (catch up faster: at most 100000 article NUMBERS of each group in this")
+	fmt.Println("                                        run, in ranges of -max-batch, each committed with its progress)")
+	fmt.Println("  ./pugleaf-fetcher -fetch-articles-per-group 0   (fetch every group until it is caught up: one run, and")
+	fmt.Println("                                        a cron lock around it, can then stay busy for a long time)")
+	fmt.Println()
+	fmt.Println("Progress database (<data>/progress.db/progress.db, WAL mode, kept in the file): back it up together")
+	fmt.Println("with its -wal and -shm files; every process that opens it (fetcher, web) needs write access to that")
+	fmt.Println("directory. A fetch pass and -reset-progress hold a lock per provider there (fetch-provider-*.lock):")
+	fmt.Println("a second run of the same provider skips that provider's pass, -reset-progress exits with code 1.")
 	fmt.Println()
 	fmt.Println("Newsgroup list update (the primary or -provider; only groups that provider may serve")
 	fmt.Println("by the routing; new groups are added as inactive):")
@@ -86,8 +92,9 @@ func showUsageExamples() {
 	fmt.Println()
 	fmt.Println("Tuning (defaults in brackets):")
 	fmt.Println("  -max-batch N           articles per group range (and per database batch), clamped to 10-10000 [1000]")
-	fmt.Println("  -fetch-articles-per-group N  articles per group and run, in ranges of -max-batch; N below -max-batch")
-	fmt.Println("                         caps the one range, 0 = until the group is caught up, negative is refused [-max-batch]")
+	fmt.Println("  -fetch-articles-per-group N  at most N article numbers per group and run, in ranges of -max-batch;")
+	fmt.Println("                         N below -max-batch caps the one range, 0 = until the group is caught up, negative")
+	fmt.Println("                         is refused [-max-batch: one range; after an XHDR continuation limit a second short one]")
 	fmt.Println("  -max-batch-threads N   newsgroup batches processed concurrently, 1-1024 [4]")
 	fmt.Println("  -no-threading          store articles without threading them (no threads, thread_cache or reply_count")
 	fmt.Println("                         updates); run recover-db -rebuild-threads per group later [false]")
@@ -123,7 +130,7 @@ func main() {
 		maxBatchThreads    = flag.Int("max-batch-threads", 4, "Limit how many newsgroup batches will be processed concurrently (1-1024); more can eat your memory and disk IO!")
 		noThreading        = flag.Bool("no-threading", false, "store articles without threading them (no threads, thread_cache or reply_count updates): less disk I/O during catch-up fetches; the web view shows the new articles in threads only after recover-db -rebuild-threads (or -reorder-by-datesent) for each fetched group")
 		maxBatch           = flag.Int("max-batch", 1000, "Maximum number of articles to fetch per group range (one range per group and run unless -fetch-articles-per-group) and to write in one batch (10-10000; values above 10000 are clamped to 10000; the database writes at least 100 per batch)")
-		perGroupFlag       = flag.Int("fetch-articles-per-group", 0, "articles of each group one run covers, in ranges of at most -max-batch (each range is committed and writes its progress before the next starts): N above -max-batch fetches several ranges until N articles are covered or the group is caught up, N below -max-batch caps the single range at N, 0 = until the group is caught up; negative values are refused (default when not given: the value of -max-batch, one range per group and run)")
+		perGroupFlag       = flag.Int("fetch-articles-per-group", 0, "at most N article NUMBERS of each group per run (numbers without an article count too), in ranges of at most -max-batch (each range is committed and writes its progress before the next starts): N above -max-batch fetches several ranges until N numbers are covered or the group is caught up, N below -max-batch caps the single range at N, 0 = until the group is caught up (a run, and a cron lock around it, can then stay busy for a long time); negative values are refused (default when not given: the value of -max-batch, one range per group and run, plus a second short range when an XHDR continuation limit cut the first one short)")
 		maxQueued          = flag.Int("max-queue", 1280, "Limit db_batch to have max N articles queued over all newsgroups (producers wait above 80 %; with -batch-wait above 3s raised to at least 5/4 x -download-max-par x -max-batch, at most 100000)")
 		batchWait          = flag.Duration("batch-wait", 120*time.Second, "longest a group's fetched articles wait before they are written to its database: each group is written on its own when it has -max-batch articles, its oldest pending article waited this long, or its run ends (commit barrier), never because of the total over all groups (0 = the default batch wait of 3s; at most 4/5 of the 5m commit timeout)")
 		fetchNewsgroup     = flag.String("group", "", "Newsgroups to fetch: one or more patterns separated by space, ',' or ';', each a name, 'prefix.*' (final wildcard) or '$all' (default: empty = all groups once up to -max-batch)")
@@ -216,9 +223,9 @@ func main() {
 	case perGroup == 0:
 		log.Printf("[FETCHER]: -fetch-articles-per-group 0: each group is fetched in ranges of %d until it is caught up", *maxBatch)
 	case perGroup > int64(*maxBatch):
-		log.Printf("[FETCHER]: -fetch-articles-per-group %d: up to %d articles per group in ranges of %d", perGroup, perGroup, *maxBatch)
+		log.Printf("[FETCHER]: -fetch-articles-per-group %d: up to %d article numbers per group in ranges of %d", perGroup, perGroup, *maxBatch)
 	case perGroup < int64(*maxBatch):
-		log.Printf("[FETCHER]: -fetch-articles-per-group %d: one range of at most %d articles per group", perGroup, perGroup)
+		log.Printf("[FETCHER]: -fetch-articles-per-group %d: one range of at most %d article numbers per group", perGroup, perGroup)
 	}
 
 	// -group: several patterns (space, ',' or ';'); 'tin.*,lists.*' used to be one prefix
@@ -271,8 +278,8 @@ func main() {
 	defer progressDB.Close()
 	// Serve the progress reads from memory: each provider's whole progress table is loaded
 	// once, on its pass's first read; writes still go to the database first. This relies on
-	// no other process writing the same provider's progress while this run lasts (the cron
-	// flock around the fetcher; see EnableProviderCache).
+	// no other process writing the same provider's progress meanwhile: every pass and every
+	// -reset-progress holds that provider's lock (lockProvider).
 	progressDB.EnableProviderCache()
 
 	// Set up cross-platform signal handling for graceful shutdown. Listen at once: a
@@ -368,6 +375,18 @@ func main() {
 		if err != nil {
 			log.Fatalf("[FETCHER]: -reset-progress: %v", err)
 		}
+		// a fetcher running this provider's pass serves its progress from memory and would
+		// write over the reset: refuse while it holds the provider lock (a log.Fatalf below
+		// exits with it held: the kernel drops it with the process)
+		unlockProvider, err := lockProvider(*dataDir, rp.Name)
+		if err != nil {
+			log.Printf("[FETCHER]: -reset-progress refused: %v; run it again when that run has ended", err)
+			if err := progressDB.Close(); err != nil {
+				log.Printf("[FETCHER]: Failed to close progress database: %v", err)
+			}
+			fetcherShutdown(db)
+			os.Exit(1)
+		}
 		// decision D-O1: a wildcard -group resets only the groups with that prefix
 		log.Printf("[FETCHER]: Resetting download progress to %d for %d newsgroups (%s) on provider '%s'", *resetProgress, len(newsgroups), sel, rp.Name)
 		for _, ng := range newsgroups {
@@ -376,6 +395,7 @@ func main() {
 				log.Fatalf("Failed to update progress for provider '%s' group '%s': %v", rp.Name, ng.Name, err)
 			}
 		}
+		unlockProvider()
 		log.Printf("[FETCHER]: Download progress reset completed.")
 		os.Exit(0)
 	}
@@ -504,6 +524,16 @@ func main() {
 		if len(passes) > 1 {
 			log.Printf("[FETCHER-ROUTE]: pass %d/%d: provider '%s' with %d groups", i+1, len(passes), ps.provider.Name, len(ps.groups))
 		}
+		// The provider lock for the whole pass (its progress is served from memory): another
+		// fetcher running this provider, or a -reset-progress of it, holds it. Only this pass
+		// is skipped, not the run: the other providers' passes do not depend on it, and a
+		// later run fetches the skipped groups.
+		unlockProvider, err := lockProvider(*dataDir, ps.pool.Backend.Provider.Name)
+		if err != nil {
+			log.Printf("[FETCHER-ROUTE]: provider '%s': pass skipped (%d groups): %v", ps.pool.Backend.Provider.Name, len(ps.groups), err)
+			closeFetchPools([]*nntp.Pool{ps.pool})
+			continue
+		}
 		// Pass reset: every pass gets the processor on its pool and a fresh batch queue
 		// (the previous pass closed its GetQ). The previous pass's goroutines that read
 		// processor.Batch or proc.Pool have all ended (runPass joins them).
@@ -511,6 +541,7 @@ func main() {
 		bq := processor.NewBatchQueue()
 		processor.Batch = bq
 		st := runPass(proc, ps.pool, bq, ps.groups, opts)
+		unlockProvider()
 		closeFetchPools([]*nntp.Pool{ps.pool})
 		totals.add(st)
 	}
@@ -643,6 +674,7 @@ func runPass(proc *processor.Processor, pool *nntp.Pool, bq *processor.BatchQueu
 		select {
 		case bq.TodoQ <- groupInfo:
 		case <-common.ShutdownChan:
+		case <-db.StopChan: // the download workers quit on a DB shutdown: never block on TodoQ
 		}
 	}
 	var wgCheck sync.WaitGroup
@@ -795,6 +827,8 @@ func runPass(proc *processor.Processor, pool *nntp.Pool, bq *processor.BatchQueu
 				case bq.TodoQ <- groupInfo:
 				case <-common.ShutdownChan:
 					continue // the download workers stop: drain Check until the feeder closes it
+				case <-db.StopChan:
+					continue // the download workers quit on a DB shutdown: never block on TodoQ
 				}
 				log.Printf("[FETCHER]: TodoQ '%s' toFetch=%d start=%d end=%d", *ng, toFetch, start, end)
 				//time.Sleep(time.Second * 2)
@@ -883,6 +917,7 @@ func runPass(proc *processor.Processor, pool *nntp.Pool, bq *processor.BatchQueu
 	// in it had its first range already, so its next ones continue from the progress.
 	work := newGroupWork(bq.TodoQ)
 	covered := make(map[string]int64)
+	rangesRun := make(map[string]int) // completed ranges per group in this pass (progress log)
 	// followUp returns gi's next range of this run after its range FetchStart-FetchEnd ended
 	// without error (nil: the group is done for this run), from the progress that range wrote.
 	followUp := func(gi *nntp.GroupInfo) *nntp.GroupInfo {
@@ -898,9 +933,14 @@ func runPass(proc *processor.Processor, pool *nntp.Pool, bq *processor.BatchQueu
 		done := covered[gi.Name]
 		start, end, done, ok := nextGroupRange(gi.FetchStart, cursor, gi.Last, done, o.articlesPerGroup, processor.MaxBatchSize)
 		covered[gi.Name] = done
+		rangesRun[gi.Name]++
+		n := rangesRun[gi.Name]
 		mux.Unlock()
 		if !ok {
 			return nil
+		}
+		if n%rangeLogEvery == 0 { // a long catch-up (-fetch-articles-per-group 0) stays visible
+			log.Printf("[FETCHER]: '%s': %d ranges in this run, %d article numbers covered, at %d of %d", gi.Name, n, done, cursor, gi.Last)
 		}
 		// the worker is done with gi: it carries the next range (groupWork hands it to one worker)
 		gi.FetchStart, gi.FetchEnd = start, end
@@ -1035,12 +1075,6 @@ func runPass(proc *processor.Processor, pool *nntp.Pool, bq *processor.BatchQueu
 				}
 				return nil, false
 			}
-		}
-		if err != nil {
-			if err != processor.ErrUpToDate {
-				log.Printf("DownloadArticles9 failed: %v", err)
-			}
-			return nil, false
 		}
 		// the first range (a date start included: DownloadArticlesFromDate leaves
 		// the range it fetched in FetchStart-FetchEnd) ended without error

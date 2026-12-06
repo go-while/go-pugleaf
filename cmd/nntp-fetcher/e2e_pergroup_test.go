@@ -1,10 +1,13 @@
+//go:build unix
+
 package main
 
-// End-to-end test of -fetch-articles-per-group: the real nntp-fetcher binary against one fake
-// provider (kit fakeserver in Store mode) whose group has 40 articles, with -max-batch 10 (the
-// smallest range) in place of 1000. The ranges a run fetched are the XHDR commands the provider
-// got; the progress comes from the progress database. Every case has its own scratch -data
-// root in t.TempDir(). Hang guards only (routeE2EWait): no step asserts a duration.
+// End-to-end test of -fetch-articles-per-group and the per-provider lock (unix: flock): the
+// real nntp-fetcher binary against one fake provider (kit fakeserver in Store mode) whose group
+// has 40 articles, with -max-batch 10 (the smallest range) in place of 1000. The ranges a run
+// fetched are the XHDR commands the provider got; the progress comes from the progress
+// database. Every case has its own scratch -data root in t.TempDir(). Hang guards only
+// (routeE2EWait): no step asserts a duration.
 
 import (
 	"bytes"
@@ -169,6 +172,36 @@ func TestE2EFetchArticlesPerGroup(t *testing.T) {
 			}
 		})
 	}
+
+	// the per-provider lock (held here as a running fetcher would hold it): a -reset-progress
+	// of that provider is refused (exit 1), a fetch run skips its pass; once released both work
+	t.Run("provider-lock", func(t *testing.T) {
+		e := pgE2EStart(t, bin, host, nil)
+		release, err := lockProvider(e.data, pgE2EProvider)
+		if err != nil {
+			t.Fatalf("lockProvider: %v", err)
+		}
+		out := e.fetch(t, 1, "-reset-progress", "5")
+		routeE2EContains(t, out, "-reset-progress refused: provider '"+pgE2EProvider+"'", errProviderBusy.Error())
+		routeE2ELacks(t, out, "Download progress reset completed")
+		out = e.fetch(t, 0)
+		routeE2EContains(t, out, "[FETCHER-ROUTE]: provider '"+pgE2EProvider+"': pass skipped (1 groups)")
+		if got := e.ranges(); len(got) != 0 {
+			t.Errorf("the skipped pass listed %v", got)
+		}
+		if p, ok := routeE2EProgress(t, e.data)[pgE2EProvider+"|"+pgE2EGroup]; ok {
+			t.Errorf("progress %d written while another process held the provider lock", p)
+		}
+		release()
+		e.fetch(t, 0, "-reset-progress", "5")
+		if got := e.progress(t); got != 5 {
+			t.Errorf("progress after the reset %d, want 5", got)
+		}
+		e.fetch(t, 0)
+		if got, want := e.ranges(), []string{"6-15"}; !slices.Equal(got, want) {
+			t.Errorf("XHDR ranges after the reset %v, want %v", got, want)
+		}
+	})
 
 	// the next run continues where the budget stopped the last one
 	t.Run("next-run-continues", func(t *testing.T) {
