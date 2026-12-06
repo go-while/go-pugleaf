@@ -243,6 +243,11 @@ func main() {
 		os.Exit(1)
 	}
 	defer progressDB.Close()
+	// Serve the progress reads from memory: each provider's whole progress table is loaded
+	// once, on its pass's first read; writes still go to the database first. This relies on
+	// no other process writing the same provider's progress while this run lasts (the cron
+	// flock around the fetcher; see EnableProviderCache).
+	progressDB.EnableProviderCache()
 
 	// Set up cross-platform signal handling for graceful shutdown. Listen at once: a
 	// signal during the provider/newsgroup setup (a slow remote LIST) must not sit in
@@ -671,14 +676,12 @@ func runPass(proc *processor.Processor, pool *nntp.Pool, bq *processor.BatchQueu
 				if o.downloadStartDate != "" {
 					lastArticle = -1
 				} else {
-					mux.Lock()
+					// ProgressDB is safe for concurrent use: no pass mutex around the read
 					lastArticle, err = progressDB.GetLastArticle(providerName, *ng)
 					if err != nil || lastArticle < -1 {
 						log.Printf("[FETCHER]: Failed to get last article for group '%s' from provider '%s': %v", *ng, providerName, err)
-						mux.Unlock()
 						continue
 					}
-					mux.Unlock()
 				}
 				switch lastArticle {
 				case 0:

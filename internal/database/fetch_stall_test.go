@@ -15,7 +15,10 @@ func TestFetchStalls(t *testing.T) {
 	}
 	defer p.Close()
 	const provider, group = "upstream", "test.stall"
+	// a fixed time for every row this test writes: the retry rows of CheckpointStalled are
+	// due at its now argument, those of UpdateFetchProgress at the database's clock (p.now)
 	now := time.Date(2026, 12, 4, 12, 0, 0, 0, time.UTC)
+	p.now = func() time.Time { return now }
 
 	want := func(start int64, n int) {
 		t.Helper()
