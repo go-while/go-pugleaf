@@ -20,7 +20,7 @@ func TestDateSearchOneGroup(t *testing.T) {
 		name string
 		f    *dsFake
 	}{
-		{"plain", &dsFake{}},
+		{"plain", &dsFake{high: 2000}},
 		// holes and unreadable Dates make the search read wide and left windows as well
 		{"holes", &dsFake{high: 400, holes: dsRange(150, 260), badDate: map[int64]bool{120: true, 300: true}}},
 	} {
