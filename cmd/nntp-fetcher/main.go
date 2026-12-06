@@ -36,7 +36,7 @@ func showUsageExamples() {
 	fmt.Println("\n=== NNTP Fetcher (cmd/nntp-fetcher, built as build/pugleaf-fetcher) ===")
 	fmt.Println("Downloads articles from the enabled providers into the local database, and")
 	fmt.Println("can add groups from a provider's newsgroup list to the database.")
-	fmt.Println("Each run fetches at most -max-batch articles per group and then exits (run it from cron).")
+	fmt.Println("Each run fetches at most -max-batch articles per group (or -fetch-articles-per-group) and then exits (run it from cron).")
 	fmt.Println("For newsgroup analysis use cmd/nntp-analyze instead.")
 	fmt.Println()
 	fmt.Println("All flags: ./pugleaf-fetcher -h")
@@ -66,6 +66,18 @@ func showUsageExamples() {
 	fmt.Println("  ./pugleaf-fetcher -group alt.test -download-start-date 2024-12-31")
 	fmt.Println("                                        (rescan from that date, ignoring the stored progress)")
 	fmt.Println("  ./pugleaf-fetcher -fetch-active-only=false   (download ONLY the inactive groups)")
+	fmt.Println("  ./pugleaf-fetcher -group alt.test -fetch-articles-per-group 100000")
+	fmt.Println("                                        (catch up faster: at most 100000 article NUMBERS of each group in this")
+	fmt.Println("                                        run, in ranges of -max-batch, each committed with its progress)")
+	fmt.Println("  ./pugleaf-fetcher -fetch-articles-per-group 0   (fetch every group until it is caught up: one run, and")
+	fmt.Println("                                        a cron lock around it, can then stay busy for a long time)")
+	fmt.Println()
+	fmt.Println("Progress database (<data>/progress.db/progress.db, WAL mode, kept in the file): back it up with")
+	fmt.Println("sqlite3 progress.db \".backup copy.db\" or with the fetchers stopped, never by copying the files while")
+	fmt.Println("a fetcher runs; every process that opens it (fetcher, web) needs write access to that directory.")
+	fmt.Println("A fetch pass and -reset-progress hold a lock per provider there (fetch-provider-*.lock, flock; none")
+	fmt.Println("on platforms without flock): a second run of the same provider skips that provider's pass (logged,")
+	fmt.Println("the run still exits 0), -reset-progress exits with code 1.")
 	fmt.Println()
 	fmt.Println("Newsgroup list update (the primary or -provider; only groups that provider may serve")
 	fmt.Println("by the routing; new groups are added as inactive):")
@@ -81,7 +93,10 @@ func showUsageExamples() {
 	fmt.Println("  Without -group, or with '$all', it resets EVERY group in the database. Values <= 0 do nothing.")
 	fmt.Println()
 	fmt.Println("Tuning (defaults in brackets):")
-	fmt.Println("  -max-batch N           articles per group and run (and per database batch), clamped to 10-10000 [1000]")
+	fmt.Println("  -max-batch N           articles per group range (and per database batch), clamped to 10-10000 [1000]")
+	fmt.Println("  -fetch-articles-per-group N  at most N article numbers per group and run, in ranges of -max-batch;")
+	fmt.Println("                         N below -max-batch caps the one range, 0 = until the group is caught up, negative")
+	fmt.Println("                         is refused [-max-batch: one range; after an XHDR continuation limit a second short one]")
 	fmt.Println("  -max-batch-threads N   newsgroup batches processed concurrently, 1-1024 [4]")
 	fmt.Println("  -no-threading          store articles without threading them (no threads, thread_cache or reply_count")
 	fmt.Println("                         updates); run recover-db -rebuild-threads per group later [false]")
@@ -116,7 +131,8 @@ func main() {
 	var (
 		maxBatchThreads    = flag.Int("max-batch-threads", 4, "Limit how many newsgroup batches will be processed concurrently (1-1024); more can eat your memory and disk IO!")
 		noThreading        = flag.Bool("no-threading", false, "store articles without threading them (no threads, thread_cache or reply_count updates): less disk I/O during catch-up fetches; the web view shows the new articles in threads only after recover-db -rebuild-threads (or -reorder-by-datesent) for each fetched group")
-		maxBatch           = flag.Int("max-batch", 1000, "Maximum number of articles to fetch per group and run and to write in one batch (10-10000; values above 10000 are clamped to 10000; the database writes at least 100 per batch)")
+		maxBatch           = flag.Int("max-batch", 1000, "Maximum number of articles to fetch per group range (one range per group and run unless -fetch-articles-per-group) and to write in one batch (10-10000; values above 10000 are clamped to 10000; the database writes at least 100 per batch)")
+		perGroupFlag       = flag.Int("fetch-articles-per-group", 0, "at most N article NUMBERS of each group per run (numbers without an article count too), in ranges of at most -max-batch (each range is committed and writes its progress before the next starts): N above -max-batch fetches several ranges until N numbers are covered or the group is caught up, N below -max-batch caps the single range at N, 0 = until the group is caught up (a run, and a cron lock around it, can then stay busy for a long time); negative values are refused (default when not given: the value of -max-batch, one range per group and run, plus a second short range when an XHDR continuation limit cut the first one short)")
 		maxQueued          = flag.Int("max-queue", 1280, "Limit db_batch to have max N articles queued over all newsgroups (producers wait above 80 %; with -batch-wait above 3s raised to at least 5/4 x -download-max-par x -max-batch, at most 100000)")
 		batchWait          = flag.Duration("batch-wait", 120*time.Second, "longest a group's fetched articles wait before they are written to its database: each group is written on its own when it has -max-batch articles, its oldest pending article waited this long, or its run ends (commit barrier), never because of the total over all groups (0 = the default batch wait of 3s; at most 4/5 of the 5m commit timeout)")
 		fetchNewsgroup     = flag.String("group", "", "Newsgroups to fetch: one or more patterns separated by space, ',' or ';', each a name, 'prefix.*' (final wildcard) or '$all' (default: empty = all groups once up to -max-batch)")
@@ -159,6 +175,16 @@ func main() {
 		fmt.Fprintf(os.Stderr, "[FETCHER]: %v\n", err)
 		os.Exit(2)
 	}
+	perGroupSet := false // -fetch-articles-per-group given (0 means "until caught up", unset -max-batch)
+	flag.Visit(func(f *flag.Flag) {
+		if f.Name == "fetch-articles-per-group" {
+			perGroupSet = true
+		}
+	})
+	if _, err := articlesPerGroup(*perGroupFlag, perGroupSet, *maxBatch); err != nil {
+		fmt.Fprintf(os.Stderr, "[FETCHER]: %v\n", err)
+		os.Exit(2)
+	}
 	if !database.ValidSQLitePageSize(*pageSize) || !database.ValidSQLitePageSize(*histPageSize) || *convertPSMaxMB < 0 || *convertPSMinMB < 0 {
 		fmt.Fprintf(os.Stderr, "[FETCHER]: -sqlite-page-size %d and -history-page-size %d must be powers of two in %d-%d, -convert-pagesize-min-mb %d / -max-mb %d must not be negative\n",
 			*pageSize, *histPageSize, database.MinSQLitePageSize, database.MaxSQLitePageSize, *convertPSMinMB, *convertPSMaxMB)
@@ -194,6 +220,15 @@ func main() {
 
 	nntp.MaxReadLinesXover = int64(*maxBatch)
 	processor.MaxBatchSize = int64(*maxBatch)
+	perGroup, _ := articlesPerGroup(*perGroupFlag, perGroupSet, *maxBatch) // checked above; default: the clamped -max-batch
+	switch {
+	case perGroup == 0:
+		log.Printf("[FETCHER]: -fetch-articles-per-group 0: each group is fetched in ranges of %d until it is caught up", *maxBatch)
+	case perGroup > int64(*maxBatch):
+		log.Printf("[FETCHER]: -fetch-articles-per-group %d: up to %d article numbers per group in ranges of %d", perGroup, perGroup, *maxBatch)
+	case perGroup < int64(*maxBatch):
+		log.Printf("[FETCHER]: -fetch-articles-per-group %d: one range of at most %d article numbers per group", perGroup, perGroup)
+	}
 
 	// -group: several patterns (space, ',' or ';'); 'tin.*,lists.*' used to be one prefix
 	sel := parseGroupSelection(*fetchNewsgroup)
@@ -243,6 +278,11 @@ func main() {
 		os.Exit(1)
 	}
 	defer progressDB.Close()
+	// Serve the progress reads from memory: each provider's whole progress table is loaded
+	// once, on its pass's first read; writes still go to the database first. This relies on
+	// no other process writing the same provider's progress meanwhile: every pass and every
+	// -reset-progress holds that provider's lock (lockProvider).
+	progressDB.EnableProviderCache()
 
 	// Set up cross-platform signal handling for graceful shutdown. Listen at once: a
 	// signal during the provider/newsgroup setup (a slow remote LIST) must not sit in
@@ -337,6 +377,18 @@ func main() {
 		if err != nil {
 			log.Fatalf("[FETCHER]: -reset-progress: %v", err)
 		}
+		// a fetcher running this provider's pass serves its progress from memory and would
+		// write over the reset: refuse while it holds the provider lock (a log.Fatalf below
+		// exits with it held: the kernel drops it with the process)
+		unlockProvider, err := lockProvider(*dataDir, rp.Name)
+		if err != nil {
+			log.Printf("[FETCHER]: -reset-progress refused: %v; run it again when that run has ended", err)
+			if err := progressDB.Close(); err != nil {
+				log.Printf("[FETCHER]: Failed to close progress database: %v", err)
+			}
+			fetcherShutdown(db)
+			os.Exit(1)
+		}
 		// decision D-O1: a wildcard -group resets only the groups with that prefix
 		log.Printf("[FETCHER]: Resetting download progress to %d for %d newsgroups (%s) on provider '%s'", *resetProgress, len(newsgroups), sel, rp.Name)
 		for _, ng := range newsgroups {
@@ -345,6 +397,7 @@ func main() {
 				log.Fatalf("Failed to update progress for provider '%s' group '%s': %v", rp.Name, ng.Name, err)
 			}
 		}
+		unlockProvider()
 		log.Printf("[FETCHER]: Download progress reset completed.")
 		os.Exit(0)
 	}
@@ -456,6 +509,7 @@ func main() {
 		downloadStartDate: *downloadStartDate,
 		downloadStart:     downloadStart,
 		downloadMaxPar:    *downloadMaxPar,
+		articlesPerGroup:  perGroup,
 	}
 	var totals passStats
 	for i, ps := range passes {
@@ -472,6 +526,16 @@ func main() {
 		if len(passes) > 1 {
 			log.Printf("[FETCHER-ROUTE]: pass %d/%d: provider '%s' with %d groups", i+1, len(passes), ps.provider.Name, len(ps.groups))
 		}
+		// The provider lock for the whole pass (its progress is served from memory): another
+		// fetcher running this provider, or a -reset-progress of it, holds it. Only this pass
+		// is skipped, not the run: the other providers' passes do not depend on it, and a
+		// later run fetches the skipped groups.
+		unlockProvider, err := lockProvider(*dataDir, ps.pool.Backend.Provider.Name)
+		if err != nil {
+			log.Printf("[FETCHER-ROUTE]: provider '%s': pass skipped (%d groups): %v", ps.pool.Backend.Provider.Name, len(ps.groups), err)
+			closeFetchPools([]*nntp.Pool{ps.pool})
+			continue
+		}
 		// Pass reset: every pass gets the processor on its pool and a fresh batch queue
 		// (the previous pass closed its GetQ). The previous pass's goroutines that read
 		// processor.Batch or proc.Pool have all ended (runPass joins them).
@@ -479,6 +543,10 @@ func main() {
 		bq := processor.NewBatchQueue()
 		processor.Batch = bq
 		st := runPass(proc, ps.pool, bq, ps.groups, opts)
+		// runPass joined every worker: forget the provider's cached progress before the lock
+		// goes, so the map is never used without the lock
+		progressDB.DropProviderCache(ps.pool.Backend.Provider.Name)
+		unlockProvider()
 		closeFetchPools([]*nntp.Pool{ps.pool})
 		totals.add(st)
 	}
@@ -546,6 +614,7 @@ type passOptions struct {
 	downloadStartDate string // -download-start-date as given ("" = off)
 	downloadStart     time.Time
 	downloadMaxPar    int
+	articlesPerGroup  int64 // -fetch-articles-per-group: articles per group and run (0 = until caught up)
 }
 
 // passStats are the counters of one provider pass.
@@ -610,6 +679,7 @@ func runPass(proc *processor.Processor, pool *nntp.Pool, bq *processor.BatchQueu
 		select {
 		case bq.TodoQ <- groupInfo:
 		case <-common.ShutdownChan:
+		case <-db.StopChan: // the download workers quit on a DB shutdown: never block on TodoQ
 		}
 	}
 	var wgCheck sync.WaitGroup
@@ -671,14 +741,12 @@ func runPass(proc *processor.Processor, pool *nntp.Pool, bq *processor.BatchQueu
 				if o.downloadStartDate != "" {
 					lastArticle = -1
 				} else {
-					mux.Lock()
+					// ProgressDB is safe for concurrent use: no pass mutex around the read
 					lastArticle, err = progressDB.GetLastArticle(providerName, *ng)
 					if err != nil || lastArticle < -1 {
 						log.Printf("[FETCHER]: Failed to get last article for group '%s' from provider '%s': %v", *ng, providerName, err)
-						mux.Unlock()
 						continue
 					}
-					mux.Unlock()
 				}
 				switch lastArticle {
 				case 0:
@@ -750,6 +818,9 @@ func runPass(proc *processor.Processor, pool *nntp.Pool, bq *processor.BatchQueu
 					toFetch = end - start + 1
 					//log.Printf("DownloadArticles: Limiting fetch for %s to %d articles (start=%d, end=%d)", newsgroup, toFetch, start, end)
 				}
+				// -fetch-articles-per-group below -max-batch caps the group's only range
+				end = capFirstRange(start, end, o.articlesPerGroup)
+				toFetch = end - start + 1
 				if toFetch <= 0 {
 					//log.Printf("[FETCHER]: OK ng: '%s' (start=%d, end=%d) toFetch=%d", *ng, start, end, toFetch)
 					continue
@@ -761,6 +832,8 @@ func runPass(proc *processor.Processor, pool *nntp.Pool, bq *processor.BatchQueu
 				case bq.TodoQ <- groupInfo:
 				case <-common.ShutdownChan:
 					continue // the download workers stop: drain Check until the feeder closes it
+				case <-db.StopChan:
+					continue // the download workers quit on a DB shutdown: never block on TodoQ
 				}
 				log.Printf("[FETCHER]: TodoQ '%s' toFetch=%d start=%d end=%d", *ng, toFetch, start, end)
 				//time.Sleep(time.Second * 2)
@@ -843,6 +916,176 @@ func runPass(proc *processor.Processor, pool *nntp.Pool, bq *processor.BatchQueu
 		}(i)
 	} // end for runthis
 
+	// The download workers take their ranges from work: the groups the check workers queue on
+	// TodoQ first, then the follow-up ranges of -fetch-articles-per-group (groupWork explains the
+	// order). covered counts, per group, the articles its ranges of this pass passed; a group
+	// in it had its first range already, so its next ones continue from the progress.
+	work := newGroupWork(bq.TodoQ)
+	covered := make(map[string]int64)
+	rangesRun := make(map[string]int) // completed ranges per group in this pass (progress log)
+	// followUp returns gi's next range of this run after its range FetchStart-FetchEnd ended
+	// without error (nil: the group is done for this run), from the progress that range wrote.
+	followUp := func(gi *nntp.GroupInfo) *nntp.GroupInfo {
+		if common.WantShutdown() {
+			return nil // a shutdown stops after the current range
+		}
+		cursor, err := progressDB.GetLastArticle(providerName, gi.Name)
+		if err != nil {
+			log.Printf("[FETCHER]: '%s': no follow-up range: %v", gi.Name, err)
+			return nil
+		}
+		mux.Lock()
+		done := covered[gi.Name]
+		start, end, done, ok := nextGroupRange(gi.FetchStart, cursor, gi.Last, done, o.articlesPerGroup, processor.MaxBatchSize)
+		covered[gi.Name] = done
+		rangesRun[gi.Name]++
+		n := rangesRun[gi.Name]
+		mux.Unlock()
+		if !ok {
+			return nil
+		}
+		if n%rangeLogEvery == 0 { // a long catch-up (-fetch-articles-per-group 0) stays visible
+			log.Printf("[FETCHER]: '%s': %d ranges in this run, %d article numbers covered, at %d of %d", gi.Name, n, done, cursor, gi.Last)
+		}
+		// the worker is done with gi: it carries the next range (groupWork hands it to one worker)
+		gi.FetchStart, gi.FetchEnd = start, end
+		return gi
+	}
+	// fetchRange fetches one range of a group and returns the group's next range of this run
+	// (nil: done for this run), or quit when the worker has to stop.
+	fetchRange := func(groupInfo *nntp.GroupInfo) (next *nntp.GroupInfo, quit bool) {
+		if common.WantShutdown() {
+			return nil, true
+		}
+		// Check if database is shutting down
+		if db.IsDBshutdown() {
+			log.Printf("[FETCHER]: TodoQ Database shutdown detected, stopping processing")
+			return nil, true
+		}
+		mux.Lock()
+		done, isFollowUp := covered[groupInfo.Name]
+		mux.Unlock()
+		if isFollowUp {
+			// a follow-up range: always from the progress the group's previous range wrote
+			// (a date start or rescan only decides the first range of a run); its ARTICLE
+			// retries ran before the first range
+			log.Printf("[FETCHER]: Downloading articles for newsgroup: '%s' (%d - %d) (next range, %d articles covered in this run)", groupInfo.Name, groupInfo.FetchStart, groupInfo.FetchEnd, done)
+			if err := proc.DownloadArticles(groupInfo.Name, DLParChan, progressDB, groupInfo.FetchStart, groupInfo.FetchEnd, common.ShutdownChan); err != nil {
+				if err != processor.ErrUpToDate {
+					log.Printf("[FETCHER]: DownloadArticles10 failed: %v", err)
+				}
+				return nil, false
+			}
+			return followUp(groupInfo), false
+		}
+		/*
+			realMem, err := getRealMemoryUsage()
+			// Emergency stop if RSS exceeds N GB
+			if err == nil && realMem > 12*1024*1024*1024 {
+				log.Printf("[MEMORY-EMERGENCY] RSS HIGH! rebooting")
+				return
+			}
+			if err != nil {
+				log.Printf("[FETCHER]: Failed to get real memory usage: %v", err)
+			}
+		*/
+
+		nga, err := db.MainDBGetNewsgroup(groupInfo.Name)
+		if err != nil {
+			log.Printf("Error in processor.Batch.TodoQ: MainDBGetNewsgroup err='%v'", err)
+			return nil, false
+		}
+		mux.Lock()
+		st.todo++
+		//log.Printf("[FETCHER]: start *importOverview=%t '%s' (%d-%d) [%d/%d|Q:%d]  --- ", *importOverview, ng.Name, ng.First, ng.Last, todo, queued, len(bq.TodoQ))
+		mux.Unlock()
+		// Import articles for the selected group
+
+		//log.Printf("[FETCHER]: Downloading articles for newsgroup: %s", ng.Name)
+
+		if dueRetryGroups[groupInfo.Name] {
+			if err := proc.RetryFetchArticles(groupInfo.Name, progressDB, common.ShutdownChan); err != nil {
+				log.Printf("[FETCHER]: ARTICLE retries for %s: %v", groupInfo.Name, err)
+			}
+		}
+		if groupInfo.FetchStart > groupInfo.FetchEnd {
+			return nil, false // retries only: the forward cursor has nothing to fetch
+		}
+
+		// Check if date-based downloading is requested
+		var startDate time.Time
+		useStartDate := false
+		mux.Lock()
+		if sd, ok := startDates[groupInfo.Name]; ok {
+			startDate, useStartDate = sd, true
+		} else if o.downloadStartDate != "" {
+			startDate, useStartDate = o.downloadStart, true
+		}
+		mux.Unlock()
+		if useStartDate {
+			log.Printf("[FETCHER]: Starting ng: '%s' from date: %s", groupInfo.Name, startDate.Format("2006-01-02"))
+			//time.Sleep(3 * time.Second) // debug sleep
+			err := proc.DownloadArticlesFromDate(groupInfo.Name, startDate, DLParChan, progressDB, groupInfo, common.ShutdownChan)
+			if err != nil {
+				if err == processor.ErrIsEmptyGroup {
+					if err := progressDB.UpdateProgress(providerName, groupInfo.Name, 0); err != nil {
+						log.Printf("[FETCHER]: UpdateProgress for empty group '%s' failed: %v", groupInfo.Name, err)
+					}
+					return nil, false
+				}
+				log.Printf("[FETCHER]: DownloadArticlesFromDate5 failed: %v", err)
+				return nil, false
+			}
+		} else if nga.ExpiryDays > 0 {
+			// Check if group already has articles to decide between initial vs incremental download
+			// Use optimized main database check instead of opening group database
+			articleCount, err := db.GetArticleCountFromMainDB(groupInfo.Name)
+			if err != nil {
+				log.Printf("[FETCHER]: Failed to get article count from main DB for '%s': %v", groupInfo.Name, err)
+				return nil, false
+			}
+			if articleCount == 0 {
+				// Initial download: use expiry_days to avoid downloading old articles
+				startDate := time.Now().AddDate(0, 0, -nga.ExpiryDays)
+				log.Printf("[FETCHER]: Initial download for group with expiry_days=%d, starting from calculated date: %s", nga.ExpiryDays, startDate.Format("2006-01-02"))
+				//time.Sleep(3 * time.Second) // debug sleep
+				err = proc.DownloadArticlesFromDate(groupInfo.Name, startDate, DLParChan, progressDB, groupInfo, common.ShutdownChan)
+				if err != nil {
+					if err == processor.ErrIsEmptyGroup {
+						if err := progressDB.UpdateProgress(providerName, groupInfo.Name, 0); err != nil {
+							log.Printf("[FETCHER]: UpdateProgress for empty group '%s' failed: %v", groupInfo.Name, err)
+						}
+						return nil, false
+					}
+					log.Printf("[FETCHER]: DownloadArticlesFromDate6 failed: %v", err)
+					return nil, false
+				}
+			} else {
+				// Incremental download: continue from where we left off
+				log.Printf("[FETCHER]: Incremental download for newsgroup: '%s' (has %d existing articles)", groupInfo.Name, articleCount)
+				//time.Sleep(3 * time.Second) // debug sleep
+				err = proc.DownloadArticles(groupInfo.Name, DLParChan, progressDB, groupInfo.FetchStart, groupInfo.FetchEnd, common.ShutdownChan)
+				if err != nil {
+					log.Printf("[FETCHER]: DownloadArticles7 failed: %v", err)
+					return nil, false
+				}
+			}
+		} else {
+			log.Printf("[FETCHER]: Downloading articles for newsgroup: '%s' (%d - %d) (no expiry limit)", groupInfo.Name, groupInfo.FetchStart, groupInfo.FetchEnd)
+			//time.Sleep(3 * time.Second) // debug sleep
+			err = proc.DownloadArticles(groupInfo.Name, DLParChan, progressDB, groupInfo.FetchStart, groupInfo.FetchEnd, common.ShutdownChan)
+			if err != nil {
+				if err != processor.ErrUpToDate {
+					log.Printf("[FETCHER]: DownloadArticles8 failed: %v", err)
+				}
+				return nil, false
+			}
+		}
+		// the first range (a date start included: DownloadArticlesFromDate leaves
+		// the range it fetched in FetchStart-FetchEnd) ended without error
+		return followUp(groupInfo), false
+	}
+
 	var waitHere sync.WaitGroup
 	waitHere.Add(DownloadMaxPar)
 	for i := 1; i <= DownloadMaxPar; i++ {
@@ -855,140 +1098,14 @@ func runPass(proc *processor.Processor, pool *nntp.Pool, bq *processor.BatchQueu
 				}
 			}()
 			for {
-				if common.WantShutdown() && len(bq.TodoQ) == 0 {
-					//log.Printf("[FETCHER]: Worker received shutdown signal, stopping")
-					return
+				groupInfo, ok := work.Next(common.ShutdownChan)
+				if !ok {
+					return // no range left in this pass, or a shutdown
 				}
-				select {
-				case _, ok := <-common.ShutdownChan:
-					if !ok {
-						//log.Printf("[FETCHER]: Worker received shutdown signal, stopping")
-					}
+				next, quit := fetchRange(groupInfo)
+				work.Done(next)
+				if quit {
 					return
-				case groupInfo := <-bq.TodoQ:
-					if groupInfo == nil {
-						//log.Printf("[FETCHER]: TodoQ closed, worker stopping")
-						return
-					}
-					if common.WantShutdown() && len(bq.TodoQ) == 0 {
-						//log.Printf("[FETCHER]: Worker received shutdown signal, stopping")
-						return
-					}
-					/* disabled */
-					// Check if database is shutting down
-					if db.IsDBshutdown() && len(bq.TodoQ) == 0 {
-						log.Printf("[FETCHER]: TodoQ Database shutdown detected, stopping processing")
-						return
-					}
-					/*
-						realMem, err := getRealMemoryUsage()
-						// Emergency stop if RSS exceeds N GB
-						if err == nil && realMem > 12*1024*1024*1024 {
-							log.Printf("[MEMORY-EMERGENCY] RSS HIGH! rebooting")
-							return
-						}
-						if err != nil {
-							log.Printf("[FETCHER]: Failed to get real memory usage: %v", err)
-						}
-					*/
-
-					nga, err := db.MainDBGetNewsgroup(groupInfo.Name)
-					if err != nil {
-						log.Printf("Error in processor.Batch.TodoQ: MainDBGetNewsgroup err='%v'", err)
-						continue
-					}
-					mux.Lock()
-					st.todo++
-					//log.Printf("[FETCHER]: start *importOverview=%t '%s' (%d-%d) [%d/%d|Q:%d]  --- ", *importOverview, ng.Name, ng.First, ng.Last, todo, queued, len(bq.TodoQ))
-					mux.Unlock()
-					// Import articles for the selected group
-
-					//log.Printf("[FETCHER]: Downloading articles for newsgroup: %s", ng.Name)
-
-					if dueRetryGroups[groupInfo.Name] {
-						if err := proc.RetryFetchArticles(groupInfo.Name, progressDB, common.ShutdownChan); err != nil {
-							log.Printf("[FETCHER]: ARTICLE retries for %s: %v", groupInfo.Name, err)
-						}
-					}
-					if groupInfo.FetchStart > groupInfo.FetchEnd {
-						continue // retries only: the forward cursor has nothing to fetch
-					}
-
-					// Check if date-based downloading is requested
-					var startDate time.Time
-					useStartDate := false
-					mux.Lock()
-					if sd, ok := startDates[groupInfo.Name]; ok {
-						startDate, useStartDate = sd, true
-					} else if o.downloadStartDate != "" {
-						startDate, useStartDate = o.downloadStart, true
-					}
-					mux.Unlock()
-					if useStartDate {
-						log.Printf("[FETCHER]: Starting ng: '%s' from date: %s", groupInfo.Name, startDate.Format("2006-01-02"))
-						//time.Sleep(3 * time.Second) // debug sleep
-						err := proc.DownloadArticlesFromDate(groupInfo.Name, startDate, DLParChan, progressDB, groupInfo, common.ShutdownChan)
-						if err != nil {
-							if err == processor.ErrIsEmptyGroup {
-								if err := progressDB.UpdateProgress(providerName, groupInfo.Name, 0); err != nil {
-									log.Printf("[FETCHER]: UpdateProgress for empty group '%s' failed: %v", groupInfo.Name, err)
-								}
-								continue
-							}
-							log.Printf("[FETCHER]: DownloadArticlesFromDate5 failed: %v", err)
-							continue
-						}
-					} else if nga.ExpiryDays > 0 {
-						// Check if group already has articles to decide between initial vs incremental download
-						// Use optimized main database check instead of opening group database
-						articleCount, err := db.GetArticleCountFromMainDB(groupInfo.Name)
-						if err != nil {
-							log.Printf("[FETCHER]: Failed to get article count from main DB for '%s': %v", groupInfo.Name, err)
-							continue
-						}
-						if articleCount == 0 {
-							// Initial download: use expiry_days to avoid downloading old articles
-							startDate := time.Now().AddDate(0, 0, -nga.ExpiryDays)
-							log.Printf("[FETCHER]: Initial download for group with expiry_days=%d, starting from calculated date: %s", nga.ExpiryDays, startDate.Format("2006-01-02"))
-							//time.Sleep(3 * time.Second) // debug sleep
-							err = proc.DownloadArticlesFromDate(groupInfo.Name, startDate, DLParChan, progressDB, groupInfo, common.ShutdownChan)
-							if err != nil {
-								if err == processor.ErrIsEmptyGroup {
-									if err := progressDB.UpdateProgress(providerName, groupInfo.Name, 0); err != nil {
-										log.Printf("[FETCHER]: UpdateProgress for empty group '%s' failed: %v", groupInfo.Name, err)
-									}
-									continue
-								}
-								log.Printf("[FETCHER]: DownloadArticlesFromDate6 failed: %v", err)
-								continue
-							}
-						} else {
-							// Incremental download: continue from where we left off
-							log.Printf("[FETCHER]: Incremental download for newsgroup: '%s' (has %d existing articles)", groupInfo.Name, articleCount)
-							//time.Sleep(3 * time.Second) // debug sleep
-							err = proc.DownloadArticles(groupInfo.Name, DLParChan, progressDB, groupInfo.FetchStart, groupInfo.FetchEnd, common.ShutdownChan)
-							if err != nil {
-								log.Printf("[FETCHER]: DownloadArticles7 failed: %v", err)
-								continue
-							}
-						}
-					} else {
-						log.Printf("[FETCHER]: Downloading articles for newsgroup: '%s' (%d - %d) (no expiry limit)", groupInfo.Name, groupInfo.FetchStart, groupInfo.FetchEnd)
-						//time.Sleep(3 * time.Second) // debug sleep
-						err = proc.DownloadArticles(groupInfo.Name, DLParChan, progressDB, groupInfo.FetchStart, groupInfo.FetchEnd, common.ShutdownChan)
-						if err != nil {
-							if err != processor.ErrUpToDate {
-								log.Printf("[FETCHER]: DownloadArticles8 failed: %v", err)
-							}
-							continue
-						}
-					}
-					if err != nil {
-						if err != processor.ErrUpToDate {
-							log.Printf("DownloadArticles9 failed: %v", err)
-						}
-						continue
-					}
 				}
 			}
 		}(&waitHere)

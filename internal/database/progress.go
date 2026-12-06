@@ -5,8 +5,10 @@ import (
 	"database/sql"
 	"fmt"
 	"log"
+	"net/url"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 
@@ -17,6 +19,31 @@ import (
 type ProgressDB struct {
 	db  *sql.DB
 	mux sync.RWMutex
+
+	// now is the clock of new fetch_retries rows (nil: time.Now; tests set a fixed time).
+	now func() time.Time
+
+	// The provider cache (EnableProviderCache): one map group -> last_article per provider,
+	// loaded on the first read of that provider. cacheMu guards cacheOn and caches.
+	cacheMu sync.Mutex
+	cacheOn bool
+	caches  map[string]*providerProgress
+
+	// readHook, when set (tests), is called on every read of the progress table from the
+	// database (a GetLastArticle query or a provider load).
+	readHook func()
+}
+
+// providerProgress is the cached progress table of one provider.
+//
+// wmu is held across every progress write of the provider and its map update, and across the
+// load, so the map takes the writes in their commit order and a load never misses a write
+// that commits while it reads. mu guards loaded and last; readers take only mu.
+type providerProgress struct {
+	wmu    sync.Mutex
+	mu     sync.RWMutex
+	loaded bool
+	last   map[string]int64
 }
 
 // ProgressEntry represents the fetching progress for a newsgroup on a backend
@@ -38,10 +65,14 @@ func NewProgressDB(dataDir string) (*ProgressDB, error) {
 	}
 
 	dbPath := filepath.Join(dataDir, "progress.db")
-	db, err := sql.Open("sqlite3", dbPath)
+	db, err := sql.Open("sqlite3", progressDSN(dbPath))
 	if err != nil {
 		return nil, fmt.Errorf("failed to open progress database: %w", err)
 	}
+	// One process: a few connections, so a read does not wait for a write in the Go pool;
+	// writers queue on SQLite's write lock (BEGIN IMMEDIATE, busy_timeout).
+	db.SetMaxOpenConns(progressMaxConns)
+	db.SetMaxIdleConns(progressMaxConns)
 
 	progressDB := &ProgressDB{db: db}
 
@@ -50,9 +81,170 @@ func NewProgressDB(dataDir string) (*ProgressDB, error) {
 		db.Close()
 		return nil, fmt.Errorf("failed to initialize schema: %w", err)
 	}
+	// the DSN sets journal_mode=WAL on every connection and WAL stays in the file, but SQLite
+	// keeps the old mode where WAL cannot work (some network filesystems): say so
+	var mode string
+	if err := RetryableQueryRowScan(db, "PRAGMA journal_mode", nil, &mode); err != nil {
+		log.Printf("[PROGRESS]: %s: reading journal_mode: %v", dbPath, err)
+	} else if !strings.EqualFold(mode, "wal") {
+		log.Printf("[PROGRESS]: %s: journal_mode is %q, not wal: readers wait for writers", dbPath, mode)
+	}
 
 	//log.Printf("Progress database initialized at: %s", dbPath)
 	return progressDB, nil
+}
+
+// progressMaxConns is the connection limit of the progress database pool.
+const progressMaxConns = 4
+
+// progressDSN is the DSN progress.db is opened with: WAL (readers never wait for a writer,
+// also of another fetcher process), a busy timeout (a locked database is waited for inside
+// SQLite instead of failing at once into the app-level retry), synchronous=NORMAL (safe with
+// WAL) and _txlock=immediate (every transaction takes the write lock at BEGIN, so two writers
+// never deadlock on a lock upgrade). The mattn driver hands every "file:" DSN to SQLite's
+// URI parser, so the path is escaped (as queueDSN of internal/feed does), and cleaned first: a
+// path starting with "//" (a -data of "//srv/data") would read as "file://srv/..." with "srv"
+// as the URI authority, which SQLite refuses.
+func progressDSN(path string) string {
+	return "file:" + (&url.URL{Path: filepath.Clean(path)}).EscapedPath() +
+		"?_busy_timeout=30000&_journal_mode=WAL&_synchronous=NORMAL&_txlock=immediate"
+}
+
+// clock returns the time new fetch_retries rows are due at.
+func (p *ProgressDB) clock() time.Time {
+	if p.now != nil {
+		return p.now()
+	}
+	return time.Now()
+}
+
+// EnableProviderCache makes GetLastArticle serve the progress from memory: on the first read
+// of a provider its whole progress table is loaded into a map (group -> last_article) with
+// one query, and every later read of that provider is a map lookup. Every progress write
+// (UpdateProgress, UpdateFetchProgress, CheckpointStalled) still goes to the database in its
+// own transaction and updates the map only after that committed, so a failed write leaves the
+// map as it was. Each provider has its own map, loaded on its first use. The retry and stall
+// tables are not cached.
+//
+// Once loaded, the map is the truth for its provider: this assumes that no other process
+// writes the same provider's progress while this one uses it. The nntp-fetcher enforces that
+// with a per-provider lock file held by every fetch pass and every -reset-progress (its
+// lockProvider); a caller without such a lock must not enable the cache. Call it before the
+// progress database is used concurrently; the nntp-fetcher calls it right after opening.
+func (p *ProgressDB) EnableProviderCache() {
+	p.cacheMu.Lock()
+	p.cacheOn = true
+	if p.caches == nil {
+		p.caches = make(map[string]*providerProgress)
+	}
+	p.cacheMu.Unlock()
+}
+
+// DropProviderCache forgets the cached progress of provider: its next read loads the table
+// from the database again. The nntp-fetcher calls it before it releases the provider's lock,
+// so the map is only ever the truth while that lock is held. Call it when no read or write of
+// that provider is running (the fetcher: after its pass joined all workers).
+func (p *ProgressDB) DropProviderCache(provider string) {
+	p.cacheMu.Lock()
+	delete(p.caches, provider)
+	p.cacheMu.Unlock()
+}
+
+// providerCache returns the cache of provider (made on first use), or nil when the provider
+// cache is off.
+func (p *ProgressDB) providerCache(provider string) *providerProgress {
+	p.cacheMu.Lock()
+	defer p.cacheMu.Unlock()
+	if !p.cacheOn {
+		return nil
+	}
+	c := p.caches[provider]
+	if c == nil {
+		c = &providerProgress{}
+		p.caches[provider] = c
+	}
+	return c
+}
+
+const query_loadProviderProgress = `SELECT newsgroup_name, last_article FROM progress WHERE backend_name = ?`
+
+// cachedLastArticle returns the cached last article of provider/group (ok false when the
+// group has no progress row), loading the provider's table first if it is not loaded yet.
+func (p *ProgressDB) cachedLastArticle(c *providerProgress, provider, group string) (int64, bool, error) {
+	c.mu.RLock()
+	if c.loaded {
+		last, ok := c.last[group]
+		c.mu.RUnlock()
+		return last, ok, nil
+	}
+	c.mu.RUnlock()
+
+	c.wmu.Lock() // no write of this provider commits while its table is read
+	defer c.wmu.Unlock()
+	c.mu.RLock()
+	loaded := c.loaded
+	c.mu.RUnlock()
+	if !loaded {
+		if err := p.loadProvider(c, provider); err != nil {
+			return 0, false, err
+		}
+	}
+	c.mu.RLock()
+	last, ok := c.last[group]
+	c.mu.RUnlock()
+	return last, ok, nil
+}
+
+// loadProvider reads the whole progress table of provider into c (the caller holds c.wmu).
+// On an error c stays unloaded and the next read tries again.
+func (p *ProgressDB) loadProvider(c *providerProgress, provider string) error {
+	started := time.Now()
+	if p.readHook != nil {
+		p.readHook()
+	}
+	rows, err := RetryableQuery(p.db, query_loadProviderProgress, provider)
+	if err != nil {
+		return fmt.Errorf("load progress of provider '%s': %w", provider, err)
+	}
+	defer rows.Close()
+	last := make(map[string]int64)
+	for rows.Next() {
+		var group string
+		var article int64
+		if err := rows.Scan(&group, &article); err != nil {
+			return fmt.Errorf("load progress of provider '%s': %w", provider, err)
+		}
+		last[group] = article
+	}
+	if err := rows.Err(); err != nil {
+		return fmt.Errorf("load progress of provider '%s': %w", provider, err)
+	}
+	c.mu.Lock()
+	c.last = last
+	c.loaded = true
+	c.mu.Unlock()
+	log.Printf("[PROGRESS]: provider '%s': loaded %d progress rows into memory in %v", provider, len(last), time.Since(started).Round(time.Millisecond))
+	return nil
+}
+
+// writeProgress runs write, a database write that sets provider/group's cursor to last, and
+// updates the provider's cached map after it committed (nothing on an error).
+func (p *ProgressDB) writeProgress(provider, group string, last int64, write func() error) error {
+	c := p.providerCache(provider)
+	if c == nil {
+		return write()
+	}
+	c.wmu.Lock()
+	defer c.wmu.Unlock()
+	if err := write(); err != nil {
+		return err
+	}
+	c.mu.Lock()
+	if c.loaded { // not loaded yet: the load reads the committed row
+		c.last[group] = last
+	}
+	c.mu.Unlock()
+	return nil
 }
 
 const query_progressDB_initSchema = `
@@ -108,18 +300,29 @@ func (p *ProgressDB) initSchema() error {
 
 const query_GetLastArticle = `SELECT last_article FROM progress WHERE backend_name = ? AND newsgroup_name = ?`
 
-// GetLastArticle returns the last fetched article number for a newsgroup on a backend
+// GetLastArticle returns the last fetched article number for a newsgroup on a backend. With
+// the provider cache on (EnableProviderCache) it is served from memory after the provider's
+// first read. A group without a progress row gets one at 0.
 func (p *ProgressDB) GetLastArticle(backendName, newsgroupName string) (int64, error) {
-	//p.mux.RLock()
 	var lastArticle int64
-	err := RetryableQueryRowScan(p.db, query_GetLastArticle, []interface{}{backendName, newsgroupName}, &lastArticle)
+	var err error
+	if c := p.providerCache(backendName); c != nil {
+		var ok bool
+		lastArticle, ok, err = p.cachedLastArticle(c, backendName, newsgroupName)
+		if err == nil && !ok {
+			err = sql.ErrNoRows
+		}
+	} else {
+		if p.readHook != nil {
+			p.readHook()
+		}
+		err = RetryableQueryRowScan(p.db, query_GetLastArticle, []interface{}{backendName, newsgroupName}, &lastArticle)
+	}
 	if err == sql.ErrNoRows {
-		//p.mux.RUnlock()
 		//log.Printf("progressDB.GetLastArticle: provider '%s', newsgroup '%s' has no progress", backendName, newsgroupName)
 		p.UpdateProgress(backendName, newsgroupName, 0) // Initialize progress
 		return 0, nil                                   // No previous progress, start from 0
 	}
-	//p.mux.RUnlock()
 	if err != nil {
 		return -999, fmt.Errorf("failed to get last article: %w", err)
 	}
@@ -146,9 +349,10 @@ const query_clearPassedStall = `DELETE FROM fetch_stalls WHERE backend_name=? AN
 // set or restore a cursor (a date rescan), so it leaves fetch_stalls alone: only the checkpoint
 // of a completed run (UpdateFetchProgress) ends a stall.
 func (p *ProgressDB) UpdateProgress(backendName, newsgroupName string, lastArticle int64) error {
-	//p.mux.Lock()
-	//defer p.mux.Unlock()
-	_, err := RetryableExec(p.db, query_UpdateProgress, backendName, newsgroupName, lastArticle)
+	err := p.writeProgress(backendName, newsgroupName, lastArticle, func() error {
+		_, err := RetryableExec(p.db, query_UpdateProgress, backendName, newsgroupName, lastArticle)
+		return err
+	})
 	if err != nil {
 		return fmt.Errorf("failed to update progress: %w", err)
 	}
@@ -160,15 +364,18 @@ func (p *ProgressDB) UpdateProgress(backendName, newsgroupName string, lastArtic
 // ARTICLE requests, moves the cursor to end and deletes a fetch_stalls row whose range start
 // the cursor reached, all in one transaction.
 func (p *ProgressDB) UpdateFetchProgress(provider, group string, end int64, failures map[string]string) error {
-	err := RetryableTransactionExec(p.db, func(tx *sql.Tx) error {
-		if err := insertFetchRetries(tx, provider, group, failures); err != nil {
+	due := p.clock().Unix()
+	err := p.writeProgress(provider, group, end, func() error {
+		return RetryableTransactionExec(p.db, func(tx *sql.Tx) error {
+			if err := insertFetchRetries(tx, provider, group, failures, due); err != nil {
+				return err
+			}
+			if _, err := tx.Exec(query_UpdateProgress, provider, group, end); err != nil {
+				return err
+			}
+			_, err := tx.Exec(query_clearPassedStall, provider, group, end)
 			return err
-		}
-		if _, err := tx.Exec(query_UpdateProgress, provider, group, end); err != nil {
-			return err
-		}
-		_, err := tx.Exec(query_clearPassedStall, provider, group, end)
-		return err
+		})
 	})
 	if err != nil {
 		return fmt.Errorf("checkpoint fetch progress and retries: %w", err)
@@ -183,19 +390,21 @@ func (p *ProgressDB) UpdateFetchProgress(provider, group string, end int64, fail
 // fetch_stalls row of the rest at end+1 with stops already counted, so the next run of the rest
 // is in record mode at once. The row goes like any other when a completed run passes it.
 func (p *ProgressDB) CheckpointStalled(provider, group string, end int64, failures map[string]string, stops int, now time.Time) error {
-	err := RetryableTransactionExec(p.db, func(tx *sql.Tx) error {
-		if err := insertFetchRetries(tx, provider, group, failures); err != nil {
-			return err
-		}
-		if _, err := tx.Exec(query_UpdateProgress, provider, group, end); err != nil {
-			return err
-		}
-		_, err := tx.Exec(`INSERT INTO fetch_stalls (backend_name,newsgroup_name,start_article,stops,last_stop)
+	err := p.writeProgress(provider, group, end, func() error {
+		return RetryableTransactionExec(p.db, func(tx *sql.Tx) error {
+			if err := insertFetchRetries(tx, provider, group, failures, now.Unix()); err != nil {
+				return err
+			}
+			if _, err := tx.Exec(query_UpdateProgress, provider, group, end); err != nil {
+				return err
+			}
+			_, err := tx.Exec(`INSERT INTO fetch_stalls (backend_name,newsgroup_name,start_article,stops,last_stop)
  VALUES (?,?,?,?,?)
  ON CONFLICT(backend_name,newsgroup_name) DO UPDATE SET
   start_article = excluded.start_article, stops = excluded.stops, last_stop = excluded.last_stop`,
-			provider, group, end+1, stops, now.Unix())
-		return err
+				provider, group, end+1, stops, now.Unix())
+			return err
+		})
 	})
 	if err != nil {
 		return fmt.Errorf("checkpoint stalled range: %w", err)
@@ -204,13 +413,14 @@ func (p *ProgressDB) CheckpointStalled(provider, group string, end int64, failur
 	return nil
 }
 
-// insertFetchRetries inserts failed ARTICLE requests as retry rows (0 attempts, due now); a row
-// that exists already is kept as it is.
-func insertFetchRetries(tx *sql.Tx, provider, group string, failures map[string]string) error {
+// insertFetchRetries inserts failed ARTICLE requests as retry rows (0 attempts, due at due: a
+// Unix time of the caller's clock, the clock DueFetchRetries is asked with); a row that exists
+// already is kept as it is.
+func insertFetchRetries(tx *sql.Tx, provider, group string, failures map[string]string, due int64) error {
 	for id, reason := range failures {
 		if _, err := tx.Exec(`INSERT INTO fetch_retries
         (backend_name,newsgroup_name,message_id,next_attempt,last_error)
-        VALUES (?,?,?,unixepoch(),?) ON CONFLICT DO NOTHING`, provider, group, id, reason); err != nil {
+        VALUES (?,?,?,?,?) ON CONFLICT DO NOTHING`, provider, group, id, due, reason); err != nil {
 			return err
 		}
 	}
@@ -223,8 +433,9 @@ func (p *ProgressDB) RecordFetchFailures(provider, group string, failures map[st
 	if len(failures) == 0 {
 		return nil
 	}
+	due := p.clock().Unix()
 	err := RetryableTransactionExec(p.db, func(tx *sql.Tx) error {
-		return insertFetchRetries(tx, provider, group, failures)
+		return insertFetchRetries(tx, provider, group, failures, due)
 	})
 	if err != nil {
 		return fmt.Errorf("record fetch retries: %w", err)
