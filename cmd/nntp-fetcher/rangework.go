@@ -71,16 +71,12 @@ func nextGroupRange(start, cursor, last, covered, perGroup, maxBatch int64) (nSt
 // groupWork hands the download workers of a pass their next range: the groups the check
 // workers queue on todo (TodoQ) and the follow-up ranges the workers hand back with Done.
 //
-// Follow-up ranges go to the tail of a FIFO, and todo is always tried first: a worker takes a
-// follow-up only when no newly checked group is waiting on todo at that moment. So while the
-// check workers keep todo filled, new groups go first; when todo runs empty (the check side is
-// slower, or it finished queuing) the follow-ups run, in turns. "Every group gets its first
-// range before any group gets a second" is therefore not promised; first ranges only win when
-// they are already on todo.
-// A big group (or many with -fetch-articles-per-group 0) therefore never holds a download
-// worker for the whole run while other groups wait, and each range is still at most
-// -max-batch. The FIFO holds at most one entry per group (a group's next range is queued only
-// after its range ended).
+// The nntp-fetcher's download workers stay on a group: a worker fetches the group's next range
+// of this run right after the last one (until the -fetch-articles-per-group budget is used up,
+// the group is caught up, a range fails or a shutdown) and then calls Done(nil), so the FIFO
+// below stays empty there. Done(next) still queues a follow-up range at the tail of a FIFO that
+// Next serves when todo has nothing waiting (kept for callers that want turns between groups).
+// With -download-max-par N, N groups are fetched at the same time, each until it is done.
 //
 // Next returns false once todo is closed and drained, the FIFO is empty and no handed-out range
 // can queue a follow-up any more (or stop is closed), so the download workers end exactly as

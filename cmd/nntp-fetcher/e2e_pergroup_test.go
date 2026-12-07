@@ -42,8 +42,9 @@ type pgE2EEnv struct {
 }
 
 // pgE2EStart starts the fake provider (hdrLines: StoreOptions.HdrLines, may be nil) and seeds a
-// fresh data root with it as the only enabled provider and the active group pgE2EGroup.
-func pgE2EStart(t *testing.T, bin, host string, hdrLines func(conn int, group, field string, lines []string) []string) *pgE2EEnv {
+// fresh data root with it as the only enabled provider and the active group pgE2EGroup (plus
+// extraGroups, each with pgE2EArticles articles too).
+func pgE2EStart(t *testing.T, bin, host string, hdrLines func(conn int, group, field string, lines []string) []string, extraGroups ...string) *pgE2EEnv {
 	t.Helper()
 	tmp := t.TempDir()
 	e := &pgE2EEnv{bin: bin, host: host, data: filepath.Join(tmp, "data-test-e2e-pergroup"), run: filepath.Join(tmp, "run")}
@@ -53,9 +54,12 @@ func pgE2EStart(t *testing.T, bin, host string, hdrLines func(conn int, group, f
 		}
 	}
 	st := fakeserver.NewStore()
-	st.AddGroup(pgE2EGroup, "per-group e2e")
-	for i := 1; i <= pgE2EArticles; i++ {
-		st.AddArticle(pgE2EGroup, routeE2EArticle("p", pgE2EGroup, i))
+	groups := append([]string{pgE2EGroup}, extraGroups...)
+	for _, g := range groups {
+		st.AddGroup(g, "per-group e2e")
+		for i := 1; i <= pgE2EArticles; i++ {
+			st.AddArticle(g, routeE2EArticle("p", g, i))
+		}
 	}
 	srv, err := fakeserver.Start(fakeserver.Options{Addr: "127.0.0.1:0", Store: st, StoreOpts: fakeserver.StoreOptions{HdrLines: hdrLines}, Deadline: routeE2EWait})
 	if err != nil {
@@ -82,8 +86,10 @@ func pgE2EStart(t *testing.T, bin, host string, hdrLines func(conn int, group, f
 		}); err != nil {
 			t.Fatalf("AddProvider: %v", err)
 		}
-		if err := db.InsertNewsgroup(&models.Newsgroup{Name: pgE2EGroup, Active: true, Status: "y", LowWater: 1}); err != nil {
-			t.Fatalf("InsertNewsgroup: %v", err)
+		for _, g := range groups {
+			if err := db.InsertNewsgroup(&models.Newsgroup{Name: g, Active: true, Status: "y", LowWater: 1}); err != nil {
+				t.Fatalf("InsertNewsgroup %s: %v", g, err)
+			}
 		}
 	})
 	return e
@@ -270,4 +276,56 @@ func TestE2EFetchArticlesPerGroup(t *testing.T) {
 			t.Errorf("progress %d, want 10 or 20 (the end of a committed range)", p)
 		}
 	})
+}
+
+// With -fetch-articles-per-group 0 a download worker stays on its group: one worker
+// (-download-max-par 1) fetches every range of one group before it starts the other, instead of
+// handing the next range to the back of the queue behind the other groups.
+func TestE2EFetchStaysOnGroup(t *testing.T) {
+	if testing.Short() {
+		t.Skip("-short: builds and runs the fetcher binary")
+	}
+	if euid := os.Geteuid(); euid >= 0 && euid < 1000 {
+		t.Skipf("skipping: OpenDatabase refuses euid %d (< 1000)", euid)
+	}
+	if _, err := exec.LookPath("go"); err != nil {
+		t.Skipf("go tool not found: %v", err)
+	}
+	host, hostErr := routeE2EHostname()
+	if hostErr != nil {
+		t.Skipf("no usable -nntphostname (set PUGLEAF_E2E_HOST): %v", hostErr)
+	}
+	bin := proc.GoBuild(t, "", "github.com/go-while/go-pugleaf/cmd/nntp-fetcher", "-X main.appVersion=e2e-test")
+	const second = pgE2EGroup + ".two"
+	e := pgE2EStart(t, bin, host, nil, second)
+	out := e.fetch(t, 0, "-group", pgE2EGroup+"*", "-fetch-articles-per-group", "0", "-download-max-par", "1")
+
+	// the groups of the download log lines, in order
+	var seq []string
+	for _, l := range strings.Split(out, "\n") {
+		const mark = "Downloading articles for newsgroup: '"
+		i := strings.Index(l, mark)
+		if i < 0 {
+			continue
+		}
+		rest := l[i+len(mark):]
+		if j := strings.IndexByte(rest, '\''); j > 0 {
+			seq = append(seq, rest[:j])
+		}
+	}
+	switches := 0
+	for i := 1; i < len(seq); i++ {
+		if seq[i] != seq[i-1] {
+			switches++
+		}
+	}
+	if len(seq) < 2 || switches > 1 {
+		t.Errorf("download ranges by group %v: want each group's ranges back to back (at most one switch, got %d)\noutput tail:\n%s", seq, switches, routeE2ETail(out, 60))
+	}
+	got := routeE2EProgress(t, e.data)
+	for _, g := range []string{pgE2EGroup, second} {
+		if p := got[pgE2EProvider+"|"+g]; p != pgE2EArticles {
+			t.Errorf("progress of %s = %d, want %d", g, p, pgE2EArticles)
+		}
+	}
 }
