@@ -916,9 +916,9 @@ func runPass(proc *processor.Processor, pool *nntp.Pool, bq *processor.BatchQueu
 		}(i)
 	} // end for runthis
 
-	// The download workers take their ranges from work: the groups the check workers queue on
-	// TodoQ first, then the follow-up ranges of -fetch-articles-per-group (groupWork explains the
-	// order). covered counts, per group, the articles its ranges of this pass passed; a group
+	// The download workers take the groups the check workers queue on TodoQ from work; a worker
+	// stays on its group and fetches the follow-up ranges of -fetch-articles-per-group itself
+	// before it takes the next group. covered counts, per group, the articles its ranges of this pass passed; a group
 	// in it had its first range already, so its next ones continue from the progress.
 	work := newGroupWork(bq.TodoQ)
 	covered := make(map[string]int64)
@@ -947,7 +947,7 @@ func runPass(proc *processor.Processor, pool *nntp.Pool, bq *processor.BatchQueu
 		if n%rangeLogEvery == 0 { // a long catch-up (-fetch-articles-per-group 0) stays visible
 			log.Printf("[FETCHER]: '%s': %d ranges in this run, %d article numbers covered, at %d of %d", gi.Name, n, done, cursor, gi.Last)
 		}
-		// the worker is done with gi: it carries the next range (groupWork hands it to one worker)
+		// the range of gi is done: gi carries the next one, which the same worker fetches next
 		gi.FetchStart, gi.FetchEnd = start, end
 		return gi
 	}
