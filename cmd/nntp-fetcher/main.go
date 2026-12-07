@@ -1102,8 +1102,13 @@ func runPass(proc *processor.Processor, pool *nntp.Pool, bq *processor.BatchQueu
 				if !ok {
 					return // no range left in this pass, or a shutdown
 				}
+				// stay on the group: its next range of this run follows right away, until the
+				// budget is used up, the group is caught up, a range fails or a shutdown
 				next, quit := fetchRange(groupInfo)
-				work.Done(next)
+				for next != nil && !quit {
+					next, quit = fetchRange(next)
+				}
+				work.Done(nil)
 				if quit {
 					return
 				}

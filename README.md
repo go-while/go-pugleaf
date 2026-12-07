@@ -158,7 +158,8 @@ For backfilling disable the cron job first and run `pugleaf-fetcher` directly. E
 at most `-max-batch` articles (10-10000, default 1000) per group and then exits, so repeat it until
 the backfill is done, or give `-fetch-articles-per-group N`: a run then covers at most N article
 numbers of each group (numbers without an article count too) in ranges of `-max-batch` (each range
-committed with its progress before the next; the groups take turns), `0` until every group is
+committed with its progress before the next; a download worker stays on its group until the group
+is done, and `-download-max-par` groups are fetched at the same time), `0` until every group is
 caught up; an N below `-max-batch` caps the one range. Unset it is `-max-batch` (one range; a range
 cut short by an XHDR continuation limit gets a second, short one). With `0` one run, and the cron
 lock around it, can stay busy for a long time.
