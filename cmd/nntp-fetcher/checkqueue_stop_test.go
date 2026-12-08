@@ -195,7 +195,9 @@ func (e *stopTestEnv) startPass(t *testing.T, proc *processor.Processor, pool *n
 }
 
 // hookGuard bounds a wait inside a test hook. It is half the pass's hang guard, so a hook guard
-// that fires has fired before waitPass gives up and its cause is named in that failure.
+// usually fires before waitPass gives up, and a guard that has fired is named in that failure.
+// It is no guarantee: a hook entered more than half a guard late fires after waitPass, which
+// then only reports that runPass did not return.
 var hookGuard = routeE2EWait / 2
 
 // waitPass returns the result of startPass, or fails the test at the hang guard; cause (may be
