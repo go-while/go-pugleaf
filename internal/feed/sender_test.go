@@ -408,14 +408,11 @@ func TestSenderClearsLastError(t *testing.T) {
 	if err := f.q.Enqueue([]Item{{PeerID: 1, MessageID: first, Newsgroup: group}}); err != nil {
 		t.Fatal(err)
 	}
-	f.dial.newT = func() *sndTransport {
-		return &sndTransport{reply: func(call int, arts []Outgoing) ([]Result, int, error) {
-			if call == 1 {
-				return sndDeferAll(arts, "CHECK 431"), len(arts), nil
-			}
-			return sndAcceptAll(arts), len(arts), nil
-		}}
-	}
+	// The script is keyed on the message-id across connections, not on the call count of one
+	// connection: the clock step below passes IdleClose, so the worker may close its idle
+	// connection and dial a new one before the retry, and a per-connection script would then
+	// defer the retry again (a 60 s hang seen once under load).
+	f.dial.newT = sndDeferFirstOffer(first, "CHECK 431")
 	f.peers.set(sndPeer(1, "clearpeer"))
 	if err := f.s.Start(); err != nil {
 		t.Fatal(err)
@@ -437,6 +434,61 @@ func TestSenderClearsLastError(t *testing.T) {
 	testkit.WaitFor(t, sndWait, "both articles to be sent", func() bool { return len(f.q.doneIDs()) == 2 })
 	testkit.WaitFor(t, sndWait, "the last error to be cleared", func() bool { return pf.snapshot().LastError == "" })
 	f.s.Stop()
+	if st, _ := f.q.storedStats(1); st.LastError != "" {
+		t.Errorf("stored last error = %q, want it cleared", st.LastError)
+	}
+}
+
+// TestSenderClearsLastErrorAfterReconnect: the idle connection is closed between the deferral
+// and the retry, and the retry on the new connection still sends both articles and clears the
+// last error. The idle close is forced with conditions on the fakes, not with sleeps.
+func TestSenderClearsLastErrorAfterReconnect(t *testing.T) {
+	f := newSndFixture(t, func(c *Config) {
+		c.IdleClose = 10 * time.Second // below the 30 s backoff of the first deferral
+	})
+	const group = "feed.test"
+	first, second := "<clr1@test.invalid>", "<clr2@test.invalid>"
+	for _, id := range []string{first, second} {
+		f.arts.add(group, sndArticle(id, group))
+	}
+	if err := f.q.Enqueue([]Item{{PeerID: 1, MessageID: first, Newsgroup: group}}); err != nil {
+		t.Fatal(err)
+	}
+	f.dial.newT = sndDeferFirstOffer(first, "CHECK 431")
+	f.peers.set(sndPeer(1, "reconnpeer"))
+	if err := f.s.Start(); err != nil {
+		t.Fatal(err)
+	}
+	testkit.WaitFor(t, sndWait, "the first article to be deferred", func() bool { return len(f.q.deferred()) == 1 })
+	f.s.mu.Lock()
+	pf := f.s.peers[1]
+	f.s.mu.Unlock()
+	if pf == nil {
+		t.Fatal("no feed for the peer")
+	}
+	testkit.WaitFor(t, sndWait, "the last error to be stored", func() bool { return pf.snapshot().LastError != "" })
+
+	// Every claim after the deferral finds nothing at the unchanged clock. Two more claims mean
+	// one empty round finished, so the worker's idle time starts at this clock reading.
+	c := f.q.claimCount()
+	testkit.WaitFor(t, sndWait, "an empty claim round", func() bool { return f.q.claimCount() >= c+2 })
+	f.clock.Advance(10 * time.Second) // IdleClose reached, the deferred item not due yet
+	testkit.WaitFor(t, sndWait, "the idle connection to be closed", func() bool {
+		dials, live, _ := f.dial.counts()
+		return dials == 1 && live == 0
+	})
+
+	// Past the backoff: the retry and the new article go out on a new connection.
+	f.clock.Advance(50 * time.Second)
+	if err := f.q.Enqueue([]Item{{PeerID: 1, MessageID: second, Newsgroup: group}}); err != nil {
+		t.Fatal(err)
+	}
+	testkit.WaitFor(t, sndWait, "both articles to be sent", func() bool { return len(f.q.doneIDs()) == 2 })
+	testkit.WaitFor(t, sndWait, "the last error to be cleared", func() bool { return pf.snapshot().LastError == "" })
+	f.s.Stop()
+	if dials, _, _ := f.dial.counts(); dials != 2 {
+		t.Errorf("dials = %d, want 2: one reconnect after the idle close", dials)
+	}
 	if st, _ := f.q.storedStats(1); st.LastError != "" {
 		t.Errorf("stored last error = %q, want it cleared", st.LastError)
 	}
