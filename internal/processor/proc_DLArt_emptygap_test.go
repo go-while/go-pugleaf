@@ -264,3 +264,86 @@ func TestDLArtEmptyGapThenHungStops(t *testing.T) {
 		t.Fatalf("%d articles stored: %v", len(got), got)
 	}
 }
+
+// The final request of a listing ends empty (an empty 221 or a 423) and the provider sends a
+// stray block after it, but only once it has read the client's next command (dlFake.xhdrLate:
+// no timing). The listing checks that end with one more GROUP on the same connection, reads
+// the stray block instead of the 211 and fails: the progress stays at 1000. The clean case
+// passes the range with exactly one GROUP more than the listing needed (one to select the
+// group, one to check the empty end); a listing that ends on records needs no check.
+func TestDLArtEmptyGapLateStrayAfterEmptyEnd(t *testing.T) {
+	const gapArgs = "message-id 1001-2000"
+	late := map[string][]string{gapArgs: {"221 <late@gap.invalid>", "."}}
+	for _, tc := range []struct {
+		name  string
+		reply []string // the XHDR reply for 1001-2000 (late: the stray block after it)
+	}{
+		{"after-423", []string{"423 No articles in that range"}},
+		{"after-empty-221", []string{"221 message-id fields follow", "."}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			group := dlFakeNewGroup()
+			f := &dlFake{st: gapStore(group), high: gapHigh, xhdrReply: map[string][]string{gapArgs: tc.reply}, xhdrLate: late}
+			e := dlFakeSetup(t, group, f, nil)
+			if err := e.pdb.UpdateProgress(dlFakeProvider, group, 1000); err != nil {
+				t.Fatal(err)
+			}
+			for range 2 {
+				if err := e.run(1001, gapLastHole); !errors.Is(err, nntp.ErrStrayReply) {
+					t.Fatalf("DownloadArticles: %v, want ErrStrayReply (the stray block after the empty end)", err)
+				}
+				e.wantProgress(1000)
+			}
+			if got := e.stored(); len(got) != 0 {
+				t.Fatalf("%d articles stored: %v", len(got), got)
+			}
+		})
+	}
+	for _, tc := range []struct {
+		name      string
+		empty423  bool
+		end       int64
+		wantGroup int
+	}{
+		{"clean-empty-221", false, gapLastHole, 2},
+		{"clean-423", true, gapLastHole, 2},
+		{"ends-on-records", false, gapHigh, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			group := dlFakeNewGroup()
+			f := &dlFake{st: gapStore(group), high: gapHigh, xhdrEmpty423: tc.empty423}
+			e := dlFakeSetup(t, group, f, nil)
+			if err := e.pdb.UpdateProgress(dlFakeProvider, group, 1000); err != nil {
+				t.Fatal(err)
+			}
+			if err := e.run(1001, tc.end); err != nil {
+				t.Fatalf("DownloadArticles 1001-%d: %v", tc.end, err)
+			}
+			e.wantProgress(tc.end)
+			if n := e.srv.Count("XHDR"); n != 1 {
+				t.Errorf("%d XHDR commands, want 1", n)
+			}
+			if n := e.srv.Count("GROUP"); n != tc.wantGroup {
+				t.Errorf("%d GROUP commands, want %d", n, tc.wantGroup)
+			}
+		})
+	}
+}
+
+// A range with start > end lists nothing and writes nothing (before, an empty listing passed
+// and wrote end, below the progress).
+func TestDLArtEmptyRangeStartAboveEnd(t *testing.T) {
+	group := dlFakeNewGroup()
+	f := &dlFake{st: gapStore(group), high: gapHigh}
+	e := dlFakeSetup(t, group, f, nil)
+	if err := e.pdb.UpdateProgress(dlFakeProvider, group, 1000); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.run(1001, 900); err == nil {
+		t.Fatal("DownloadArticles 1001-900: no error, want one (an empty range)")
+	}
+	e.wantProgress(1000)
+	if n := e.srv.Count("XHDR"); n != 0 {
+		t.Errorf("%d XHDR commands for an empty range, want 0", n)
+	}
+}

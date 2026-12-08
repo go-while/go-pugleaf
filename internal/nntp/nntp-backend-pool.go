@@ -260,10 +260,13 @@ func (pool *Pool) XHdrStreamedWait(group string, header string, start, end int64
 	return pool.readXHdrRange(group, header, start, end, xhdrChan, shutdownChan, false, nil)
 }
 
-// XHdrFetchRange streams message IDs like XHdrStreamedWait; XHdrContinuationLimit identifies
-// the covered prefix if the provider caps its replies, and records outside start-end are skipped.
-// A 423 to any request of the range ends that request as empty (see XHdrFetchRangeStats).
-// The caller must read xhdrChan concurrently. The channel closes on every return.
+// XHdrFetchRange streams message IDs like XHdrStreamedWait, with these differences: a 423 to
+// any request of the range ends that request as empty (XHdrStreamedWait returns
+// ErrNoArticlesInRange for a 423 to the first ask of a batch), a listing whose last request
+// ended empty is checked with one more GROUP (see XHdrFetchRangeStats), XHdrContinuationLimit
+// identifies the covered prefix if the provider caps its replies, and records outside
+// start-end are skipped. The caller must read xhdrChan concurrently. The channel closes on
+// every return.
 func (pool *Pool) XHdrFetchRange(group string, start, end int64, xhdrChan chan<- HeaderLine, shutdownChan <-chan struct{}) error {
 	return pool.XHdrFetchRangeStats(group, start, end, xhdrChan, shutdownChan, nil)
 }
@@ -271,9 +274,12 @@ func (pool *Pool) XHdrFetchRange(group string, start, end int64, xhdrChan chan<-
 // XHdrFetchRangeStats is XHdrFetchRange that also counts in stats (nil: not counted) the reply
 // lines it read but did not stream (XHdrRangeStats.Dropped). It returns nil only when every
 // request of start-end (at most 1000 numbers each, none above the group's Last) was answered
-// with a complete reply (221 up to its terminating dot) or a 423 (no article in it), so every
-// number of the range without a streamed record is one the provider has no article for, as
-// long as no line was dropped. stats may be read once it returned.
+// with a complete reply (221 up to its terminating dot) or a 423 (no article in it, by
+// analogy with HDR, RFC 3977 8.5.2; XHDR is RFC 2980), so every number of the range without a
+// streamed record is one the provider has no article for, as long as no line was dropped.
+// When the last request ended empty, a GROUP on the same connection must answer 211 for the
+// group with nothing unread behind it (BackendConn.checkAfterEmptyEnd), else ErrStrayReply.
+// stats may be read once it returned.
 func (pool *Pool) XHdrFetchRangeStats(group string, start, end int64, xhdrChan chan<- HeaderLine, shutdownChan <-chan struct{}, stats *XHdrRangeStats) error {
 	return pool.readXHdrRange(group, "message-id", start, end, xhdrChan, shutdownChan, true, stats)
 }

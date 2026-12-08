@@ -718,6 +718,9 @@ type XHdrRangeStats struct {
 	// Dropped counts reply lines that were read but not streamed: malformed, with an article
 	// number <= 0, or outside the requested range. Such a line may stand for an article of
 	// the range, so a range with dropped lines is not shown empty where it streamed nothing.
+	// A record outside the range is counted on purpose (conservative): a provider whose reply
+	// to a-b also names b+1 does not answer a-b cleanly, so its empty ranges are held, not
+	// passed.
 	Dropped int64
 }
 
@@ -754,7 +757,8 @@ func (c *BackendConn) xhdrStreamed(groupName, field string, start, end int64, xh
 
 	currentStart := start
 	var isleep int64 = 10
-	reask := 0 // requests of the current batch that continued a capped reply
+	reask := 0        // requests of the current batch that continued a capped reply
+	emptyEnd := false // the last request ended on a 423 or a complete reply without a record
 	for currentStart <= end {
 		// Check for shutdown signal
 		if c.WantShutdown(shutdownChan) {
@@ -783,11 +787,12 @@ func (c *BackendConn) xhdrStreamed(groupName, field string, start, end int64, xh
 		if err != nil {
 			// A re-asked range the provider has no article in (423) is the end of this
 			// batch, not a failure: the numbers above the last record really are gone.
-			// For the fetcher's range (fetchRange) every 423 is that answer (RFC 3977 8.5.2:
-			// no article in that range), also to the first ask of a batch: the batch lies
-			// within the group's Last (xhdrStreamedBatch refuses it otherwise), so its
-			// numbers are empty and the fetcher may pass them. Not when more of a reply sits
-			// unread behind the 423 (a broken server): then it proves nothing.
+			// For the fetcher's range (fetchRange) every 423 is that answer (by analogy with
+			// HDR, RFC 3977 8.5.2: no article in that range; XHDR is RFC 2980), also to the
+			// first ask of a batch: the batch lies within the group's Last
+			// (xhdrStreamedBatch refuses it otherwise), so its numbers are empty and the
+			// fetcher may pass them. Not when more of a reply sits unread behind the 423 (a
+			// broken server): then it proves nothing.
 			if (reask > 0 || fetchRange) && errors.Is(err, ErrNoArticlesInRange) {
 				if fetchRange {
 					c.mux.Lock()
@@ -799,6 +804,7 @@ func (c *BackendConn) xhdrStreamed(groupName, field string, start, end int64, xh
 				}
 				currentStart = batchEnd + 1
 				reask = 0
+				emptyEnd = true
 				continue
 			}
 			return fmt.Errorf("XHdrStreamedBatch failed for range %d-%d: %w", currentStart, batchEnd, err)
@@ -807,6 +813,7 @@ func (c *BackendConn) xhdrStreamed(groupName, field string, start, end int64, xh
 		if isleep < 10 {
 			isleep = 10
 		}
+		emptyEnd = highest == 0 // a complete reply that streamed no record
 
 		// Move to the next batch. A provider that caps the records of one request answers
 		// with the terminating dot after its first N records although the range asked for
@@ -841,8 +848,47 @@ func (c *BackendConn) xhdrStreamed(groupName, field string, start, end int64, xh
 		currentStart = next
 
 	}
-
+	if fetchRange && emptyEnd {
+		if err := c.checkAfterEmptyEnd(groupName, start, end); err != nil {
+			return err
+		}
+	}
 	return nil // the deferred close ends the stream
+}
+
+// checkAfterEmptyEnd is the last step of a fetcher listing (fetchRange) whose final request
+// ended on a 423 or on a complete reply without a record: no later command on the connection
+// would read reply lines that a broken server sends after that answer in a later segment
+// (unreadReplyBytes sees only what has arrived), and the fetcher would pass the numbers as
+// empty. So the group is selected again with GROUP: the reply must be a 211 that names the
+// group, with nothing unread behind it; anything else is ErrStrayReply (the pool closes the
+// connection and the listing does not count). The fetcher already sends GROUP to every
+// provider (DATE may be missing on old XHDR servers). After a 423 to a request that is not the
+// last, the next request selects the group first anyway (settleGroup); stray lines after a
+// complete reply that arrive in a later segment otherwise stay the limit accepted at
+// keepsGroup. What this check cannot see: bytes a server sends only after the 211.
+func (c *BackendConn) checkAfterEmptyEnd(groupName string, start, end int64) error {
+	c.mux.Lock()
+	defer c.mux.Unlock()
+	if !c.IsConnected() {
+		return fmt.Errorf("not connected")
+	}
+	if n := c.unreadReplyBytes(); n > 0 {
+		c.selected = nil
+		return fmt.Errorf("%w: %d unread bytes after the empty end of XHDR %d-%d", ErrStrayReply, n, start, end)
+	}
+	_, code, err := c.selectGroupLocked(groupName)
+	if err != nil {
+		return fmt.Errorf("%w: GROUP %s after the empty end of XHDR %d-%d (code %d): %w", ErrStrayReply, groupName, start, end, code, err)
+	}
+	if c.selected == nil { // a 211 that names another group (selectGroupLocked keeps none then)
+		return fmt.Errorf("%w: GROUP %s after the empty end of XHDR %d-%d named another group", ErrStrayReply, groupName, start, end)
+	}
+	if n := c.unreadReplyBytes(); n > 0 {
+		c.selected = nil
+		return fmt.Errorf("%w: %d unread bytes after the GROUP %s that ended XHDR %d-%d", ErrStrayReply, n, groupName, start, end)
+	}
+	return nil
 }
 
 // MaxXHdrReasks bounds how often XHdrStreamed continues one batch after the last record of a

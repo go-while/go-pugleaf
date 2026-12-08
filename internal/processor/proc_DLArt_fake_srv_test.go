@@ -149,6 +149,9 @@ type dlFake struct {
 	// xhdrEmpty423: an XHDR range without articles answers "423 No articles in that range"
 	// (RFC 3977 8.5.2, INN, the kit's Store) instead of an empty 221 reply.
 	xhdrEmpty423 bool
+	// xhdrLines rewrites the record lines ("n <id>") of an XHDR reply of the store before
+	// they are sent (a malformed line in place of a record). nil: as they are.
+	xhdrLines func(lines []string) []string
 	// xhdrLate: lines written after the reply of an XHDR with these arguments, only when the
 	// next command of the connection has been read (before its reply): stray lines that
 	// arrive in a later segment, after the client sent its next command.
@@ -333,6 +336,9 @@ func (f *dlFake) xhdr(c *fakeserver.Conn, group string, args []string) {
 	if len(lines) == 1 && f.xhdrEmpty423 {
 		_ = c.WriteLines("423 No articles in that range")
 		return
+	}
+	if f.xhdrLines != nil {
+		lines = append(lines[:1], f.xhdrLines(lines[1:])...)
 	}
 	_ = c.WriteLines(append(lines, ".")...)
 }

@@ -10,6 +10,7 @@ package processor
 import (
 	"errors"
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 
@@ -292,6 +293,33 @@ func TestDLArtRecordModeUnorderedListingCheckpoints(t *testing.T) {
 		}
 	}, nil)
 	silentCheckpoint(t, e, e.run(1, high))
+}
+
+// A complete listing with a dropped reply line (the record of article 5 malformed) gets no
+// partial checkpoint either: article 5 has no outcome and no retry row, and a checkpoint past
+// the tried part (about 20) would pass it unfetched. Nothing is passed.
+func TestDLArtRecordModeDroppedLinePassesNothing(t *testing.T) {
+	const high = 60
+	e, _, _ := silentEnvWith(t, high, func(group string, f *dlFake) {
+		f.hungIDs = make(map[string]bool)
+		for n := int64(1); n <= high; n++ {
+			f.hungIDs[dlFakeMsgID(group, n)] = true
+		}
+		f.xhdrLines = func(lines []string) []string {
+			for i, l := range lines {
+				if strings.HasPrefix(l, "5 ") {
+					lines[i] = "x" + l // no article number: dropped by the client
+				}
+			}
+			return lines
+		}
+	}, nil)
+	silentNoPass(t, e, e.run(1, high))
+	for _, r := range e.dueRows() {
+		if r.MessageID == dlFakeMsgID(e.group, 5) {
+			t.Errorf("article 5 (its line dropped, never requested) is a retry row")
+		}
+	}
 }
 
 // A listing that names a number twice gets no partial checkpoint: nothing is passed.

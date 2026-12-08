@@ -77,10 +77,19 @@ func TestCliXHdrFetchRangeEmptyGap(t *testing.T) {
 		t.Errorf("pool stats %+v: want the connection idle in the pool", st)
 	}
 
-	// the gap alone: one 423, a complete empty listing
+	// the gap alone: one 423, a complete empty listing. The connection still has the group
+	// selected (the first listing ended on records), so the only GROUP is the check of the
+	// empty end (checkAfterEmptyEnd).
+	groupsBefore := len(groupSelLines(s, "GROUP"))
 	nums, stats, err = emptyGapStream(t, pool, g, 1001, 2000)
 	if err != nil || len(nums) != 0 || stats.Dropped != 0 {
 		t.Fatalf("XHdrFetchRangeStats 1001-2000: %v, %d records, %d dropped; want nil, 0, 0", err, len(nums), stats.Dropped)
+	}
+	if n := len(groupSelLines(s, "GROUP")) - groupsBefore; n != 1 {
+		t.Errorf("%d GROUP commands for the gap listing, want 1 (the check of the empty end)", n)
+	}
+	if n := s.Accepted(); n != 1 {
+		t.Errorf("server accepted %d connections, want 1 (the check keeps the connection)", n)
 	}
 }
 

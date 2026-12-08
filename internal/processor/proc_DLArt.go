@@ -625,6 +625,11 @@ func (proc *Processor) DownloadArticles(newsgroup string, DLParChan chan struct{
 	if common.WantShutdown() {
 		return fmt.Errorf("DownloadArticles: common.WantShutdown() group '%s'", newsgroup)
 	}
+	if start > end {
+		// nothing to list: an empty listing would pass as done and write end (< start) as the
+		// progress, moving it backwards
+		return fmt.Errorf("DownloadArticles: '%s' empty range %d-%d: nothing listed, progress not updated", newsgroup, start, end)
+	}
 	//log.Printf("DEBUG-DownloadArticles: ng='%s' called with start=%d end=%d", newsgroup, start, end)
 	DLParChan <- struct{}{} // aquire lock
 	defer func() {
@@ -1066,7 +1071,14 @@ forProcessing:
 			// listing passes nothing (silentAdvance then records the failures only)
 			checkpoint := start - 1
 			if listEnd, complete := waitListing(teeDone, errChan, end, effectiveReadTimeout(proc.Pool.Backend), outcomes.listedCount, shutdownChan); complete {
-				checkpoint = outcomes.checkpoint(start, listEnd)
+				// complete: waitListing received the XHDR result, so listing is final. A dropped
+				// reply line may stand for an article below the checkpoint that has neither an
+				// outcome nor a retry row: then no part of the range is passed.
+				if listing.Dropped > 0 {
+					log.Printf("DownloadArticles: '%s' record mode: the listing of %d-%d dropped %d reply lines, no part of it is passed", newsgroup, start, listEnd, listing.Dropped)
+				} else {
+					checkpoint = outcomes.checkpoint(start, listEnd)
+				}
 			} else {
 				log.Printf("DownloadArticles: '%s' record mode: the listing of %d-%d did not complete, no part of it is passed", newsgroup, start, end)
 			}
@@ -1102,9 +1114,21 @@ forProcessing:
 		} else {
 			log.Printf("[FETCHER] %s: %d-%d listed nothing but %d reply lines were dropped, progress not updated", newsgroup, start, end, listing.Dropped)
 		}
+	} else if listing.Dropped > 0 {
+		// as before: the range passes because records were queued, the dropped lines with it
+		log.Printf("[FETCHER] WARNING %s: %d-%d passes with %d dropped XHDR reply lines (malformed or outside the range): an article they stand for is not fetched", newsgroup, start, end, listing.Dropped)
 	}
 	if err := proc.commitThenProgress(newsgroup, providerName, commitMark, progressDB, end, gots, gotQueued, dups, listedAll, shutdownChan, failures); err != nil {
 		return err
+	}
+	// numbers the progress passed without a listed record (no article there: expired,
+	// cancelled, never used), counted for the operator (a provider that passes many)
+	var unlisted int64
+	if downloadRangeDone(gotQueued, dups, listedAll) {
+		if unlisted = end - start + 1 - outcomes.listedCount(); unlisted < 0 {
+			unlisted = 0
+		}
+		NumbersPassedUnlisted.Add(unlisted)
 	}
 	if cursorMoved := downloadRangeDone(gotQueued, dups, listedAll); recordMode && cursorMoved && progressDB != nil {
 		// the stalled range is done (the checkpoint past its start deleted the row already)
@@ -1114,7 +1138,7 @@ forProcessing:
 	}
 	// threading.go:296: GroupCounter.Increment(newsgroup) // Increment the group counter
 	groupCnt := GroupCounter.GetReset(newsgroup)
-	log.Printf("DownloadArticles: '%s' processed %d articles [gotQueued=%d] (dups: %d, gots: %d, errs: %d, mismatch: %d, adds: %d, reused: %d) in %v end=%d", newsgroup, gots+errs+dups, gotQueued, dups, gots, errs, mismatch, groupCnt, reused.Load(), time.Since(startTime), end)
+	log.Printf("DownloadArticles: '%s' processed %d articles [gotQueued=%d] (dups: %d, gots: %d, errs: %d, mismatch: %d, adds: %d, reused: %d, numbers passed unlisted: %d) in %v end=%d", newsgroup, gots+errs+dups, gotQueued, dups, gots, errs, mismatch, groupCnt, reused.Load(), unlisted, time.Since(startTime), end)
 	// do another one if we haven't run enough times
 	runtime.GC()
 
@@ -1128,6 +1152,11 @@ forProcessing:
 var downloadWaitCommitted = func(sq *database.SQ3batch, m database.CommitMark, stop <-chan struct{}, d time.Duration) error {
 	return sq.WaitCommitted(m, stop, d)
 }
+
+// NumbersPassedUnlisted counts the article numbers DownloadArticles moved the progress past
+// without a listed record (the provider has no article there), over all runs of the process;
+// cmd/nntp-fetcher logs it per provider pass.
+var NumbersPassedUnlisted atomic.Int64
 
 // downloadRangeDone reports whether a DownloadArticles run whose listing of its range is
 // complete may move the progress to the end of the range: something was queued (every queued
@@ -1577,7 +1606,13 @@ func (proc *Processor) DownloadArticlesFromDate(groupName string, startDate time
 		// A run without error that did not move the progress (a range that listed nothing
 		// but dropped a reply line) must not leave the temporary cursor behind for good: a
 		// rescan below the old cursor would start there on every later run.
-		if newProgress, progressErr := progressDB.GetLastArticle(providerName, groupName); progressErr == nil && newProgress <= tempProgress {
+		// A progress that cannot be read is not taken as passed: the error is returned (the
+		// restore below then cannot decide either and leaves the cursor as it is).
+		newProgress, progressErr := progressDB.GetLastArticle(providerName, groupName)
+		switch {
+		case progressErr != nil:
+			err = fmt.Errorf("range %d-%d from date %s: reading the progress afterwards: %w", downloadStart, downloadEnd, startDate.Format("2006-01-02"), progressErr)
+		case newProgress <= tempProgress:
 			err = fmt.Errorf("range %d-%d from date %s not passed", downloadStart, downloadEnd, startDate.Format("2006-01-02"))
 		}
 	}
