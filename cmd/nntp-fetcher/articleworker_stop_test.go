@@ -6,34 +6,28 @@ package main
 // stop) still waited for its items and its feeder blocked on GetQ until the run's stall limit,
 // forever without one. Hang guards only (routeE2EWait, PUGLEAF_TEST_DEADLINE): no step asserts
 // a duration.
-//
-// Why the worker loop and not a whole runPass: a pass needs a processor, the batch writer and
-// the commit barrier, and once db.StopChan is closed the batch workers exit when idle, so the
-// run's progress waits out CommitWaitTimeout; and no observable event tells that every article
-// worker has passed its DB-stop check with GetQ empty before the run's next item comes, so a
-// runPass-level test could not hang the old code deterministically. The worker loop is the
-// GetQ consumer contract itself: take an item, fetch it from the provider, answer on its
-// ReturnQ, until GetQ is closed.
 
 import (
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/go-while/go-pugleaf/internal/config"
+	"github.com/go-while/go-pugleaf/internal/history"
 	"github.com/go-while/go-pugleaf/internal/nntp"
 	"github.com/go-while/go-pugleaf/internal/processor"
 	"github.com/go-while/nntp-testkit/fakeserver"
 )
 
-// TestFetchArticleWorkerServesAfterDBStop: the run's feeder hands one item, the worker fetches
-// it from a fake provider and answers; GetQ is then empty (unbuffered) while the run still has
-// an item to come, as after a DB stop with the run in flight. The second item is taken and
-// answered too, and the worker ends when GetQ is closed. articleWorker has no access to the
-// database (common.ShutdownChan stays open): a DB stop cannot end it.
-func TestFetchArticleWorkerServesAfterDBStop(t *testing.T) {
+// TestFetchArticleWorkerGetQContract pins the GetQ consumer contract of articleWorker against a
+// fake provider (kit Store mode): every item it takes is fetched and answered on its ReturnQ,
+// an item that comes after GetQ was empty is still taken, and the worker ends when GetQ is
+// closed. No DB stop is in play here: TestFetchRunPassArticleWorkersServeAfterDBStop is the
+// pass with the stop.
+func TestFetchArticleWorkerGetQContract(t *testing.T) {
 	const group = "worker.stop.test"
 	st := fakeserver.NewStore()
-	st.AddGroup(group, "article worker after a DB stop")
+	st.AddGroup(group, "article worker GetQ contract")
 	var ids []string
 	for i := 1; i <= 2; i++ {
 		a := routeE2EArticle("w", group, i)
@@ -93,5 +87,89 @@ func TestFetchArticleWorkerServesAfterDBStop(t *testing.T) {
 	}
 	if downloaded != len(ids) || notFound != 0 {
 		t.Fatalf("counted downloaded %d notfound %d, want %d and 0", downloaded, notFound, len(ids))
+	}
+}
+
+// TestFetchRunPassArticleWorkersServeAfterDBStop: a whole pass against a fake provider (kit Store
+// mode, one group of 3 articles, 2 connections and so 2 article workers) with its DB stop closed
+// during the download. The pass's GetQ is unbuffered, so it is empty whenever a worker looks,
+// and the run's feeder hands out one item at a time. Each article worker serves one article and
+// waits at testHookArticleServed until both have; the second closes db.StopChan
+// (common.ShutdownChan stays open). The run's third article is handed out only after that: the
+// workers must take it, the run completes and runPass returns with 3 articles downloaded. An
+// article worker that returns on the DB stop leaves the third article on a send nobody takes
+// and the pass hangs (hang guard).
+func TestFetchRunPassArticleWorkersServeAfterDBStop(t *testing.T) {
+	const group = "worker.stop.pass"
+	const articles = 3
+	st := fakeserver.NewStore()
+	st.AddGroup(group, "article workers after a DB stop")
+	for i := 1; i <= articles; i++ {
+		st.AddArticle(group, routeE2EArticle("p", group, i))
+	}
+	srv, err := fakeserver.Start(fakeserver.Options{Addr: "127.0.0.1:0", Store: st, Deadline: routeE2EWait})
+	if err != nil {
+		t.Fatalf("fake provider: %v", err)
+	}
+	t.Cleanup(srv.Close)
+	e, groups := openStopTestDB(t, []string{group})
+	pool := nntp.NewPool(&nntp.BackendConfig{
+		Host:           srv.Host(),
+		Port:           srv.Port(),
+		MaxConns:       2,
+		ConnectTimeout: 30 * time.Second,
+		Provider:       &config.Provider{Name: "worker-stop-pass", Host: srv.Host(), Port: srv.Port()},
+	})
+	t.Cleanup(func() { _ = pool.ClosePool() })
+	// the processor as the processor package's own download tests build it (no history, no
+	// hostname check); ProcessArticle uses the global history.MsgIdCache
+	proc := &processor.Processor{DB: e.db, Pool: pool, MsgIdCache: history.NewMsgIdItemCache()}
+	bq := &processor.BatchQueue{
+		Check: make(chan *string, 1),
+		TodoQ: make(chan *nntp.GroupInfo, processor.DownloadMaxPar),
+		GetQ:  make(chan *processor.BatchItem), // unbuffered: empty whenever a worker looks
+	}
+	saved := processor.Batch
+	processor.Batch = bq // DownloadArticles feeds processor.Batch.GetQ (main sets it per pass)
+	t.Cleanup(func() { processor.Batch = saved })
+
+	var mu sync.Mutex
+	served := 0
+	release := make(chan struct{})
+	testHookArticleServed = func() {
+		mu.Lock()
+		served++
+		n := served
+		mu.Unlock()
+		switch n {
+		case 1: // hold this worker: the other one takes the next article
+			select {
+			case <-release:
+			case <-time.After(routeE2EWait):
+				t.Errorf("hang guard (%v): the second article worker never served an article", routeE2EWait)
+			}
+		case 2: // both workers served one: the DB stop, with the run in flight
+			e.stopDB()
+			close(release)
+		}
+	}
+	t.Cleanup(func() { testHookArticleServed = nil }) // after the pass wait (LIFO)
+
+	done := e.startPass(t, proc, pool, bq, groups, passOptions{
+		db:               e.db,
+		progressDB:       e.progressDB,
+		fetchActiveOnly:  true,
+		downloadMaxPar:   1,
+		articlesPerGroup: 1000,
+	})
+	res := waitPass(t, done)
+	if !e.db.IsDBshutdown() {
+		t.Fatalf("the DB stop never closed: %d articles served", served)
+	}
+	if res.downloaded != articles {
+		t.Fatalf("pass downloaded %d articles, want %d (the run in flight after the DB stop was not served)", res.downloaded, articles)
+	}
+	if got := srv.Count("ARTICLE"); got != articles {
+		t.Errorf("%d ARTICLE commands, want %d", got, articles)
 	}
 }
