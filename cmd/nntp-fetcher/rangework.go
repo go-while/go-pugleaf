@@ -73,7 +73,7 @@ func nextGroupRange(start, cursor, last, covered, perGroup, maxBatch int64) (nSt
 //
 // The nntp-fetcher's download workers stay on a group: a worker fetches the group's next range
 // of this run right after the last one (until the -fetch-articles-per-group budget is used up,
-// the group is caught up, a range fails or a shutdown) and then calls Done(nil), so the FIFO
+// the group is caught up, a range fails or stores nothing, or a shutdown) and then calls Done(nil), so the FIFO
 // below stays empty there. Done(next) still queues a follow-up range at the tail of a FIFO that
 // Next serves when todo has nothing waiting (kept for callers that want turns between groups).
 // With -download-max-par N, N groups are fetched at the same time; groups checked later wait on
@@ -202,5 +202,27 @@ func (w *groupWork) Done(next *nntp.GroupInfo) {
 	}
 	if next != nil || w.finishedLocked() {
 		w.broadcastLocked()
+	}
+}
+
+// downloadWorker is one download worker of a pass: it takes a group from work and stays on it,
+// fetching the group's next range of this run right after the last one, until fetchRange
+// returns no next range (budget used up, group caught up, a range failed or stored nothing) or
+// quit (shutdown, database stop); then it hands the group back with Done(nil) and takes the
+// next one. It returns when work has nothing left, stop is closed, or fetchRange said quit.
+func downloadWorker(work *groupWork, stop <-chan struct{}, fetchRange func(*nntp.GroupInfo) (next *nntp.GroupInfo, quit bool)) {
+	for {
+		gi, ok := work.Next(stop)
+		if !ok {
+			return // no range left in this pass, or a shutdown
+		}
+		next, quit := fetchRange(gi)
+		for next != nil && !quit {
+			next, quit = fetchRange(next)
+		}
+		work.Done(nil)
+		if quit {
+			return
+		}
 	}
 }

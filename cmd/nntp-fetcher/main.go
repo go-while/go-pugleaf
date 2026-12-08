@@ -99,7 +99,7 @@ func showUsageExamples() {
 	fmt.Println("  -fetch-articles-per-group N  at most N article numbers per group and run, in ranges of -max-batch;")
 	fmt.Println("                         N below -max-batch caps the one range, 0 = until the group is caught up, negative")
 	fmt.Println("                         is refused [-max-batch: one range; after an XHDR continuation limit a second short one];")
-	fmt.Println("                         a download worker stays on its group (budget used, caught up, a failed range or a stop),")
+	fmt.Println("                         a download worker stays on its group (budget used, caught up, a range failed or stored nothing, a stop),")
 	fmt.Println("                         later groups wait for a free worker: raise -download-max-par for big backlogs")
 	fmt.Println("  -max-batch-threads N   newsgroup batches processed concurrently, 1-1024 [4]")
 	fmt.Println("  -no-threading          store articles without threading them (no threads, thread_cache or reply_count")
@@ -1102,22 +1102,7 @@ func runPass(proc *processor.Processor, pool *nntp.Pool, bq *processor.BatchQueu
 				default:
 				}
 			}()
-			for {
-				groupInfo, ok := work.Next(common.ShutdownChan)
-				if !ok {
-					return // no range left in this pass, or a shutdown
-				}
-				// stay on the group: its next range of this run follows right away, until the
-				// budget is used up, the group is caught up, a range fails or a shutdown
-				next, quit := fetchRange(groupInfo)
-				for next != nil && !quit {
-					next, quit = fetchRange(next)
-				}
-				work.Done(nil)
-				if quit {
-					return
-				}
-			}
+			downloadWorker(work, common.ShutdownChan, fetchRange)
 		}(&waitHere)
 	}
 	// Wait for either shutdown signal or server error

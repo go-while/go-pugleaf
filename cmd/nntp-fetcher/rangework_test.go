@@ -5,6 +5,7 @@ import (
 	"slices"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/go-while/go-pugleaf/internal/nntp"
 )
@@ -199,5 +200,76 @@ func TestGroupWorkConcurrent(t *testing.T) {
 		if !slices.Equal(got, []int64{1, 2, 3, 4}) {
 			t.Errorf("%s: ranges %v, want [1 2 3 4]", name, got)
 		}
+	}
+}
+
+// downloadWorker stays on its group: with both groups already queued on todo (so the base,
+// which handed follow-ups to the tail of the queue, would alternate a1 b1 a2 b2 ...), one worker
+// fetches every range of the first group before the second; a quit ends the worker at once and
+// still balances Next with Done, so a second worker ends too.
+func TestDownloadWorkerStaysOnGroup(t *testing.T) {
+	ranges := func(order *[]string, perGroup int) func(*nntp.GroupInfo) (*nntp.GroupInfo, bool) {
+		return func(gi *nntp.GroupInfo) (*nntp.GroupInfo, bool) {
+			*order = append(*order, fmt.Sprintf("%s%d", gi.Name, gi.FetchStart))
+			if int(gi.FetchStart) < perGroup {
+				return pgInfo(gi.Name, int(gi.FetchStart)+1), false
+			}
+			return nil, false
+		}
+	}
+	todo := make(chan *nntp.GroupInfo, 2)
+	todo <- pgInfo("a", 1)
+	todo <- pgInfo("b", 1)
+	close(todo)
+	var order []string
+	downloadWorker(newGroupWork(todo), make(chan struct{}), ranges(&order, 3))
+	if want := []string{"a1", "a2", "a3", "b1", "b2", "b3"}; !slices.Equal(order, want) {
+		t.Fatalf("order %v, want %v (one group to the end, then the next)", order, want)
+	}
+
+	// quit in the middle of a group: the worker returns, the other group stays unfetched by it,
+	// and a second worker on the same work still finds b and ends (Done was called)
+	todo2 := make(chan *nntp.GroupInfo, 2)
+	todo2 <- pgInfo("a", 1)
+	todo2 <- pgInfo("b", 1)
+	close(todo2)
+	w := newGroupWork(todo2)
+	var got []string
+	downloadWorker(w, make(chan struct{}), func(gi *nntp.GroupInfo) (*nntp.GroupInfo, bool) {
+		got = append(got, fmt.Sprintf("%s%d", gi.Name, gi.FetchStart))
+		if gi.FetchStart == 2 {
+			return nil, true // shutdown during a's second range
+		}
+		return pgInfo(gi.Name, int(gi.FetchStart)+1), false
+	})
+	if want := []string{"a1", "a2"}; !slices.Equal(got, want) {
+		t.Fatalf("with quit: order %v, want %v", got, want)
+	}
+	var rest []string
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		downloadWorker(w, make(chan struct{}), ranges(&rest, 1))
+	}()
+	select {
+	case <-done:
+	case <-time.After(routeE2EWait): // hang guard only
+		t.Fatal("second worker did not end: Next/Done out of balance after a quit")
+	}
+	if want := []string{"b1"}; !slices.Equal(rest, want) {
+		t.Fatalf("second worker fetched %v, want %v", rest, want)
+	}
+
+	// stop closed: the worker returns without taking a group
+	todo3 := make(chan *nntp.GroupInfo)
+	stop := make(chan struct{})
+	close(stop)
+	called := false
+	downloadWorker(newGroupWork(todo3), stop, func(gi *nntp.GroupInfo) (*nntp.GroupInfo, bool) {
+		called = true
+		return nil, false
+	})
+	if called {
+		t.Fatal("worker fetched a range after stop was closed")
 	}
 }

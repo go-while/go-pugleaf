@@ -297,10 +297,12 @@ func TestE2EFetchStaysOnGroup(t *testing.T) {
 	}
 	bin := proc.GoBuild(t, "", "github.com/go-while/go-pugleaf/cmd/nntp-fetcher", "-X main.appVersion=e2e-test")
 	const second = pgE2EGroup + ".two"
-	// Both groups must be waiting for a download worker before the first range ends, or the
-	// base (follow-ups to the tail of the queue) could pass by chance: the first XHDR is held
-	// until the check workers sent GROUP for both groups (the newsgroup list cache below keeps
-	// LIST, which would also call GroupNumbers, out of the run). Hang guard only.
+	// The base (follow-ups to the tail of the queue) only passes if the second group reaches
+	// the queue after every range of the first; to make that practically impossible the first
+	// XHDR is held until the check workers sent GROUP for both groups (the newsgroup list cache
+	// below keeps LIST, which would also call GroupNumbers, out of the run). This does not prove
+	// the second group is queued yet: TestDownloadWorkerStaysOnGroup covers the worker loop
+	// with both groups queued, deterministically. Hang guard only.
 	var (
 		mu       sync.Mutex
 		selected = map[string]bool{}
