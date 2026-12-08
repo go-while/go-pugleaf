@@ -69,8 +69,10 @@ func showUsageExamples() {
 	fmt.Println("  ./pugleaf-fetcher -group alt.test -fetch-articles-per-group 100000")
 	fmt.Println("                                        (catch up faster: at most 100000 article NUMBERS of each group in this")
 	fmt.Println("                                        run, in ranges of -max-batch, each committed with its progress)")
-	fmt.Println("  ./pugleaf-fetcher -fetch-articles-per-group 0   (fetch every group until it is caught up: one run, and")
-	fmt.Println("                                        a cron lock around it, can then stay busy for a long time)")
+	fmt.Println("  ./pugleaf-fetcher -fetch-articles-per-group 0 -download-max-par 4")
+	fmt.Println("                                        (fetch every group until it is caught up, 4 groups at a time; the")
+	fmt.Println("                                        others wait for a free worker; one run, and a cron lock around it,")
+	fmt.Println("                                        can then stay busy for a long time)")
 	fmt.Println()
 	fmt.Println("Progress database (<data>/progress.db/progress.db, WAL mode, kept in the file): back it up with")
 	fmt.Println("sqlite3 progress.db \".backup copy.db\" or with the fetchers stopped, never by copying the files while")
@@ -96,7 +98,9 @@ func showUsageExamples() {
 	fmt.Println("  -max-batch N           articles per group range (and per database batch), clamped to 10-10000 [1000]")
 	fmt.Println("  -fetch-articles-per-group N  at most N article numbers per group and run, in ranges of -max-batch;")
 	fmt.Println("                         N below -max-batch caps the one range, 0 = until the group is caught up, negative")
-	fmt.Println("                         is refused [-max-batch: one range; after an XHDR continuation limit a second short one]")
+	fmt.Println("                         is refused [-max-batch: one range; after an XHDR continuation limit a second short one];")
+	fmt.Println("                         a download worker stays on its group (budget used, caught up, a range failed or stored nothing, a stop),")
+	fmt.Println("                         later groups wait for a free worker: raise -download-max-par for big backlogs")
 	fmt.Println("  -max-batch-threads N   newsgroup batches processed concurrently, 1-1024 [4]")
 	fmt.Println("  -no-threading          store articles without threading them (no threads, thread_cache or reply_count")
 	fmt.Println("                         updates); run recover-db -rebuild-threads per group later [false]")
@@ -916,11 +920,11 @@ func runPass(proc *processor.Processor, pool *nntp.Pool, bq *processor.BatchQueu
 		}(i)
 	} // end for runthis
 
-	// The download workers take the groups the check workers queue on TodoQ from work; a worker
-	// stays on its group and fetches the follow-up ranges of -fetch-articles-per-group itself
-	// before it takes the next group. covered counts, per group, the articles its ranges of this pass passed; a group
-	// in it had its first range already, so its next ones continue from the progress.
-	work := newGroupWork(bq.TodoQ)
+	// The download workers (startDownloadWorkers below) take the groups the check workers queue
+	// on TodoQ; a worker stays on its group and fetches the follow-up ranges of
+	// -fetch-articles-per-group itself before it takes the next group (groups checked later wait
+	// for a free worker). covered counts, per group, the articles its ranges of this pass passed;
+	// a group in it had its first range already, so its next ones continue from the progress.
 	covered := make(map[string]int64)
 	rangesRun := make(map[string]int) // completed ranges per group in this pass (progress log)
 	// followUp returns gi's next range of this run after its range FetchStart-FetchEnd ended
@@ -1087,34 +1091,12 @@ func runPass(proc *processor.Processor, pool *nntp.Pool, bq *processor.BatchQueu
 	}
 
 	var waitHere sync.WaitGroup
-	waitHere.Add(DownloadMaxPar)
-	for i := 1; i <= DownloadMaxPar; i++ {
-		go func(waitHere *sync.WaitGroup) {
-			defer waitHere.Done()
-			defer func() {
-				select {
-				case fetchDoneChan <- nil:
-				default:
-				}
-			}()
-			for {
-				groupInfo, ok := work.Next(common.ShutdownChan)
-				if !ok {
-					return // no range left in this pass, or a shutdown
-				}
-				// stay on the group: its next range of this run follows right away, until the
-				// budget is used up, the group is caught up, a range fails or a shutdown
-				next, quit := fetchRange(groupInfo)
-				for next != nil && !quit {
-					next, quit = fetchRange(next)
-				}
-				work.Done(nil)
-				if quit {
-					return
-				}
-			}
-		}(&waitHere)
-	}
+	startDownloadWorkers(DownloadMaxPar, &waitHere, bq.TodoQ, common.ShutdownChan, fetchRange, func() {
+		select {
+		case fetchDoneChan <- nil:
+		default:
+		}
+	})
 	// Wait for either shutdown signal or server error
 	select {
 	case _, ok := <-common.ShutdownChan:

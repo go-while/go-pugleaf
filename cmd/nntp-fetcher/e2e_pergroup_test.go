@@ -41,10 +41,10 @@ type pgE2EEnv struct {
 	srv                  *fakeserver.Server
 }
 
-// pgE2EStart starts the fake provider (hdrLines: StoreOptions.HdrLines, may be nil) and seeds a
+// pgE2EStart starts the fake provider with the store options so (hooks; zero value: none) and seeds a
 // fresh data root with it as the only enabled provider and the active group pgE2EGroup (plus
 // extraGroups, each with pgE2EArticles articles too).
-func pgE2EStart(t *testing.T, bin, host string, hdrLines func(conn int, group, field string, lines []string) []string, extraGroups ...string) *pgE2EEnv {
+func pgE2EStart(t *testing.T, bin, host string, so fakeserver.StoreOptions, extraGroups ...string) *pgE2EEnv {
 	t.Helper()
 	tmp := t.TempDir()
 	e := &pgE2EEnv{bin: bin, host: host, data: filepath.Join(tmp, "data-test-e2e-pergroup"), run: filepath.Join(tmp, "run")}
@@ -61,7 +61,7 @@ func pgE2EStart(t *testing.T, bin, host string, hdrLines func(conn int, group, f
 			st.AddArticle(g, routeE2EArticle("p", g, i))
 		}
 	}
-	srv, err := fakeserver.Start(fakeserver.Options{Addr: "127.0.0.1:0", Store: st, StoreOpts: fakeserver.StoreOptions{HdrLines: hdrLines}, Deadline: routeE2EWait})
+	srv, err := fakeserver.Start(fakeserver.Options{Addr: "127.0.0.1:0", Store: st, StoreOpts: so, Deadline: routeE2EWait})
 	if err != nil {
 		t.Skipf("fake provider: %v", err)
 	}
@@ -141,7 +141,7 @@ func TestE2EFetchArticlesPerGroup(t *testing.T) {
 	bin := proc.GoBuild(t, "", "github.com/go-while/go-pugleaf/cmd/nntp-fetcher", "-X main.appVersion=e2e-test")
 
 	t.Run("negative-refused", func(t *testing.T) {
-		e := pgE2EStart(t, bin, "example.org", nil)
+		e := pgE2EStart(t, bin, "example.org", fakeserver.StoreOptions{})
 		out := e.fetch(t, 2, "-fetch-articles-per-group", "-1")
 		routeE2EContains(t, out, "-fetch-articles-per-group -1: must be 0")
 		if n := e.srv.Accepted(); n != 0 {
@@ -165,7 +165,7 @@ func TestE2EFetchArticlesPerGroup(t *testing.T) {
 		{"0-until-caught-up", []string{"-fetch-articles-per-group", "0"}, []string{"1-10", "11-20", "21-30", "31-40"}, 40},
 	} {
 		t.Run(c.name, func(t *testing.T) {
-			e := pgE2EStart(t, bin, host, nil)
+			e := pgE2EStart(t, bin, host, fakeserver.StoreOptions{})
 			out := e.fetch(t, 0, c.extra...)
 			if got := e.ranges(); !slices.Equal(got, c.ranges) {
 				t.Errorf("XHDR ranges %v, want %v\noutput tail:\n%s", got, c.ranges, routeE2ETail(out, 40))
@@ -182,7 +182,7 @@ func TestE2EFetchArticlesPerGroup(t *testing.T) {
 	// the per-provider lock (held here as a running fetcher would hold it): a -reset-progress
 	// of that provider is refused (exit 1), a fetch run skips its pass; once released both work
 	t.Run("provider-lock", func(t *testing.T) {
-		e := pgE2EStart(t, bin, host, nil)
+		e := pgE2EStart(t, bin, host, fakeserver.StoreOptions{})
 		release, err := lockProvider(e.data, pgE2EProvider)
 		if err != nil {
 			t.Fatalf("lockProvider: %v", err)
@@ -211,7 +211,7 @@ func TestE2EFetchArticlesPerGroup(t *testing.T) {
 
 	// the next run continues where the budget stopped the last one
 	t.Run("next-run-continues", func(t *testing.T) {
-		e := pgE2EStart(t, bin, host, nil)
+		e := pgE2EStart(t, bin, host, fakeserver.StoreOptions{})
 		e.fetch(t, 0, "-fetch-articles-per-group", "15")
 		e.fetch(t, 0, "-fetch-articles-per-group", "15")
 		if got, want := e.ranges(), []string{"1-10", "11-15", "16-25", "26-30"}; !slices.Equal(got, want) {
@@ -243,7 +243,7 @@ func TestE2EFetchArticlesPerGroup(t *testing.T) {
 			}
 			return lines
 		}
-		e := pgE2EStart(t, bin, host, hook)
+		e := pgE2EStart(t, bin, host, fakeserver.StoreOptions{HdrLines: hook})
 		ctx, cancel := context.WithTimeout(context.Background(), routeE2EWait)
 		defer cancel()
 		cmd := exec.CommandContext(ctx, e.bin, e.args("-fetch-articles-per-group", "0")...)
@@ -297,7 +297,52 @@ func TestE2EFetchStaysOnGroup(t *testing.T) {
 	}
 	bin := proc.GoBuild(t, "", "github.com/go-while/go-pugleaf/cmd/nntp-fetcher", "-X main.appVersion=e2e-test")
 	const second = pgE2EGroup + ".two"
-	e := pgE2EStart(t, bin, host, nil, second)
+	// The base (follow-ups to the tail of the queue) only passes if the second group reaches
+	// the queue after every range of the first; to make that practically impossible the first
+	// XHDR is held until the check workers sent GROUP for both groups (the newsgroup list cache
+	// below keeps LIST, which would also call GroupNumbers, out of the run). This does not prove
+	// the second group is queued yet: TestDownloadWorkerStaysOnGroup covers the worker loop
+	// with both groups queued, deterministically. Hang guard only.
+	var (
+		mu       sync.Mutex
+		selected = map[string]bool{}
+		both     = make(chan struct{})
+		held     bool
+	)
+	nums := func(conn int, g fakeserver.Group) fakeserver.Group {
+		mu.Lock()
+		selected[g.Name] = true
+		if len(selected) == 2 {
+			select {
+			case <-both:
+			default:
+				close(both)
+			}
+		}
+		mu.Unlock()
+		return g
+	}
+	hold := func(conn int, group, field string, lines []string) []string {
+		mu.Lock()
+		first := !held
+		held = true
+		mu.Unlock()
+		if first {
+			select {
+			case <-both:
+			case <-time.After(routeE2EWait):
+			}
+		}
+		return lines
+	}
+	e := pgE2EStart(t, bin, host, fakeserver.StoreOptions{GroupNumbers: nums, HdrLines: hold}, second)
+	cache := filepath.Join(e.data, "cache")
+	if err := os.MkdirAll(cache, 0o755); err != nil {
+		t.Fatalf("mkdir %s: %v", cache, err)
+	}
+	if err := os.WriteFile(filepath.Join(cache, "127.0.0.1.list"), []byte(pgE2EGroup+"\n"+second+"\n"), 0o644); err != nil {
+		t.Fatalf("write the newsgroup list cache: %v", err)
+	}
 	out := e.fetch(t, 0, "-group", pgE2EGroup+"*", "-fetch-articles-per-group", "0", "-download-max-par", "1")
 
 	// the groups of the download log lines, in order
@@ -317,6 +362,15 @@ func TestE2EFetchStaysOnGroup(t *testing.T) {
 	for i := 1; i < len(seq); i++ {
 		if seq[i] != seq[i-1] {
 			switches++
+		}
+	}
+	perGroup := map[string]int{}
+	for _, g := range seq {
+		perGroup[g]++
+	}
+	for _, g := range []string{pgE2EGroup, second} {
+		if want := pgE2EArticles / 10; perGroup[g] != want { // -max-batch 10
+			t.Errorf("%d download ranges of %s, want %d", perGroup[g], g, want)
 		}
 	}
 	if len(seq) < 2 || switches > 1 {
