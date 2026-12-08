@@ -300,24 +300,24 @@ func TestDLArtEmptyGapLateStrayAfterEmptyEnd(t *testing.T) {
 		})
 	}
 	for _, tc := range []struct {
-		name      string
-		empty423  bool
-		end       int64
-		wantGroup int
+		name       string
+		empty423   bool
+		start, end int64 // one XHDR request (at most 1000 numbers)
+		wantGroup  int
 	}{
-		{"clean-empty-221", false, gapLastHole, 2},
-		{"clean-423", true, gapLastHole, 2},
-		{"ends-on-records", false, gapHigh, 1},
+		{"clean-empty-221", false, 1001, gapLastHole, 2},
+		{"clean-423", true, 1001, gapLastHole, 2},
+		{"ends-on-records", false, 1501, gapHigh, 1}, // 2001-2010 end the request
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			group := dlFakeNewGroup()
 			f := &dlFake{st: gapStore(group), high: gapHigh, xhdrEmpty423: tc.empty423}
 			e := dlFakeSetup(t, group, f, nil)
-			if err := e.pdb.UpdateProgress(dlFakeProvider, group, 1000); err != nil {
+			if err := e.pdb.UpdateProgress(dlFakeProvider, group, tc.start-1); err != nil {
 				t.Fatal(err)
 			}
-			if err := e.run(1001, tc.end); err != nil {
-				t.Fatalf("DownloadArticles 1001-%d: %v", tc.end, err)
+			if err := e.run(tc.start, tc.end); err != nil {
+				t.Fatalf("DownloadArticles %d-%d: %v", tc.start, tc.end, err)
 			}
 			e.wantProgress(tc.end)
 			if n := e.srv.Count("XHDR"); n != 1 {
