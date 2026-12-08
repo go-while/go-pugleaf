@@ -184,6 +184,7 @@ func (s *WebServer) threadTreePage(c *Context) {
 		"SiteNews":            baseData.SiteNews,
 		"AvailableSections":   baseData.AvailableSections,
 		"AvailableAIModels":   baseData.AvailableAIModels,
+		"Shell":               baseData.Shell,
 		"GroupName":           groupName,
 		"ThreadRoot":          rootOverview,
 		"RootHidden":          rootHidden, // placeholder root: no Message-ID, author, date or article link
@@ -275,6 +276,7 @@ func (s *WebServer) sectionThreadTreePage(c *Context) {
 		"SiteNews":            baseData.SiteNews,
 		"AvailableSections":   baseData.AvailableSections,
 		"AvailableAIModels":   baseData.AvailableAIModels,
+		"Shell":               baseData.Shell,
 		"Section":             section,
 		"Group":               groupName,
 		"GroupName":           groupName,

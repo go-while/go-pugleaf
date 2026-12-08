@@ -1,0 +1,17 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" shape-rendering="crispEdges">
+  <title>Pugleaf</title>
+  <path fill="#5aab75" d="M15 9V6h-3V4h-2V2h4v1h2v3h1V4h2V2h3V1h3v3h-2v2h-4v3z"/>
+  <path fill="#c1f6aa" d="M10 2h4v1h2v2h-2V4h-3zm9 0h3V1h3v1h-3v2h-3z"/>
+  <path fill="#312e3e" d="M7 8h5V7h9v1h4v1h4v2h2v7h-2v3h-3v4h-2v3h-4v2h-9v-2H7v-3H5v-4H3v-3H1v-7h2V9h4z"/>
+  <path fill="#bc8869" d="M8 10h4V8h8v1h4v2h3v9h-2v5h-4v3H11v-1H8v-3H6V12h2z"/>
+  <path fill="#f1c78c" d="M10 10h3V9h6v1h4v3h2v8h-2v3h-4v2h-6v-2H9v-3H7v-8h3z"/>
+  <path fill="#6c514f" d="M4 10h6v2H8v3H6v4H4v-2H2v-5h2zm18 0h5v1h2v2h1v4h-2v2h-2v-4h-2v-3h-2z"/>
+  <path fill="#ae7b5f" d="M11 12h3v1h-3zm7 0h3v1h-3zm-4 2h4v1h-4z"/>
+  <path fill="#715454" d="M8 15h5v1h1v4h-2v1H8zm12 0h4v6h-4v-1h-2v-4h2z"/>
+  <path fill="#282838" d="M9 16h4v3H9zm10 0h4v3h-4z"/>
+  <path fill="#fff3cf" d="M9 16h2v1H9zm10 0h2v1h-2z"/>
+  <path fill="#705351" d="M13 19h6v1h3v2h1v2h-2v2H11v-2H9v-2h1v-2h3z"/>
+  <path fill="#302d3c" d="M13 19h6v2h-2v2h2v1h-2v1h-3v-1h-2v-1h3v-2h-2z"/>
+  <path fill="#f0989a" d="M15 24h3v2h-1v1h-2z"/>
+  <path fill="#97e6b5" d="M10 28h12v1h-2v1h-8v-1h-2z"/><path fill="#ffce7b" d="M15 29h3v2h-3z"/>
+</svg>

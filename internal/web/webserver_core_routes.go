@@ -55,6 +55,8 @@ type WebServer struct {
 		last   map[int64]time.Time
 	}
 	tokenUsageDone chan struct{} // closed by runTokenUsageFlusher after its final flush
+
+	shellHier atomic.Pointer[shellHierEntry] // sidebar hierarchies, refreshed after shellHierTTL (web_shell.go)
 }
 
 // TemplateData represents common template data
@@ -72,6 +74,7 @@ type TemplateData struct {
 	SiteNews            []*models.SiteNews // For home page news display
 	AvailableSections   []*models.Section  // For global sections navigation
 	AvailableAIModels   []*models.AIModel  // For conditional AI chat navigation
+	Shell               *ShellData         // header, sidebar and footer of base.html (web_shell.go)
 }
 
 // GroupPageData represents data for group page
@@ -562,7 +565,10 @@ func (s *WebServer) setupRoutes() {
 	// Tree view API routes
 	s.Router.GET("/api/thread-tree", s.requireAPIEnabled(), s.handleThreadTreeAPI)
 
-	// Tree view for specific threads
+	// Reader and favorites routes (plan web-redesign); before the fallback mux like every
+	// literal route
+	s.setupReaderRoutes()
+	s.setupFavoritesRoutes()
 
 	// Dynamic section routes behind the section validation middleware. Their patterns conflict
 	// with the literal-first ones above (/hierarchy/{hierarchy}/..., /static/{filepath...}), so
@@ -839,6 +845,8 @@ var knownNonSectionPaths = map[string]bool{
 	"ping":             true,
 	"aichat":           true,
 	"hierarchy-groups": true,
+	"favorites":        true,
+	"nav":              true,
 }
 
 // sectionValidationMiddleware validates section names against the cache before routing

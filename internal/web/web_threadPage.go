@@ -168,6 +168,7 @@ func (s *WebServer) singleThreadPage(c *Context) {
 		"SiteNews":            baseData.SiteNews,
 		"AvailableSections":   baseData.AvailableSections,
 		"AvailableAIModels":   baseData.AvailableAIModels,
+		"Shell":               baseData.Shell,
 		"GroupName":           groupName,
 		"GroupPtr":            groupDB.NewsgroupPtr,
 		"ThreadRoot":          threadRootArticle,

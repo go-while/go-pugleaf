@@ -102,6 +102,7 @@ func (s *WebServer) getBaseTemplateData(c *Context, title string) TemplateData {
 		data.User = session.User
 		data.IsAdmin = s.isAdminRequest(c)
 	}
+	data.Shell = s.buildShell(c, data.User, data.IsAdmin)
 
 	return data
 }
