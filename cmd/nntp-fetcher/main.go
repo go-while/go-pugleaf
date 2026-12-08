@@ -96,7 +96,8 @@ func showUsageExamples() {
 	fmt.Println("  -max-batch N           articles per group range (and per database batch), clamped to 10-10000 [1000]")
 	fmt.Println("  -fetch-articles-per-group N  at most N article numbers per group and run, in ranges of -max-batch;")
 	fmt.Println("                         N below -max-batch caps the one range, 0 = until the group is caught up, negative")
-	fmt.Println("                         is refused [-max-batch: one range; after an XHDR continuation limit a second short one]")
+	fmt.Println("                         is refused [-max-batch: one range; after an XHDR continuation limit a second short one];")
+	fmt.Println("                         a download worker stays on its group until it is done, later groups wait for a free one")
 	fmt.Println("  -max-batch-threads N   newsgroup batches processed concurrently, 1-1024 [4]")
 	fmt.Println("  -no-threading          store articles without threading them (no threads, thread_cache or reply_count")
 	fmt.Println("                         updates); run recover-db -rebuild-threads per group later [false]")
@@ -918,8 +919,9 @@ func runPass(proc *processor.Processor, pool *nntp.Pool, bq *processor.BatchQueu
 
 	// The download workers take the groups the check workers queue on TodoQ from work; a worker
 	// stays on its group and fetches the follow-up ranges of -fetch-articles-per-group itself
-	// before it takes the next group. covered counts, per group, the articles its ranges of this pass passed; a group
-	// in it had its first range already, so its next ones continue from the progress.
+	// before it takes the next group (groups checked later wait for a free worker). covered
+	// counts, per group, the articles its ranges of this pass passed; a group in it had its
+	// first range already, so its next ones continue from the progress.
 	work := newGroupWork(bq.TodoQ)
 	covered := make(map[string]int64)
 	rangesRun := make(map[string]int) // completed ranges per group in this pass (progress log)

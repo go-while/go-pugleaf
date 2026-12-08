@@ -162,7 +162,9 @@ committed with its progress before the next; a download worker stays on its grou
 is done, and `-download-max-par` groups are fetched at the same time), `0` until every group is
 caught up; an N below `-max-batch` caps the one range. Unset it is `-max-batch` (one range; a range
 cut short by an XHDR continuation limit gets a second, short one). With `0` one run, and the cron
-lock around it, can stay busy for a long time.
+lock around it, can stay busy for a long time, and groups checked later wait until a download
+worker is free: with a provider that expires articles quickly, give a finite N or a higher
+`-download-max-par` so no group waits behind a few big ones for longer than the retention.
 Like the webserver it needs `-nntphostname` on its first run and reads the
 databases below `-data` (default `./data`). `./pugleaf-fetcher -help` prints usage examples.
 The fetch progress lives in `<data>/progress.db/progress.db` in SQLite WAL mode (kept in the
