@@ -36,9 +36,10 @@ func emptyGapStream(t *testing.T, pool *Pool, group string, start, end int64) ([
 	return nums, stats, err
 }
 
-// A group with 1-5 and 2001-2010 (6-2000 gone): the 423 to the re-ask 6-1000 and the 423 to
-// the first ask of 1001-2000 both end their requests as empty; the listing returns nil with
-// every record, nothing dropped, and the connection stays in the pool.
+// A group with 1-5 and 2001-2010 (6-2000 gone): the 423 to the re-ask after record 5 ends its
+// request as empty, and so does the 423 to the first ask of 1001-2000 (the second listing);
+// both listings return nil with every record, nothing dropped, and the connection stays in
+// the pool.
 func TestCliXHdrFetchRangeEmptyGap(t *testing.T) {
 	const g = "gap.group"
 	st := cliFakeNewStore()
@@ -63,7 +64,9 @@ func TestCliXHdrFetchRangeEmptyGap(t *testing.T) {
 	if stats.Dropped != 0 {
 		t.Errorf("Dropped = %d, want 0", stats.Dropped)
 	}
-	wantX := []string{"XHDR message-id 1-1000", "XHDR message-id 6-1000", "XHDR message-id 1001-2000", "XHDR message-id 2001-2010"}
+	// the re-ask after record 5 asks the next 1000 numbers from 6 (6-1005); its 423 ends them,
+	// so the stream goes on at 1006 (2001-2005 are in 1006-2005)
+	wantX := []string{"XHDR message-id 1-1000", "XHDR message-id 6-1005", "XHDR message-id 1006-2005", "XHDR message-id 2006-2010"}
 	if got := groupSelLines(s, "XHDR"); !slices.Equal(got, wantX) {
 		t.Errorf("XHDR lines %q, want %q", got, wantX)
 	}
@@ -86,25 +89,26 @@ func TestCliXHdrFetchRangeEmptyGap(t *testing.T) {
 func TestCliXHdrFetchRangeDroppedLines(t *testing.T) {
 	const g = "dropped.group"
 	st := cliFakeNewStore()
-	cliQuirkFill(st, g, 1, 5)
+	cliQuirkFill(st, g, 1, 10)
+	// the records of 6, 7 and 8 are replaced by a malformed line, number 0 and number 99
 	so := cliFakeStoreOpts{HdrLines: func(conn int, group, field string, lines []string) []string {
-		if len(lines) > 0 && strings.HasPrefix(lines[0], "1 ") {
-			return append(lines, "abc <malformed@dropped.invalid>", "0 <zero@dropped.invalid>", "9 <outside@dropped.invalid>")
+		if len(lines) == 10 && strings.HasPrefix(lines[0], "1 ") {
+			lines[5], lines[6], lines[7] = "abc <malformed@dropped.invalid>", "0 <zero@dropped.invalid>", "99 <outside@dropped.invalid>"
 		}
 		return lines
 	}}
 	s := cliStoreServer(t, st, so, cliFakeFaults{})
 	pool := cliQuirkPool(t, s)
 
-	nums, stats, err := emptyGapStream(t, pool, g, 1, 8)
+	nums, stats, err := emptyGapStream(t, pool, g, 1, 10)
 	if err != nil {
-		t.Fatalf("XHdrFetchRangeStats 1-8: %v", err)
+		t.Fatalf("XHdrFetchRangeStats 1-10: %v", err)
 	}
-	if want := []int64{1, 2, 3, 4, 5}; !slices.Equal(nums, want) {
+	if want := []int64{1, 2, 3, 4, 5, 9, 10}; !slices.Equal(nums, want) {
 		t.Fatalf("streamed %v, want %v", nums, want)
 	}
 	if stats.Dropped != 3 {
-		t.Errorf("Dropped = %d, want 3 (malformed, number 0, outside 1-8)", stats.Dropped)
+		t.Errorf("Dropped = %d, want 3 (malformed, number 0, outside 1-10)", stats.Dropped)
 	}
 }
 
