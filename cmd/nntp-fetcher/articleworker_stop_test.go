@@ -8,6 +8,7 @@ package main
 // a duration.
 
 import (
+	"fmt"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -150,7 +151,7 @@ func TestFetchRunPassArticleWorkersServeAfterDBStop(t *testing.T) {
 		case 1: // hold this worker: the other one takes the next article
 			select {
 			case <-release:
-			case <-time.After(routeE2EWait):
+			case <-time.After(hookGuard):
 				holdGuard.Store(true)
 			}
 		case 2: // both workers served one: the DB stop, with the run in flight
@@ -168,9 +169,15 @@ func TestFetchRunPassArticleWorkersServeAfterDBStop(t *testing.T) {
 		downloadMaxPar:   1,
 		articlesPerGroup: 1000,
 	})
-	res := waitPass(t, done)
+	holdMsg := fmt.Sprintf("hook guard (%v): the second article worker never served an article", hookGuard)
+	res := waitPass(t, done, func() string {
+		if holdGuard.Load() {
+			return holdMsg
+		}
+		return ""
+	})
 	if holdGuard.Load() {
-		t.Fatalf("hang guard (%v): the second article worker never served an article", routeE2EWait)
+		t.Fatal(holdMsg)
 	}
 	if !e.db.IsDBshutdown() {
 		t.Fatalf("the DB stop never closed: %d articles served", served.Load())

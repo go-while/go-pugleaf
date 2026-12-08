@@ -194,14 +194,25 @@ func (e *stopTestEnv) startPass(t *testing.T, proc *processor.Processor, pool *n
 	return done
 }
 
-// waitPass returns the result of startPass, or fails the test at the hang guard.
-func waitPass(t *testing.T, done <-chan passStats) passStats {
+// hookGuard bounds a wait inside a test hook. It is half the pass's hang guard, so a hook guard
+// that fires has fired before waitPass gives up and its cause is named in that failure.
+var hookGuard = routeE2EWait / 2
+
+// waitPass returns the result of startPass, or fails the test at the hang guard; cause (may be
+// nil) names a hook guard that fired, so the failure says why the pass did not return.
+func waitPass(t *testing.T, done <-chan passStats, cause func() string) passStats {
 	t.Helper()
 	select {
 	case st := <-done:
 		return st
 	case <-time.After(routeE2EWait):
-		t.Fatalf("hang guard (%v): runPass does not return after the DB stop", routeE2EWait)
+		why := ""
+		if cause != nil {
+			if c := cause(); c != "" {
+				why = ": " + c
+			}
+		}
+		t.Fatalf("hang guard (%v): runPass does not return after the DB stop%s", routeE2EWait, why)
 		return passStats{}
 	}
 }
@@ -242,7 +253,7 @@ func TestFetchRunPassEndsOnDBStop(t *testing.T) {
 		}
 		// the feeder files the next group in Check (capacity 1) while this worker holds the
 		// first; a guard bounds the wait, it asserts no duration
-		guard := time.Now().Add(routeE2EWait)
+		guard := time.Now().Add(hookGuard)
 		for len(bq.Check) == 0 {
 			if time.Now().After(guard) {
 				fillGuard.Store(true)
@@ -262,9 +273,15 @@ func TestFetchRunPassEndsOnDBStop(t *testing.T) {
 		downloadMaxPar:   1,
 		articlesPerGroup: 1000,
 	})
-	st := waitPass(t, done)
+	fillMsg := fmt.Sprintf("hook guard (%v): the feeder never filled Check", hookGuard)
+	st := waitPass(t, done, func() string {
+		if fillGuard.Load() {
+			return fillMsg
+		}
+		return ""
+	})
 	if fillGuard.Load() {
-		t.Fatalf("hang guard (%v): the feeder never filled Check", routeE2EWait)
+		t.Fatal(fillMsg)
 	}
 	if n := took.Load(); st.queued < 2 || uint64(n) != st.queued {
 		t.Fatalf("the check workers took %d of the %d queued groups: Check not drained after the DB stop", n, st.queued)
