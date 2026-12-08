@@ -3,6 +3,7 @@ package main
 import (
 	"fmt"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -323,5 +324,66 @@ func TestDownloadWorkerStaysOnGroup(t *testing.T) {
 	})
 	if called {
 		t.Fatal("worker fetched a range after stop was closed")
+	}
+}
+
+// Two download workers on one groupWork, both staying on their groups: every group's ranges
+// come back to back from one worker (no other group in between on that worker), every group is
+// fetched completely exactly once, and both workers end.
+func TestDownloadWorkerStaysOnGroupParallel(t *testing.T) {
+	const groups, perGroup = 6, 3
+	todo := make(chan *nntp.GroupInfo, groups)
+	for i := 0; i < groups; i++ {
+		todo <- pgInfo(fmt.Sprintf("g%d", i), 1)
+	}
+	close(todo)
+	w := newGroupWork(todo)
+	var mu sync.Mutex
+	logs := make([][]string, 2) // per worker, in its own order
+	var wg sync.WaitGroup
+	for id := 0; id < 2; id++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			downloadWorker(w, make(chan struct{}), func(gi *nntp.GroupInfo) (*nntp.GroupInfo, bool) {
+				mu.Lock()
+				logs[id] = append(logs[id], fmt.Sprintf("%s:%d", gi.Name, gi.FetchStart))
+				mu.Unlock()
+				if int(gi.FetchStart) < perGroup {
+					return pgInfo(gi.Name, int(gi.FetchStart)+1), false
+				}
+				return nil, false
+			})
+		}(id)
+	}
+	done := make(chan struct{})
+	go func() { wg.Wait(); close(done) }()
+	select {
+	case <-done:
+	case <-time.After(routeE2EWait): // hang guard only
+		t.Fatal("download workers did not end")
+	}
+	seen := map[string]int{}
+	for id, l := range logs {
+		for i := 0; i < len(l); i += perGroup {
+			if i+perGroup > len(l) {
+				t.Fatalf("worker %d: %v ends inside a group", id, l)
+			}
+			name := strings.SplitN(l[i], ":", 2)[0]
+			for k := 0; k < perGroup; k++ {
+				if want := fmt.Sprintf("%s:%d", name, k+1); l[i+k] != want {
+					t.Fatalf("worker %d: %v, want %s's ranges back to back (got %s at %d)", id, l, name, l[i+k], i+k)
+				}
+			}
+			seen[name]++
+		}
+	}
+	if len(seen) != groups {
+		t.Fatalf("groups fetched %v, want all %d", seen, groups)
+	}
+	for g, n := range seen {
+		if n != 1 {
+			t.Fatalf("group %s fetched %d times, want once", g, n)
+		}
 	}
 }
