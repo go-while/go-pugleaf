@@ -24,7 +24,7 @@ func TestAdfOptFetchFeedSkipsFailedLookup(t *testing.T) {
 	}
 	out := make(chan *string, len(groups))
 	calls := 0
-	st := feedCheckQueue(groups, "a.", true, lookup, out, func() bool { return false }, func() { calls++ })
+	st := feedCheckQueue(groups, "a.", true, lookup, out, nil, nil, func() { calls++ })
 	close(out)
 
 	var got []string
@@ -39,16 +39,27 @@ func TestAdfOptFetchFeedSkipsFailedLookup(t *testing.T) {
 	}
 }
 
-// TestAdfOptFetchFeedStopsOnShutdown: nothing is queued once shutdown is wanted.
+// TestAdfOptFetchFeedStopsOnShutdown: nothing is queued once shutdown (or the DB stop) is
+// closed.
 func TestAdfOptFetchFeedStopsOnShutdown(t *testing.T) {
-	groups := []*models.Newsgroup{{Name: "a.one"}}
-	out := make(chan *string, 1)
-	st := feedCheckQueue(groups, "", true, func(string) (*models.Newsgroup, error) {
-		t.Fatal("lookup called after shutdown")
-		return nil, nil
-	}, out, func() bool { return true }, nil)
-	if st.queued != 0 || len(out) != 0 {
-		t.Fatalf("queued %d (chan %d) after shutdown", st.queued, len(out))
+	closed := make(chan struct{})
+	close(closed)
+	for _, tc := range []struct {
+		name             string
+		shutdown, dbStop <-chan struct{}
+	}{
+		{"shutdown", closed, nil},
+		{"dbstop", nil, closed},
+	} {
+		groups := []*models.Newsgroup{{Name: "a.one"}}
+		out := make(chan *string, 1)
+		st := feedCheckQueue(groups, "", true, func(string) (*models.Newsgroup, error) {
+			t.Errorf("%s: lookup called after the stop", tc.name)
+			return nil, nil
+		}, out, tc.shutdown, tc.dbStop, nil)
+		if st.queued != 0 || len(out) != 0 {
+			t.Fatalf("%s: queued %d (chan %d) after the stop", tc.name, st.queued, len(out))
+		}
 	}
 }
 

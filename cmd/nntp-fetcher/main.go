@@ -653,7 +653,9 @@ func runPass(proc *processor.Processor, pool *nntp.Pool, bq *processor.BatchQueu
 	go func() {
 		defer close(feedDone)
 		defer close(bq.Check)
-		feedCheckQueue(newsgroups, "", o.fetchActiveOnly, db.MainDBGetNewsgroup, bq.Check, common.WantShutdown,
+		// stops on a shutdown and on a DB stop: the check workers drain Check after either
+		// and end only when it is closed (feedDone, checkDone)
+		feedCheckQueue(newsgroups, "", o.fetchActiveOnly, db.MainDBGetNewsgroup, bq.Check, common.ShutdownChan, db.StopChan,
 			func() {
 				mux.Lock()
 				st.queued++
@@ -707,9 +709,9 @@ func runPass(proc *processor.Processor, pool *nntp.Pool, bq *processor.BatchQueu
 					continue // drain until the feeder stops and closes Check
 				}
 				/* disabled */
-				if db.IsDBshutdown() && len(bq.Check) == 0 {
+				if db.IsDBshutdown() {
 					//log.Printf("[FETCHER]: Batch.Check DB shutdown")
-					return
+					continue // check nothing more: drain until the feeder stops and closes Check
 				}
 				groupInfo, err := pool.SelectGroup(*ng)
 				if err != nil || groupInfo == nil {
@@ -907,10 +909,10 @@ func runPass(proc *processor.Processor, pool *nntp.Pool, bq *processor.BatchQueu
 				mux.Lock()
 				st.downloaded++
 				mux.Unlock()
-				if db.IsDBshutdown() && len(bq.GetQ) == 0 {
-					log.Printf("[FETCHER]: Batch.GetQ DB shutdown")
-					return
-				}
+				// No return on a DB stop: a DownloadArticles run in flight does not watch it and
+				// waits for its items, and its feeder sends on GetQ until the run returns. The
+				// worker ends when runPass closes GetQ; after a DB stop the download workers
+				// start no new range (fetchRange).
 				//log.Printf("DownloadArticles: Worker %d GetArticle OK group '%s' article (%s)", worker, *item.GroupName, *item.MessageID)
 			} // end for item
 		}(i)
@@ -1127,7 +1129,8 @@ func runPass(proc *processor.Processor, pool *nntp.Pool, bq *processor.BatchQueu
 	waitHere.Wait()
 	// Every DownloadArticles call has returned and its feeder has stopped (DownloadArticles
 	// waits for it): nothing sends to GetQ any more. Close it so the article workers end,
-	// then wait for the check side (on a shutdown it drains Check until the feeder stops).
+	// then wait for the check side (on a shutdown or a DB stop it drains Check until the
+	// feeder, which stops on both, closes it).
 	// Single-sender invariant: processor.feedDownloadRun is the only sender on GetQ and
 	// DownloadArticles returns only after it stopped; a new GetQ sender, or a download path
 	// that returns before its feeder stopped, would make this close panic (pinned by
@@ -1307,15 +1310,26 @@ type feedStats struct {
 
 // feedCheckQueue sends the name of every newsgroup that matches wildcardNG (empty:
 // all) and the -fetch-active-only selection to out. A group whose lookup fails is
-// logged and skipped; the remaining groups are still queued. It stops early when
-// wantShutdown reports true. onQueued (may be nil) runs after each send.
-// The caller closes out.
+// logged and skipped; the remaining groups are still queued. It stops early, also
+// while it waits on a send, when shutdown (common.ShutdownChan) or dbStop (the
+// database's StopChan) is closed; a nil channel never stops it. onQueued (may be nil)
+// runs after each send. The caller closes out.
 func feedCheckQueue(newsgroups []*models.Newsgroup, wildcardNG string, fetchActiveOnly bool,
-	lookup func(string) (*models.Newsgroup, error), out chan<- *string, wantShutdown func() bool, onQueued func()) feedStats {
+	lookup func(string) (*models.Newsgroup, error), out chan<- *string, shutdown, dbStop <-chan struct{}, onQueued func()) feedStats {
 	var st feedStats
+	stopped := func() bool {
+		select {
+		case <-shutdown:
+			return true
+		case <-dbStop:
+			return true
+		default:
+			return false
+		}
+	}
 	for _, ng := range newsgroups {
-		if wantShutdown() {
-			//log.Printf("[FETCHER]: Feed Batch.Check common.WantShutdown()")
+		if stopped() {
+			//log.Printf("[FETCHER]: Feed Batch.Check stopped")
 			return st
 		}
 		if wildcardNG != "" && !strings.HasPrefix(ng.Name, wildcardNG) {
@@ -1342,7 +1356,15 @@ func feedCheckQueue(newsgroups []*models.Newsgroup, wildcardNG string, fetchActi
 			continue
 		}
 
-		out <- &ng.Name
+		// After a stop nobody may take the send (a consumer may have ended), and runPass
+		// waits for this feeder: never block on out once stopped.
+		select {
+		case out <- &ng.Name:
+		case <-shutdown:
+			return st
+		case <-dbStop:
+			return st
+		}
 		//log.Printf("Checking ng: %s", ng.Name)
 		st.queued++
 		if onQueued != nil {
