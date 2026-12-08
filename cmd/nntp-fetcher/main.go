@@ -606,6 +606,67 @@ func returnBatchItem(item *processor.BatchItem) {
 	}
 }
 
+// articleWorker is one article worker of a pass: it fetches every item of getQ (the pass's
+// Batch.GetQ, fed by processor.feedDownloadRun) through pool and hands it back to its
+// DownloadArticles run (returnBatchItem). counted (notFound false: downloaded) counts the
+// articles. It returns only when runPass closes getQ, also after a shutdown (it then drains
+// without fetching) or a DB stop (it keeps serving the runs in flight).
+func articleWorker(pool *nntp.Pool, getQ <-chan *processor.BatchItem, counted func(notFound bool)) {
+	//log.Printf("DownloadArticles: Worker %d group '%s' start", worker, groupName)
+	for item := range getQ { // fed from internal/processor/proc_DLArt.go:~L314 (Batch.GetQ); closed by runPass after the pass
+		/* disabled
+		if common.WantShutdown() {
+			//log.Printf("[FETCHER]: Batch.GetQ shutdown")
+			return
+		}
+		*/
+		if common.WantShutdown() {
+			// keep draining so runPass can join the workers, but download nothing
+			// more: no progress is written after a shutdown signal
+			continue
+		}
+		/* disabled */
+		//log.Printf("DownloadArticles: Worker %d GetArticle group '%s' article (%s)", worker, *item.GroupName, *item.MessageID)
+		art, err := processor.FetchBatchItem(pool, item) // skipped while its run drains; closed when it returns
+		if err != nil || art == nil {
+			// Copy what the log lines need before the item is handed back: the
+			// consumer (DownloadArticles' processing loop or drainLateResults)
+			// nils item.MessageID/GroupName as soon as it takes the item, so a
+			// read after the send is a race and a nil dereference.
+			msgID, groupName := *item.MessageID, *item.GroupName
+			item.Error = err      // Set error on item
+			returnBatchItem(item) // Send failed item back
+			if errors.Is(err, nntp.ErrArticleStopped) {
+				continue // its run returned: nobody waits for it, nothing to log
+			}
+			switch err {
+			case nntp.ErrArticleNotFound, nntp.ErrArticleRemoved:
+				// article not found, not a big deal
+				counted(true)
+				continue
+			case io.EOF:
+				log.Printf("ERROR DownloadArticles: pool.GetArticle failed. connection EOF ... continue! ng: '%s'", groupName)
+				//common.ForceShutdown()
+				//return
+				continue
+			default:
+				log.Printf("ERROR DownloadArticles: proc.Pool.GetArticle '%s' err='%v' ... continue! ng: '%s'", msgID, err, groupName)
+				//common.ForceShutdown()
+				//return
+				continue
+			}
+		}
+		item.Article = art    // set pointer
+		returnBatchItem(item) // Send back the successfully downloaded article
+		counted(false)
+		// No return on a DB stop: a DownloadArticles run in flight does not watch it and
+		// waits for its items, and its feeder sends on GetQ until the run returns. The
+		// worker ends when runPass closes GetQ; after a DB stop the download workers
+		// start no new range (fetchRange).
+		//log.Printf("DownloadArticles: Worker %d GetArticle OK group '%s' article (%s)", worker, *item.GroupName, *item.MessageID)
+	} // end for item
+}
+
 // passOptions are the run-wide settings every provider pass uses.
 type passOptions struct {
 	db                *database.Database
@@ -856,66 +917,18 @@ func runPass(proc *processor.Processor, pool *nntp.Pool, bq *processor.BatchQueu
 	for i := 1; i <= pool.Backend.MaxConns; i++ {
 		// fire up async goroutines to fetch articles
 		wgGet.Add(1)
-		go func(worker int) {
+		go func() {
 			defer wgGet.Done()
-			//log.Printf("DownloadArticles: Worker %d group '%s' start", worker, groupName)
-			for item := range bq.GetQ { // fed from internal/processor/proc_DLArt.go:~L314 (Batch.GetQ); closed by runPass after the pass
-				/* disabled
-				if common.WantShutdown() {
-					//log.Printf("[FETCHER]: Batch.GetQ shutdown")
-					return
-				}
-				*/
-				if common.WantShutdown() {
-					// keep draining so runPass can join the workers, but download nothing
-					// more: no progress is written after a shutdown signal
-					continue
-				}
-				/* disabled */
-				//log.Printf("DownloadArticles: Worker %d GetArticle group '%s' article (%s)", worker, *item.GroupName, *item.MessageID)
-				art, err := processor.FetchBatchItem(pool, item) // skipped while its run drains; closed when it returns
-				if err != nil || art == nil {
-					// Copy what the log lines need before the item is handed back: the
-					// consumer (DownloadArticles' processing loop or drainLateResults)
-					// nils item.MessageID/GroupName as soon as it takes the item, so a
-					// read after the send is a race and a nil dereference.
-					msgID, groupName := *item.MessageID, *item.GroupName
-					item.Error = err      // Set error on item
-					returnBatchItem(item) // Send failed item back
-					if errors.Is(err, nntp.ErrArticleStopped) {
-						continue // its run returned: nobody waits for it, nothing to log
-					}
-					switch err {
-					case nntp.ErrArticleNotFound, nntp.ErrArticleRemoved:
-						// article not found, not a big deal
-						mux.Lock()
-						st.notfound++
-						mux.Unlock()
-						continue
-					case io.EOF:
-						log.Printf("ERROR DownloadArticles: pool.GetArticle failed. connection EOF ... continue! ng: '%s'", groupName)
-						//common.ForceShutdown()
-						//return
-						continue
-					default:
-						log.Printf("ERROR DownloadArticles: proc.Pool.GetArticle '%s' err='%v' ... continue! ng: '%s'", msgID, err, groupName)
-						//common.ForceShutdown()
-						//return
-						continue
-					}
-				}
-				item.Article = art    // set pointer
-				returnBatchItem(item) // Send back the successfully downloaded article
+			articleWorker(pool, bq.GetQ, func(notFound bool) {
 				mux.Lock()
-				st.downloaded++
+				if notFound {
+					st.notfound++
+				} else {
+					st.downloaded++
+				}
 				mux.Unlock()
-				// No return on a DB stop: a DownloadArticles run in flight does not watch it and
-				// waits for its items, and its feeder sends on GetQ until the run returns. The
-				// worker ends when runPass closes GetQ; after a DB stop the download workers
-				// start no new range (fetchRange).
-				//log.Printf("DownloadArticles: Worker %d GetArticle OK group '%s' article (%s)", worker, *item.GroupName, *item.MessageID)
-			} // end for item
-		}(i)
+			})
+		}()
 	} // end for runthis
 
 	// The download workers take the groups the check workers queue on TodoQ from work; a worker
