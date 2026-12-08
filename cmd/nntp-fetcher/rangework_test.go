@@ -85,8 +85,66 @@ func pgInfo(name string, n int) *nntp.GroupInfo {
 	return &nntp.GroupInfo{Name: name, FetchStart: int64(n), FetchEnd: int64(n)}
 }
 
+// guarded runs f in a goroutine and fails the test with a clear message if f has not returned
+// within routeE2EWait (a hang guard only, no timing assert). What f wrote is safe to read once
+// guarded returned; f may use t.Errorf, not t.Fatal.
+func guarded(t *testing.T, what string, f func()) {
+	t.Helper()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		f()
+	}()
+	select {
+	case <-done:
+	case <-time.After(routeE2EWait): // hang guard only
+		t.Fatalf("%s did not return (hang guard)", what)
+	}
+}
+
+// parkedNextGroup starts nextGroup(todo, stop) in a goroutine on an open, unbuffered, empty
+// todo and returns once that call is known to have been parked in nextGroup's blocking select:
+// todo is received only there, so the nil sent here is taken only by a call blocked in that
+// select waiting on the empty todo. nextGroup skips the nil; with todo open and empty and stop
+// open, its only way on is to wait in that select again. The call's result arrives on the
+// returned channel.
+//
+// Go cannot observe "parked right now" without runtime internals or a production hook (and a
+// hook called just before the select would leave the same gap), so this handshake is the
+// deterministic form: the call was blocked on the empty todo before the test acts, and has
+// nothing left to do but wait.
+func parkedNextGroup(t *testing.T, todo chan *nntp.GroupInfo, stop <-chan struct{}) <-chan bool {
+	t.Helper()
+	ended := make(chan bool, 1)
+	go func() {
+		_, ok := nextGroup(todo, stop)
+		ended <- ok
+	}()
+	select {
+	case todo <- nil:
+	case ok := <-ended:
+		t.Fatalf("nextGroup on an open, empty todo returned (ok %t) instead of waiting", ok)
+	case <-time.After(routeE2EWait): // hang guard only
+		t.Fatal("nextGroup never waited on the open, empty todo (hang guard)")
+	}
+	return ended
+}
+
+// waitEnded waits (hang guard only) for a parkedNextGroup call to return and wants false.
+func waitEnded(t *testing.T, ended <-chan bool, what string) {
+	t.Helper()
+	select {
+	case ok := <-ended:
+		if ok {
+			t.Fatalf("%s: nextGroup returned a group, want the end", what)
+		}
+	case <-time.After(routeE2EWait): // hang guard only
+		t.Fatalf("%s: nextGroup did not return (hang guard)", what)
+	}
+}
+
 // nextGroup hands out the queued groups in todo order, skips a nil entry, and ends once todo
-// is closed and drained; a worker blocked on an open, empty todo ends when todo is closed.
+// is closed and drained; a call blocked on an open, empty todo ends when todo is closed.
 func TestGroupWorkOrder(t *testing.T) {
 	todo := make(chan *nntp.GroupInfo, 3)
 	todo <- pgInfo("a", 1)
@@ -95,60 +153,46 @@ func TestGroupWorkOrder(t *testing.T) {
 	close(todo)
 	stop := make(chan struct{})
 	var order []string
-	for {
-		gi, ok := nextGroup(todo, stop)
-		if !ok {
-			break
+	guarded(t, "nextGroup over a closed todo", func() {
+		for {
+			gi, ok := nextGroup(todo, stop)
+			if !ok {
+				return
+			}
+			order = append(order, gi.Name)
 		}
-		order = append(order, gi.Name)
-	}
+	})
 	if want := []string{"a", "b"}; !slices.Equal(order, want) {
 		t.Fatalf("order %v, want %v", order, want)
 	}
 
+	// blocked first (handshake), then todo is closed: todo is received only in the blocking
+	// select, so the close is seen there
 	open := make(chan *nntp.GroupInfo)
-	ended := make(chan bool)
-	go func() {
-		_, ok := nextGroup(open, stop)
-		ended <- ok
-	}()
+	ended := parkedNextGroup(t, open, stop)
 	close(open)
-	select {
-	case ok := <-ended:
-		if ok {
-			t.Fatal("nextGroup on a closed empty todo returned a group")
-		}
-	case <-time.After(routeE2EWait): // hang guard only
-		t.Fatal("nextGroup blocked on todo did not end when todo was closed")
-	}
+	waitEnded(t, ended, "todo closed while nextGroup waited on it")
 }
 
 // A closed stop ends nextGroup at once, also with groups still queued on todo (a shutdown takes
-// no further group), and wakes a worker blocked on an open, empty todo.
+// no further group), and ends a call blocked on an open, empty todo.
 func TestGroupWorkStop(t *testing.T) {
 	todo := make(chan *nntp.GroupInfo, 1)
 	todo <- pgInfo("a", 1)
 	stop := make(chan struct{})
 	close(stop)
-	if gi, ok := nextGroup(todo, stop); ok {
-		t.Fatalf("nextGroup after stop = %v, want the end", gi)
-	}
-
-	stop2 := make(chan struct{})
-	ended := make(chan bool)
-	go func() {
-		_, ok := nextGroup(make(chan *nntp.GroupInfo), stop2)
-		ended <- ok
-	}()
-	close(stop2)
-	select {
-	case ok := <-ended:
-		if ok {
-			t.Fatal("nextGroup on an open empty todo after stop returned a group")
+	guarded(t, "nextGroup after stop", func() {
+		if gi, ok := nextGroup(todo, stop); ok {
+			t.Errorf("nextGroup after stop = %v, want the end", gi)
 		}
-	case <-time.After(routeE2EWait): // hang guard only
-		t.Fatal("nextGroup blocked on an open empty todo did not end on stop")
-	}
+	})
+
+	// blocked first (handshake), then stop is closed: the call had been waiting on the empty
+	// todo and its only way on is the stop (seen by the check before the select or in it)
+	stop2 := make(chan struct{})
+	ended := parkedNextGroup(t, make(chan *nntp.GroupInfo), stop2)
+	close(stop2)
+	waitEnded(t, ended, "stop closed while nextGroup waited on an open, empty todo")
 }
 
 // Many download workers started as runPass starts them (startDownloadWorkers), groups with
@@ -186,17 +230,15 @@ func TestGroupWorkConcurrent(t *testing.T) {
 		exits++
 		mu.Unlock()
 	})
-	for g := 0; g < groups; g++ {
-		todo <- pgInfo(fmt.Sprintf("g%02d", g), 1)
-	}
-	close(todo)
-	done := make(chan struct{})
-	go func() { wg.Wait(); close(done) }()
-	select {
-	case <-done:
-	case <-time.After(routeE2EWait): // hang guard only
-		t.Fatal("download workers did not end after todo was closed")
-	}
+	// the producer (the check workers' part) and the workers' end under one hang guard: workers
+	// that stop taking groups block the producer on the small todo
+	guarded(t, "feeding todo and ending the download workers", func() {
+		for g := 0; g < groups; g++ {
+			todo <- pgInfo(fmt.Sprintf("g%02d", g), 1)
+		}
+		close(todo)
+		wg.Wait()
+	})
 	if len(errs) > 0 {
 		t.Fatal(errs[0])
 	}
@@ -237,7 +279,7 @@ func TestDownloadWorkerStaysOnGroup(t *testing.T) {
 	todo <- pgInfo("b", 1)
 	close(todo)
 	var order []string
-	downloadWorker(todo, make(chan struct{}), ranges(&order, 3))
+	guarded(t, "worker on two queued groups", func() { downloadWorker(todo, make(chan struct{}), ranges(&order, 3)) })
 	if want := []string{"a1", "a2", "a3", "b1", "b2", "b3"}; !slices.Equal(order, want) {
 		t.Fatalf("order %v, want %v (one group to the end, then the next)", order, want)
 	}
@@ -249,27 +291,20 @@ func TestDownloadWorkerStaysOnGroup(t *testing.T) {
 	todo2 <- pgInfo("b", 1)
 	close(todo2)
 	var got []string
-	downloadWorker(todo2, make(chan struct{}), func(gi *nntp.GroupInfo) (*nntp.GroupInfo, bool) {
-		got = append(got, fmt.Sprintf("%s%d", gi.Name, gi.FetchStart))
-		if gi.FetchStart == 2 {
-			return nil, true // shutdown during a's second range
-		}
-		return pgInfo(gi.Name, int(gi.FetchStart)+1), false
+	guarded(t, "worker that quits mid-group", func() {
+		downloadWorker(todo2, make(chan struct{}), func(gi *nntp.GroupInfo) (*nntp.GroupInfo, bool) {
+			got = append(got, fmt.Sprintf("%s%d", gi.Name, gi.FetchStart))
+			if gi.FetchStart == 2 {
+				return nil, true // shutdown during a's second range
+			}
+			return pgInfo(gi.Name, int(gi.FetchStart)+1), false
+		})
 	})
 	if want := []string{"a1", "a2"}; !slices.Equal(got, want) {
 		t.Fatalf("with quit: order %v, want %v", got, want)
 	}
 	var rest []string
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		downloadWorker(todo2, make(chan struct{}), ranges(&rest, 1))
-	}()
-	select {
-	case <-done:
-	case <-time.After(routeE2EWait): // hang guard only
-		t.Fatal("second worker did not end after a quit")
-	}
+	guarded(t, "second worker after a quit", func() { downloadWorker(todo2, make(chan struct{}), ranges(&rest, 1)) })
 	if want := []string{"b1"}; !slices.Equal(rest, want) {
 		t.Fatalf("second worker fetched %v, want %v", rest, want)
 	}
@@ -281,24 +316,17 @@ func TestDownloadWorkerStaysOnGroup(t *testing.T) {
 	todoQ <- pgInfo("b", 1)
 	close(todoQ)
 	var gotQ []string
-	downloadWorker(todoQ, make(chan struct{}), func(gi *nntp.GroupInfo) (*nntp.GroupInfo, bool) {
-		gotQ = append(gotQ, fmt.Sprintf("%s%d", gi.Name, gi.FetchStart))
-		return pgInfo(gi.Name, int(gi.FetchStart)+1), true // a next range, but quit
+	guarded(t, "worker that quits with a next range", func() {
+		downloadWorker(todoQ, make(chan struct{}), func(gi *nntp.GroupInfo) (*nntp.GroupInfo, bool) {
+			gotQ = append(gotQ, fmt.Sprintf("%s%d", gi.Name, gi.FetchStart))
+			return pgInfo(gi.Name, int(gi.FetchStart)+1), true // a next range, but quit
+		})
 	})
 	if want := []string{"a1"}; !slices.Equal(gotQ, want) {
 		t.Fatalf("quit with a next range: order %v, want %v", gotQ, want)
 	}
 	var restQ []string
-	doneQ := make(chan struct{})
-	go func() {
-		defer close(doneQ)
-		downloadWorker(todoQ, make(chan struct{}), ranges(&restQ, 1))
-	}()
-	select {
-	case <-doneQ:
-	case <-time.After(routeE2EWait): // hang guard only
-		t.Fatal("second worker did not end after a quit with a next range")
-	}
+	guarded(t, "second worker after a quit with a next range", func() { downloadWorker(todoQ, make(chan struct{}), ranges(&restQ, 1)) })
 	if want := []string{"b1"}; !slices.Equal(restQ, want) {
 		t.Fatalf("second worker after a quit with a next range fetched %v, want %v", restQ, want)
 	}
@@ -311,15 +339,17 @@ func TestDownloadWorkerStaysOnGroup(t *testing.T) {
 	todoS <- pgInfo("b", 1)
 	stopS := make(chan struct{})
 	var gotS []string
-	downloadWorker(todoS, stopS, func(gi *nntp.GroupInfo) (*nntp.GroupInfo, bool) {
-		gotS = append(gotS, fmt.Sprintf("%s%d", gi.Name, gi.FetchStart))
-		if gi.Name == "a" && gi.FetchStart == 1 {
-			close(stopS) // stop arrives during a1
-		}
-		if gi.FetchStart < 3 {
-			return pgInfo(gi.Name, int(gi.FetchStart)+1), false
-		}
-		return nil, false
+	guarded(t, "worker with a stop mid-group", func() {
+		downloadWorker(todoS, stopS, func(gi *nntp.GroupInfo) (*nntp.GroupInfo, bool) {
+			gotS = append(gotS, fmt.Sprintf("%s%d", gi.Name, gi.FetchStart))
+			if gi.Name == "a" && gi.FetchStart == 1 {
+				close(stopS) // stop arrives during a1
+			}
+			if gi.FetchStart < 3 {
+				return pgInfo(gi.Name, int(gi.FetchStart)+1), false
+			}
+			return nil, false
+		})
 	})
 	if want := []string{"a1", "a2", "a3"}; !slices.Equal(gotS, want) {
 		t.Fatalf("stop mid-group: order %v, want %v (b must not be taken after stop)", gotS, want)
@@ -330,9 +360,11 @@ func TestDownloadWorkerStaysOnGroup(t *testing.T) {
 	stop := make(chan struct{})
 	close(stop)
 	called := false
-	downloadWorker(todo3, stop, func(gi *nntp.GroupInfo) (*nntp.GroupInfo, bool) {
-		called = true
-		return nil, false
+	guarded(t, "worker after stop", func() {
+		downloadWorker(todo3, stop, func(gi *nntp.GroupInfo) (*nntp.GroupInfo, bool) {
+			called = true
+			return nil, false
+		})
 	})
 	if called {
 		t.Fatal("worker fetched a range after stop was closed")
@@ -356,13 +388,7 @@ func TestDownloadWorkerStaysOnGroupParallel(t *testing.T) {
 	}
 	waitDone := func(wg *sync.WaitGroup) {
 		t.Helper()
-		done := make(chan struct{})
-		go func() { wg.Wait(); close(done) }()
-		select {
-		case <-done:
-		case <-time.After(routeE2EWait): // hang guard only
-			t.Fatal("download workers did not end")
-		}
+		guarded(t, "two download workers", wg.Wait)
 	}
 	todo := queue()
 	var mu sync.Mutex

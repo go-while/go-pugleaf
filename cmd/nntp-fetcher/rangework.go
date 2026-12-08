@@ -106,7 +106,9 @@ func nextGroup(todo <-chan *nntp.GroupInfo, stop <-chan struct{}) (*nntp.GroupIn
 // stays on it, fetching the group's next range of this run right after the last one, until
 // fetchRange returns no next range (budget used up, group caught up, a range failed or stored
 // nothing) or quit (shutdown, database stop); then it takes the next group. It returns when
-// todo is closed and drained, stop is closed, or fetchRange said quit.
+// todo is closed and drained, stop is closed, or fetchRange said quit. stop is only checked
+// before a group is taken (nextGroup); stopping inside a group is fetchRange's job (runPass's
+// fetchRange checks WantShutdown and IsDBshutdown before each range and returns quit).
 func downloadWorker(todo <-chan *nntp.GroupInfo, stop <-chan struct{}, fetchRange func(*nntp.GroupInfo) (next *nntp.GroupInfo, quit bool)) {
 	for {
 		gi, ok := nextGroup(todo, stop)
