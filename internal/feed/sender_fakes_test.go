@@ -234,6 +234,12 @@ func (q *sndQueue) storedStats(peerID int64) (Stats, bool) {
 	return st, ok
 }
 
+func (q *sndQueue) claimCount() int {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	return q.claims
+}
+
 func (q *sndQueue) pruneCalls() int {
 	q.mu.Lock()
 	defer q.mu.Unlock()
@@ -406,6 +412,37 @@ func sndDeferAll(arts []Outgoing, reason string) []Result {
 		out = append(out, Result{MessageID: a.Article.MessageID, Outcome: OutcomeDefer, Err: reason})
 	}
 	return out
+}
+
+// sndDeferFirstOffer returns a transport maker whose connections defer the first offer of id
+// with reason (431) and accept everything else. The script is keyed on the message-id and
+// shared by every connection the dialer hands out, so a reconnect (an idle close, which a step
+// of the fake clock can cause) does not start it again.
+func sndDeferFirstOffer(id, reason string) func() *sndTransport {
+	var (
+		mu      sync.Mutex
+		offered bool
+	)
+	return func() *sndTransport {
+		return &sndTransport{reply: func(_ int, arts []Outgoing) ([]Result, int, error) {
+			res := make([]Result, 0, len(arts))
+			for _, a := range arts {
+				mid := a.Article.MessageID
+				mu.Lock()
+				deferIt := mid == id && !offered
+				if mid == id {
+					offered = true
+				}
+				mu.Unlock()
+				if deferIt {
+					res = append(res, Result{MessageID: mid, Code: 431, Outcome: OutcomeDefer, Err: reason})
+					continue
+				}
+				res = append(res, Result{MessageID: mid, Code: 239, Outcome: OutcomeDone})
+			}
+			return res, len(arts), nil
+		}}
+	}
 }
 
 // sndDialer counts the connections it hands out and how many are open at once.
