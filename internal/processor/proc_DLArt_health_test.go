@@ -10,6 +10,7 @@ package processor
 import (
 	"errors"
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 
@@ -294,6 +295,118 @@ func TestDLArtRecordModeUnorderedListingCheckpoints(t *testing.T) {
 	silentCheckpoint(t, e, e.run(1, high))
 }
 
+// A complete listing with a dropped reply line (the record of article 5 malformed) gets no
+// partial checkpoint either: article 5 has no outcome and no retry row, and a checkpoint past
+// the tried part (about 20) would pass it unfetched. Nothing is passed.
+func TestDLArtRecordModeDroppedLinePassesNothing(t *testing.T) {
+	const high = 60
+	e, _, _ := silentEnvWith(t, high, func(group string, f *dlFake) {
+		f.hungIDs = make(map[string]bool)
+		for n := int64(1); n <= high; n++ {
+			f.hungIDs[dlFakeMsgID(group, n)] = true
+		}
+		f.xhdrLines = func(lines []string) []string {
+			for i, l := range lines {
+				if strings.HasPrefix(l, "5 ") {
+					lines[i] = "x" + l // no article number: dropped by the client
+				}
+			}
+			return lines
+		}
+	}, nil)
+	silentNoPass(t, e, e.run(1, high))
+	for _, r := range e.dueRows() {
+		if r.MessageID == dlFakeMsgID(e.group, 5) {
+			t.Errorf("article 5 (its line dropped, never requested) is a retry row")
+		}
+	}
+}
+
+// The hold is for lines without a known number only: a record outside the range (99 for
+// 1-70) names its number and cannot stand for one below the checkpoint, so the record-mode
+// run passes the part with outcomes as usual; a malformed extra line holds it.
+func TestDLArtRecordModeOutOfRangeLineCheckpoints(t *testing.T) {
+	const high, last = 60, 70 // GROUP reports 70, 61-70 do not exist
+	for _, tc := range []struct {
+		name  string
+		extra string
+		pass  bool
+	}{
+		{"out-of-range-record", "99 <outside@record.invalid>", true},
+		{"malformed-line", "abc <malformed@record.invalid>", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e, _, _ := silentEnvWith(t, last, func(group string, f *dlFake) {
+				f.st = dlFakeStore(group, high)
+				f.groupNumbers = func(_ int, g fakeserver.Group) fakeserver.Group { g.High = last; return g }
+				f.hungIDs = make(map[string]bool)
+				for n := int64(1); n <= high; n++ {
+					f.hungIDs[dlFakeMsgID(group, n)] = true
+				}
+				f.xhdrLines = func(lines []string) []string {
+					if len(lines) == 0 {
+						return lines
+					}
+					return append(lines, tc.extra)
+				}
+			}, nil)
+			err := e.run(1, last)
+			if tc.pass {
+				silentCheckpoint(t, e, err)
+			} else {
+				silentNoPass(t, e, err)
+			}
+		})
+	}
+}
+
+// A record of the range named only in the reply to a later window: the first reply (1-60)
+// stops at 30 without article 5 (a capped reply), the re-ask 31-60 names 5 in place of 60.
+// 5 is inside the listed range but outside the window that named it, so it is dropped and
+// never listed in its own window; the record-mode checkpoint stays below it (at most 4)
+// instead of passing it with the tried part (about 20).
+func TestDLArtRecordModeMisplacedRecordHoldsCheckpoint(t *testing.T) {
+	const high = 60
+	e, _, _ := silentEnvWith(t, high, func(group string, f *dlFake) {
+		f.hungIDs = make(map[string]bool)
+		for n := int64(1); n <= high; n++ {
+			f.hungIDs[dlFakeMsgID(group, n)] = true
+		}
+		f.xhdrLines = func(lines []string) []string {
+			switch {
+			case len(lines) > 0 && strings.HasPrefix(lines[0], "1 "): // the first window: 1-30 without 5
+				var out []string
+				for _, l := range lines {
+					var n int64
+					if _, err := fmt.Sscanf(l, "%d ", &n); err == nil && n <= 30 && n != 5 {
+						out = append(out, l)
+					}
+				}
+				return out
+			case len(lines) > 0 && strings.HasPrefix(lines[0], "31 "): // the re-ask: 5 in place of 60
+				for i, l := range lines {
+					if strings.HasPrefix(l, "60 ") {
+						lines[i] = "5 " + dlFakeMsgID(group, 5)
+					}
+				}
+			}
+			return lines
+		}
+	}, nil)
+	err := e.run(1, high)
+	if !errors.Is(err, nntp.ErrArticleTimeout) {
+		t.Fatalf("record-mode run against a silent provider: %v, want a stop wrapping nntp.ErrArticleTimeout", err)
+	}
+	if p := e.progress(); p > 4 {
+		t.Fatalf("progress after the silent stop = %d, want at most 4 (below the misplaced article 5)", p)
+	}
+	for _, r := range e.dueRows() {
+		if r.MessageID == dlFakeMsgID(e.group, 5) {
+			t.Errorf("article 5 (never listed in its window) is a retry row")
+		}
+	}
+}
+
 // A listing that names a number twice gets no partial checkpoint: nothing is passed.
 func TestDLArtRecordModeDuplicateListingPassesNothing(t *testing.T) {
 	const high = 60
@@ -401,25 +514,43 @@ func TestDLArtRecordModeDrainRefusedIsNoOutcome(t *testing.T) {
 	}
 }
 
-// A record-mode run that does not move the cursor (nothing listed in the range) keeps the
-// stall row.
+// A record-mode run that does not move the cursor (the range listed nothing but a reply line
+// was dropped, so it is not shown empty) keeps the stall row. A record-mode run over a range
+// listed completely empty moves the cursor past it, and the stall row goes with it
+// (fetcher-empty-gap: the range is done).
 func TestDLArtRecordModeNoMoveKeepsStall(t *testing.T) {
 	const high = 5
-	group := dlFakeNewGroup()
-	// GROUP reports up to 30, but only 1-5 exist: 10-20 is an empty interior range (221, no records)
-	f := &dlFake{high: high, groupNumbers: func(_ int, g fakeserver.Group) fakeserver.Group { g.High = 30; return g }}
-	e := dlFakeSetup(t, group, f, nil)
 	const start, end = 10, 20
-	for i := 0; i < downloadStallRunsForRecord; i++ {
-		if _, err := e.pdb.RecordFetchStall(dlFakeProvider, group, start, time.Now()); err != nil {
-			t.Fatal(err)
-		}
-	}
-	if err := e.run(start, end); err != nil && !errors.Is(err, ErrUpToDate) {
-		t.Fatalf("DownloadArticles over an empty range: %v", err)
-	}
-	if n, err := e.pdb.FetchStalls(dlFakeProvider, group, start); err != nil || n != downloadStallRunsForRecord {
-		t.Fatalf("stalls after a record-mode run that moved nothing: %d, %v; want %d", n, err, downloadStallRunsForRecord)
+	for _, tc := range []struct {
+		name      string
+		reply     []string // XHDR reply for 10-20; nil: the store's (221, no records)
+		progress  int64
+		wantStall int
+	}{
+		{"dropped-line-no-move", []string{"221 message-id fields follow", "abc <bad@stall.invalid>", "."}, 0, downloadStallRunsForRecord},
+		{"empty-range-moves", nil, end, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			group := dlFakeNewGroup()
+			// GROUP reports up to 30, but only 1-5 exist: 10-20 is an empty interior range
+			f := &dlFake{high: high, groupNumbers: func(_ int, g fakeserver.Group) fakeserver.Group { g.High = 30; return g }}
+			if tc.reply != nil {
+				f.xhdrReply = map[string][]string{"message-id 10-20": tc.reply}
+			}
+			e := dlFakeSetup(t, group, f, nil)
+			for i := 0; i < downloadStallRunsForRecord; i++ {
+				if _, err := e.pdb.RecordFetchStall(dlFakeProvider, group, start, time.Now()); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := e.run(start, end); err != nil && !errors.Is(err, ErrUpToDate) {
+				t.Fatalf("DownloadArticles over an empty range: %v", err)
+			}
+			e.wantProgress(tc.progress)
+			if n, err := e.pdb.FetchStalls(dlFakeProvider, group, start); err != nil || n != tc.wantStall {
+				t.Fatalf("stalls after the record-mode run: %d, %v; want %d", n, err, tc.wantStall)
+			}
+		})
 	}
 }
 

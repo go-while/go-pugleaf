@@ -20,7 +20,6 @@ package processor
 // No wall-clock assertion: testWait (PUGLEAF_TEST_DEADLINE) is a hang guard only.
 
 import (
-	"errors"
 	"fmt"
 	"strings"
 	"sync/atomic"
@@ -396,7 +395,9 @@ func TestDLArtUpRetryIntakeRejectDropsRow(t *testing.T) {
 }
 
 // TestDLArtUpEmptyInteriorRange: an empty XHDR window inside the provider's bounds (221 with
-// no records, or 423) keeps the progress, as before the port of plan fetcher-progress-followups.
+// no records, or a first-ask 423) is listed completely: the run succeeds, the progress moves
+// past the window (fetcher-empty-gap: it no longer stays there for good) and the next window
+// gets the articles above it.
 func TestDLArtUpEmptyInteriorRange(t *testing.T) {
 	for _, code := range []int{221, 423} {
 		t.Run(fmt.Sprint(code), func(t *testing.T) {
@@ -408,21 +409,18 @@ func TestDLArtUpEmptyInteriorRange(t *testing.T) {
 			if err := e.pdb.UpdateProgress(dlFakeProvider, group, 100); err != nil {
 				t.Fatal(err)
 			}
-			// an empty window is not counted as done: the progress stays and the next run
-			// asks for it again (a first-ask 423 is an error, an empty 221 listing is not)
-			for range 2 {
-				err := e.run(101, 1100)
-				if code == 221 && err != nil {
-					t.Fatal(err)
-				}
-				if code == 423 && !errors.Is(err, nntp.ErrNoArticlesInRange) {
-					t.Fatalf("first-ask 423: err = %v, want ErrNoArticlesInRange", err)
-				}
-				e.wantProgress(100)
+			if err := e.run(101, 1100); err != nil {
+				t.Fatalf("empty window (%d): %v", code, err)
 			}
+			e.wantProgress(1100)
 			if got := e.stored(); len(got) != 0 {
 				t.Fatalf("%d articles stored from an empty window: %v", len(got), got)
 			}
+			if err := e.run(1101, 2001); err != nil {
+				t.Fatalf("window after the empty one: %v", err)
+			}
+			e.wantProgress(2001)
+			e.wantStoredRange(2000, 2001)
 		})
 	}
 }
@@ -522,11 +520,10 @@ func TestDLArtUpLowWater(t *testing.T) {
 		if got := e.stored(); len(got) != 0 {
 			t.Errorf("%d articles stored from an emptied group: %v", len(got), got)
 		}
-		// FU-progress: nothing was fetched, so no progress is recorded - and the next run
-		// asks for the same range again. A range that stays empty for good (the provider
-		// answers the first ask with 423, or lists it completely with no record) therefore
-		// never advances: the livelock to decide on in a follow-up, pinned here.
-		e.wantProgress(0)
+		// FU-progress-empty (fetcher-empty-gap): the range lies below the low water and was
+		// listed completely with no record, so its numbers are gone: the progress passes it
+		// instead of asking for the same range on every run.
+		e.wantProgress(high)
 		if n := f.articles.Load(); n != 0 {
 			t.Errorf("%d ARTICLE commands for an emptied group, want 0", n)
 		}

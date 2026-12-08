@@ -547,7 +547,11 @@ func main() {
 		proc.Pool = ps.pool
 		bq := processor.NewBatchQueue()
 		processor.Batch = bq
+		unlistedBefore := processor.NumbersPassedUnlisted.Load()
 		st := runPass(proc, ps.pool, bq, ps.groups, opts)
+		// runPass joined its DownloadArticles calls: the count of this pass is final
+		log.Printf("[FETCHER]: provider '%s': %d article numbers passed without a listed article in this pass (empty or expired ranges)",
+			ps.pool.Backend.Provider.Name, processor.NumbersPassedUnlisted.Load()-unlistedBefore)
 		// runPass joined every worker: forget the provider's cached progress before the lock
 		// goes, so the map is never used without the lock
 		progressDB.DropProviderCache(ps.pool.Backend.Provider.Name)

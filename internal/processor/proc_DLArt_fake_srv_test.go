@@ -86,6 +86,11 @@ type dlFake struct {
 	// a lagging frontend. nil: the store's numbers.
 	groupNumbers func(conn int, g fakeserver.Group) fakeserver.Group
 
+	// groupReplyName rewrites the group name of the nth 211 the server writes (counted over
+	// all connections, from 1): another group, the name in another case. nil: as asked.
+	groupReplyName func(nth int64, name string) string
+	groupReplies   atomic.Int64
+
 	// xhdrID rewrites the message-id XHDR reports for article n (the XHDR counterpart
 	// of the kit's StoreOptions.OverviewFields). nil: the article's own message-id.
 	xhdrID func(conn int, group string, n int64, id string) string
@@ -146,6 +151,12 @@ type dlFake struct {
 	// xhdrReply: the reply lines (written in one write) of an XHDR whose arguments are the
 	// key, e.g. "message-id 221-1220" -> a 423 with stray lines after it. nil: the store's.
 	xhdrReply map[string][]string
+	// xhdrEmpty423: an XHDR range without articles answers "423 No articles in that range"
+	// (RFC 3977 8.5.2, INN, the kit's Store) instead of an empty 221 reply.
+	xhdrEmpty423 bool
+	// xhdrLines rewrites the record lines ("n <id>") of an XHDR reply of the store before
+	// they are sent (a malformed line in place of a record). nil: as they are.
+	xhdrLines func(lines []string) []string
 	// xhdrLate: lines written after the reply of an XHDR with these arguments, only when the
 	// next command of the connection has been read (before its reply): stray lines that
 	// arrive in a later segment, after the client sent its next command.
@@ -283,7 +294,11 @@ func (f *dlFake) group(c *fakeserver.Conn, args []string, cur string) string {
 	if f.groupNumbers != nil {
 		g = f.groupNumbers(c.ID(), g)
 	}
-	_ = c.WriteLines(fmt.Sprintf("211 %d %d %d %s", g.Count, g.Low, g.High, args[0]))
+	name := args[0]
+	if f.groupReplyName != nil {
+		name = f.groupReplyName(f.groupReplies.Add(1), name)
+	}
+	_ = c.WriteLines(fmt.Sprintf("211 %d %d %d %s", g.Count, g.Low, g.High, name))
 	return args[0]
 }
 
@@ -326,6 +341,13 @@ func (f *dlFake) xhdr(c *fakeserver.Conn, group string, args []string) {
 			id = f.xhdrID(c.ID(), group, n, id)
 		}
 		lines = append(lines, fmt.Sprintf("%d %s", n, id))
+	}
+	if len(lines) == 1 && f.xhdrEmpty423 {
+		_ = c.WriteLines("423 No articles in that range")
+		return
+	}
+	if f.xhdrLines != nil {
+		lines = append(lines[:1], f.xhdrLines(lines[1:])...)
 	}
 	_ = c.WriteLines(append(lines, ".")...)
 }

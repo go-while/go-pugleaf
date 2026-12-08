@@ -245,7 +245,7 @@ func (pool *Pool) XHdrStreamed(group string, header string, start, end int64, xh
 
 	// Handle connection cleanup in a goroutine so the function can return immediately
 	go func() {
-		_ = pool.streamXHdr(client, group, header, start, end, xhdrChan, shutdownChan, false)
+		_ = pool.streamXHdr(client, group, header, start, end, xhdrChan, shutdownChan, false, nil)
 	}()
 
 	return nil
@@ -257,29 +257,49 @@ func (pool *Pool) XHdrStreamed(group string, header string, start, end int64, xh
 // returns its error and the connection is closed. xhdrChan is closed in every case, so the
 // caller must read it from another goroutine.
 func (pool *Pool) XHdrStreamedWait(group string, header string, start, end int64, xhdrChan chan<- HeaderLine, shutdownChan <-chan struct{}) error {
-	return pool.readXHdrRange(group, header, start, end, xhdrChan, shutdownChan, false)
+	return pool.readXHdrRange(group, header, start, end, xhdrChan, shutdownChan, false, nil)
 }
 
-// XHdrFetchRange streams message IDs like XHdrStreamedWait; XHdrContinuationLimit identifies
-// the covered prefix if the provider caps its replies, and records outside start-end are skipped.
-// The caller must read xhdrChan concurrently. The channel closes on every return.
+// XHdrFetchRange streams message IDs like XHdrStreamedWait, with these differences: a 423 to
+// any request of the range ends that request as empty (XHdrStreamedWait returns
+// ErrNoArticlesInRange for a 423 to the first ask of a batch), a listing whose last request
+// ended empty is checked with one more GROUP (see XHdrFetchRangeStats), XHdrContinuationLimit
+// identifies the covered prefix if the provider caps its replies, and records outside
+// start-end are skipped. The caller must read xhdrChan concurrently. The channel closes on
+// every return.
 func (pool *Pool) XHdrFetchRange(group string, start, end int64, xhdrChan chan<- HeaderLine, shutdownChan <-chan struct{}) error {
-	return pool.readXHdrRange(group, "message-id", start, end, xhdrChan, shutdownChan, true)
+	return pool.XHdrFetchRangeStats(group, start, end, xhdrChan, shutdownChan, nil)
 }
 
-func (pool *Pool) readXHdrRange(group, header string, start, end int64, xhdrChan chan<- HeaderLine, shutdownChan <-chan struct{}, fetchRange bool) error {
+// XHdrFetchRangeStats is XHdrFetchRange that also counts in stats (nil: not counted) the reply
+// lines it read but did not stream (XHdrRangeStats.Dropped). It returns nil only when every
+// request of start-end (at most 1000 numbers each, none above the group's Last) was answered
+// with a complete reply (221 up to its terminating dot) or a 423 (no article in it, by
+// analogy with HDR, RFC 3977 8.5.2; XHDR is RFC 2980), so every number of the range without a
+// streamed record is one the provider has no article for, as long as no line was dropped.
+// Every request runs under the group asked for: a 211 naming another group (case aside) is
+// ErrWrongGroup before the XHDR is sent. When the last request ended empty, a GROUP on the
+// same connection must answer 211 for the group with nothing unread behind it
+// (BackendConn.checkAfterEmptyEnd): stray data there is ErrStrayReply, a 211 for another
+// group ErrWrongGroup, and a GROUP failure (411, 480, 5xx, a timeout) is returned as it is.
+// stats may be read once it returned.
+func (pool *Pool) XHdrFetchRangeStats(group string, start, end int64, xhdrChan chan<- HeaderLine, shutdownChan <-chan struct{}, stats *XHdrRangeStats) error {
+	return pool.readXHdrRange(group, "message-id", start, end, xhdrChan, shutdownChan, true, stats)
+}
+
+func (pool *Pool) readXHdrRange(group, header string, start, end int64, xhdrChan chan<- HeaderLine, shutdownChan <-chan struct{}, fetchRange bool, stats *XHdrRangeStats) error {
 	client, err := pool.getForGroup(group) // one with the group selected if one is idle
 	if err != nil {
 		close(xhdrChan)
 		return fmt.Errorf("failed to get connection: %w", err)
 	}
-	return pool.streamXHdr(client, group, header, start, end, xhdrChan, shutdownChan, fetchRange)
+	return pool.streamXHdr(client, group, header, start, end, xhdrChan, shutdownChan, fetchRange, stats)
 }
 
 // streamXHdr returns the connection to the pool after replies consumed in full.
 // It closes the connection after errors that could leave a reply unread.
-func (pool *Pool) streamXHdr(client *BackendConn, group string, header string, start, end int64, xhdrChan chan<- HeaderLine, shutdownChan <-chan struct{}, fetchRange bool) error {
-	if err := client.xhdrStreamed(group, header, start, end, xhdrChan, shutdownChan, fetchRange); err != nil {
+func (pool *Pool) streamXHdr(client *BackendConn, group string, header string, start, end int64, xhdrChan chan<- HeaderLine, shutdownChan <-chan struct{}, fetchRange bool, stats *XHdrRangeStats) error {
+	if err := client.xhdrStreamed(group, header, start, end, xhdrChan, shutdownChan, fetchRange, stats); err != nil {
 		var limited *XHdrContinuationLimit
 		if errors.Is(err, ErrNoArticlesInRange) || errors.As(err, &limited) {
 			pool.Put(client)
