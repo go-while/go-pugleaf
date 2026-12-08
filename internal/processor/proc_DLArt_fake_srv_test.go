@@ -86,6 +86,11 @@ type dlFake struct {
 	// a lagging frontend. nil: the store's numbers.
 	groupNumbers func(conn int, g fakeserver.Group) fakeserver.Group
 
+	// groupReplyName rewrites the group name of the nth 211 the server writes (counted over
+	// all connections, from 1): another group, the name in another case. nil: as asked.
+	groupReplyName func(nth int64, name string) string
+	groupReplies   atomic.Int64
+
 	// xhdrID rewrites the message-id XHDR reports for article n (the XHDR counterpart
 	// of the kit's StoreOptions.OverviewFields). nil: the article's own message-id.
 	xhdrID func(conn int, group string, n int64, id string) string
@@ -289,7 +294,11 @@ func (f *dlFake) group(c *fakeserver.Conn, args []string, cur string) string {
 	if f.groupNumbers != nil {
 		g = f.groupNumbers(c.ID(), g)
 	}
-	_ = c.WriteLines(fmt.Sprintf("211 %d %d %d %s", g.Count, g.Low, g.High, args[0]))
+	name := args[0]
+	if f.groupReplyName != nil {
+		name = f.groupReplyName(f.groupReplies.Add(1), name)
+	}
+	_ = c.WriteLines(fmt.Sprintf("211 %d %d %d %s", g.Count, g.Low, g.High, name))
 	return args[0]
 }
 

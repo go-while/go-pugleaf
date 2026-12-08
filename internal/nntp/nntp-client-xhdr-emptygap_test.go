@@ -119,6 +119,9 @@ func TestCliXHdrFetchRangeDroppedLines(t *testing.T) {
 	if stats.Dropped != 3 {
 		t.Errorf("Dropped = %d, want 3 (malformed, number 0, outside 1-10)", stats.Dropped)
 	}
+	if stats.Malformed != 2 {
+		t.Errorf("Malformed = %d, want 2 (malformed, number 0; the record outside the range names its number)", stats.Malformed)
+	}
 }
 
 // A 423 to the last request of the range with more reply lines behind it (a broken server)
@@ -148,5 +151,76 @@ func TestCliXHdrFetchRangeStray423(t *testing.T) {
 	}
 	cliSessWaitStats(t, pool, "the stray connection closed", func(ps PoolStats) bool {
 		return ps.ActiveConnections == 0 && ps.TotalClosed == 1
+	})
+}
+
+// In the fetcher's listing the 211 must name the group asked for: a 211 for another group
+// stops it with ErrWrongGroup before any XHDR is sent; a name that differs only in case is
+// accepted, for the request and for the check of the empty end.
+func TestCliXHdrFetchRangeGroupName(t *testing.T) {
+	stream := func(t *testing.T, c *BackendConn) error {
+		t.Helper()
+		ch := make(chan HeaderLine, 8)
+		drained := make(chan struct{})
+		go func() {
+			defer close(drained)
+			for range ch {
+			}
+		}()
+		var stats XHdrRangeStats
+		err := cliQuirkRun(t, "xhdrStreamed 1-3", func() error {
+			return c.xhdrStreamed("asked.group", "message-id", 1, 3, ch, nil, true, &stats)
+		})
+		<-drained
+		return err
+	}
+	t.Run("other-group", func(t *testing.T) {
+		s := newCliFakeServer(t, cliFakeOpts{Script: []cliFakeStep{
+			{Expect: "GROUP asked.group", Reply: []string{"211 3 1 3 other.group"}},
+		}})
+		c, err := cliDial(t, s, nil)
+		if err != nil {
+			t.Fatalf("dial: %v", err)
+		}
+		if err := stream(t, c); !errors.Is(err, ErrWrongGroup) {
+			t.Fatalf("listing under another group: err %v, want ErrWrongGroup", err)
+		}
+		if n := len(groupSelLines(s, "XHDR")); n != 0 {
+			t.Errorf("%d XHDR commands under another group's selection, want 0", n)
+		}
+	})
+	t.Run("case-only", func(t *testing.T) {
+		s := newCliFakeServer(t, cliFakeOpts{Script: []cliFakeStep{
+			{Expect: "GROUP asked.group", Reply: []string{"211 3 1 3 ASKED.GROUP"}},
+			{Expect: "XHDR message-id 1-3", Reply: []string{"423 No articles in that range"}},
+			{Expect: "GROUP asked.group", Reply: []string{"211 3 1 3 Asked.Group"}},
+		}})
+		c, err := cliDial(t, s, nil)
+		if err != nil {
+			t.Fatalf("dial: %v", err)
+		}
+		if err := stream(t, c); err != nil {
+			t.Fatalf("listing with a case-only echo: %v, want nil", err)
+		}
+		if m := s.Mismatches(); len(m) != 0 {
+			t.Fatalf("Mismatches() = %q", m)
+		}
+	})
+	// a GROUP failure at the check is reported as what it is, not as stray data; the listing
+	// still fails
+	t.Run("check-411", func(t *testing.T) {
+		s := newCliFakeServer(t, cliFakeOpts{Script: []cliFakeStep{
+			{Expect: "GROUP asked.group", Reply: []string{"211 3 1 3 asked.group"}},
+			{Expect: "XHDR message-id 1-3", Reply: []string{"423 No articles in that range"}},
+			{Expect: "GROUP asked.group", Reply: []string{"411 No such group"}},
+		}})
+		c, err := cliDial(t, s, nil)
+		if err != nil {
+			t.Fatalf("dial: %v", err)
+		}
+		err = stream(t, c)
+		if err == nil || errors.Is(err, ErrStrayReply) || errors.Is(err, ErrWrongGroup) {
+			t.Fatalf("listing whose check got a 411: err %v, want a GROUP error that is neither stray nor wrong group", err)
+		}
 	})
 }

@@ -130,6 +130,11 @@ type BackendConn struct {
 	// it as it is, failed or not: they do not change the selected group (RFC 3977 6.2), and
 	// the pool closes a connection whose reply could not be read. Guarded by mux.
 	selected *GroupInfo
+	// selectedAs is the group name of the last 211 parsed on this connection ("" until one
+	// is, and from the start of every GROUP): what the fetcher's listing checks the selected
+	// group against (selectedIs), also when selected stays nil for a name that differs only
+	// in case. Guarded by mux.
+	selectedAs string
 
 	// counters hold the octets this connection moved in both directions, the
 	// raw (NNTP) stream and the wire stream; they differ only with COMPRESS

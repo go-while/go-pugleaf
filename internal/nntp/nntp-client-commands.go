@@ -56,6 +56,20 @@ func authRequiredErr(cmd string, code int, message string) error {
 // and the pool closes it.
 var ErrStrayReply = errors.New("nntp: stray reply lines on the connection")
 
+// ErrWrongGroup: in the fetcher's listing (Pool.XHdrFetchRangeStats) the 211 to GROUP named
+// another group than the one asked for (a name that differs only in case is accepted). An
+// XHDR under that selection would list the other group, and an empty answer would let the
+// fetcher pass the numbers of the requested one. The pool closes the connection.
+var ErrWrongGroup = errors.New("nntp: GROUP selected another group")
+
+// selectedIs reports whether the group selected on c is groupName: remembered after a 211
+// with exactly that name, or the last 211 named it in another case (RFC 3977 names are
+// case-sensitive, but some providers echo another case; selectedAs). Only meaningful right
+// after a GROUP or a successful selectGroupFor. The caller holds c.mux.
+func (c *BackendConn) selectedIs(groupName string) bool {
+	return (c.selected != nil && c.selected.Name == groupName) || strings.EqualFold(c.selectedAs, groupName)
+}
+
 // ErrNoArticlesInRange is wrapped into the XOver error when the server answers
 // 423 (RFC 3977 §8.3.2: no articles in that range). The response line was read
 // completely; callers may treat the range as empty.
@@ -426,6 +440,7 @@ func keepsGroup(err error) bool {
 // holds c.mux.
 func (c *BackendConn) selectGroupLocked(groupName string) (gi *GroupInfo, code int, err error) {
 	c.selected = nil // until a 211 is parsed: a failed or unreadable GROUP leaves it unknown
+	c.selectedAs = ""
 	remember := false
 	defer func() {
 		if remember && err == nil && gi != nil {
@@ -478,6 +493,7 @@ func (c *BackendConn) selectGroupLocked(groupName string) (gi *GroupInfo, code i
 
 	//log.Printf("Selected group '%s' with %d articles (range: %d-%d)", groupName, count, first, last)
 
+	c.selectedAs = parts[3]
 	if parts[3] == groupName {
 		remember = true
 	} else {
@@ -722,12 +738,20 @@ type XHdrRangeStats struct {
 	// to a-b also names b+1 does not answer a-b cleanly, so its empty ranges are held, not
 	// passed.
 	Dropped int64
+	// Malformed counts the part of Dropped whose article number is unknown: a line that does
+	// not parse, or a number <= 0. Only such a line may stand for a number inside the range
+	// (a record outside it names its number), which is what a partial checkpoint must not pass.
+	Malformed int64
 }
 
-// drop counts one reply line that was read but not streamed (s may be nil).
-func (s *XHdrRangeStats) drop() {
+// drop counts one reply line that was read but not streamed; malformed: its article number is
+// unknown (s may be nil).
+func (s *XHdrRangeStats) drop(malformed bool) {
 	if s != nil {
 		s.Dropped++
+		if malformed {
+			s.Malformed++
+		}
 	}
 }
 
@@ -861,8 +885,11 @@ func (c *BackendConn) xhdrStreamed(groupName, field string, start, end int64, xh
 // would read reply lines that a broken server sends after that answer in a later segment
 // (unreadReplyBytes sees only what has arrived), and the fetcher would pass the numbers as
 // empty. So the group is selected again with GROUP: the reply must be a 211 that names the
-// group, with nothing unread behind it; anything else is ErrStrayReply (the pool closes the
-// connection and the listing does not count). The fetcher already sends GROUP to every
+// group (ignoring case, as for every request of the listing: selectedIs), with nothing unread
+// behind it. Data that is no GROUP answer (a 1xx-3xx line other than a parseable 211, or a
+// line without a status code) is ErrStrayReply, a 211 for another group ErrWrongGroup, and a
+// GROUP failure (411, 480, 5xx, a timeout) is returned as what it is; in every case the pool
+// closes the connection and the listing does not count. The fetcher already sends GROUP to every
 // provider (DATE may be missing on old XHDR servers). After a 423 to a request that is not the
 // last, the next request selects the group first anyway (settleGroup); stray lines after a
 // complete reply that arrive in a later segment otherwise stay the limit accepted at
@@ -879,10 +906,14 @@ func (c *BackendConn) checkAfterEmptyEnd(groupName string, start, end int64) err
 	}
 	_, code, err := c.selectGroupLocked(groupName)
 	if err != nil {
-		return fmt.Errorf("%w: GROUP %s after the empty end of XHDR %d-%d (code %d): %w", ErrStrayReply, groupName, start, end, code, err)
+		var pe textproto.ProtocolError
+		if errors.As(err, &pe) || (code >= 100 && code < 400) {
+			return fmt.Errorf("%w: GROUP %s after the empty end of XHDR %d-%d (code %d): %w", ErrStrayReply, groupName, start, end, code, err)
+		}
+		return fmt.Errorf("GROUP %s after the empty end of XHDR %d-%d (code %d): %w", groupName, start, end, code, err)
 	}
-	if c.selected == nil { // a 211 that names another group (selectGroupLocked keeps none then)
-		return fmt.Errorf("%w: GROUP %s after the empty end of XHDR %d-%d named another group", ErrStrayReply, groupName, start, end)
+	if !c.selectedIs(groupName) {
+		return fmt.Errorf("%w: GROUP %s after the empty end of XHDR %d-%d named %q", ErrWrongGroup, groupName, start, end, c.selectedAs)
 	}
 	if n := c.unreadReplyBytes(); n > 0 {
 		c.selected = nil
@@ -939,6 +970,16 @@ func (c *BackendConn) xhdrStreamedBatch(groupName, field string, start, end int6
 			return highest, fmt.Errorf("XHDR group '%s': %w", groupName, ErrNewsgroupNotFound)
 		}
 		return highest, fmt.Errorf("failed to select group '%s': code=%d err=%w", groupName, code, err)
+	}
+	if fetchRange {
+		// the fetcher passes numbers the listing shows empty: the XHDR must run under the
+		// group asked for, not under a 211 that named another one (case aside)
+		c.mux.Lock()
+		ok, as := c.selectedIs(groupName), c.selectedAs
+		c.mux.Unlock()
+		if !ok {
+			return highest, fmt.Errorf("%w: GROUP %s answered for %q, XHDR %d-%d not sent", ErrWrongGroup, groupName, as, start, end)
+		}
 	}
 	if end > groupInfo.Last {
 		return highest, ErrOutOfRange
@@ -1023,17 +1064,17 @@ func (c *BackendConn) xhdrStreamedBatch(groupName, field string, start, end int6
 		header, parseErr := c.parseHeaderLine(field, line)
 		if parseErr != nil {
 			log.Printf("[ERROR] XHdrStreamed parse error ng: '%s' err='%v'", groupName, parseErr)
-			stats.drop()
+			stats.drop(true)
 			continue // Skip malformed lines
+		}
+		if header.ArticleNum <= 0 {
+			stats.drop(true)
+			continue // Skip invalid article numbers (A-nntp-client-7)
 		}
 		if fetchRange && (header.ArticleNum < start || header.ArticleNum > end) {
 			log.Printf("[ERROR] XHdrStreamed ng: '%s' article number %d outside %d-%d: skipped", groupName, header.ArticleNum, start, end)
-			stats.drop()
+			stats.drop(false)
 			continue // Skip records outside the requested range
-		}
-		if header.ArticleNum <= 0 {
-			stats.drop()
-			continue // Skip invalid article numbers (A-nntp-client-7)
 		}
 
 		if c.WantShutdown(shutdownChan) {

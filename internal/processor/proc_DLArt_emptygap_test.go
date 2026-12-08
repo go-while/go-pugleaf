@@ -20,6 +20,7 @@ package processor
 import (
 	"errors"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -325,6 +326,58 @@ func TestDLArtEmptyGapLateStrayAfterEmptyEnd(t *testing.T) {
 			}
 			if n := e.srv.Count("GROUP"); n != tc.wantGroup {
 				t.Errorf("%d GROUP commands, want %d", n, tc.wantGroup)
+			}
+		})
+	}
+}
+
+// The 211 must name the group asked for (case aside) for every request of the listing and for
+// the check of an empty end: a 211 for another group stops the listing before its XHDR, or at
+// the check, and the progress stays (before, an empty answer under another group's selection
+// passed the numbers of the requested one). A provider that echoes the name in another case
+// still passes the gap.
+func TestDLArtEmptyGapGroupName(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		reply    func(nth int64, name string) string
+		wantErr  error // nil: the listing passes 1001-2000
+		wantXHDR int
+	}{
+		{"other-group-before-xhdr", func(nth int64, n string) string {
+			if nth == 1 {
+				return "other.group"
+			}
+			return n
+		}, nntp.ErrWrongGroup, 0},
+		{"other-group-at-check", func(nth int64, n string) string {
+			if nth == 2 {
+				return "other.group"
+			}
+			return n
+		}, nntp.ErrWrongGroup, 1},
+		{"case-only-echo", func(_ int64, n string) string { return strings.ToUpper(n) }, nil, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			group := dlFakeNewGroup()
+			f := &dlFake{st: gapStore(group), high: gapHigh, groupReplyName: tc.reply}
+			e := dlFakeSetup(t, group, f, nil)
+			if err := e.pdb.UpdateProgress(dlFakeProvider, group, 1000); err != nil {
+				t.Fatal(err)
+			}
+			err := e.run(1001, gapLastHole)
+			if tc.wantErr == nil {
+				if err != nil {
+					t.Fatalf("DownloadArticles: %v, want nil (a case-only echo is the group asked for)", err)
+				}
+				e.wantProgress(gapLastHole)
+			} else {
+				if !errors.Is(err, tc.wantErr) {
+					t.Fatalf("DownloadArticles: %v, want %v", err, tc.wantErr)
+				}
+				e.wantProgress(1000)
+			}
+			if n := e.srv.Count("XHDR"); n != tc.wantXHDR {
+				t.Errorf("%d XHDR commands, want %d", n, tc.wantXHDR)
 			}
 		})
 	}

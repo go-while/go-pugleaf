@@ -322,6 +322,44 @@ func TestDLArtRecordModeDroppedLinePassesNothing(t *testing.T) {
 	}
 }
 
+// The hold is for lines without a known number only: a record outside the range (99 for
+// 1-70) names its number and cannot stand for one below the checkpoint, so the record-mode
+// run passes the part with outcomes as usual; a malformed extra line holds it.
+func TestDLArtRecordModeOutOfRangeLineCheckpoints(t *testing.T) {
+	const high, last = 60, 70 // GROUP reports 70, 61-70 do not exist
+	for _, tc := range []struct {
+		name  string
+		extra string
+		pass  bool
+	}{
+		{"out-of-range-record", "99 <outside@record.invalid>", true},
+		{"malformed-line", "abc <malformed@record.invalid>", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e, _, _ := silentEnvWith(t, last, func(group string, f *dlFake) {
+				f.st = dlFakeStore(group, high)
+				f.groupNumbers = func(_ int, g fakeserver.Group) fakeserver.Group { g.High = last; return g }
+				f.hungIDs = make(map[string]bool)
+				for n := int64(1); n <= high; n++ {
+					f.hungIDs[dlFakeMsgID(group, n)] = true
+				}
+				f.xhdrLines = func(lines []string) []string {
+					if len(lines) == 0 {
+						return lines
+					}
+					return append(lines, tc.extra)
+				}
+			}, nil)
+			err := e.run(1, last)
+			if tc.pass {
+				silentCheckpoint(t, e, err)
+			} else {
+				silentNoPass(t, e, err)
+			}
+		})
+	}
+}
+
 // A listing that names a number twice gets no partial checkpoint: nothing is passed.
 func TestDLArtRecordModeDuplicateListingPassesNothing(t *testing.T) {
 	const high = 60
