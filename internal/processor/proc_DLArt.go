@@ -1074,11 +1074,18 @@ forProcessing:
 				// complete: waitListing received the XHDR result, so listing is final. A reply
 				// line without a known article number (Malformed) may stand for an article below
 				// the checkpoint that has neither an outcome nor a retry row: then no part of the
-				// range is passed. A record outside the range names its number: it cannot.
+				// range is passed. A record of the range named in the reply to another window
+				// (MisplacedMin) may never be listed in its own: the checkpoint stays below the
+				// lowest such number. A record outside the whole range is above or below what the
+				// checkpoint can pass.
 				if listing.Malformed > 0 {
 					log.Printf("DownloadArticles: '%s' record mode: the listing of %d-%d dropped %d malformed reply lines, no part of it is passed", newsgroup, start, listEnd, listing.Malformed)
 				} else {
 					checkpoint = outcomes.checkpoint(start, listEnd)
+					if m := listing.MisplacedMin; m > 0 && m-1 < checkpoint {
+						log.Printf("DownloadArticles: '%s' record mode: article %d of %d-%d was named outside its window, the checkpoint stays below it", newsgroup, m, start, listEnd)
+						checkpoint = max(m-1, start-1)
+					}
 				}
 			} else {
 				log.Printf("DownloadArticles: '%s' record mode: the listing of %d-%d did not complete, no part of it is passed", newsgroup, start, end)

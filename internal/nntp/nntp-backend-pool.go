@@ -277,8 +277,11 @@ func (pool *Pool) XHdrFetchRange(group string, start, end int64, xhdrChan chan<-
 // with a complete reply (221 up to its terminating dot) or a 423 (no article in it, by
 // analogy with HDR, RFC 3977 8.5.2; XHDR is RFC 2980), so every number of the range without a
 // streamed record is one the provider has no article for, as long as no line was dropped.
-// When the last request ended empty, a GROUP on the same connection must answer 211 for the
-// group with nothing unread behind it (BackendConn.checkAfterEmptyEnd), else ErrStrayReply.
+// Every request runs under the group asked for: a 211 naming another group (case aside) is
+// ErrWrongGroup before the XHDR is sent. When the last request ended empty, a GROUP on the
+// same connection must answer 211 for the group with nothing unread behind it
+// (BackendConn.checkAfterEmptyEnd): stray data there is ErrStrayReply, a 211 for another
+// group ErrWrongGroup, and a GROUP failure (411, 480, 5xx, a timeout) is returned as it is.
 // stats may be read once it returned.
 func (pool *Pool) XHdrFetchRangeStats(group string, start, end int64, xhdrChan chan<- HeaderLine, shutdownChan <-chan struct{}, stats *XHdrRangeStats) error {
 	return pool.readXHdrRange(group, "message-id", start, end, xhdrChan, shutdownChan, true, stats)

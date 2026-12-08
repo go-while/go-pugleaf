@@ -60,12 +60,19 @@ var ErrStrayReply = errors.New("nntp: stray reply lines on the connection")
 // another group than the one asked for (a name that differs only in case is accepted). An
 // XHDR under that selection would list the other group, and an empty answer would let the
 // fetcher pass the numbers of the requested one. The pool closes the connection.
+//
+// Behaviour change (fetcher-empty-gap): a provider that answers GROUP with another group's
+// name (an alias, a renamed or canonical name) now fails the fetcher's listing of that group
+// with ErrWrongGroup on every run, so the group is not fetched from that provider until its
+// name is fixed in the routing or on the provider; before, its counts were used and XHDR ran
+// under whatever the provider had selected.
 var ErrWrongGroup = errors.New("nntp: GROUP selected another group")
 
 // selectedIs reports whether the group selected on c is groupName: remembered after a 211
 // with exactly that name, or the last 211 named it in another case (RFC 3977 names are
-// case-sensitive, but some providers echo another case; selectedAs). Only meaningful right
-// after a GROUP or a successful selectGroupFor. The caller holds c.mux.
+// case-sensitive, but some providers echo another case; selectedAs). selectedAs is cleared
+// wherever selected is, so a connection without a known selection never matches. The caller
+// holds c.mux.
 func (c *BackendConn) selectedIs(groupName string) bool {
 	return (c.selected != nil && c.selected.Name == groupName) || strings.EqualFold(c.selectedAs, groupName)
 }
@@ -383,6 +390,7 @@ func (c *BackendConn) selectGroupFor(groupName string, need int64) (*GroupInfo, 
 		// would be one of those lines: a reused selection would let the next XHDR take
 		// them as an empty success. Nothing more is sent; the caller closes it.
 		c.selected = nil
+		c.selectedAs = ""
 		return nil, 0, fmt.Errorf("%w: %d unread bytes after the last reply before GROUP %s", ErrStrayReply, n, groupName)
 	}
 	if gi := c.selected; gi != nil && gi.Name == groupName && need <= gi.Last {
@@ -398,6 +406,7 @@ func (c *BackendConn) selectGroupFor(groupName string, need int64) (*GroupInfo, 
 func (c *BackendConn) forgetGroup() {
 	c.mux.Lock()
 	c.selected = nil
+	c.selectedAs = ""
 	c.mux.Unlock()
 }
 
@@ -528,7 +537,11 @@ func logGroupNameMismatch(provider, asked, answered string) {
 		return
 	}
 	n := groupMismatchCount.Add(1) // counted only for a group not logged before
-	log.Printf("[NNTP-CLIENT] provider '%s': GROUP %s answered with group '%s': selection not remembered, every XOVER/XHDR sends GROUP again", provider, asked, answered)
+	if strings.EqualFold(asked, answered) {
+		log.Printf("[NNTP-CLIENT] provider '%s': GROUP %s answered with group '%s' (case only): selection not remembered, every XOVER/XHDR sends GROUP again; the fetcher's listing accepts it", provider, asked, answered)
+	} else {
+		log.Printf("[NNTP-CLIENT] provider '%s': GROUP %s answered with group '%s': selection not remembered, every XOVER/XHDR sends GROUP again; the fetcher's listing of the group stops (ErrWrongGroup)", provider, asked, answered)
+	}
 	if n == groupMismatchLogCap {
 		log.Printf("[NNTP-CLIENT] %d GROUP name mismatches logged: further ones are not logged", n)
 	}
@@ -732,16 +745,24 @@ func (c *BackendConn) XHdrStreamed(groupName, field string, start, end int64, xh
 // the records it streamed.
 type XHdrRangeStats struct {
 	// Dropped counts reply lines that were read but not streamed: malformed, with an article
-	// number <= 0, or outside the requested range. Such a line may stand for an article of
+	// number <= 0, or outside the request (window) that named it. Such a line may stand for an article of
 	// the range, so a range with dropped lines is not shown empty where it streamed nothing.
 	// A record outside the range is counted on purpose (conservative): a provider whose reply
 	// to a-b also names b+1 does not answer a-b cleanly, so its empty ranges are held, not
 	// passed.
 	Dropped int64
 	// Malformed counts the part of Dropped whose article number is unknown: a line that does
-	// not parse, or a number <= 0. Only such a line may stand for a number inside the range
-	// (a record outside it names its number), which is what a partial checkpoint must not pass.
+	// not parse, or a number <= 0. Such a line may stand for any number of the range, which is
+	// what a partial checkpoint must not pass.
 	Malformed int64
+	// MisplacedMin is the lowest article number (0: none) of a dropped record that lies inside
+	// the whole listed range but outside the request that named it (a broken answer to a
+	// later window or re-ask, e.g. 1200 in the reply to 1500-2000): the listing may never name
+	// it in its own window, so a partial checkpoint must stay below it. A record outside the
+	// whole range names a number the checkpoint never passes and only counts in Dropped.
+	MisplacedMin int64
+
+	rangeStart, rangeEnd int64 // the whole listed range, set by xhdrStreamed
 }
 
 // drop counts one reply line that was read but not streamed; malformed: its article number is
@@ -752,6 +773,18 @@ func (s *XHdrRangeStats) drop(malformed bool) {
 		if malformed {
 			s.Malformed++
 		}
+	}
+}
+
+// dropOutside counts a record whose number n lies outside the request that named it: in
+// Dropped, and in MisplacedMin when n lies inside the whole listed range (s may be nil).
+func (s *XHdrRangeStats) dropOutside(n int64) {
+	if s == nil {
+		return
+	}
+	s.Dropped++
+	if n >= s.rangeStart && n <= s.rangeEnd && (s.MisplacedMin == 0 || n < s.MisplacedMin) {
+		s.MisplacedMin = n
 	}
 }
 
@@ -767,6 +800,9 @@ func (e *XHdrContinuationLimit) Error() string {
 
 func (c *BackendConn) xhdrStreamed(groupName, field string, start, end int64, xhdrChan chan<- HeaderLine, shutdownChan <-chan struct{}, fetchRange bool, stats *XHdrRangeStats) (err error) {
 	defer close(xhdrChan)
+	if stats != nil {
+		stats.rangeStart, stats.rangeEnd = start, end
+	}
 	defer func() {
 		if r := recover(); r != nil {
 			log.Printf("[NNTP-CLIENT] XHdrStreamed panic ng='%s': %v", groupName, r)
@@ -902,6 +938,7 @@ func (c *BackendConn) checkAfterEmptyEnd(groupName string, start, end int64) err
 	}
 	if n := c.unreadReplyBytes(); n > 0 {
 		c.selected = nil
+		c.selectedAs = ""
 		return fmt.Errorf("%w: %d unread bytes after the empty end of XHDR %d-%d", ErrStrayReply, n, start, end)
 	}
 	_, code, err := c.selectGroupLocked(groupName)
@@ -917,6 +954,7 @@ func (c *BackendConn) checkAfterEmptyEnd(groupName string, start, end int64) err
 	}
 	if n := c.unreadReplyBytes(); n > 0 {
 		c.selected = nil
+		c.selectedAs = ""
 		return fmt.Errorf("%w: %d unread bytes after the GROUP %s that ended XHDR %d-%d", ErrStrayReply, n, groupName, start, end)
 	}
 	return nil
@@ -1073,7 +1111,7 @@ func (c *BackendConn) xhdrStreamedBatch(groupName, field string, start, end int6
 		}
 		if fetchRange && (header.ArticleNum < start || header.ArticleNum > end) {
 			log.Printf("[ERROR] XHdrStreamed ng: '%s' article number %d outside %d-%d: skipped", groupName, header.ArticleNum, start, end)
-			stats.drop(false)
+			stats.dropOutside(header.ArticleNum)
 			continue // Skip records outside the requested range
 		}
 
@@ -1108,6 +1146,7 @@ func (c *BackendConn) ListGroup(groupName string, start, end int64) ([]int64, er
 	// LISTGROUP selects the group (RFC 3977 6.1.2) or, failing, leaves the selection as it
 	// was; its counts are not parsed here, so the next command selects again.
 	c.selected = nil
+	c.selectedAs = ""
 
 	var id uint
 	var err error
@@ -2005,6 +2044,7 @@ func (c *BackendConn) SwitchToModeReader() error {
 	// c.mux like ModeReader below: the caller owns the connection while it switches (the pool
 	// holds c.mux around the switch of an idle connection; a new one is not shared yet).
 	c.selected = nil
+	c.selectedAs = ""
 
 	// Send MODE READER command
 	id, err := c.sendCmd("MODE READER")
@@ -2054,6 +2094,7 @@ func (c *BackendConn) ModeStreamCode() (int, error) {
 	// a mode switch ends what the reader session had selected; written without c.mux like
 	// ModeStream below (the caller owns the connection, see SwitchToModeReader)
 	c.selected = nil
+	c.selectedAs = ""
 
 	// Send MODE STREAM command
 	id, err := c.sendCmd("MODE STREAM")

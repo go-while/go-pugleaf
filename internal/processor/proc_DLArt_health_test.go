@@ -360,6 +360,53 @@ func TestDLArtRecordModeOutOfRangeLineCheckpoints(t *testing.T) {
 	}
 }
 
+// A record of the range named only in the reply to a later window: the first reply (1-60)
+// stops at 30 without article 5 (a capped reply), the re-ask 31-60 names 5 in place of 60.
+// 5 is inside the listed range but outside the window that named it, so it is dropped and
+// never listed in its own window; the record-mode checkpoint stays below it (at most 4)
+// instead of passing it with the tried part (about 20).
+func TestDLArtRecordModeMisplacedRecordHoldsCheckpoint(t *testing.T) {
+	const high = 60
+	e, _, _ := silentEnvWith(t, high, func(group string, f *dlFake) {
+		f.hungIDs = make(map[string]bool)
+		for n := int64(1); n <= high; n++ {
+			f.hungIDs[dlFakeMsgID(group, n)] = true
+		}
+		f.xhdrLines = func(lines []string) []string {
+			switch {
+			case len(lines) > 0 && strings.HasPrefix(lines[0], "1 "): // the first window: 1-30 without 5
+				var out []string
+				for _, l := range lines {
+					var n int64
+					if _, err := fmt.Sscanf(l, "%d ", &n); err == nil && n <= 30 && n != 5 {
+						out = append(out, l)
+					}
+				}
+				return out
+			case len(lines) > 0 && strings.HasPrefix(lines[0], "31 "): // the re-ask: 5 in place of 60
+				for i, l := range lines {
+					if strings.HasPrefix(l, "60 ") {
+						lines[i] = "5 " + dlFakeMsgID(group, 5)
+					}
+				}
+			}
+			return lines
+		}
+	}, nil)
+	err := e.run(1, high)
+	if !errors.Is(err, nntp.ErrArticleTimeout) {
+		t.Fatalf("record-mode run against a silent provider: %v, want a stop wrapping nntp.ErrArticleTimeout", err)
+	}
+	if p := e.progress(); p > 4 {
+		t.Fatalf("progress after the silent stop = %d, want at most 4 (below the misplaced article 5)", p)
+	}
+	for _, r := range e.dueRows() {
+		if r.MessageID == dlFakeMsgID(e.group, 5) {
+			t.Errorf("article 5 (never listed in its window) is a retry row")
+		}
+	}
+}
+
 // A listing that names a number twice gets no partial checkpoint: nothing is passed.
 func TestDLArtRecordModeDuplicateListingPassesNothing(t *testing.T) {
 	const high = 60

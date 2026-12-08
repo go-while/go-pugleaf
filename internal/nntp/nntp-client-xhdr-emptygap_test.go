@@ -122,6 +122,41 @@ func TestCliXHdrFetchRangeDroppedLines(t *testing.T) {
 	if stats.Malformed != 2 {
 		t.Errorf("Malformed = %d, want 2 (malformed, number 0; the record outside the range names its number)", stats.Malformed)
 	}
+	if stats.MisplacedMin != 0 {
+		t.Errorf("MisplacedMin = %d, want 0 (99 lies outside the whole range 1-10)", stats.MisplacedMin)
+	}
+}
+
+// A record of the whole range named in the reply to a later window (the re-ask 6-10 names 3)
+// is dropped like any record outside its request, and MisplacedMin reports it: it lies inside
+// the listed range 1-10, so the fetcher's partial checkpoint must stay below it.
+func TestCliXHdrFetchRangeMisplacedRecord(t *testing.T) {
+	const g = "misplaced.group"
+	st := cliFakeNewStore()
+	cliQuirkFill(st, g, 1, 10)
+	so := cliFakeStoreOpts{HdrLines: func(conn int, group, field string, lines []string) []string {
+		switch {
+		case len(lines) == 10 && strings.HasPrefix(lines[0], "1 "):
+			return lines[:5] // capped: 1-5, the re-ask asks 6-10
+		case len(lines) > 0 && strings.HasPrefix(lines[0], "6 "):
+			lines[len(lines)-1] = "3 <misplaced@dropped.invalid>" // 3 in place of 10
+		}
+		return lines
+	}}
+	s := cliStoreServer(t, st, so, cliFakeFaults{})
+	pool := cliQuirkPool(t, s)
+
+	nums, stats, err := emptyGapStream(t, pool, g, 1, 10)
+	if err != nil {
+		t.Fatalf("XHdrFetchRangeStats 1-10: %v", err)
+	}
+	// 1-5, then 6-9 (3 dropped in place of 10), then the re-ask 10-10 lists 10
+	if want := []int64{1, 2, 3, 4, 5, 6, 7, 8, 9, 10}; !slices.Equal(nums, want) {
+		t.Fatalf("streamed %v, want %v", nums, want)
+	}
+	if stats.MisplacedMin != 3 || stats.Malformed != 0 || stats.Dropped != 1 {
+		t.Errorf("stats %+v, want MisplacedMin 3, Malformed 0, Dropped 1", stats)
+	}
 }
 
 // A 423 to the last request of the range with more reply lines behind it (a broken server)

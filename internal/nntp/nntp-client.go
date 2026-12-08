@@ -131,9 +131,9 @@ type BackendConn struct {
 	// the pool closes a connection whose reply could not be read. Guarded by mux.
 	selected *GroupInfo
 	// selectedAs is the group name of the last 211 parsed on this connection ("" until one
-	// is, and from the start of every GROUP): what the fetcher's listing checks the selected
-	// group against (selectedIs), also when selected stays nil for a name that differs only
-	// in case. Guarded by mux.
+	// is, from the start of every GROUP, and wherever selected is cleared): what the
+	// fetcher's listing checks the selected group against (selectedIs), also when selected
+	// stays nil for a name that differs only in case. Guarded by mux.
 	selectedAs string
 
 	// counters hold the octets this connection moved in both directions, the
@@ -449,6 +449,7 @@ func (c *BackendConn) ConnectContext(ctx context.Context) error {
 		return fmt.Errorf("connection already established to %s:%d", c.Backend.Host, c.Backend.Port)
 	}
 	c.selected = nil // a new session has no group selected
+	c.selectedAs = ""
 
 	// Check if this is a .onion address and automatically enable Tor if not already configured
 	if IsOnionAddress(c.Backend.Host) && !c.Backend.ProxyEnabled {
@@ -679,6 +680,7 @@ func (c *BackendConn) ForceCloseConn() {
 		c.mux.Lock()
 		c.forceClose = true
 		c.selected = nil
+		c.selectedAs = ""
 		c.mux.Unlock()
 		if c.Pool != nil {
 			_ = c.Pool.Put(c)

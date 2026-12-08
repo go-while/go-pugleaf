@@ -163,6 +163,14 @@ is done, and `-download-max-par` groups are fetched at the same time), `0` until
 caught up; an N below `-max-batch` caps the one range. Unset it is `-max-batch` (one range; a range
 cut short by an XHDR continuation limit gets a second, short one). With `0` one run, and the cron
 lock around it, can stay busy for a long time.
+A range the provider lists completely without an article (an empty XHDR reply or a 423 for every
+request, within the group's last article number from GROUP, no malformed or out-of-range line)
+is passed: numbering gaps, expired and cancelled ranges no longer hold a group's progress. Each
+run logs how many numbers it passed without a listed article, and each provider pass the total.
+A provider whose GROUP reply names another group than the one asked for (an alias, a renamed or
+canonical name; a difference only in upper/lower case is accepted) fails the listing of that
+group with `ErrWrongGroup` on every run: the group is not fetched from that provider until the
+name matches (fix the group name or the routing).
 Like the webserver it needs `-nntphostname` on its first run and reads the
 databases below `-data` (default `./data`). `./pugleaf-fetcher -help` prints usage examples.
 The fetch progress lives in `<data>/progress.db/progress.db` in SQLite WAL mode (kept in the
