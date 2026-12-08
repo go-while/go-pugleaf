@@ -161,8 +161,8 @@ numbers of each group (numbers without an article count too) in ranges of `-max-
 committed with its progress before the next; a download worker stays on its group until the
 budget is used up, the group is caught up, a range fails or stores nothing, or the fetcher
 stops, and only then takes the next group; `-download-max-par` groups are fetched at the same
-time), `0` until every group is
-caught up; an N below `-max-batch` caps the one range. Unset it is `-max-batch` (one range; a range
+time), `0` until every group is caught up; an N below `-max-batch` caps the one range. Unset it
+is `-max-batch` (one range; a range
 cut short by an XHDR continuation limit gets a second, short one). With `0` one run, and the cron
 lock around it, can stay busy for a long time, and groups checked later wait until a download
 worker is free: with a provider that expires articles quickly, give a finite N or a higher

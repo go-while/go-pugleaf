@@ -71,11 +71,12 @@ func nextGroupRange(start, cursor, last, covered, perGroup, maxBatch int64) (nSt
 // groupWork hands the download workers of a pass their next range: the groups the check
 // workers queue on todo (TodoQ) and the follow-up ranges the workers hand back with Done.
 //
-// The nntp-fetcher's download workers stay on a group: a worker fetches the group's next range
-// of this run right after the last one (until the -fetch-articles-per-group budget is used up,
-// the group is caught up, a range fails or stores nothing, or a shutdown) and then calls Done(nil), so the FIFO
-// below stays empty there. Done(next) still queues a follow-up range at the tail of a FIFO that
-// Next serves when todo has nothing waiting (kept for callers that want turns between groups).
+// The nntp-fetcher's download workers stay on a group (downloadWorker): a worker fetches the
+// group's next range of this run right after the last one (until the -fetch-articles-per-group
+// budget is used up, the group is caught up, a range fails or stores nothing, or a shutdown)
+// and then calls Done(nil), so the FIFO below stays empty there. Done(next) still queues a
+// follow-up range at the tail of a FIFO that Next serves when todo has nothing waiting (kept
+// for callers that want turns between groups).
 // With -download-max-par N, N groups are fetched at the same time; groups checked later wait on
 // todo until a worker is free (no yielding between ranges: the operator asked for whole groups).
 //

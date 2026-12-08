@@ -260,6 +260,58 @@ func TestDownloadWorkerStaysOnGroup(t *testing.T) {
 		t.Fatalf("second worker fetched %v, want %v", rest, want)
 	}
 
+	// quit together with a next range: the worker does not fetch that range, still calls Done,
+	// and a second worker takes b and ends
+	todoQ := make(chan *nntp.GroupInfo, 2)
+	todoQ <- pgInfo("a", 1)
+	todoQ <- pgInfo("b", 1)
+	close(todoQ)
+	wq := newGroupWork(todoQ)
+	var gotQ []string
+	downloadWorker(wq, make(chan struct{}), func(gi *nntp.GroupInfo) (*nntp.GroupInfo, bool) {
+		gotQ = append(gotQ, fmt.Sprintf("%s%d", gi.Name, gi.FetchStart))
+		return pgInfo(gi.Name, int(gi.FetchStart)+1), true // a next range, but quit
+	})
+	if want := []string{"a1"}; !slices.Equal(gotQ, want) {
+		t.Fatalf("quit with a next range: order %v, want %v", gotQ, want)
+	}
+	var restQ []string
+	doneQ := make(chan struct{})
+	go func() {
+		defer close(doneQ)
+		downloadWorker(wq, make(chan struct{}), ranges(&restQ, 1))
+	}()
+	select {
+	case <-doneQ:
+	case <-time.After(routeE2EWait): // hang guard only
+		t.Fatal("second worker did not end after a quit with a next range")
+	}
+	if want := []string{"b1"}; !slices.Equal(restQ, want) {
+		t.Fatalf("second worker after a quit with a next range fetched %v, want %v", restQ, want)
+	}
+
+	// stop closed in the middle of a group: the worker finishes the group as fetchRange decides
+	// (the production fetchRange checks for a shutdown itself and returns quit) and takes no
+	// further group once Next sees stop
+	todoS := make(chan *nntp.GroupInfo, 2)
+	todoS <- pgInfo("a", 1)
+	todoS <- pgInfo("b", 1)
+	stopS := make(chan struct{})
+	var gotS []string
+	downloadWorker(newGroupWork(todoS), stopS, func(gi *nntp.GroupInfo) (*nntp.GroupInfo, bool) {
+		gotS = append(gotS, fmt.Sprintf("%s%d", gi.Name, gi.FetchStart))
+		if gi.Name == "a" && gi.FetchStart == 1 {
+			close(stopS) // stop arrives during a1
+		}
+		if gi.FetchStart < 3 {
+			return pgInfo(gi.Name, int(gi.FetchStart)+1), false
+		}
+		return nil, false
+	})
+	if want := []string{"a1", "a2", "a3"}; !slices.Equal(gotS, want) {
+		t.Fatalf("stop mid-group: order %v, want %v (b must not be taken after stop)", gotS, want)
+	}
+
 	// stop closed: the worker returns without taking a group
 	todo3 := make(chan *nntp.GroupInfo)
 	stop := make(chan struct{})
