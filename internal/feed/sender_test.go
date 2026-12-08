@@ -411,7 +411,7 @@ func TestSenderClearsLastError(t *testing.T) {
 	// The script is keyed on the message-id across connections, not on the call count of one
 	// connection: the clock step below passes IdleClose, so the worker may close its idle
 	// connection and dial a new one before the retry, and a per-connection script would then
-	// defer the retry again (a 60 s hang seen once under load).
+	// defer the retry again (seen once under load: the test then waited out its hang guard).
 	f.dial.newT = sndDeferFirstOffer(first, "CHECK 431")
 	f.peers.set(sndPeer(1, "clearpeer"))
 	if err := f.s.Start(); err != nil {
