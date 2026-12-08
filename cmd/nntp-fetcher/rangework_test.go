@@ -175,7 +175,10 @@ func TestGroupWorkOrder(t *testing.T) {
 }
 
 // A closed stop ends nextGroup at once, also with groups still queued on todo (a shutdown takes
-// no further group), and ends a call blocked on an open, empty todo.
+// no further group), and ends a call that was parked on an open, empty todo. Which check sees the
+// stop (the one before the blocking select or the select itself) depends on scheduling, so this
+// does not prove on its own that the select's stop case wakes a blocked call; the todo-close case
+// in TestGroupWorkOrder has no such gap.
 func TestGroupWorkStop(t *testing.T) {
 	todo := make(chan *nntp.GroupInfo, 1)
 	todo <- pgInfo("a", 1)
