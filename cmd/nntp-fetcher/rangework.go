@@ -68,162 +68,71 @@ func nextGroupRange(start, cursor, last, covered, perGroup, maxBatch int64) (nSt
 	return nStart, nEnd, covered, true
 }
 
-// groupWork hands the download workers of a pass their next range: the groups the check
-// workers queue on todo (TodoQ) and the follow-up ranges the workers hand back with Done.
-//
-// The nntp-fetcher's download workers stay on a group (downloadWorker): a worker fetches the
-// group's next range of this run right after the last one (until the -fetch-articles-per-group
-// budget is used up, the group is caught up, a range fails or stores nothing, or a shutdown)
-// and then calls Done(nil), so the FIFO below stays empty there. Done(next) still queues a
-// follow-up range at the tail of a FIFO that Next serves when todo has nothing waiting (kept
-// for callers that want turns between groups).
-// With -download-max-par N, N groups are fetched at the same time; groups checked later wait on
-// todo until a worker is free (no yielding between ranges: the operator asked for whole groups).
-//
-// Next returns false once todo is closed and drained, the FIFO is empty and no handed-out range
-// can queue a follow-up any more (or stop is closed), so the download workers end exactly as
-// they did when TodoQ was closed and drained; the TodoQ close by the check side is unchanged.
-type groupWork struct {
-	todo <-chan *nntp.GroupInfo
+// The download workers of a pass take the groups the check workers queue on todo (TodoQ), one
+// at a time, and stay on a group (downloadWorker): a worker fetches the group's next range of
+// this run right after the last one, until the -fetch-articles-per-group budget is used up, the
+// group is caught up, a range fails or stores nothing, or a shutdown, and only then takes the
+// next group. With -download-max-par N, N groups are fetched at the same time; groups checked
+// later wait on todo until a worker is free (no yielding between ranges: the operator asked for
+// whole groups). The workers end when todo is closed and drained (the TodoQ close by the check
+// side), or at once on stop.
 
-	mu        sync.Mutex
-	again     []*nntp.GroupInfo
-	active    int           // ranges handed out by Next and not yet Done
-	receiving int           // workers blocked on todo outside mu (a range they take counts as active)
-	todoDone  bool          // todo is closed and drained
-	wake      chan struct{} // closed (and replaced) when waiting workers have to look again
-}
-
-func newGroupWork(todo <-chan *nntp.GroupInfo) *groupWork {
-	return &groupWork{todo: todo, wake: make(chan struct{})}
-}
-
-// broadcastLocked wakes every worker waiting in Next (the caller holds mu).
-func (w *groupWork) broadcastLocked() {
-	close(w.wake)
-	w.wake = make(chan struct{})
-}
-
-// finishedLocked reports that no range is left and none can come (the caller holds mu).
-func (w *groupWork) finishedLocked() bool {
-	return w.todoDone && len(w.again) == 0 && w.active == 0 && w.receiving == 0
-}
-
-// Next returns the next range to fetch: from todo first, else from the follow-up FIFO. It
-// blocks while there is none but more may come, and returns false when the pass has no work
-// left or stop is closed. Every range it returns must be handed back with Done.
-func (w *groupWork) Next(stop <-chan struct{}) (*nntp.GroupInfo, bool) {
+// nextGroup returns the next group queued on todo for a download worker, blocking while todo is
+// open and empty. It returns false once todo is closed and drained or stop is closed; stop is
+// checked before a group is taken, so a worker takes no further group after a shutdown even
+// while todo still holds groups. A nil entry is skipped.
+func nextGroup(todo <-chan *nntp.GroupInfo, stop <-chan struct{}) (*nntp.GroupInfo, bool) {
 	for {
 		select {
 		case <-stop:
 			return nil, false
 		default:
 		}
-		w.mu.Lock()
-		if !w.todoDone {
-			select {
-			case gi, ok := <-w.todo:
-				if !ok {
-					w.todoDone = true
-					w.broadcastLocked()
-				} else if gi != nil {
-					w.active++
-					w.mu.Unlock()
-					return gi, true
-				}
-			default:
-			}
-		}
-		if len(w.again) > 0 {
-			gi := w.again[0]
-			w.again[0] = nil
-			w.again = w.again[1:]
-			w.active++
-			w.mu.Unlock()
-			return gi, true
-		}
-		if w.finishedLocked() {
-			w.mu.Unlock()
-			return nil, false
-		}
-		wake := w.wake
-		recv := !w.todoDone
-		if recv {
-			w.receiving++
-		}
-		w.mu.Unlock()
-
-		if !recv {
-			select {
-			case <-wake:
-			case <-stop:
-				return nil, false
-			}
-			continue
-		}
 		select {
-		case gi, ok := <-w.todo:
-			w.mu.Lock()
-			w.receiving--
-			if ok && gi != nil {
-				w.active++
-				w.mu.Unlock()
+		case gi, ok := <-todo:
+			if !ok {
+				return nil, false // todo closed and drained
+			}
+			if gi != nil {
 				return gi, true
 			}
-			if !ok {
-				w.todoDone = true
-				w.broadcastLocked()
-			}
-			w.mu.Unlock()
-		case <-wake:
-			w.mu.Lock()
-			w.receiving--
-			if w.finishedLocked() {
-				w.broadcastLocked()
-			}
-			w.mu.Unlock()
 		case <-stop:
-			w.mu.Lock()
-			w.receiving--
-			w.broadcastLocked()
-			w.mu.Unlock()
 			return nil, false
 		}
 	}
 }
 
-// Done hands back a range Next returned; next, when not nil, is the group's follow-up range
-// and goes to the tail of the FIFO.
-func (w *groupWork) Done(next *nntp.GroupInfo) {
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	w.active--
-	if next != nil {
-		w.again = append(w.again, next)
-	}
-	if next != nil || w.finishedLocked() {
-		w.broadcastLocked()
-	}
-}
-
-// downloadWorker is one download worker of a pass: it takes a group from work and stays on it,
-// fetching the group's next range of this run right after the last one, until fetchRange
-// returns no next range (budget used up, group caught up, a range failed or stored nothing) or
-// quit (shutdown, database stop); then it hands the group back with Done(nil) and takes the
-// next one. It returns when work has nothing left, stop is closed, or fetchRange said quit.
-func downloadWorker(work *groupWork, stop <-chan struct{}, fetchRange func(*nntp.GroupInfo) (next *nntp.GroupInfo, quit bool)) {
+// downloadWorker is one download worker of a pass: it takes a group from todo (nextGroup) and
+// stays on it, fetching the group's next range of this run right after the last one, until
+// fetchRange returns no next range (budget used up, group caught up, a range failed or stored
+// nothing) or quit (shutdown, database stop); then it takes the next group. It returns when
+// todo is closed and drained, stop is closed, or fetchRange said quit.
+func downloadWorker(todo <-chan *nntp.GroupInfo, stop <-chan struct{}, fetchRange func(*nntp.GroupInfo) (next *nntp.GroupInfo, quit bool)) {
 	for {
-		gi, ok := work.Next(stop)
+		gi, ok := nextGroup(todo, stop)
 		if !ok {
-			return // no range left in this pass, or a shutdown
+			return // no group left in this pass, or a shutdown
 		}
 		next, quit := fetchRange(gi)
 		for next != nil && !quit {
 			next, quit = fetchRange(next)
 		}
-		work.Done(nil)
 		if quit {
 			return
 		}
+	}
+}
+
+// startDownloadWorkers starts the n download workers of a pass on todo, each running
+// downloadWorker; runPass starts its workers only through here. wg.Add(n) happens here, before
+// the workers start; a worker calls exited when downloadWorker returned, then wg.Done.
+func startDownloadWorkers(n int, wg *sync.WaitGroup, todo <-chan *nntp.GroupInfo, stop <-chan struct{}, fetchRange func(*nntp.GroupInfo) (next *nntp.GroupInfo, quit bool), exited func()) {
+	wg.Add(n)
+	for i := 0; i < n; i++ {
+		go func() {
+			defer wg.Done()
+			defer exited()
+			downloadWorker(todo, stop, fetchRange)
+		}()
 	}
 }

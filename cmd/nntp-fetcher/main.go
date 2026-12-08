@@ -920,12 +920,11 @@ func runPass(proc *processor.Processor, pool *nntp.Pool, bq *processor.BatchQueu
 		}(i)
 	} // end for runthis
 
-	// The download workers take the groups the check workers queue on TodoQ from work; a worker
-	// stays on its group and fetches the follow-up ranges of -fetch-articles-per-group itself
-	// before it takes the next group (groups checked later wait for a free worker). covered
-	// counts, per group, the articles its ranges of this pass passed; a group in it had its
-	// first range already, so its next ones continue from the progress.
-	work := newGroupWork(bq.TodoQ)
+	// The download workers (startDownloadWorkers below) take the groups the check workers queue
+	// on TodoQ; a worker stays on its group and fetches the follow-up ranges of
+	// -fetch-articles-per-group itself before it takes the next group (groups checked later wait
+	// for a free worker). covered counts, per group, the articles its ranges of this pass passed;
+	// a group in it had its first range already, so its next ones continue from the progress.
 	covered := make(map[string]int64)
 	rangesRun := make(map[string]int) // completed ranges per group in this pass (progress log)
 	// followUp returns gi's next range of this run after its range FetchStart-FetchEnd ended
@@ -1092,19 +1091,12 @@ func runPass(proc *processor.Processor, pool *nntp.Pool, bq *processor.BatchQueu
 	}
 
 	var waitHere sync.WaitGroup
-	waitHere.Add(DownloadMaxPar)
-	for i := 1; i <= DownloadMaxPar; i++ {
-		go func(waitHere *sync.WaitGroup) {
-			defer waitHere.Done()
-			defer func() {
-				select {
-				case fetchDoneChan <- nil:
-				default:
-				}
-			}()
-			downloadWorker(work, common.ShutdownChan, fetchRange)
-		}(&waitHere)
-	}
+	startDownloadWorkers(DownloadMaxPar, &waitHere, bq.TodoQ, common.ShutdownChan, fetchRange, func() {
+		select {
+		case fetchDoneChan <- nil:
+		default:
+		}
+	})
 	// Wait for either shutdown signal or server error
 	select {
 	case _, ok := <-common.ShutdownChan:
