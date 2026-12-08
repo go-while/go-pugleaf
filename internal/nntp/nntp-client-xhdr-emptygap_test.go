@@ -1,0 +1,139 @@
+package nntp
+
+// fetcher-empty-gap, the client half: Pool.XHdrFetchRangeStats (the fetcher's listing) takes a
+// 423 to any request of its range as "no article in these numbers" (RFC 3977 8.5.2), not only
+// to a continuation re-ask, and counts the reply lines it read but did not stream. The fetcher
+// (internal/processor DownloadArticles) passes a range only when the listing returned nil and
+// dropped no line. XHdrStreamedWait keeps a first-ask 423 an error
+// (TestCliUpXHdrRecordCap/423-keeps-the-connection).
+
+import (
+	"errors"
+	"fmt"
+	"slices"
+	"strings"
+	"testing"
+)
+
+// emptyGapStream runs pool.XHdrFetchRangeStats over start-end and returns the streamed numbers,
+// the stats and the error.
+func emptyGapStream(t *testing.T, pool *Pool, group string, start, end int64) ([]int64, XHdrRangeStats, error) {
+	t.Helper()
+	ch := make(chan HeaderLine, 64)
+	var nums []int64
+	drained := make(chan struct{})
+	go func() {
+		defer close(drained)
+		for h := range ch {
+			nums = append(nums, h.ArticleNum)
+		}
+	}()
+	var stats XHdrRangeStats
+	err := cliQuirkRun(t, fmt.Sprintf("XHdrFetchRangeStats %d-%d", start, end), func() error {
+		return pool.XHdrFetchRangeStats(group, start, end, ch, nil, &stats)
+	})
+	<-drained
+	return nums, stats, err
+}
+
+// A group with 1-5 and 2001-2010 (6-2000 gone): the 423 to the re-ask 6-1000 and the 423 to
+// the first ask of 1001-2000 both end their requests as empty; the listing returns nil with
+// every record, nothing dropped, and the connection stays in the pool.
+func TestCliXHdrFetchRangeEmptyGap(t *testing.T) {
+	const g = "gap.group"
+	st := cliFakeNewStore()
+	cliQuirkFill(st, g, 1, 5)
+	cliQuirkFillMore(st, g, 2001, 2010)
+	s := cliStoreServer(t, st, cliFakeStoreOpts{}, cliFakeFaults{})
+	pool := cliQuirkPool(t, s)
+
+	nums, stats, err := emptyGapStream(t, pool, g, 1, 2010)
+	if err != nil {
+		t.Fatalf("XHdrFetchRangeStats 1-2010: %v, want nil (the gap answered with 423)", err)
+	}
+	var want []int64
+	for n := int64(1); n <= 2010; n++ {
+		if n <= 5 || n > 2000 {
+			want = append(want, n)
+		}
+	}
+	if !slices.Equal(nums, want) {
+		t.Fatalf("streamed %v, want %v", nums, want)
+	}
+	if stats.Dropped != 0 {
+		t.Errorf("Dropped = %d, want 0", stats.Dropped)
+	}
+	wantX := []string{"XHDR message-id 1-1000", "XHDR message-id 6-1000", "XHDR message-id 1001-2000", "XHDR message-id 2001-2010"}
+	if got := groupSelLines(s, "XHDR"); !slices.Equal(got, wantX) {
+		t.Errorf("XHDR lines %q, want %q", got, wantX)
+	}
+	if n := s.Accepted(); n != 1 {
+		t.Errorf("server accepted %d connections, want 1 (a 423 leaves the session in sync)", n)
+	}
+	if st := pool.Stats(); st.IdleConnections != 1 {
+		t.Errorf("pool stats %+v: want the connection idle in the pool", st)
+	}
+
+	// the gap alone: one 423, a complete empty listing
+	nums, stats, err = emptyGapStream(t, pool, g, 1001, 2000)
+	if err != nil || len(nums) != 0 || stats.Dropped != 0 {
+		t.Fatalf("XHdrFetchRangeStats 1001-2000: %v, %d records, %d dropped; want nil, 0, 0", err, len(nums), stats.Dropped)
+	}
+}
+
+// Lines that are read but not streamed (malformed, number 0, outside the range) are counted:
+// the fetcher must not take the numbers around them as absent.
+func TestCliXHdrFetchRangeDroppedLines(t *testing.T) {
+	const g = "dropped.group"
+	st := cliFakeNewStore()
+	cliQuirkFill(st, g, 1, 5)
+	so := cliFakeStoreOpts{HdrLines: func(conn int, group, field string, lines []string) []string {
+		if len(lines) > 0 && strings.HasPrefix(lines[0], "1 ") {
+			return append(lines, "abc <malformed@dropped.invalid>", "0 <zero@dropped.invalid>", "9 <outside@dropped.invalid>")
+		}
+		return lines
+	}}
+	s := cliStoreServer(t, st, so, cliFakeFaults{})
+	pool := cliQuirkPool(t, s)
+
+	nums, stats, err := emptyGapStream(t, pool, g, 1, 8)
+	if err != nil {
+		t.Fatalf("XHdrFetchRangeStats 1-8: %v", err)
+	}
+	if want := []int64{1, 2, 3, 4, 5}; !slices.Equal(nums, want) {
+		t.Fatalf("streamed %v, want %v", nums, want)
+	}
+	if stats.Dropped != 3 {
+		t.Errorf("Dropped = %d, want 3 (malformed, number 0, outside 1-8)", stats.Dropped)
+	}
+}
+
+// A 423 to the last request of the range with more reply lines behind it (a broken server)
+// shows nothing: the listing fails with ErrStrayReply instead of reporting the range listed,
+// and the pool closes the connection.
+func TestCliXHdrFetchRangeStray423(t *testing.T) {
+	const g = "stray.gap"
+	st := cliFakeNewStore()
+	cliQuirkFill(st, g, 1, 5)
+	cliQuirkFillMore(st, g, 2001, 2010)
+	s := cliStoreServer(t, st, cliFakeStoreOpts{}, cliFakeFaults{
+		OverrideLine: map[string][]string{"XHDR message-id 1001-2000": {"423 no articles in that range", "221 <x@stray.invalid>", "."}},
+	})
+	cfg := cliBackend(s)
+	cfg.MaxConns = 1
+	cfg.AuthFailureBackoff = -1
+	cfg.IdleExpire = -1
+	pool := NewPool(cfg)
+	t.Cleanup(func() { _ = pool.ClosePool() })
+
+	nums, _, err := emptyGapStream(t, pool, g, 1001, 2000)
+	if !errors.Is(err, ErrStrayReply) {
+		t.Fatalf("XHdrFetchRangeStats 1001-2000: err %v, want ErrStrayReply", err)
+	}
+	if len(nums) != 0 {
+		t.Errorf("streamed %v from a 423 with stray lines", nums)
+	}
+	cliSessWaitStats(t, pool, "the stray connection closed", func(ps PoolStats) bool {
+		return ps.ActiveConnections == 0 && ps.TotalClosed == 1
+	})
+}

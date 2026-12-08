@@ -727,9 +727,12 @@ func (proc *Processor) DownloadArticles(newsgroup string, DLParChan chan struct{
 		}
 	}()
 	//log.Printf("Launch XHdrStreamed: '%s' toFetch=%d start=%d end=%d", newsgroup, toFetch, start, end)
+	// listing: the reply lines the listing dropped; written by the XHDR goroutine, read only
+	// after its result was received from errChan
+	var listing nntp.XHdrRangeStats
 	go func() {
 		// returns once the stream ended: a cut-off stream is an error, not a complete range
-		errChan <- proc.Pool.XHdrFetchRange(newsgroup, start, end, listIn, shutdownChan)
+		errChan <- proc.Pool.XHdrFetchRangeStats(newsgroup, start, end, listIn, shutdownChan, &listing)
 	}()
 
 	//log.Printf("DownloadArticles: XHDR is fetching %d msgIds ng: '%s' (%d to %d)", len(messageIDs), newsgroup, start, end)
@@ -1089,11 +1092,21 @@ forProcessing:
 	if common.WantShutdown() {
 		return fmt.Errorf("DownloadArticles: common.WantShutdown() group '%s'", newsgroup)
 	}
-	if err := proc.commitThenProgress(newsgroup, providerName, commitMark, progressDB, end, gots, gotQueued, dups, shutdownChan, failures); err != nil {
+	// The listing of start..end is complete here (every request answered up to its terminator
+	// or with a 423, none above the group's Last). listedAll: no reply line was dropped, so
+	// every number of the range was either listed or answered as absent.
+	listedAll := listing.Dropped == 0
+	if gotQueued <= 0 && dups <= 0 {
+		if listedAll {
+			log.Printf("[FETCHER] %s: %d-%d listed without new articles (no article there or all stored), progress moves past it", newsgroup, start, end)
+		} else {
+			log.Printf("[FETCHER] %s: %d-%d listed nothing but %d reply lines were dropped, progress not updated", newsgroup, start, end, listing.Dropped)
+		}
+	}
+	if err := proc.commitThenProgress(newsgroup, providerName, commitMark, progressDB, end, gots, gotQueued, dups, listedAll, shutdownChan, failures); err != nil {
 		return err
 	}
-	// commitThenProgress moves the cursor only when something was queued or found as duplicate
-	if cursorMoved := gotQueued > 0 || dups > 0; recordMode && cursorMoved && progressDB != nil {
+	if cursorMoved := downloadRangeDone(gotQueued, dups, listedAll); recordMode && cursorMoved && progressDB != nil {
 		// the stalled range is done (the checkpoint past its start deleted the row already)
 		if err := progressDB.ClearFetchStall(providerName, newsgroup); err != nil {
 			log.Printf("DownloadArticles: '%s' %v", newsgroup, err)
@@ -1116,16 +1129,27 @@ var downloadWaitCommitted = func(sq *database.SQ3batch, m database.CommitMark, s
 	return sq.WaitCommitted(m, stop, d)
 }
 
+// downloadRangeDone reports whether a DownloadArticles run whose listing of its range is
+// complete may move the progress to the end of the range: something was queued (every queued
+// item has its outcome: stored, 430/451, rejected, or recorded for a retry), a duplicate was
+// found, or listedAll: nothing was queued, so every listed number is stored already
+// (duplicates), and no reply line was dropped, so every other number was answered as absent
+// (an empty reply or a 423 within the group's Last: expired, cancelled or never used). A
+// range that listed nothing but dropped a line keeps the progress.
+func downloadRangeDone(gotQueued, dups int64, listedAll bool) bool {
+	return gotQueued > 0 || dups > 0 || listedAll
+}
+
 // commitThenProgress holds the progress of providerName/newsgroup back until the articles
 // queued since mark are committed, then moves it to end.
 //
 // Commit barrier (A-tools-5b): the progress may only pass articles that are stored. On a
 // dropped batch, a stop or a timeout it is held back (D-B1) and the next run fetches the
 // range again. The barrier only runs when articles were queued for storage (gots > 0); the
-// progress only moves when something was queued or found as duplicate (an empty listing
-// keeps it). Retryable ARTICLE failures are saved in the same transaction as the progress.
-// An UpdateProgress error is returned.
-func (proc *Processor) commitThenProgress(newsgroup, providerName string, mark database.CommitMark, progressDB *database.ProgressDB, end, gots, gotQueued, dups int64, stop <-chan struct{}, failures map[string]string) error {
+// progress only moves when downloadRangeDone says the range is done (an empty listing moves
+// it only with listedAll). Retryable ARTICLE failures are saved in the same transaction as
+// the progress. An UpdateProgress error is returned.
+func (proc *Processor) commitThenProgress(newsgroup, providerName string, mark database.CommitMark, progressDB *database.ProgressDB, end, gots, gotQueued, dups int64, listedAll bool, stop <-chan struct{}, failures map[string]string) error {
 	if gots > 0 {
 		var sq *database.SQ3batch
 		if proc.DB != nil {
@@ -1136,8 +1160,8 @@ func (proc *Processor) commitThenProgress(newsgroup, providerName string, mark d
 			return fmt.Errorf("DownloadArticles: '%s' articles up to %d not committed: %w", newsgroup, end, werr)
 		}
 	}
-	if gotQueued <= 0 && dups <= 0 {
-		return nil // only update progress if we actually got something
+	if !downloadRangeDone(gotQueued, dups, listedAll) {
+		return nil // nothing queued and the listing does not show the rest absent
 	}
 	if err := progressDB.UpdateFetchProgress(providerName, newsgroup, end, failures); err != nil {
 		return fmt.Errorf("DownloadArticles: %q update progress for provider %q to %d: %w", newsgroup, providerName, end, err)
@@ -1548,6 +1572,14 @@ func (proc *Processor) DownloadArticlesFromDate(groupName string, startDate time
 	if common.WantShutdown() {
 		log.Printf("DownloadArticlesFromDate: common.WantShutdown(): stopping")
 		return fmt.Errorf("shutdown requested")
+	}
+	if err == nil {
+		// A run without error that did not move the progress (a range that listed nothing
+		// but dropped a reply line) must not leave the temporary cursor behind for good: a
+		// rescan below the old cursor would start there on every later run.
+		if newProgress, progressErr := progressDB.GetLastArticle(providerName, groupName); progressErr == nil && newProgress <= tempProgress {
+			err = fmt.Errorf("range %d-%d from date %s not passed", downloadStart, downloadEnd, startDate.Format("2006-01-02"))
+		}
 	}
 	// If there was an error and we haven't made progress, restore the original progress
 	if err != nil && err != ErrUpToDate {
