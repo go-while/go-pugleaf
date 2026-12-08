@@ -401,25 +401,43 @@ func TestDLArtRecordModeDrainRefusedIsNoOutcome(t *testing.T) {
 	}
 }
 
-// A record-mode run that does not move the cursor (nothing listed in the range) keeps the
-// stall row.
+// A record-mode run that does not move the cursor (the range listed nothing but a reply line
+// was dropped, so it is not shown empty) keeps the stall row. A record-mode run over a range
+// listed completely empty moves the cursor past it, and the stall row goes with it
+// (fetcher-empty-gap: the range is done).
 func TestDLArtRecordModeNoMoveKeepsStall(t *testing.T) {
 	const high = 5
-	group := dlFakeNewGroup()
-	// GROUP reports up to 30, but only 1-5 exist: 10-20 is an empty interior range (221, no records)
-	f := &dlFake{high: high, groupNumbers: func(_ int, g fakeserver.Group) fakeserver.Group { g.High = 30; return g }}
-	e := dlFakeSetup(t, group, f, nil)
 	const start, end = 10, 20
-	for i := 0; i < downloadStallRunsForRecord; i++ {
-		if _, err := e.pdb.RecordFetchStall(dlFakeProvider, group, start, time.Now()); err != nil {
-			t.Fatal(err)
-		}
-	}
-	if err := e.run(start, end); err != nil && !errors.Is(err, ErrUpToDate) {
-		t.Fatalf("DownloadArticles over an empty range: %v", err)
-	}
-	if n, err := e.pdb.FetchStalls(dlFakeProvider, group, start); err != nil || n != downloadStallRunsForRecord {
-		t.Fatalf("stalls after a record-mode run that moved nothing: %d, %v; want %d", n, err, downloadStallRunsForRecord)
+	for _, tc := range []struct {
+		name      string
+		reply     []string // XHDR reply for 10-20; nil: the store's (221, no records)
+		progress  int64
+		wantStall int
+	}{
+		{"dropped-line-no-move", []string{"221 message-id fields follow", "abc <bad@stall.invalid>", "."}, 0, downloadStallRunsForRecord},
+		{"empty-range-moves", nil, end, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			group := dlFakeNewGroup()
+			// GROUP reports up to 30, but only 1-5 exist: 10-20 is an empty interior range
+			f := &dlFake{high: high, groupNumbers: func(_ int, g fakeserver.Group) fakeserver.Group { g.High = 30; return g }}
+			if tc.reply != nil {
+				f.xhdrReply = map[string][]string{"message-id 10-20": tc.reply}
+			}
+			e := dlFakeSetup(t, group, f, nil)
+			for i := 0; i < downloadStallRunsForRecord; i++ {
+				if _, err := e.pdb.RecordFetchStall(dlFakeProvider, group, start, time.Now()); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := e.run(start, end); err != nil && !errors.Is(err, ErrUpToDate) {
+				t.Fatalf("DownloadArticles over an empty range: %v", err)
+			}
+			e.wantProgress(tc.progress)
+			if n, err := e.pdb.FetchStalls(dlFakeProvider, group, start); err != nil || n != tc.wantStall {
+				t.Fatalf("stalls after the record-mode run: %d, %v; want %d", n, err, tc.wantStall)
+			}
+		})
 	}
 }
 
