@@ -76,7 +76,8 @@ func nextGroupRange(start, cursor, last, covered, perGroup, maxBatch int64) (nSt
 // the group is caught up, a range fails or a shutdown) and then calls Done(nil), so the FIFO
 // below stays empty there. Done(next) still queues a follow-up range at the tail of a FIFO that
 // Next serves when todo has nothing waiting (kept for callers that want turns between groups).
-// With -download-max-par N, N groups are fetched at the same time, each until it is done.
+// With -download-max-par N, N groups are fetched at the same time; groups checked later wait on
+// todo until a worker is free (no yielding between ranges: the operator asked for whole groups).
 //
 // Next returns false once todo is closed and drained, the FIFO is empty and no handed-out range
 // can queue a follow-up any more (or stop is closed), so the download workers end exactly as
