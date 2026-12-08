@@ -14,6 +14,7 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -89,11 +90,27 @@ func TestFetchFeedCheckQueueStopWhileSending(t *testing.T) {
 }
 
 // stopTestEnv is a scratch main database and progress DB for one pass whose DB stop the test
-// closes (stopDB).
+// closes (stopDB). The pass's goroutines never call t.*: a hook reports through atomics that the
+// test goroutine checks, so a pass that outlives its test can not fail or panic it late.
 type stopTestEnv struct {
 	db         *database.Database
 	progressDB *database.ProgressDB
 	stopOnce   sync.Once
+	passEnded  atomic.Bool // set by the pass wait of startPass once runPass returned
+}
+
+// afterPass registers restore (a package variable the pass reads) to run after the pass wait of
+// startPass (register it before startPass: LIFO), only when the pass ended; a pass still
+// running keeps the variable as it is, and the test has already failed.
+func (e *stopTestEnv) afterPass(t *testing.T, what string, restore func()) {
+	t.Helper()
+	t.Cleanup(func() {
+		if !e.passEnded.Load() {
+			t.Logf("%s left set: runPass did not end", what)
+			return
+		}
+		restore()
+	})
 }
 
 // stopDB closes the database's StopChan once: the DB stop of a pass.
@@ -153,10 +170,11 @@ func openStopTestDB(t *testing.T, names []string) (*stopTestEnv, []*models.Newsg
 }
 
 // startPass runs runPass in a goroutine and returns its result channel. Its cleanup runs before
-// the database cleanups of openStopTestDB: a bounded wait for runPass to return. A pass can not
-// be stopped from here (its only other stop, common.ShutdownChan, is process-global and closes
-// once), so if runPass truly hangs, the test has already failed: its blocked goroutines stay
-// and the databases are closed under them.
+// the database cleanups of openStopTestDB: a bounded wait for runPass to return (passEnded). A
+// pass can not be stopped from here (its only other stop, common.ShutdownChan, is
+// process-global and closes once), so if runPass truly hangs, the test has already failed: its
+// blocked goroutines stay, the test hooks are reset (atomically) and the databases are closed
+// under them; the variables registered with afterPass keep their test values.
 func (e *stopTestEnv) startPass(t *testing.T, proc *processor.Processor, pool *nntp.Pool, bq *processor.BatchQueue, groups []*models.Newsgroup, o passOptions) <-chan passStats {
 	t.Helper()
 	done := make(chan passStats, 1)
@@ -168,6 +186,7 @@ func (e *stopTestEnv) startPass(t *testing.T, proc *processor.Processor, pool *n
 	t.Cleanup(func() {
 		select {
 		case <-passDone:
+			e.passEnded.Store(true)
 		case <-time.After(routeE2EWait):
 			t.Errorf("hang guard (%v): runPass still running at cleanup, the databases are closed under it", routeE2EWait)
 		}
@@ -215,14 +234,10 @@ func TestFetchRunPassEndsOnDBStop(t *testing.T) {
 	t.Cleanup(func() { _ = pool.ClosePool() })
 	bq := processor.NewBatchQueue()
 
-	var mu sync.Mutex
-	took := 0
-	testHookCheckTook = func(string) {
-		mu.Lock()
-		took++
-		first := took == 1
-		mu.Unlock()
-		if !first {
+	var took atomic.Int64
+	var fillGuard atomic.Bool // the feeder never filled Check (reported by the test goroutine)
+	hook := func(string) {
+		if took.Add(1) != 1 {
 			return
 		}
 		// the feeder files the next group in Check (capacity 1) while this worker holds the
@@ -230,14 +245,15 @@ func TestFetchRunPassEndsOnDBStop(t *testing.T) {
 		guard := time.Now().Add(routeE2EWait)
 		for len(bq.Check) == 0 {
 			if time.Now().After(guard) {
-				t.Errorf("hang guard (%v): the feeder never filled Check", routeE2EWait)
+				fillGuard.Store(true)
 				break
 			}
 			time.Sleep(time.Millisecond)
 		}
 		e.stopDB()
 	}
-	t.Cleanup(func() { testHookCheckTook = nil }) // after the pass wait (LIFO)
+	testHookCheckTook.Store(&hook)
+	t.Cleanup(func() { testHookCheckTook.Store(nil) }) // after the pass wait (LIFO)
 
 	done := e.startPass(t, nil, pool, bq, groups, passOptions{
 		db:               e.db,
@@ -247,10 +263,10 @@ func TestFetchRunPassEndsOnDBStop(t *testing.T) {
 		articlesPerGroup: 1000,
 	})
 	st := waitPass(t, done)
-	mu.Lock()
-	n := took
-	mu.Unlock()
-	if st.queued < 2 || uint64(n) != st.queued {
+	if fillGuard.Load() {
+		t.Fatalf("hang guard (%v): the feeder never filled Check", routeE2EWait)
+	}
+	if n := took.Load(); st.queued < 2 || uint64(n) != st.queued {
 		t.Fatalf("the check workers took %d of the %d queued groups: Check not drained after the DB stop", n, st.queued)
 	}
 	if got := srv.Count("GROUP"); got != 0 || st.groupNotFound != 0 {

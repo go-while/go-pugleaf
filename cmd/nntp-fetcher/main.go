@@ -15,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -608,10 +609,11 @@ func returnBatchItem(item *processor.BatchItem) {
 
 // Test seams of a pass, nil in production: testHookCheckTook runs when a check worker has taken
 // a group from Check, testHookArticleServed when an article worker has handed a downloaded
-// article back to its run. Set only while no pass runs.
+// article back to its run. Atomic, so a test may reset them while a pass that outlived it still
+// reads them.
 var (
-	testHookCheckTook     func(ng string)
-	testHookArticleServed func()
+	testHookCheckTook     atomic.Pointer[func(ng string)]
+	testHookArticleServed atomic.Pointer[func()]
 )
 
 // articleWorker is one article worker of a pass: it fetches every item of getQ (the pass's
@@ -667,8 +669,8 @@ func articleWorker(pool *nntp.Pool, getQ <-chan *processor.BatchItem, counted fu
 		item.Article = art    // set pointer
 		returnBatchItem(item) // Send back the successfully downloaded article
 		counted(false)
-		if h := testHookArticleServed; h != nil {
-			h()
+		if h := testHookArticleServed.Load(); h != nil {
+			(*h)()
 		}
 		// No return on a DB stop: a DownloadArticles run in flight does not watch it and
 		// waits for its items, and its feeder sends on GetQ until the run returns. The
@@ -776,8 +778,8 @@ func runPass(proc *processor.Processor, pool *nntp.Pool, bq *processor.BatchQueu
 		go func(worker int, wgCheck *sync.WaitGroup, progressDB *database.ProgressDB) {
 			defer wgCheck.Done()
 			for ng := range bq.Check {
-				if h := testHookCheckTook; h != nil {
-					h(*ng)
+				if h := testHookCheckTook.Load(); h != nil {
+					(*h)(*ng)
 				}
 				if common.WantShutdown() {
 					//log.Printf("[FETCHER]: Batch.Check shutdown")

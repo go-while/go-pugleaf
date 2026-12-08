@@ -8,7 +8,7 @@ package main
 // a duration.
 
 import (
-	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -129,31 +129,37 @@ func TestFetchRunPassArticleWorkersServeAfterDBStop(t *testing.T) {
 		TodoQ: make(chan *nntp.GroupInfo, processor.DownloadMaxPar),
 		GetQ:  make(chan *processor.BatchItem), // unbuffered: empty whenever a worker looks
 	}
-	saved := processor.Batch
+	savedBatch := processor.Batch
 	processor.Batch = bq // DownloadArticles feeds processor.Batch.GetQ (main sets it per pass)
-	t.Cleanup(func() { processor.Batch = saved })
+	e.afterPass(t, "processor.Batch", func() { processor.Batch = savedBatch })
+	// After the DB stop the batch orchestrators exit once they have been idle for about 2 s
+	// (database.DefaultShutDownCounter); on a loaded host that can happen before the third
+	// article's batch is queued, and its commit barrier would then wait CommitWaitTimeout (5 min)
+	// before the run gives up (progress held back). The test bounds that wait below the hang
+	// guard instead of depending on the host's speed: either way the run ends (committed, or on
+	// that error path) and every assertion below holds; the commit itself is not asserted.
+	savedCommitWait := processor.CommitWaitTimeout
+	processor.CommitWaitTimeout = routeE2EWait / 4
+	e.afterPass(t, "processor.CommitWaitTimeout", func() { processor.CommitWaitTimeout = savedCommitWait })
 
-	var mu sync.Mutex
-	served := 0
+	var served atomic.Int64
+	var holdGuard atomic.Bool // the second worker never served (reported by the test goroutine)
 	release := make(chan struct{})
-	testHookArticleServed = func() {
-		mu.Lock()
-		served++
-		n := served
-		mu.Unlock()
-		switch n {
+	hook := func() {
+		switch served.Add(1) {
 		case 1: // hold this worker: the other one takes the next article
 			select {
 			case <-release:
 			case <-time.After(routeE2EWait):
-				t.Errorf("hang guard (%v): the second article worker never served an article", routeE2EWait)
+				holdGuard.Store(true)
 			}
 		case 2: // both workers served one: the DB stop, with the run in flight
 			e.stopDB()
 			close(release)
 		}
 	}
-	t.Cleanup(func() { testHookArticleServed = nil }) // after the pass wait (LIFO)
+	testHookArticleServed.Store(&hook)
+	t.Cleanup(func() { testHookArticleServed.Store(nil) }) // after the pass wait (LIFO)
 
 	done := e.startPass(t, proc, pool, bq, groups, passOptions{
 		db:               e.db,
@@ -163,8 +169,11 @@ func TestFetchRunPassArticleWorkersServeAfterDBStop(t *testing.T) {
 		articlesPerGroup: 1000,
 	})
 	res := waitPass(t, done)
+	if holdGuard.Load() {
+		t.Fatalf("hang guard (%v): the second article worker never served an article", routeE2EWait)
+	}
 	if !e.db.IsDBshutdown() {
-		t.Fatalf("the DB stop never closed: %d articles served", served)
+		t.Fatalf("the DB stop never closed: %d articles served", served.Load())
 	}
 	if res.downloaded != articles {
 		t.Fatalf("pass downloaded %d articles, want %d (the run in flight after the DB stop was not served)", res.downloaded, articles)
