@@ -538,9 +538,9 @@ func logGroupNameMismatch(provider, asked, answered string) {
 	}
 	n := groupMismatchCount.Add(1) // counted only for a group not logged before
 	if strings.EqualFold(asked, answered) {
-		log.Printf("[NNTP-CLIENT] provider '%s': GROUP %s answered with group '%s' (case only): selection not remembered, every XOVER/XHDR sends GROUP again; the fetcher's listing accepts it", provider, asked, answered)
+		log.Printf("[NNTP-CLIENT] provider '%s': GROUP %s answered with group '%s' (case only): selection not remembered, every XOVER/XHDR sends GROUP again; the fetcher's XHDR listing accepts it", provider, asked, answered)
 	} else {
-		log.Printf("[NNTP-CLIENT] provider '%s': GROUP %s answered with group '%s': selection not remembered, every XOVER/XHDR sends GROUP again; the fetcher's listing of the group stops (ErrWrongGroup)", provider, asked, answered)
+		log.Printf("[NNTP-CLIENT] provider '%s': GROUP %s answered with group '%s': selection not remembered, every XOVER/XHDR sends GROUP again; the fetcher's XHDR listing of the group will stop (ErrWrongGroup)", provider, asked, answered)
 	}
 	if n == groupMismatchLogCap {
 		log.Printf("[NNTP-CLIENT] %d GROUP name mismatches logged: further ones are not logged", n)
@@ -745,11 +745,11 @@ func (c *BackendConn) XHdrStreamed(groupName, field string, start, end int64, xh
 // the records it streamed.
 type XHdrRangeStats struct {
 	// Dropped counts reply lines that were read but not streamed: malformed, with an article
-	// number <= 0, or outside the request (window) that named it. Such a line may stand for an article of
-	// the range, so a range with dropped lines is not shown empty where it streamed nothing.
-	// A record outside the range is counted on purpose (conservative): a provider whose reply
-	// to a-b also names b+1 does not answer a-b cleanly, so its empty ranges are held, not
-	// passed.
+	// number <= 0, or outside the request (window or re-ask) that named it. Such a line may
+	// stand for an article of the range, so a range with dropped lines is not shown empty where
+	// it streamed nothing. A record outside its request is counted on purpose (conservative): a
+	// provider whose reply to a-b also names b+1 does not answer a-b cleanly, so its empty
+	// ranges are held, not passed.
 	Dropped int64
 	// Malformed counts the part of Dropped whose article number is unknown: a line that does
 	// not parse, or a number <= 0. Such a line may stand for any number of the range, which is
