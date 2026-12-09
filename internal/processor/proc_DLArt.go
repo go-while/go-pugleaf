@@ -484,20 +484,32 @@ func newDownloadRun() *GroupBatch {
 	return &GroupBatch{ReturnQ: make(chan *BatchItem, MaxBatchSize)}
 }
 
-// feedDownloadRun is the feeder of one DownloadArticles run. For every message-id received from
-// xhdrChan, prepare builds the item: a duplicate (Error set) or an item that already carries its
-// article goes straight to returnQ, any other item goes to getQ (the fetcher's download workers
-// answer on item.ReturnQ). A nil item is skipped. Every successful send increments handed.
+// downloadLookupMsgIds is the batched dupe check of the DownloadArticles feeder: the set of
+// those of msgids that groupDB stores, or an error and no set
+// (GroupDB.LookupMsgIdsInArticlesDB). A var for the tests.
+var downloadLookupMsgIds = func(groupDB *database.GroupDB, msgids []string) (map[string]bool, error) {
+	return groupDB.LookupMsgIdsInArticlesDB(msgids)
+}
+
+// feedDownloadRun is the feeder of one DownloadArticles run. It works on chunks of the
+// listing in three steps: collect (collectListing: the lines received from xhdrChan until the
+// channel closes or maxLines lines are held; the listing of one fetcher range is at most
+// -max-batch lines, so one chunk), then check and queue (checkAndQueue: ONE lookup for all
+// message-ids of the chunk, then prepare(hdr, stored) and the send per line, in listing
+// order). A duplicate (Error set) or an item that already carries its article goes straight
+// to returnQ, any other item goes to getQ (the fetcher's download workers answer on
+// item.ReturnQ). A nil item is skipped. Every successful send increments handed.
 //
-// When runDone is closed or a shutdown is requested, it stops queueing: prepare (which may use
-// the group DB that the run closes after runDone) is not called again, an item prepared but not
-// sent has its message-id cache entry released (resetLateMsgID), and stopped is closed.
-// stopped is also closed when xhdrChan closes. In both cases it then keeps receiving and
-// discarding from xhdrChan until the channel is closed, because XHdrStreamed blocks on a full
-// channel and has no stop channel of its own.
+// When runDone is closed or a shutdown is requested, it stops queueing: the lookup and
+// prepare (which use the group DB that the run closes after runDone) are not called again,
+// an item prepared but not sent has its message-id cache entry released (resetLateMsgID),
+// and stopped is closed. stopped is also closed when xhdrChan closes and when the lookup
+// fails. In every case it then keeps receiving and discarding from xhdrChan until the channel
+// is closed, because XHdrStreamed blocks on a full channel and has no stop channel of its own.
 //
-// It returns the number of queued items (duplicates not counted) and whether every entry of
-// xhdrChan was handed on (false after runDone or a shutdown).
+// It returns the number of queued items (duplicates not counted), whether every entry of
+// xhdrChan was handed on (false after runDone, a shutdown or a failed lookup) and the error of
+// a failed lookup (nothing of that chunk is queued; the caller fails the run).
 //
 // Single-sender invariant (plan fetcher-group-routing): this is the only sender on Batch.GetQ,
 // and it never sends after stopped is closed. DownloadArticles waits for stopped before it
@@ -506,7 +518,7 @@ func newDownloadRun() *GroupBatch {
 // a fresh BatchQueue. A new sender on Batch.GetQ, or a DownloadArticles path that returns
 // without waiting for stopped, breaks that close (send on closed channel); see
 // TestDLArtPassSwapFeederJoined.
-func feedDownloadRun(xhdrChan <-chan nntp.HeaderLine, runDone <-chan struct{}, stopped chan<- struct{}, returnQ, getQ chan<- *BatchItem, prepare func(hdr nntp.HeaderLine) *BatchItem, handed *atomic.Int64) (queued int64, complete bool) {
+func feedDownloadRun(xhdrChan <-chan nntp.HeaderLine, runDone <-chan struct{}, stopped chan<- struct{}, returnQ, getQ chan<- *BatchItem, maxLines int, lookup func(msgids []string) (map[string]bool, error), prepare func(hdr nntp.HeaderLine, stored bool) *BatchItem, handed *atomic.Int64) (queued int64, complete bool, err error) {
 	defer func() {
 		for range xhdrChan {
 			// discard: the run is gone, only unblock the XHDR reader
@@ -514,26 +526,83 @@ func feedDownloadRun(xhdrChan <-chan nntp.HeaderLine, runDone <-chan struct{}, s
 	}()
 	defer close(stopped) // runs before the discard loop
 	for {
-		var hdr nntp.HeaderLine
-		var ok bool
-		select {
-		case hdr, ok = <-xhdrChan:
-		case <-runDone:
-			return queued, false
-		}
+		lines, closed, ok := collectListing(xhdrChan, runDone, maxLines)
 		if !ok {
-			return queued, true
+			return queued, false, nil
 		}
+		if len(lines) > 0 {
+			n, ok, err := checkAndQueue(lines, runDone, returnQ, getQ, lookup, prepare, handed)
+			queued += n
+			if err != nil {
+				return queued, false, err
+			}
+			if !ok {
+				return queued, false, nil
+			}
+		}
+		if closed {
+			return queued, true, nil
+		}
+	}
+}
+
+// collectListing is the collect step of feedDownloadRun: it receives lines from xhdrChan until
+// the channel closes (closed) or maxLines (at least 1) lines are held. ok is false, and no
+// lines are returned, when runDone closes or a shutdown is requested first. The lines (at most
+// maxLines HeaderLines) are what a chunk holds besides the lookup's id slice and result set.
+func collectListing(xhdrChan <-chan nntp.HeaderLine, runDone <-chan struct{}, maxLines int) (lines []nntp.HeaderLine, closed, ok bool) {
+	if maxLines < 1 {
+		maxLines = 1
+	}
+	for len(lines) < maxLines {
+		select {
+		case hdr, more := <-xhdrChan:
+			if !more {
+				return lines, true, true
+			}
+			if common.WantShutdown() {
+				log.Printf("DownloadArticlesFromDate: xhdrChan common.WantShutdown(): stopping")
+				return nil, false, false
+			}
+			lines = append(lines, hdr)
+		case <-runDone:
+			return nil, false, false
+		}
+	}
+	return lines, false, true
+}
+
+// checkAndQueue is the check and queue step of feedDownloadRun for one chunk of the listing
+// (lines, in listing order, not empty): one lookup for the message-ids of all lines, then per
+// line, in that order, prepare(hdr, stored) and the send of the item (see feedDownloadRun). It
+// returns the items queued (duplicates not counted), false when runDone closed or a shutdown
+// was requested, and the error of a failed lookup: then nothing of the chunk is prepared or
+// queued (a partial set is never used).
+func checkAndQueue(lines []nntp.HeaderLine, runDone <-chan struct{}, returnQ, getQ chan<- *BatchItem, lookup func(msgids []string) (map[string]bool, error), prepare func(hdr nntp.HeaderLine, stored bool) *BatchItem, handed *atomic.Int64) (queued int64, ok bool, err error) {
+	select {
+	case <-runDone:
+		return 0, false, nil // never look up (group DB) after runDone
+	default:
+	}
+	msgids := make([]string, len(lines))
+	for i := range lines {
+		msgids[i] = lines[i].Value
+	}
+	stored, err := lookup(msgids)
+	if err != nil {
+		return 0, false, err
+	}
+	for _, hdr := range lines {
 		if common.WantShutdown() {
 			log.Printf("DownloadArticlesFromDate: xhdrChan common.WantShutdown(): stopping")
-			return queued, false
+			return queued, false, nil
 		}
 		select {
 		case <-runDone:
-			return queued, false // never call prepare (group DB) after runDone
+			return queued, false, nil // never call prepare (group DB) after runDone
 		default:
 		}
-		item := prepare(hdr)
+		item := prepare(hdr, stored[hdr.Value])
 		if item == nil {
 			continue
 		}
@@ -550,20 +619,21 @@ func feedDownloadRun(xhdrChan <-chan nntp.HeaderLine, runDone <-chan struct{}, s
 		select {
 		case <-runDone:
 			resetLateMsgID(item.MessageID)
-			return queued, false
+			return queued, false, nil
 		default:
 		}
 		select {
 		case target <- item:
 		case <-runDone:
 			resetLateMsgID(item.MessageID)
-			return queued, false
+			return queued, false, nil
 		}
 		handed.Add(1)
 		if !isDup {
 			queued++
 		}
 	}
+	return queued, true, nil
 }
 
 // drainLateResults receives and drops the results still owed to a DownloadArticles run that has
@@ -743,24 +813,25 @@ func (proc *Processor) DownloadArticles(newsgroup string, DLParChan chan struct{
 	//log.Printf("DownloadArticles: XHDR is fetching %d msgIds ng: '%s' (%d to %d)", len(messageIDs), newsgroup, start, end)
 	releaseChan := make(chan struct{}, 1)
 	notifyChan := make(chan int64, 1)
+	lookupErrChan := make(chan error, 1) // the feeder's failed dupe check: the run fails
+	var lookups atomic.Int64             // dupe check lookups of this run (one per listing chunk)
 	feederStopped = make(chan struct{})
 	go func() {
 		// launch to background and feed queue
 		//log.Printf("DownloadArticles: Fetching %d articles for group '%s' using %d goroutines", toFetch, newsgroup, proc.Pool.Backend.MaxConns)
-		prepareItem := func(messageID string) *BatchItem {
+		// the dupe check of a listing chunk: one lookup for all its message-ids. A-db-3: a
+		// failed lookup is not "not stored"; it fails the run (lookupErrChan), see below
+		lookup := func(msgids []string) (map[string]bool, error) {
+			lookups.Add(1)
+			return downloadLookupMsgIds(groupDB, msgids)
+		}
+		prepareItem := func(messageID string, stored bool) *BatchItem {
 			/*
 				if !CheckMessageIdFormat(messageID) {
 					log.Printf("[FETCHER]: Invalid message ID format: '%s'", messageID)
 					return &BatchItem{Error: errIsDuplicateError}
 				}
 			*/
-			//log.Printf("DownloadArticles: Checking if article '%s' exists in group '%s'", messageID, newsgroup)
-			// A-db-3: a failed lookup is not "not stored": the item fails instead of being downloaded
-			stored, err := groupDB.LookupMsgIdInArticlesDB(messageID)
-			if err != nil {
-				// MessageID set: the consumer records it for a retry like an ARTICLE failure
-				return &BatchItem{MessageID: &messageID, Error: fmt.Errorf("%w: message-id lookup of '%s' in '%s': %w", errDownloadLocal, messageID, newsgroup, err)}
-			}
 			if stored {
 				return &BatchItem{Error: errIsDuplicateError}
 			}
@@ -789,12 +860,18 @@ func (proc *Processor) DownloadArticles(newsgroup string, DLParChan chan struct{
 				Skip:      skip,    // a worker skips it once the run drains (silent stop)
 			}
 		}
-		prepare := func(hdr nntp.HeaderLine) *BatchItem {
-			item := prepareItem(hdr.Value)
+		prepare := func(hdr nntp.HeaderLine, stored bool) *BatchItem {
+			item := prepareItem(hdr.Value, stored)
 			item.ArticleNum = hdr.ArticleNum
 			return item
 		}
-		queued, complete := feedDownloadRun(xhdrChan, feedStop, feederStopped, groupBatch.ReturnQ, Batch.GetQ, prepare, &handed)
+		queued, complete, lerr := feedDownloadRun(xhdrChan, feedStop, feederStopped, groupBatch.ReturnQ, Batch.GetQ, int(MaxBatchSize), lookup, prepare, &handed)
+		if lerr != nil {
+			// the items of the failed chunk were not queued: the run returns the error
+			// (buffered, sent once; nobody reads it after the run returned)
+			lookupErrChan <- lerr
+			return
+		}
 		if !complete {
 			return // run returned or shutdown: nobody waits for the counts
 		}
@@ -806,6 +883,7 @@ func (proc *Processor) DownloadArticles(newsgroup string, DLParChan chan struct{
 		}
 	}()
 	var dups, lastDups, gots, lastGots, notf, lastNotf, errs, lastErrs int64
+	var lastListed int64           // listed numbers at the last progress (stall check)
 	var failures map[string]string // temporary ARTICLE failures to save with the cursor
 	var mismatch int64             // articles the provider served under a foreign Message-ID
 	var runStopped error           // set when the provider's login expired, it is down or hangs: stops this group's run
@@ -848,6 +926,14 @@ forProcessing:
 		case <-releaseChan:
 			//log.Printf("DownloadArticles: releaseChan triggered '%s'", newsgroup)
 			break forProcessing
+		case lerr := <-lookupErrChan:
+			// The dupe check of the listing failed (a local database error): like a failed
+			// XHDR, the run fails without progress and without fetch_retries rows (up to
+			// -max-batch retries at once would stall the group's forward fetch behind them,
+			// though no article failed). The next run lists the range again. Items of an
+			// earlier chunk still owed (a listing above maxLines) are drained on return.
+			log.Printf("[FETCHER] %s: message-id dupe check of %d-%d failed, progress not updated: %v", newsgroup, start, end, lerr)
+			return fmt.Errorf("DownloadArticles: '%s' %d-%d message-id dupe check: %w", newsgroup, start, end, lerr)
 		case <-ticker.C:
 
 			/* disabled
@@ -864,7 +950,11 @@ forProcessing:
 				break forProcessing // Exit processing loop if all items are processed
 			}
 			now := time.Now()
-			if dups > lastDups || gots > lastGots || notf > lastNotf || errs > lastErrs {
+			// a listing that still grows is progress too: the feeder checks and queues its
+			// items only once the listing (chunk) is complete
+			listed := outcomes.listedCount()
+			if dups > lastDups || gots > lastGots || notf > lastNotf || errs > lastErrs || listed > lastListed {
+				lastListed = listed
 				lastProgress = now
 				nextCheck = now.Add(aliveCheck) // Reset last check time
 				lastDups = dups
@@ -1148,7 +1238,7 @@ forProcessing:
 	}
 	// threading.go:296: GroupCounter.Increment(newsgroup) // Increment the group counter
 	groupCnt := GroupCounter.GetReset(newsgroup)
-	log.Printf("DownloadArticles: '%s' processed %d articles [gotQueued=%d] (dups: %d, gots: %d, errs: %d, mismatch: %d, adds: %d, reused: %d, numbers passed unlisted: %d) in %v end=%d", newsgroup, gots+errs+dups, gotQueued, dups, gots, errs, mismatch, groupCnt, reused.Load(), unlisted, time.Since(startTime), end)
+	log.Printf("DownloadArticles: '%s' processed %d articles [gotQueued=%d] (dups: %d, gots: %d, errs: %d, mismatch: %d, adds: %d, reused: %d, numbers passed unlisted: %d, dupe check lookups: %d) in %v end=%d", newsgroup, gots+errs+dups, gotQueued, dups, gots, errs, mismatch, groupCnt, reused.Load(), unlisted, lookups.Load(), time.Since(startTime), end)
 	// do another one if we haven't run enough times
 	runtime.GC()
 
