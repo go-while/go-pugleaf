@@ -149,6 +149,7 @@ func (s *WebServer) adminCreateNewsgroup(c *Context) {
 		c.Redirect(http.StatusSeeOther, "/admin?tab=newsgroups")
 		return
 	}
+	s.groupSearch.invalidate() // the group search shows the change at once
 
 	session.SetSuccess("Newsgroup created successfully")
 	c.Redirect(http.StatusSeeOther, "/admin?tab=newsgroups")
@@ -247,6 +248,9 @@ func (s *WebServer) adminUpdateNewsgroup(c *Context) {
 		return
 	}
 
+	// The group search shows the change at once, also a partial one when a later write fails.
+	defer s.groupSearch.invalidate()
+
 	// Update newsgroup fields
 	err = s.DB.UpdateNewsgroupDescription(name, description)
 	if err != nil {
@@ -338,6 +342,7 @@ func (s *WebServer) adminDeleteNewsgroup(c *Context) {
 		c.Redirect(http.StatusSeeOther, buildNewsgroupAdminRedirectURL(c))
 		return
 	}
+	s.groupSearch.invalidate() // the group search shows the change at once
 
 	session.SetSuccess("Newsgroup deleted successfully")
 	c.Redirect(http.StatusSeeOther, buildNewsgroupAdminRedirectURL(c))
@@ -472,6 +477,7 @@ func (s *WebServer) adminToggleNewsgroup(c *Context) {
 		c.Redirect(http.StatusSeeOther, "/admin?tab=newsgroups")
 		return
 	}
+	s.groupSearch.invalidate() // the group search shows the change at once
 
 	// Set success message based on new status
 	statusText := "activated"
@@ -515,6 +521,7 @@ func (s *WebServer) adminBulkDeleteNewsgroups(c *Context) {
 		c.Redirect(http.StatusSeeOther, buildNewsgroupAdminRedirectURL(c))
 		return
 	}
+	s.groupSearch.invalidate() // the group search shows the change at once
 
 	// Set success message
 	if rowsAffected == 0 {
@@ -548,6 +555,7 @@ func (s *WebServer) handleBulkNewsgroupAction(c *Context, activeStatus bool, act
 		c.Redirect(http.StatusSeeOther, buildNewsgroupAdminRedirectURL(c))
 		return
 	}
+	s.groupSearch.invalidate() // the group search shows the change at once
 
 	// Set success message
 	actionPastTense := "enabled"

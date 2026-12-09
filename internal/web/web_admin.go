@@ -68,6 +68,9 @@ type AdminPageData struct {
 	PeerDateMaxAgeHours           int                                   // PeerArticleMaxAgeHours config key (peer intake past cutoff, 0 = off)
 	PeerDateMaxFutureHours        int                                   // PeerArticleMaxFutureHours config key (peer intake future limit, 0 = off)
 	PeerDateHoursLimit            int                                   // Largest accepted peer Date limit (config.PeerDateHoursLimit)
+	GroupSearchCacheSize          int                                   // GroupSearchCacheSize config key (cached /groups?q= terms, 0 = off)
+	GroupSearchCacheTTLMinutes    int                                   // GroupSearchCacheTTLMinutes config key
+	GroupSearchCacheStats         groupSearchCacheStats                 // entries and hit/miss counters of the group search cache
 	AbuseMail                     string                                // Added for abuse email configuration
 	WebLocalNNTPServerAddrInfo    string                                // Added for NNTP server address info configuration
 	ReverseProxyAddr              string                                // Added for reverse proxy address configuration
@@ -81,6 +84,8 @@ type AdminPageData struct {
 	FormFieldMaxCrossPosts        string                                // MaxCrossPosts form field name
 	FormFieldPeerDateMaxAge       string                                // PeerArticleMaxAgeHours form field name
 	FormFieldPeerDateMaxFuture    string                                // PeerArticleMaxFutureHours form field name
+	FormFieldGroupSearchCacheSize string                                // GroupSearchCacheSize form field name
+	FormFieldGroupSearchCacheTTL  string                                // GroupSearchCacheTTLMinutes form field name
 	FormFieldAbuseMail            string                                // Abuse email form field name
 	FormFieldWebLocalNNTP         string                                // Web local NNTP server form field name
 	FormFieldReverseProxy         string                                // Reverse proxy form field name

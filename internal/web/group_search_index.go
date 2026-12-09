@@ -111,6 +111,24 @@ func (g *groupGlob) match(lower string) bool {
 	return true
 }
 
+// key returns the result cache key of the glob: the trimmed, lower-cased term with every run of
+// wildcards ('*' or '%') written as one '*', so terms that compile to the same glob share an
+// entry. A plain term has no '*' and a wild key always has one, so the two kinds never collide.
+func (g *groupGlob) key() string {
+	if !g.wild {
+		return g.parts[0]
+	}
+	var b strings.Builder
+	if !g.anchorStart {
+		b.WriteByte('*')
+	}
+	b.WriteString(strings.Join(g.parts, "*"))
+	if !g.anchorEnd {
+		b.WriteByte('*')
+	}
+	return b.String()
+}
+
 // groupSearchItem is one active group of a snapshot.
 type groupSearchItem struct {
 	name         string
@@ -140,14 +158,24 @@ type groupSearchIndex struct {
 	snap  atomic.Pointer[groupSearchSnapshot]
 	gen   atomic.Uint64
 	build sync.Mutex // held by the one search that (re)builds the snapshot
+
+	cache *groupSearchCache // results by term (group_search_cache.go)
 }
 
 func newGroupSearchIndex(load func() ([]groupSearchItem, error)) *groupSearchIndex {
-	return &groupSearchIndex{load: load, now: time.Now, ttl: groupSearchTTL}
+	return &groupSearchIndex{load: load, now: time.Now, ttl: groupSearchTTL, cache: newGroupSearchCache()}
 }
 
-// invalidate makes the next search rebuild the snapshot.
-func (x *groupSearchIndex) invalidate() { x.gen.Add(1) }
+// invalidate makes the next search rebuild the snapshot and drops the cached results. The
+// generation moves first, so a search still running on the old snapshot cannot store its result
+// after the clear (groupSearchCache.put). A nil index does nothing.
+func (x *groupSearchIndex) invalidate() {
+	if x == nil {
+		return
+	}
+	x.gen.Add(1)
+	x.cache.clear()
+}
 
 func (x *groupSearchIndex) fresh(s *groupSearchSnapshot) bool {
 	return s != nil && s.gen == x.gen.Load() && x.now().Sub(s.at) < x.ttl
@@ -192,14 +220,12 @@ func (x *groupSearchIndex) snapshot() (*groupSearchSnapshot, error) {
 }
 
 // search returns page (1-based) of the groups whose names match term, pageSize per page, and
-// the number of all matches. Errors: errGroupSearchTermTooLong, database.ErrTooManyWildcards,
-// or the load error when no snapshot exists yet.
+// the number of all matches, from the result cache when it holds the term and the page, else by
+// a scan of the snapshot whose result goes into the cache. Errors (never cached):
+// errGroupSearchTermTooLong, database.ErrTooManyWildcards, or the load error when no snapshot
+// exists yet.
 func (x *groupSearchIndex) search(term string, page, pageSize int) ([]*models.Newsgroup, int, error) {
 	g, err := compileGroupGlob(term)
-	if err != nil {
-		return nil, 0, err
-	}
-	snap, err := x.snapshot()
 	if err != nil {
 		return nil, 0, err
 	}
@@ -209,6 +235,16 @@ func (x *groupSearchIndex) search(term string, page, pageSize int) ([]*models.Ne
 	if pageSize < 1 {
 		pageSize = 1
 	}
+	key := g.key()
+	if out, total, ok := x.cache.lookup(key, x.gen.Load(), x.now(), page, pageSize); ok {
+		return out, total, nil
+	}
+	snap, err := x.snapshot()
+	if err != nil {
+		return nil, 0, err
+	}
+	collect := x.cache.enabled()
+	var hits []groupSearchHit // the first groupSearchCacheMaxHits matches, for the cache
 	// A page past the last possible one starts after every item (no overflow of page*pageSize).
 	start := len(snap.items)
 	if page-1 <= len(snap.items)/pageSize {
@@ -230,7 +266,13 @@ func (x *groupSearchIndex) search(term string, page, pageSize int) ([]*models.Ne
 				Active:       true,
 			})
 		}
+		if collect && len(hits) < groupSearchCacheMaxHits {
+			hits = append(hits, groupSearchHit{name: it.name, description: it.description, messageCount: it.messageCount, lastArticle: it.lastArticle})
+		}
 		total++
+	}
+	if collect {
+		x.cache.put(key, snap.gen, &x.gen, x.now(), total, hits)
 	}
 	return out, total, nil
 }

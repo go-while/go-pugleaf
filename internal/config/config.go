@@ -104,12 +104,34 @@ const (
 // PeerDateHoursLimit is the largest peer Date limit the admin page accepts (one year).
 const PeerDateHoursLimit = 24 * 365
 
+// CFG_KEY_GROUPSEARCH_CACHE_SIZE is how many recent /groups?q= search terms the web server
+// keeps the result of (0 = the result cache is off). The web server reads it through the config
+// cache at every search, so a change on the admin settings page applies without a restart. A
+// missing, invalid or out-of-range value reads as DefaultGroupSearchCacheSize.
+const CFG_KEY_GROUPSEARCH_CACHE_SIZE string = "GroupSearchCacheSize"
+
+// CFG_KEY_GROUPSEARCH_CACHE_TTL is how many minutes a cached /groups?q= result answers before
+// the next search for the term scans again. A missing, invalid or out-of-range value reads as
+// DefaultGroupSearchCacheTTLMinutes.
+const CFG_KEY_GROUPSEARCH_CACHE_TTL string = "GroupSearchCacheTTLMinutes"
+
+// Defaults and bounds of the two group search cache settings.
+const (
+	DefaultGroupSearchCacheSize       = 50
+	GroupSearchCacheSizeLimit         = 1000 // largest accepted size; 0 is the smallest (off)
+	DefaultGroupSearchCacheTTLMinutes = 60
+	GroupSearchCacheTTLMinLimit       = 1    // smallest accepted TTL in minutes
+	GroupSearchCacheTTLMaxLimit       = 1440 // largest accepted TTL in minutes (one day)
+)
+
 // Admin settings form field names
 const FORM_FIELD_HOSTNAME string = "local_nntp_hostname"
 const FORM_FIELD_WEBPOSTSIZE string = "web_post_size"
 const FORM_FIELD_MAXCROSSPOSTS string = "max_crossposts"
 const FORM_FIELD_PEERDATEMAXAGE string = "peer_date_max_age_hours"
 const FORM_FIELD_PEERDATEMAXFUTURE string = "peer_date_max_future_hours"
+const FORM_FIELD_GROUPSEARCH_CACHE_SIZE string = "group_search_cache_size"
+const FORM_FIELD_GROUPSEARCH_CACHE_TTL string = "group_search_cache_ttl_minutes"
 const FORM_FIELD_ABUSEMAIL string = "abuse_mail"
 const FORM_FIELD_WEBLOCALNNTP string = "web_local_nntp_server_addr_info"
 const FORM_FIELD_REVERSEPROXY string = "reverse_proxy_addr"
