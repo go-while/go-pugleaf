@@ -151,13 +151,11 @@ on every request while editing templates.
   file.
 - **`web/robots.template.txt`** is a starting point: copy it to `web/robots.txt`. It shuts out a list
   of AI and scraper bots completely. Every other crawler is asked to skip URLs whose query has one of
-  the keys `pane`, `open`, `expand`, `sort`, `order`, `view`, `cdate` or `cursor`, and everything under
+  the keys `pane`, `open`, `expand`, `sort`, `order`, `cdate` or `cursor`, and everything under
   `/nav/`. Everything else stays crawlable, among it group pages and their threads-view pages
   (`?page=N`, the way to older threads), thread views, article and message-id pages and the
   whole-thread pages. The `sort` rule also covers the sort buttons of `/hierarchies` and
-  `/hierarchy/...` (their default order and `?page=` links stay crawlable); the `view` rule covers the
-  target of the old `/groups/{g}/threads` redirect (`?view=threads`), while `/groups/{g}` itself stays
-  crawlable. The rules use the `*` wildcard of RFC 9309, which Google, Bing and Yandex honour; a
+  `/hierarchy/...` (their default order and `?page=` links stay crawlable). The rules use the `*` wildcard of RFC 9309, which Google, Bing and Yandex honour; a
   crawler without wildcard support reads those rules as plain path prefixes that match nothing, and
   still sees the noindex markers below.
 - **Groups without a thread index.** The template skips the flat list's cursor pages

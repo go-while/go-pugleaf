@@ -93,7 +93,7 @@ User-agent: YouBot
 Disallow: /
 
 # Every other crawler. Skipped: URLs with one of the query keys pane, open, expand, sort,
-# order, view, cdate or cursor, and everything under /nav/. Crawlable: everything else, among
+# order, cdate or cursor, and everything under /nav/. Crawlable: everything else, among
 # it group pages and their threads-view pages (?page=N, the way to older threads), thread
 # views, article and message-id pages and the whole-thread pages.
 # The flat list's cursor pages (?cdate=...&cursor=...) are skipped too, so in a group without
@@ -113,8 +113,6 @@ Disallow: /*?sort=
 Disallow: /*&sort=
 Disallow: /*?order=
 Disallow: /*&order=
-Disallow: /*?view=
-Disallow: /*&view=
 Disallow: /*?cdate=
 Disallow: /*&cdate=
 Disallow: /*?cursor=
