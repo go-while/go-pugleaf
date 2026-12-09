@@ -1026,6 +1026,11 @@ func runPass(proc *processor.Processor, pool *nntp.Pool, bq *processor.BatchQueu
 			go func(start, end, done int64) {
 				defer close(chunks)
 				for {
+					select {
+					case <-stop:
+						return // the consumer is gone: no further XHDR
+					default:
+					}
 					c := &listedRange{start: start, end: end}
 					listIn, errc := make(chan nntp.HeaderLine, processor.MaxBatchSize), make(chan error, 1)
 					go func() {
