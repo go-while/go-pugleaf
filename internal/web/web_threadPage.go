@@ -219,5 +219,29 @@ func (s *WebServer) threadPageReplies(groupDB *database.GroupDB, root int64, pag
 		log.Printf("[WEB]: singleThreadPage: GetCachedThreadReplies(%s/%d page=%d): %v", groupDB.Newsgroup, root, page, err)
 		return nil, 0, err
 	}
+	// The reply rows carry no counters: read spam and hide of this page's replies (at most
+	// ThreadMessages_perPage rows) from the group DB, so the action buttons show the stored
+	// counts and a reply hidden since the first query is left out.
+	if len(replies) > 0 {
+		nums := make([]int64, 0, len(replies))
+		for _, r := range replies {
+			if r != nil {
+				nums = append(nums, r.ArticleNum)
+			}
+		}
+		flags, err := s.DB.GetOverviewsByArticleNums(groupDB, nums)
+		if err != nil {
+			log.Printf("[WEB]: singleThreadPage: counters of %s/%d page=%d: %v", groupDB.Newsgroup, root, page, err)
+			return nil, 0, err
+		}
+		for _, r := range replies {
+			if r == nil {
+				continue
+			}
+			if f := flags[r.ArticleNum]; f != nil {
+				r.Spam, r.Hide = f.Spam, f.Hide
+			}
+		}
+	}
 	return replies, total, nil
 }

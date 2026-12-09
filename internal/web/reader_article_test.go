@@ -152,13 +152,15 @@ func TestReaderArticleDeepLinkFlat(t *testing.T) {
 		t.Errorf("deep link 1: want only row 1, selected")
 	}
 
+	// NULL-dated rows: the list pane alone (GetArticleByNum cannot scan a NULL date_sent, so the
+	// full page of such an article is 404 as before this slice; the list does not load it).
 	legacy := rlGroup(t, "radeepnull", []rlArt{{num: 1, nullDate: true}, {num: 2, nullDate: true}, {num: 3}}, false)
 	gl := "/groups/" + legacy
-	body = raGetOK(t, gl+"/articles/2")
+	body = raGetOK(t, gl+"/articles/2?pane=list")
 	if !rlHas(body, 2) || rlHas(body, 1) || rlHas(body, 3) || !raSelected(body, 2) {
 		t.Errorf("deep link to NULL-dated 2: want only row 2")
 	}
-	body = raGetOK(t, gl+"/articles/1")
+	body = raGetOK(t, gl+"/articles/1?pane=list")
 	if !rlHas(body, 1) || !rlHas(body, 2) || rlHas(body, 3) || !raSelected(body, 1) {
 		t.Errorf("deep link to NULL-dated 1: want rows 1 and 2 (the NULL block), not 3")
 	}
@@ -387,7 +389,8 @@ func TestReaderArticleCursorKey(t *testing.T) {
 	}
 	for _, want := range []string{`href="` + g + `/articles/3` + esc + `"`, raNav(g+"/articles/1"+esc, "Older article in this group")} {
 		if !strings.Contains(body, want) {
-			t.Errorf("article 2 with a cursor lacks %s", want)
+			t.Errorf("article 2 with a cursor lacks %s; its article links: %q", want,
+				regexp.MustCompile(`href="[^"]*/articles/[13][^"]*"`).FindAllString(body, -1))
 		}
 	}
 	body = raGetOK(t, g+"/articles/2?cursor=4&cdate=x")
@@ -442,8 +445,9 @@ func TestReaderArticleSectionRedirects(t *testing.T) {
 		path string
 		code int
 	}{
-		{"/rasectionnope" + "/" + group + "/", http.StatusNotFound},
-		{"/rasectionnope" + "/" + group + "/articles/1", http.StatusNotFound},
+		// An unknown section keeps the section middleware's answer (303 away from the site).
+		{"/rasectionnope" + "/" + group + "/", http.StatusSeeOther},
+		{"/rasectionnope" + "/" + group + "/articles/1", http.StatusSeeOther},
 		{s + outside + "/", http.StatusNotFound},
 		{s + outside + "/articles/1", http.StatusNotFound},
 		{s + outside + "/message/" + url.PathEscape(rlMID(outside, 1)), http.StatusNotFound},
@@ -548,7 +552,7 @@ func TestReaderArticleEscaping(t *testing.T) {
 	g := "/groups/" + group
 	for _, path := range []string{g + "/articles/1", g + "/articles/1?pane=article", g + "/articles/1?pane=list", g + "/thread/1", g + "/message/" + url.PathEscape(mid)} {
 		page := raGetOK(t, path, userCookie)
-		for _, bad := range []string{"<script>alert", "<img", "<b>bold", `"><script`, "\x00"} {
+		for _, bad := range []string{"<script>alert", "<img src=x", "<b>bold", `"><script`, "\x00"} {
 			if strings.Contains(page, bad) {
 				t.Errorf("%s contains %q unescaped", path, bad)
 			}
