@@ -191,7 +191,7 @@
     function openRow(row) {
         var art = subjectLink(row);
         if (art) {
-            loadArticle(art.href, true);
+            loadArticle(art.href);
             return;
         }
         var a = row ? row.querySelector('td a:not([data-pl-twisty])') : null;
@@ -255,7 +255,7 @@
     function toggleThread(link) {
         var row = link.closest('tr');
         var hadFocus = !!row && (document.activeElement === row || row.contains(document.activeElement));
-        loadList(listNavTarget(link.href), true, hadFocus && row.id ? row.id : '');
+        listNavigate(link.href, hadFocus && row.id ? row.id : '');
     }
 
     function expand(row) {
@@ -407,54 +407,134 @@
         }
     }
 
-    // Article loads are numbered like list loads: only the latest one may change the pane, the
-    // address bar or fall back to a full page load. Starting one aborts the one before it.
-    var articleGen = 0;
-    var articleAbort = null;
-
-    // loadArticle replaces the article pane with the one of href (?pane=article) and pushes href
-    // when push is set. When it fails it loads href as a page, unless a newer load has started
-    // meanwhile (then the result, success or failure, is dropped).
-    function loadArticle(href, push) {
-        var el = document.getElementById('pl-article');
-        var u = fragmentURL(href, 'article');
-        if (!el || !u) {
-            window.location.assign(href);
-            return;
+    // listQuery returns the list-state part of href's query ("?view=flat&...", or "").
+    function listQuery(href) {
+        var src;
+        try {
+            src = new URL(href, window.location.href).searchParams;
+        } catch (e) {
+            return '';
         }
-        var gen = ++articleGen;
-        if (articleAbort) {
-            articleAbort.abort();
-        }
-        var ctrl = window.AbortController ? new window.AbortController() : null;
-        articleAbort = ctrl;
-        el.setAttribute('aria-busy', 'true');
-        fetchFragment(u, ctrl ? ctrl.signal : undefined).then(function (html) {
-            if (gen !== articleGen) {
-                return;
-            }
-            var next = swapFragment(document.getElementById('pl-article'), html, 'pl-article');
-            if (!next) {
-                throw new Error('article pane not in the response');
-            }
-            afterArticleSwap(next);
-            if (push) {
-                shownURL = pageURL(href);
-                history.pushState({ pl: 'article' }, '', shownURL);
-            }
-            if (next.classList.contains('pl-article-view') && window.matchMedia && window.matchMedia(NARROW).matches) {
-                next.scrollIntoView();
-            }
-        }).catch(function () {
-            if (gen !== articleGen) {
-                return; // stale or aborted: a newer load owns the pane
-            }
-            window.location.assign(href);
-        }).then(function () {
-            if (gen === articleGen) {
-                articleAbort = null;
+        var q = new URLSearchParams();
+        STATE_KEYS.forEach(function (k) {
+            var v = src.get(k);
+            if (v) {
+                q.set(k, v);
             }
         });
+        var s = q.toString();
+        return s ? '?' + s : '';
+    }
+
+    // The list state of the list pane as a query: the one of the URL it was loaded with.
+    var shownList = listQuery(window.location.href);
+
+    var PANE_IDS = { list: 'pl-list', article: 'pl-article' };
+
+    // History navigations (a row, an article button, a list navigation, back/forward) share
+    // one counter for both panes. Starting one aborts every load of the one before and drops
+    // its results, success and failure alike: only the latest navigation changes a pane, the
+    // address bar or falls back to a page load. A navigation may load both panes
+    // (back/forward, or a list navigation that supersedes a pending article load); it pushes
+    // its URL once, after all of its loads are in. article is the article URL it loads while
+    // loads are left.
+    var navState = { gen: 0, ctrls: [], left: 0, article: '' };
+
+    // pendingArticle returns the article URL a navigation in flight loads, or ''.
+    function pendingArticle() {
+        return navState.left > 0 ? navState.article : '';
+    }
+
+    // navigate loads href into the panes opts names (opts.list, opts.article), pushes href when
+    // opts.push is set, and focuses the row with id opts.focusId after the list swap. When a
+    // load fails it loads href as a page, unless a newer navigation has started meanwhile.
+    function navigate(href, opts) {
+        var panes = [];
+        if (opts.list) {
+            panes.push('list');
+        }
+        if (opts.article) {
+            panes.push('article');
+        }
+        for (var i = 0; i < panes.length; i++) {
+            if (!document.getElementById(PANE_IDS[panes[i]]) || !fragmentURL(href, panes[i])) {
+                window.location.assign(href);
+                return;
+            }
+        }
+        navState.ctrls.forEach(function (c) {
+            c.abort();
+        });
+        Object.keys(PANE_IDS).forEach(function (p) {
+            var old = document.getElementById(PANE_IDS[p]);
+            if (old) {
+                old.removeAttribute('aria-busy');
+            }
+        });
+        navState = { gen: navState.gen + 1, ctrls: [], left: panes.length, article: opts.article ? href : '' };
+        var gen = navState.gen;
+        panes.forEach(function (pane) {
+            var id = PANE_IDS[pane];
+            var ctrl = window.AbortController ? new window.AbortController() : null;
+            if (ctrl) {
+                navState.ctrls.push(ctrl);
+            }
+            document.getElementById(id).setAttribute('aria-busy', 'true');
+            fetchFragment(fragmentURL(href, pane), ctrl ? ctrl.signal : undefined).then(function (html) {
+                if (gen !== navState.gen) {
+                    return;
+                }
+                var next = swapFragment(document.getElementById(id), html, id);
+                if (!next) {
+                    throw new Error(pane + ' pane not in the response');
+                }
+                if (pane === 'list') {
+                    shownList = listQuery(href);
+                    initGrid();
+                    var focus = opts.focusId ? document.getElementById(opts.focusId) : null;
+                    if (focus) {
+                        focusRow(focus);
+                    }
+                } else {
+                    afterArticleSwap(next);
+                    if (next.classList.contains('pl-article-view') && window.matchMedia && window.matchMedia(NARROW).matches) {
+                        next.scrollIntoView();
+                    }
+                }
+                navState.left--;
+                if (navState.left === 0) {
+                    navState.ctrls = [];
+                    navState.article = '';
+                    if (opts.push) {
+                        shownURL = pageURL(href);
+                        history.pushState({ pl: opts.article ? 'article' : 'list' }, '', shownURL);
+                    }
+                }
+            }).catch(function () {
+                if (gen !== navState.gen) {
+                    return; // stale or aborted: a newer navigation owns the panes
+                }
+                window.location.assign(href);
+            });
+        });
+    }
+
+    // loadArticle shows the article of href in the article pane and pushes href.
+    function loadArticle(href) {
+        navigate(href, { article: true, push: true });
+    }
+
+    // articleNavTarget returns the URL an article navigation button loads: its article with the
+    // list state the list pane shows (the button was rendered for the list of its time).
+    function articleNavTarget(href) {
+        var u;
+        try {
+            u = new URL(href, window.location.href);
+        } catch (e) {
+            return href;
+        }
+        u.search = shownList;
+        return u.toString();
     }
 
     // hasListState reports whether the query q carries a list state.
@@ -465,13 +545,13 @@
     }
 
     // listNavTarget returns the URL a list navigation (sort, view, pager, twisty, back to the
-    // list) loads. While the article pane shows an article, a link to the group's list becomes
-    // the article URL with that list state, so the article stays and the address bar names
-    // both panes; a bare list link names the group's default view explicitly (a bare article
-    // URL is a deep link with a list of its own).
+    // list) loads. While the article pane shows an article (or a navigation in flight loads
+    // one), a link to the group's list becomes that article's URL with the link's list state,
+    // so the article stays and the address bar names both panes; a bare list link names the
+    // group's default view explicitly (a bare article URL is a deep link with a list of its own).
     function listNavTarget(href) {
         var art = shownArticle();
-        var artHref = art ? art.getAttribute('data-pl-href') : '';
+        var artHref = pendingArticle() || (art ? art.getAttribute('data-pl-href') : '');
         if (!artHref) {
             return href;
         }
@@ -513,55 +593,20 @@
 
     // List navigation: sort, view, pager, expand all, back to the list --------------------
 
-    // List navigations are numbered: only the latest one may change the list, the address bar
-    // or fall back to a full page load. Starting a navigation aborts the one before it.
-    var listGen = 0;
-    var listAbort = null;
-
-    // loadList replaces the list pane with the one of href (?pane=list), pushes href when push
-    // is set and focuses the row with id focusId when it is given and still there. When it
-    // fails it loads href as a page, unless a newer navigation has started meanwhile (then the
-    // result, success or failure, is dropped).
-    function loadList(href, push, focusId) {
-        var list = document.getElementById('pl-list');
-        var u = fragmentURL(href, 'list');
-        if (!list || !u) {
-            window.location.assign(href);
-            return;
+    // listNavigate loads the list pane for the list link href (listNavTarget), pushes the
+    // target and focuses the row with id focusId when it is given and still there. When it
+    // supersedes a pending article load, it loads that article's pane too.
+    function listNavigate(href, focusId) {
+        var target = listNavTarget(href);
+        var withArticle = false;
+        if (pendingArticle()) {
+            try {
+                withArticle = isArticlePath(new URL(target, window.location.href).pathname);
+            } catch (e) {
+                withArticle = false;
+            }
         }
-        var gen = ++listGen;
-        if (listAbort) {
-            listAbort.abort();
-        }
-        var ctrl = window.AbortController ? new window.AbortController() : null;
-        listAbort = ctrl;
-        list.setAttribute('aria-busy', 'true');
-        fetchFragment(u, ctrl ? ctrl.signal : undefined).then(function (html) {
-            if (gen !== listGen) {
-                return;
-            }
-            if (!swapFragment(document.getElementById('pl-list'), html, 'pl-list')) {
-                throw new Error('list not in the response');
-            }
-            initGrid();
-            var focus = focusId ? document.getElementById(focusId) : null;
-            if (focus) {
-                focusRow(focus);
-            }
-            if (push) {
-                shownURL = pageURL(href);
-                history.pushState({ pl: 'list' }, '', shownURL);
-            }
-        }).catch(function () {
-            if (gen !== listGen) {
-                return; // stale or aborted: a newer navigation owns the list
-            }
-            window.location.assign(href);
-        }).then(function () {
-            if (gen === listGen) {
-                listAbort = null;
-            }
-        });
+        navigate(target, { list: true, article: withArticle, push: true, focusId: focusId });
     }
 
     document.addEventListener('click', function (ev) {
@@ -586,13 +631,13 @@
         var nav = t.closest('a[data-pl-list-nav]');
         if (nav) {
             ev.preventDefault();
-            loadList(listNavTarget(nav.href), true);
+            listNavigate(nav.href);
             return;
         }
         var artNav = t.closest('a[data-pl-article-nav]');
         if (artNav && document.getElementById('pl-article')) {
             ev.preventDefault();
-            loadArticle(artNav.href, true);
+            loadArticle(articleNavTarget(artNav.href));
             return;
         }
         var row = t.closest(GRID + ' tbody tr[role="row"]');
@@ -625,16 +670,14 @@
             }
             shownURL = now;
             if (isArticlePath(window.location.pathname)) {
-                if (listKey() !== window.location.search) {
-                    loadList(href, false);
+                var reloadList = listKey() !== window.location.search;
+                if (!reloadList) {
+                    shownList = listQuery(href);
                 }
-                loadArticle(href, false);
+                navigate(href, { list: reloadList, article: true, push: false });
                 return;
             }
-            loadList(href, false);
-            if (shownArticle()) {
-                loadArticle(href, false);
-            }
+            navigate(href, { list: true, article: !!shownArticle(), push: false });
         });
     }
 
