@@ -180,10 +180,27 @@ func readOnlyDSN(path string) string {
 	return "file:" + (&url.URL{Path: filepath.Clean(path)}).EscapedPath() + "?mode=ro&_busy_timeout=30000"
 }
 
-// openGroupDBReadOnly opens the group database file of name read-only, never through
-// GetGroupDB (that creates a missing database and migrates an existing one). exists is false
-// when there is no file; the caller closes db.
+// noSideFilesDSN is the DSN the plan reads a database with. A read-only open of a WAL
+// database creates its -wal and -shm files and cannot remove them again, so a file without a
+// -wal beside it (closed cleanly, nobody has it open in WAL mode) is opened immutable=1: no
+// locks, no side files, a snapshot of the file. A file with a -wal gets readOnlyDSN (its side
+// files exist already).
+func noSideFilesDSN(path string) string {
+	if _, err := os.Lstat(path + "-wal"); err == nil {
+		return readOnlyDSN(path)
+	}
+	return readOnlyDSN(path) + "&immutable=1"
+}
+
+// openGroupDBReadOnly opens the group database file of name read-only (readOnlyDSN), never
+// through GetGroupDB (that creates a missing database and migrates an existing one). exists
+// is false when there is no file; the caller closes db.
 func openGroupDBReadOnly(dataDir, name string) (db *sql.DB, path string, exists bool, err error) {
+	return openGroupDBWith(dataDir, name, readOnlyDSN)
+}
+
+// openGroupDBWith is openGroupDBReadOnly with the DSN of dsn (readOnlyDSN, noSideFilesDSN).
+func openGroupDBWith(dataDir, name string, dsn func(string) string) (db *sql.DB, path string, exists bool, err error) {
 	path = database.GroupDBFile(dataDir, name)
 	st, err := os.Stat(path)
 	if errors.Is(err, os.ErrNotExist) {
@@ -195,16 +212,16 @@ func openGroupDBReadOnly(dataDir, name string) (db *sql.DB, path string, exists 
 	if !st.Mode().IsRegular() {
 		return nil, path, true, fmt.Errorf("%s is not a regular file", path)
 	}
-	db, err = sql.Open("sqlite3", readOnlyDSN(path))
+	db, err = sql.Open("sqlite3", dsn(path))
 	if err != nil {
 		return nil, path, true, err
 	}
 	return db, path, true, nil
 }
 
-// countGroupArticles counts the rows of name's group database (read-only).
+// countGroupArticles counts the rows of name's group database (read-only, no side files).
 func countGroupArticles(dataDir, name string) (n int64, exists bool, err error) {
-	src, _, exists, err := openGroupDBReadOnly(dataDir, name)
+	src, _, exists, err := openGroupDBWith(dataDir, name, noSideFilesDSN)
 	if err != nil || !exists {
 		return 0, exists, err
 	}
@@ -1378,7 +1395,8 @@ func openCaseMergeProgress(dataDir string) (*database.ProgressDB, error) {
 // runCaseMergeDryRun is -merge-case-variants without -force: the plan, read with the main
 // database and the group databases opened read-only. It never calls OpenDatabase, which
 // migrates and initializes the main database; a main database with pending migrations is not
-// read (exit code 1 with a note), nor is a missing one created. It returns the exit code.
+// read (exit code 1 with a note), nor is a missing one created; a cleanly closed database is
+// read without creating side files (noSideFilesDSN). It returns the exit code.
 func runCaseMergeDryRun(dataDir, groupArg string) int {
 	path := database.MainDBFile(dataDir)
 	st, err := os.Stat(path)
@@ -1390,7 +1408,7 @@ func runCaseMergeDryRun(dataDir, groupArg string) int {
 		log.Printf("[RECOVER] -merge-case-variants: main database %s is not a file (nothing was changed)", path)
 		return 1
 	}
-	mainDB, err := sql.Open("sqlite3", readOnlyDSN(path))
+	mainDB, err := sql.Open("sqlite3", noSideFilesDSN(path))
 	if err != nil {
 		log.Printf("[RECOVER] -merge-case-variants: open %s: %v", path, err)
 		return 1

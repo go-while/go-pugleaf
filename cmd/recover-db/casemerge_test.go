@@ -415,6 +415,34 @@ func cmRawDB(t *testing.T, path string, stmts ...string) {
 	}
 }
 
+// The plan reads a cleanly closed WAL database without leaving -wal/-shm files behind
+// (noSideFilesDSN); a read-only open in WAL mode would create them.
+func TestCaseMergePlanLeavesNoSideFiles(t *testing.T) {
+	dir := t.TempDir()
+	path := database.GroupDBFile(dir, "NET.wal")
+	cmRawDB(t, path, `PRAGMA journal_mode=WAL`,
+		`CREATE TABLE articles (article_num INTEGER PRIMARY KEY, message_id TEXT NOT NULL UNIQUE)`,
+		`INSERT INTO articles VALUES (1, '<w1@cm>'), (2, '<w2@cm>')`)
+	for _, suffix := range []string{"-wal", "-shm"} {
+		if _, err := os.Stat(path + suffix); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("fixture: %s%s exists after close (%v)", path, suffix, err)
+		}
+	}
+	hash := cmFileHash(t, path)
+	n, exists, err := countGroupArticles(dir, "NET.wal")
+	if err != nil || !exists || n != 2 {
+		t.Fatalf("countGroupArticles = %d, exists %v, %v; want 2", n, exists, err)
+	}
+	for _, suffix := range []string{"-wal", "-shm"} {
+		if _, err := os.Stat(path + suffix); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("the plan left %s%s behind (%v)", path, suffix, err)
+		}
+	}
+	if h := cmFileHash(t, path); h != hash {
+		t.Fatalf("the plan changed %s", path)
+	}
+}
+
 func TestCaseMergeOldVariantSchema(t *testing.T) {
 	db := adfOptOpenDB(t)
 	dir := db.GetDataDir()
