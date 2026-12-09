@@ -4,6 +4,7 @@
 # workstation.
 # Usage: scripts/test-web-redesign.sh
 # Env: PORT (18970), DATA (./data-test-webui), KEEP (1: keep $DATA at the end),
+#      SQLQ (1: query with the built helper even when sqlite3 is installed),
 #      NNTPHOST (default: the first of this host's FQDN, <hostname>.local, <hostname>.lan and
 #      example.org that resolves; cmd/web and mbox-importer check it by DNS lookup)
 # It builds cmd/web, cmd/usermgr and cmd/mbox-importer into $DATA/bin (never into build/),
@@ -122,7 +123,7 @@ for tool in web usermgr mbox-importer; do
   go build -o "$BIN_DIR/$out" -ldflags "-X main.appVersion=$VER" "./cmd/$tool" >"$DATA_ABS/build-$out.log" 2>&1 \
     || die "go build ./cmd/$tool" "$DATA_ABS/build-$out.log"
 done
-if ! command -v sqlite3 >/dev/null; then
+if [ "${SQLQ:-0}" = 1 ] || ! command -v sqlite3 >/dev/null; then
   # sqlq DB SQL: runs SQL (several statements for writes) on DB and prints the rows of a SELECT
   # or PRAGMA like sqlite3 does ('|' between columns, NULL empty). It is built from the scratch
   # root, inside the module, with the module's own SQLite driver.
