@@ -110,12 +110,24 @@ start_server() {
   done
   return 1
 }
+# server_ours: $PID is alive and (where /proc exists) still runs our webserver binary, so a PID
+# reused by another process after the server died never gets a signal from stop_server
+server_ours() {
+  alive || return 1
+  [ -d "/proc/$PID" ] || return 0
+  [ "$(readlink "/proc/$PID/exe" 2>/dev/null)" = "$BIN_DIR/webserver" ]
+}
+# stop_server stops the server first and only then its watchdog, so a script killed during the
+# shutdown wait still leaves the watchdog to finish the job
 stop_server() {
+  if [ -n "$PID" ] && server_ours; then
+    kill -INT "$PID" 2>/dev/null
+    for _ in $(seq 1 90); do server_ours || break; sleep 1; done
+    server_ours && kill -KILL "$PID" 2>/dev/null
+  fi
+  PID=""
   [ -n "$WPID" ] && { kill "$WPID" 2>/dev/null; wait "$WPID" 2>/dev/null; WPID=""; }
-  [ -n "$PID" ] || return 0
-  kill -INT "$PID" 2>/dev/null
-  for _ in $(seq 1 90); do alive || { PID=""; return 0; }; sleep 1; done
-  kill -KILL "$PID" 2>/dev/null; PID=""
+  return 0
 }
 cleanup() {
   local rc=$?
