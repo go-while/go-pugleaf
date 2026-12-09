@@ -4,7 +4,8 @@
 # workstation.
 # Usage: scripts/test-web-redesign.sh
 # Env: PORT (18970), DATA (./data-test-webui), KEEP (1: keep $DATA at the end),
-#      NNTPHOST (default: first FQDN that resolves here; cmd/web checks it by DNS lookup)
+#      NNTPHOST (default: the first of this host's FQDN, <hostname>.local, <hostname>.lan and
+#      example.org that resolves; cmd/web and mbox-importer check it by DNS lookup)
 # It builds cmd/web, cmd/usermgr and cmd/mbox-importer into $DATA/bin (never into build/),
 # creates an admin and a normal user with usermgr (static test passwords of this script),
 # imports a threaded group and a -no-threading group with mbox-importer from generated mbox
@@ -31,7 +32,7 @@ for t in go curl sqlite3 timeout getent script awk sed grep; do command -v "$t" 
 curl() { command curl -A 'pugleaf-smoke/1.0' --max-time 60 "$@"; }
 # processor.SetHostname wants an FQDN (not localhost, not an IP) that resolves (net.LookupIP)
 if [ -z "${NNTPHOST:-}" ]; then
-  for h in "$(hostname -f 2>/dev/null)" "$(hostname 2>/dev/null).local" "$(hostname 2>/dev/null).lan"; do
+  for h in "$(hostname -f 2>/dev/null)" "$(hostname 2>/dev/null).local" "$(hostname 2>/dev/null).lan" example.org; do
     case "$h" in ""|localhost*|*[!A-Za-z0-9.-]*) continue ;; *.*) ;; *) continue ;; esac
     getent hosts "$h" >/dev/null 2>&1 && { NNTPHOST=$h; break; }
   done
