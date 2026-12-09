@@ -66,8 +66,8 @@ pass() { PASSES=$((PASSES+1)); echo "PASS $1 [$2] $3"; }
 fail() { FAILS=$((FAILS+1)); FAILED="$FAILED $1"; echo "FAIL $1 [$2] $3 :: ${4:-}"; }
 info() { echo "INFO $1 [$2] $3"; }
 # SQL on the scratch DBs: sqlite3 when installed, else the small helper built below (sqlq)
-SQLQ=(sqlite3 -cmd '.timeout 5000')
-gq() { "${SQLQ[@]}" "$1" "$2"; }
+SQLCMD=(sqlite3 -cmd '.timeout 5000')
+gq() { "${SQLCMD[@]}" "$1" "$2"; }
 q() { gq "$DB" "$1"; }
 code() { curl -s -o /dev/null -w '%{http_code}' "$@"; }
 location() { curl -s -o /dev/null -D - "$@" | tr -d '\r' | awk 'tolower($1)=="location:"{print $2; exit}'; }
@@ -194,7 +194,7 @@ func main() {
 }
 GO
   go build -o "$BIN_DIR/sqlq" "$DATA/sqlq" >"$DATA_ABS/build-sqlq.log" 2>&1 || die "go build sqlq" "$DATA_ABS/build-sqlq.log"
-  SQLQ=("$BIN_DIR/sqlq")
+  SQLCMD=("$BIN_DIR/sqlq")
   info S00 setup "sqlite3 is not installed: using the sqlq helper"
 fi
 
