@@ -402,7 +402,7 @@ if [ "$ST" = 200 ] && has 'no thread index' && has "id=\"article-$FL\"" && ! has
 else
   fail R19 reader "-no-threading group defaults to the flat date list" "status=$ST"
 fi
-next=$(grep -o "href=\"$F?[^\"]*cursor=[^\"]*\"" "$BODY" | head -1 | sed -e 's/^href="//' -e 's/"$//' -e 's/&amp;/\&/g')
+next=$(grep -o "href=\"$F?[^\"]*cursor=[^\"]*\"" "$BODY" | head -1 | sed -e 's/^href="//' -e 's/"$//' -e 's/&#43;/+/g' -e 's/&amp;/\&/g')
 if [ -n "$next" ]; then
   fetch "$BASE$next"
   if [ "$ST" = 200 ] && has "id=\"article-$F0\"" && ! has "id=\"article-$FL\"" && has 'cdate='; then
@@ -453,10 +453,12 @@ c1=$(code "$BASE/groups/nosuch.webui.group/tree/1"); c2=$(code "$BASE$G/tree/abc
   || fail L09 legacy "no redirect for unknown group, bad root, group not in section" "unknown=$c1 badroot=$c2 notinsection=$c3"
 
 # ---------------------------------------------------------------- hidden article (D2)
+# only an article flagged as spam can be hidden (IncrementArticleHide): the user flags it first
+cs=$(code -b "$JAR_USER" -H 'Sec-Fetch-Site: same-origin' -X POST "$BASE$G/articles/$A4/spam")
 c=$(code -b "$JAR_ADMIN" -H 'Sec-Fetch-Site: same-origin' -X POST "$BASE$G/articles/$A4/hide")
-h=$(gq "$GDB_T" "SELECT hide FROM articles WHERE article_num=$A4")
-[ "$c" = 303 ] && [ "${h:-0}" -gt 0 ] && pass H01 hidden "admin hides an article (303, hide counter set)" \
-  || fail H01 hidden "admin hides an article" "status=$c hide=$h"
+sh=$(gq "$GDB_T" "SELECT spam || '/' || hide FROM articles WHERE article_num=$A4")
+[ "$cs" = 303 ] && [ "$c" = 303 ] && [ "${sh%/*}" -gt 0 ] 2>/dev/null && [ "${sh#*/}" -gt 0 ] 2>/dev/null && pass H01 hidden "user flags spam, admin hides the article (303s, counters set)" \
+  || fail H01 hidden "user flags spam, admin hides the article" "spam_status=$cs hide_status=$c spam/hide=$sh"
 c1=$(code "$BASE$G/articles/$A4"); c2=$(code "$BASE$G/articles/$A4?pane=article"); c3=$(code "$BASE$G/message/%3Ca4@webui.invalid%3E")
 c4=$(code -b "$JAR_USER" "$BASE$G/articles/$A4")
 [ "$c1" = 404 ] && [ "$c2" = 404 ] && [ "$c3" = 404 ] && [ "$c4" = 404 ] && pass H02 hidden "hidden article is 404 for guests and users (page, fragment, message-id)" \
