@@ -89,22 +89,6 @@ func TestCaseMergeVariantsIntoLowercase(t *testing.T) {
 	cmInsert(t, db, "Net.General", 1, "<c@cm>", "<a@cm>", "c")
 	cmInsert(t, db, "Net.General", 5, "<d@cm>", "", "d")
 	cmInsert(t, db, "digitalmars.D", 1, "<dm@cm>", "", "dm")
-	tid, vid1, vid2 := ids["net.general"], ids["NET.general"], ids["Net.General"]
-	// <gone@cm> expired from NET.general; expire-news would trim its history token later
-	gdb, err := db.GetGroupDB("NET.general")
-	if err != nil {
-		t.Fatalf("GetGroupDB: %v", err)
-	}
-	if _, err := gdb.DB.Exec(`CREATE TABLE expire_history_pending (group_id INTEGER NOT NULL, article_num INTEGER NOT NULL,
-		message_id TEXT NOT NULL, trim_at INTEGER NOT NULL, PRIMARY KEY (message_id, group_id))`); err != nil {
-		t.Fatalf("create expire_history_pending: %v", err)
-	}
-	if _, err := gdb.DB.Exec(`INSERT INTO expire_history_pending VALUES (?, 7, '<gone@cm>', 0)`, vid1); err != nil {
-		t.Fatalf("insert expire_history_pending: %v", err)
-	}
-	if err := db.ForceCloseGroupDB(gdb); err != nil {
-		t.Fatalf("ForceCloseGroupDB: %v", err)
-	}
 	if _, err := db.GetMainDB().Exec(`INSERT INTO sections (name, display_name) VALUES ('cms', 'cms')`); err != nil {
 		t.Fatalf("insert section: %v", err)
 	}
@@ -118,10 +102,11 @@ func TestCaseMergeVariantsIntoLowercase(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewHistory: %v", err)
 	}
+	tid, vid1, vid2 := ids["net.general"], ids["NET.general"], ids["Net.General"]
 	for _, tok := range []struct {
 		mid      string
 		gid, num int64
-	}{{"<a@cm>", tid, 1}, {"<b@cm>", tid, 2}, {"<e@cm>", tid, 3}, {"<b@cm>", vid1, 1}, {"<c@cm>", vid1, 2}, {"<e@cm>", vid1, 3}, {"<c@cm>", vid2, 1}, {"<d@cm>", vid2, 5}, {"<gone@cm>", vid1, 7}} {
+	}{{"<a@cm>", tid, 1}, {"<b@cm>", tid, 2}, {"<e@cm>", tid, 3}, {"<b@cm>", vid1, 1}, {"<c@cm>", vid1, 2}, {"<e@cm>", vid1, 3}, {"<c@cm>", vid2, 1}, {"<d@cm>", vid2, 5}} {
 		h.AddArticleAt(tok.mid, tok.gid, tok.num)
 	}
 	if err := h.Close(); err != nil {
@@ -198,9 +183,6 @@ func TestCaseMergeVariantsIntoLowercase(t *testing.T) {
 		if want := []history.Location{{GroupID: tid, ArticleNum: num}}; err != nil || !reflect.DeepEqual(locs, want) {
 			t.Fatalf("history of %s = %v (%v), want %v", mid, locs, err, want)
 		}
-	}
-	if locs, err := h.LookupLocations("<gone@cm>"); err != nil || len(locs) != 0 {
-		t.Fatalf("history of <gone@cm> = %v (%v), want no location", locs, err)
 	}
 }
 

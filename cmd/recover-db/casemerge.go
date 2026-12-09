@@ -270,28 +270,7 @@ func copyCaseVariant(db *database.Database, dataDir string, tgdb *database.Group
 		hist.AddArticleAt(mid, targetID, tnum)
 		hist.RemoveArticleAt(mid, v.ID, vnum)
 	}
-	if err := errors.Join(hrows.Err(), hrows.Close()); err != nil {
-		return n, err
-	}
-	// history tokens of expired articles that expire-news trims later: its schedule goes with the variant
-	var pending bool
-	if err := conn.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM v.sqlite_schema WHERE type = 'table' AND name = 'expire_history_pending')`).Scan(&pending); err != nil || !pending {
-		return n, err
-	}
-	prows, err := conn.QueryContext(ctx, `SELECT message_id, article_num FROM v.expire_history_pending WHERE group_id = ?`, v.ID)
-	if err != nil {
-		return n, err
-	}
-	defer prows.Close()
-	for prows.Next() {
-		var mid string
-		var vnum int64
-		if err := prows.Scan(&mid, &vnum); err != nil {
-			return n, err
-		}
-		hist.RemoveArticleAt(mid, v.ID, vnum)
-	}
-	return n, prows.Err()
+	return n, hrows.Err()
 }
 
 // caseChunks runs query (its %s takes the article_num bound of the next batch) for batches of

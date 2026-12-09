@@ -20,8 +20,7 @@ is merged into its lowercase spelling, which is created when missing. Names with
 Per variant, over `ATTACH` in batches of 5000 articles: target rows without a body get the
 variant's complete row (same message-id, number kept), then the articles the target lacks are
 copied, numbered after the target's highest number ever used. Its history entries (`DIR/history`,
-if present) are re-pointed to the target and the history trims expire-news scheduled for it
-(`expire_history_pending`) are done now; the target's threads are rebuilt and its counters set;
+if present) are re-pointed to the target, the target's threads are rebuilt and its counters set;
 the target is made active when any spelling was. After all copies: the variant's
 `section_groups`, `user_favorite_groups` and `post_queue` rows move to the target, its database
 files and its `newsgroups` row are removed. Its `spam` list rows and `user_spam_flags` are dropped,
@@ -30,6 +29,6 @@ and users can flag them again. Both modes need an explicit `-data`; no other mod
 
 There is no backup and no failsafe: take a snapshot first. Every step can run again, so after a
 crash or an error run it again. Nothing is removed unless the history committed every write.
-Stop every writer first: importers, the fetcher, expire-news, the web server and the NNTP server.
-A post or feed article that reaches a variant after its copy is deleted with it. Start them again
-afterwards.
+Stop every writer first: importers, the fetcher, the web server and the NNTP server. A post or
+feed article that reaches a variant after its copy is deleted with it. Do not run expire-news
+during the merge. Start them again afterwards.
