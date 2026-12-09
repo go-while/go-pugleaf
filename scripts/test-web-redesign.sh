@@ -34,7 +34,8 @@ if command -v script >/dev/null; then PTY=script
 elif command -v python3 >/dev/null; then PTY=python3
 else echo "missing tool: script (util-linux) or python3"; exit 2; fi
 # the default config blocks User-Agents containing "curl" (BadBots): send a neutral one everywhere
-curl() { command curl -A 'pugleaf-smoke/1.0' --max-time 60 "$@"; }
+# every request goes straight to 127.0.0.1 (no proxy from the environment) and is time-bounded
+curl() { command curl -A 'pugleaf-smoke/1.0' --noproxy '*' --connect-timeout 10 --max-time 60 "$@"; }
 # processor.SetHostname wants an FQDN (not localhost, not an IP) that resolves (net.LookupIP)
 if [ -z "${NNTPHOST:-}" ]; then
   for h in "$(hostname -f 2>/dev/null)" "$(hostname 2>/dev/null).local" "$(hostname 2>/dev/null).lan" example.org; do
@@ -86,9 +87,22 @@ frag_info() { echo "status=$ST robots='$(hdr X-Robots-Tag)' cache='$(hdr Cache-C
 # header_block: the page header (<header class="pl-header"> ... </header>) of the last fetch
 header_block() { awk '/<header class="pl-header"/{f=1} f{print} f && /<\/header>/{exit}' "$BODY"; }
 alive() { [ -n "$PID" ] && kill -0 "$PID" 2>/dev/null; }
+# The server listens on 127.0.0.1 only (it holds the static test passwords). A watchdog stops it
+# when this script is gone without its cleanup (killed with SIGKILL): it polls the script's PID.
+WPID=""
 start_server() {
-  ( cd "$RUN" && exec "$BIN_DIR/webserver" -data "$DATA_ABS" -webport "$PORT" -nntphostname "$NNTPHOST" ) >>"$LOG" 2>&1 &
+  ( cd "$RUN" && exec "$BIN_DIR/webserver" -data "$DATA_ABS" -webhost 127.0.0.1 -webport "$PORT" -nntphostname "$NNTPHOST" ) >>"$LOG" 2>&1 &
   PID=$!
+  local me=$$ srv=$PID
+  (
+    while kill -0 "$me" 2>/dev/null && kill -0 "$srv" 2>/dev/null; do sleep 2; done
+    if kill -0 "$srv" 2>/dev/null; then
+      kill -INT "$srv" 2>/dev/null
+      for _ in $(seq 1 30); do kill -0 "$srv" 2>/dev/null || exit 0; sleep 1; done
+      kill -KILL "$srv" 2>/dev/null
+    fi
+  ) </dev/null >/dev/null 2>&1 &
+  WPID=$!
   for _ in $(seq 1 90); do
     curl -fs --max-time 5 "$BASE/ping" >/dev/null 2>&1 && return 0
     alive || return 1
@@ -97,6 +111,7 @@ start_server() {
   return 1
 }
 stop_server() {
+  [ -n "$WPID" ] && { kill "$WPID" 2>/dev/null; wait "$WPID" 2>/dev/null; WPID=""; }
   [ -n "$PID" ] || return 0
   kill -INT "$PID" 2>/dev/null
   for _ in $(seq 1 90); do alive || { PID=""; return 0; }; sleep 1; done
@@ -114,7 +129,7 @@ cleanup() {
 }
 die() { echo "SETUP FAILED: $1"; [ -n "${2:-}" ] && [ -f "$2" ] && tail -40 "$2"; exit 2; }
 trap cleanup EXIT
-trap 'exit 130' INT TERM
+trap 'exit 130' INT TERM HUP QUIT PIPE
 
 # ---------------------------------------------------------------- build (into the scratch root)
 VER=$(cat appVersion.txt 2>/dev/null || echo e2e)
@@ -126,9 +141,10 @@ done
 if [ "${SQLQ:-0}" = 1 ] || ! command -v sqlite3 >/dev/null; then
   # sqlq DB SQL: runs SQL (several statements for writes) on DB and prints the rows of a SELECT
   # or PRAGMA like sqlite3 does ('|' between columns, NULL empty). It is built from the scratch
-  # root, inside the module, with the module's own SQLite driver.
-  mkdir -p "$DATA_ABS/sqlq" || exit 2
-  cat >"$DATA_ABS/sqlq/main.go" <<'GO'
+  # root, inside the module, with the module's own SQLite driver. Its directory starts with "_",
+  # so a leftover scratch root (KEEP=1, a killed run) is skipped by go build/vet ./... .
+  mkdir -p "$DATA_ABS/_sqlq" || exit 2
+  cat >"$DATA_ABS/_sqlq/main.go" <<'GO'
 package main
 
 import (
@@ -193,7 +209,7 @@ func main() {
 	}
 }
 GO
-  go build -o "$BIN_DIR/sqlq" "$DATA/sqlq" >"$DATA_ABS/build-sqlq.log" 2>&1 || die "go build sqlq" "$DATA_ABS/build-sqlq.log"
+  go build -o "$BIN_DIR/sqlq" "$DATA/_sqlq" >"$DATA_ABS/build-sqlq.log" 2>&1 || die "go build sqlq" "$DATA_ABS/build-sqlq.log"
   SQLCMD=("$BIN_DIR/sqlq")
   info S00 setup "querying with the sqlq helper (sqlite3 missing or SQLQ=1)"
 fi
@@ -473,10 +489,12 @@ if [ "$ST" = 200 ] && ! has 'Secret reply to hide' && has '[hidden article]'; th
 else
   fail H04 hidden "guest thread view shows the placeholder, not the subject" "status=$ST"
 fi
-fetch "$BASE$G?expand=all"; e1=$ST; s1=$(has 'Secret reply to hide' && echo yes || echo no)
-fetch "$BASE$G/thread/$A1"; e2=$ST; s2=$(has 'a4-body-marker' && echo yes || echo no)
-[ "$e1" = 200 ] && [ "$s1" = no ] && [ "$e2" = 200 ] && [ "$s2" = no ] && pass H05 hidden "guest list and whole-thread page leave the hidden article out" \
-  || fail H05 hidden "guest list and whole-thread page leave the hidden article out" "list=$e1 subject=$s1 thread=$e2 body=$s2"
+# positive anchors: the visible root's subject on the list, its body on the thread page
+fetch "$BASE$G?expand=all"; e1=$ST; s1=$(has 'Secret reply to hide' && echo yes || echo no); v1=$(has 'Thread alpha' && echo yes || echo no)
+fetch "$BASE$G/thread/$A1"; e2=$ST; s2=$(has 'a4-body-marker' && echo yes || echo no); v2=$(has 'a1-body-marker' && echo yes || echo no)
+[ "$e1" = 200 ] && [ "$s1" = no ] && [ "$v1" = yes ] && [ "$e2" = 200 ] && [ "$s2" = no ] && [ "$v2" = yes ] \
+  && pass H05 hidden "guest list and whole-thread page leave the hidden article out (visible ones shown)" \
+  || fail H05 hidden "guest list and whole-thread page leave the hidden article out" "list=$e1 hidden_subject=$s1 visible_subject=$v1 thread=$e2 hidden_body=$s2 root_body=$v2"
 fetch "$BASE$G/threads/$A1" -b "$JAR_ADMIN"
 [ "$ST" = 200 ] && has 'Secret reply to hide' && pass H06 hidden "admin thread view shows the hidden article" \
   || fail H06 hidden "admin thread view shows the hidden article" "status=$ST"
@@ -527,22 +545,33 @@ fetch "$BASE/favorites" -b "$JAR_USER"
   || fail F08 favorites "GET /favorites lists the user's favorites" "status=$ST"
 
 # ---------------------------------------------------------------- admin tabs
+# each tab template is <section id="TAB"> with <h1 id="TAB-title"> (admin_modular.html); an unknown
+# tab renders "Unknown admin section"
 for t in settings providers newsgroups sections sitenews users spam apitokens nntpusers aimodels stats crons postqueue; do
-  c=$(code -b "$JAR_ADMIN" "$BASE/admin?tab=$t")
-  [ "$c" = 200 ] && pass "A-$t" admin "/admin?tab=$t answers 200" || fail "A-$t" admin "/admin?tab=$t answers 200" "status=$c"
+  fetch "$BASE/admin?tab=$t" -b "$JAR_ADMIN"
+  unk=$(has 'Unknown admin section' && echo yes || echo no); mk=$(has "id=\"$t-title\"" && echo yes || echo no)
+  [ "$ST" = 200 ] && [ "$unk" = no ] && [ "$mk" = yes ] && pass "A-$t" admin "/admin?tab=$t renders its tab" \
+    || fail "A-$t" admin "/admin?tab=$t renders its tab" "status=$ST unknown_section=$unk marker_${t}-title=$mk"
 done
-for p in /admin/peers /admin/peers/stats; do
-  c=$(code -b "$JAR_ADMIN" "$BASE$p")
-  [ "$c" = 200 ] && pass "A-${p#/admin/}" admin "$p answers 200" || fail "A-${p#/admin/}" admin "$p answers 200" "status=$c"
+for pm in "/admin/peers peers-title" "/admin/peers/stats peer-stats-title"; do
+  p=${pm% *}; m=${pm#* }
+  fetch "$BASE$p" -b "$JAR_ADMIN"
+  [ "$ST" = 200 ] && has "id=\"$m\"" && pass "A-${p#/admin/}" admin "$p renders its page" \
+    || fail "A-${p#/admin/}" admin "$p renders its page" "status=$ST marker_$m=$(has "id=\"$m\"" && echo yes || echo no)"
 done
-c1=$(code -b "$JAR_USER" "$BASE/admin?tab=users"); c2=$(code "$BASE/admin?tab=users")
-[ "$c1" != 200 ] && [ "$c2" != 200 ] && pass A-denied admin "/admin is not served to a user or a guest" \
-  || fail A-denied admin "/admin is not served to a user or a guest" "user=$c1 guest=$c2"
+# requireAdminAuth: a guest goes to /login, a logged-in non-admin to /profile (303 both)
+c1=$(curl -s -o /dev/null -D "$HDRS" -w '%{http_code}' -b "$JAR_USER" "$BASE/admin?tab=users"); l1=$(hdr Location)
+c2=$(curl -s -o /dev/null -D "$HDRS" -w '%{http_code}' "$BASE/admin?tab=users"); l2=$(hdr Location)
+[ "$c1" = 303 ] && [ "$l1" = /profile ] && [ "$c2" = 303 ] && [ "$l2" = /login ] \
+  && pass A-denied admin "/admin: user 303 to /profile, guest 303 to /login" \
+  || fail A-denied admin "/admin: user 303 to /profile, guest 303 to /login" "user=$c1 location=$l1 guest=$c2 location=$l2"
 
 # ---------------------------------------------------------------- shell, stats, logo
 fetch "$BASE/stats"
-[ "$ST" = 200 ] && ! has 'System Features' && ! has 'All systems operational' && pass P01 pages "/stats without the System Features block" \
-  || fail P01 pages "/stats without the System Features block" "status=$ST"
+# positive anchors: the section headings only stats.html renders
+[ "$ST" = 200 ] && has 'id="stats-groups"' && has 'id="stats-server"' && ! has 'System Features' && ! has 'All systems operational' \
+  && pass P01 pages "/stats renders its sections, without the System Features block" \
+  || fail P01 pages "/stats renders its sections, without the System Features block" "status=$ST stats-groups=$(has 'id="stats-groups"' && echo yes || echo no) features=$(has 'System Features' && echo yes || echo no)"
 shellbad() { # prints what branding the header/title of the last fetch still carries
   local hb tb
   hb=$(header_block); tb=$(grep -o '<title>[^<]*</title>' "$BODY" | head -1)
@@ -551,6 +580,7 @@ shellbad() { # prints what branding the header/title of the last fetch still car
     printf %s "$tb" | grep -qF -- "$w" && printf ' title:%s' "$w"
   done
   [ -n "$hb" ] || printf ' no-header'
+  [ -n "$tb" ] || printf ' no-one-line-title'
 }
 fetch "$BASE/"; b1=$(shellbad); s1=$ST
 fetch "$BASE$G"; b2=$(shellbad); s2=$ST
