@@ -1007,22 +1007,19 @@ func runPass(proc *processor.Processor, pool *nntp.Pool, bq *processor.BatchQueu
 		if isFollowUp {
 			// The follow-up ranges (from the progress the first range wrote; its ARTICLE
 			// retries ran before it) run as a pipeline: a producer lists the next range
-			// with XHDR while the current one downloads (chunks holds one listed range),
-			// and the ranges download and commit in order. A listed range not downloaded
-			// (stop, error, a range that did not move the progress) is dropped: the next
-			// run lists it again.
+			// with XHDR while the current one downloads (one range ahead: chunks is
+			// unbuffered), and the ranges download and commit in order. A listed range not
+			// downloaded (stop, error, a range that did not move the progress) is dropped:
+			// the next run lists it again. The worker does not wait for a listing in flight:
+			// the producer ends once its XHDR returns.
 			type listedRange struct {
 				start, end int64
 				lines      []nntp.HeaderLine
 				stats      nntp.XHdrRangeStats
 				err        error
 			}
-			chunks, stop := make(chan *listedRange, 1), make(chan struct{})
-			defer func() {
-				close(stop)
-				for range chunks { // joins the producer: it closes chunks when it returns
-				}
-			}()
+			chunks, stop := make(chan *listedRange), make(chan struct{})
+			defer close(stop) // the producer sends only while the consumer receives
 			go func(start, end, done int64) {
 				defer close(chunks)
 				for {
@@ -1057,7 +1054,15 @@ func runPass(proc *processor.Processor, pool *nntp.Pool, bq *processor.BatchQueu
 					}
 				}
 			}(groupInfo.FetchStart, groupInfo.FetchEnd, done)
-			for c := range chunks {
+			for {
+				var c *listedRange
+				select {
+				case c = <-chunks: // nil once the producer is done
+				case <-common.ShutdownChan:
+				}
+				if c == nil {
+					return nil, common.WantShutdown()
+				}
 				if common.WantShutdown() || db.IsDBshutdown() {
 					return nil, true
 				}
@@ -1077,11 +1082,22 @@ func runPass(proc *processor.Processor, pool *nntp.Pool, bq *processor.BatchQueu
 					return nil, false
 				}
 				// the next listed range starts after this one: only go on if its progress is written
-				if cursor, err := progressDB.GetLastArticle(providerName, groupInfo.Name); err != nil || cursor < c.start {
+				cursor, err := progressDB.GetLastArticle(providerName, groupInfo.Name)
+				if err != nil {
+					log.Printf("[FETCHER]: '%s': no follow-up range: %v", groupInfo.Name, err)
 					return nil, false
 				}
+				if cursor < c.start {
+					return nil, false
+				}
+				mux.Lock()
+				rangesRun[groupInfo.Name]++
+				n := rangesRun[groupInfo.Name]
+				mux.Unlock()
+				if n%rangeLogEvery == 0 {
+					log.Printf("[FETCHER]: '%s': %d ranges in this run, at %d of %d", groupInfo.Name, n, cursor, groupInfo.Last)
+				}
 			}
-			return nil, false
 		}
 		/*
 			realMem, err := getRealMemoryUsage()

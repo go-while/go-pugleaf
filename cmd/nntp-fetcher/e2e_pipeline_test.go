@@ -10,6 +10,8 @@ package main
 
 import (
 	"bufio"
+	"bytes"
+	"context"
 	"fmt"
 	"io"
 	"net"
@@ -18,6 +20,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 
 	"github.com/go-while/go-pugleaf/internal/database"
@@ -149,5 +152,74 @@ func TestE2EFetchPipelineListsAhead(t *testing.T) {
 	}
 	if got := e.srv.Count("ARTICLE"); got != pgE2EArticles {
 		t.Errorf("%d ARTICLE commands, want %d", got, pgE2EArticles)
+	}
+}
+
+// A SIGTERM while the listing of the next range hangs at the provider (XHDR 21-30 gets no reply
+// until the test ends): the fetcher still exits, it does not wait for the listing in flight, and
+// no range after the shutdown is downloaded. Hang guard only.
+func TestE2EFetchPipelineStopDuringListing(t *testing.T) {
+	if testing.Short() {
+		t.Skip("-short: builds and runs the fetcher binary")
+	}
+	if euid := os.Geteuid(); euid >= 0 && euid < 1000 {
+		t.Skipf("skipping: OpenDatabase refuses euid %d (< 1000)", euid)
+	}
+	if _, err := exec.LookPath("go"); err != nil {
+		t.Skipf("go tool not found: %v", err)
+	}
+	host, hostErr := routeE2EHostname()
+	if hostErr != nil {
+		t.Skipf("no usable -nntphostname (set PUGLEAF_E2E_HOST): %v", hostErr)
+	}
+	bin := proc.GoBuild(t, "", "github.com/go-while/go-pugleaf/cmd/nntp-fetcher", "-X main.appVersion=e2e-test")
+	var (
+		once    sync.Once
+		started = make(chan *os.Process, 1)
+		signals = make(chan error, 1) // the result of the one SIGTERM
+		done    = make(chan struct{}) // test end: the stalled XHDR returns
+	)
+	hook := func(conn int, group, field string, lines []string) []string {
+		if len(lines) > 0 && strings.HasPrefix(lines[0], "21 ") {
+			once.Do(func() { signals <- (<-started).Signal(syscall.SIGTERM) })
+			<-done
+		}
+		return lines
+	}
+	e := pgE2EStart(t, bin, host, fakeserver.StoreOptions{HdrLines: hook})
+	t.Cleanup(func() { close(done) })
+	ctx, cancel := context.WithTimeout(context.Background(), routeE2EWait)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, e.bin, e.args("-fetch-articles-per-group", "0")...)
+	cmd.Dir = e.run
+	var out bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &out, &out
+	if err := cmd.Start(); err != nil {
+		t.Fatalf("start the fetcher: %v", err)
+	}
+	started <- cmd.Process
+	werr := cmd.Wait()
+	if ctx.Err() != nil {
+		t.Fatalf("the fetcher did not end within %v after SIGTERM during a stalled listing\n%s", routeE2EWait, routeE2ETail(out.String(), 60))
+	}
+	select {
+	case err := <-signals:
+		if err != nil {
+			t.Fatalf("SIGTERM: %v", err)
+		}
+	default:
+		t.Fatalf("XHDR 21-30 was never sent (no SIGTERM)\n%s", routeE2ETail(out.String(), 60))
+	}
+	t.Logf("fetcher exit after SIGTERM: %v", werr)
+	routeE2EContains(t, out.String(), "sigChan received shutdown signal")
+	if p := e.progress(t); p != 10 && p != 20 {
+		t.Errorf("progress %d, want 10 or 20 (the end of a committed range)", p)
+	}
+	for _, id := range routeE2EArticleIDs(e.srv.Lines()) {
+		for i := 21; i <= pgE2EArticles; i++ {
+			if id == routeE2EArticle("p", pgE2EGroup, i).MessageID {
+				t.Errorf("ARTICLE %s fetched: a range after the shutdown was downloaded", id)
+			}
+		}
 	}
 }
