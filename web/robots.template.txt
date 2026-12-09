@@ -92,10 +92,16 @@ User-agent: YandexAdditionalBot
 User-agent: YouBot
 Disallow: /
 
-# Every other crawler: group pages, thread views, article and message-id pages stay crawlable;
-# the reader's list-state variants (?open=, ?expand=, flat-list cursor pages ?cdate=&cursor=)
-# and its fragments (?pane=, /nav/) are skipped. The * wildcard is RFC 9309 syntax, honoured
-# by Google, Bing and Yandex. A key can come first (?key=) or later (&key=) in a query.
+# Every other crawler. Skipped: URLs with one of the query keys pane, open, expand, sort,
+# order, view, cdate or cursor, and everything under /nav/. Crawlable: everything else, among
+# it group pages and their threads-view pages (?page=N, the way to older threads), thread
+# views, article and message-id pages and the whole-thread pages.
+# The flat list's cursor pages (?cdate=...&cursor=...) are skipped too, so in a group without
+# a thread index (imported with -no-threading, flat list only) a crawler reaches the articles
+# past the newest 100 only through the older/newer links of the article pages, one hop per
+# article. The webserver serves no sitemap (/sitemap.xml always answers 404).
+# The * wildcard is RFC 9309 syntax, honoured by Google, Bing and Yandex. A key can come
+# first (?key=) or later (&key=) in a query.
 User-agent: *
 Disallow: /*?pane=
 Disallow: /*&pane=
@@ -103,6 +109,12 @@ Disallow: /*?open=
 Disallow: /*&open=
 Disallow: /*?expand=
 Disallow: /*&expand=
+Disallow: /*?sort=
+Disallow: /*&sort=
+Disallow: /*?order=
+Disallow: /*&order=
+Disallow: /*?view=
+Disallow: /*&view=
 Disallow: /*?cdate=
 Disallow: /*&cdate=
 Disallow: /*?cursor=

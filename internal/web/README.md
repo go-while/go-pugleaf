@@ -95,8 +95,10 @@ thread the reply belongs to.
 pane (`writeTemplateSet` without the shell), after the same access and hidden-article checks.
 `reader.js` uses them for twisties, sorts, views, pagers and opening articles, and keeps the address bar
 in step (`pushState`/`popstate`). Fragments and `/nav/tree` send `X-Robots-Tag: noindex` and
-`Cache-Control: private, no-store`. Reader pages with `open=` or `expand=` carry `<meta name="robots"
-content="noindex, follow">`; every reader page names its canonical URL (`rel=canonical`).
+`Cache-Control: private, no-store`. Group pages and article/message-id pages with `open=` or `expand=`
+carry `<meta name="robots" content="noindex, follow">`; a thread view with them does not (`renderReader`
+gets `noIndex` false there). `reader.html` names the canonical URL (`rel=canonical`) of the group,
+thread-view and article/message-id pages; the whole-thread page has none.
 
 **Keyboard** (`reader.js`): the list is a `role="treegrid"` with a roving tabindex: arrow keys, Page
 Up/Down, Home/End, Right/Left expand and collapse, Enter opens the article; `n` / `p` open the next or
@@ -146,9 +148,10 @@ rows can also be dragged.
 
 `web_favorites.go`: `POST /favorites/add`, `/remove`, `/move` (`dir=up|down`), `/reorder` (`order`) and
 `/import` (`groups`, at most 500 names). Without a session a POST redirects to the login page and writes
-nothing; a group must exist and be active (any existing group for admins). Each POST answers 303 to its
-`return` field through `safeRedirect`, with `?fav=full` when the list is full and `?fav_imported=1` after
-an import, never a flash. After login `favorites.js` offers to import the browser's favorites that are
+nothing (303 to `/login?redirect=...`); a group must exist and be active (any existing group for
+admins). A successful POST answers 303 to its `return` field through `safeRedirect`, with `?fav=full`
+when the list is full and `?fav_imported=1` after an import, never a flash. A group the viewer may not
+open gets the 404 page, a failed database write the 500 page, and a bad `dir` or too many names 400. After login `favorites.js` offers to import the browser's favorites that are
 not on the server yet; the browser list is only cleared when the user chooses "Forget them".
 
 ## Server and routing
@@ -174,7 +177,8 @@ no other host.
 
 Routes with a literal first segment (`/groups`, `/favorites`, `/nav`, `/admin`, ...) win over the section
 routes (`/{section}/...`), which live in the router's fallback mux. A section named like one of these
-paths can never be opened: it is not linked, and the start-up log warns about it.
+paths can never be opened: it is not linked, and each load of the sections cache (at start-up and after
+every change in Admin > Sections) logs a warning about it.
 
 ## Auth, sessions and users
 
@@ -233,8 +237,8 @@ imports a threaded and a `-no-threading` group from generated mbox files, starts
 the reader URLs, fragments, legacy redirects, hidden articles, favorites (including a cross-site POST),
 the admin tabs, the shell and the removed files over HTTP with curl. Run it on a test host only, never on
 the workstation, from the checkout: `bash scripts/test-web-redesign.sh`. `DATA` (default
-`./data-test-webui`; it must be `./data-test-<name>`, one level below the checkout) is the scratch root,
-removed on exit unless `KEEP=1`; `PORT` (default 18970; 11980 is refused, and so is a port where
+`./data-test-webui`; it must be `./data-test-<name>`, one level below the checkout) is the scratch root:
+the script deletes it at the start (anything already in it is lost) and again on exit unless `KEEP=1`; `PORT` (default 18970; 11980 is refused, and so is a port where
 something already answers) is the web port; `NNTPHOST` overrides the resolvable host name it looks for.
 It needs `go`, `curl`, `timeout`, `getent` and `script` (util-linux) or `python3` (`sqlite3` is
 optional), prints PASS/FAIL per check and a summary, and exits with the number of failures (at most

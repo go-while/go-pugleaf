@@ -124,8 +124,9 @@ on every request while editing templates.
 - **Removed files.** The old themes and the old tree view are gone from the binary:
   `/static/theme-rocksolid.css`, `/static/theme-switcher.js`, `/static/theme-bootstrap.css`,
   `/static/js/thread-tree.js`, `/static/css/thread-tree.css`, `/static/icons.html`, everything under
-  `/static/fonts/`, and the `/demo/thread-tree` page. They answer 404; a custom page or proxy rule
-  that links to them must be changed.
+  `/static/fonts/`, and the `/demo/thread-tree` page. The static files answer 404; `/demo/thread-tree`
+  answers 301 to `/demo/thread-tree/`, which answers 404. A custom page or proxy rule that links to
+  them must be changed.
 - **CSP.** The webserver sends `Content-Security-Policy` on every response
   (`contentSecurityPolicy` in `internal/web/webserver_core_routes.go`), together with
   `X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff` and
@@ -146,20 +147,33 @@ on every request while editing templates.
 - **`/robots.txt`** is the file `web/robots.txt` below the **working directory**, when it exists at
   start-up (a restart is needed after creating or removing it; edits to an existing file apply at
   once, it is read on every request). Without it the answer is `User-agent: *` / `Disallow:`, which
-  allows everything. `/sitemap.xml` answers 404.
+  allows everything. The webserver serves no sitemap: `/sitemap.xml` always answers 404 and reads no
+  file.
 - **`web/robots.template.txt`** is a starting point: copy it to `web/robots.txt`. It shuts out a list
-  of AI and scraper bots completely and asks every other crawler to skip the reader's state variants:
-  the `?pane=` fragments, the `?open=` and `?expand=` list states, the flat list's cursor pages
-  (`?cdate=...&cursor=...`) and the sidebar fragments under `/nav/`. Group pages, thread views,
-  article and message-id pages and the whole-thread pages stay crawlable. The rules use the `*`
-  wildcard of RFC 9309, which Google, Bing and Yandex honour; a crawler without wildcard support reads
-  those rules as plain path prefixes that match nothing, and still sees the noindex markers below.
+  of AI and scraper bots completely. Every other crawler is asked to skip URLs whose query has one of
+  the keys `pane`, `open`, `expand`, `sort`, `order`, `view`, `cdate` or `cursor`, and everything under
+  `/nav/`. Everything else stays crawlable, among it group pages and their threads-view pages
+  (`?page=N`, the way to older threads), thread views, article and message-id pages and the
+  whole-thread pages. The `sort` rule also covers the sort buttons of `/hierarchies` and
+  `/hierarchy/...` (their default order and `?page=` links stay crawlable); the `view` rule covers the
+  target of the old `/groups/{g}/threads` redirect (`?view=threads`), while `/groups/{g}` itself stays
+  crawlable. The rules use the `*` wildcard of RFC 9309, which Google, Bing and Yandex honour; a
+  crawler without wildcard support reads those rules as plain path prefixes that match nothing, and
+  still sees the noindex markers below.
+- **Groups without a thread index.** The template skips the flat list's cursor pages
+  (`?cdate=...&cursor=...`). In a group imported with `-no-threading`, whose reader shows only the flat
+  list, a crawler therefore reaches the articles past the newest 100 only through the older/newer links
+  of the article pages, one hop per article. Remove the `cdate`/`cursor` lines if that is too slow for
+  you.
 - Independently of robots.txt, the reader marks what should not be indexed: fragments (`?pane=list`,
   `?pane=article`) and `/nav/tree` send `X-Robots-Tag: noindex` and `Cache-Control: private,
-  no-store` (their content depends on the viewer, so no proxy may store them); pages with `?open=` or
-  `?expand=` carry `<meta name="robots" content="noindex, follow">`. Every reader page names its
-  canonical URL: an article's is `/groups/{g}/articles/{n}` without list state, also on its
-  message-id URL.
+  no-store` (their content depends on the viewer, so no proxy may store them); group pages
+  (`/groups/{g}`) and article and message-id pages with `?open=` or `?expand=` carry
+  `<meta name="robots" content="noindex, follow">` (a thread view `/groups/{g}/threads/{root}` with
+  those parameters does not). The group, thread-view, article and message-id pages name their
+  canonical URL (`rel=canonical`): an article's is `/groups/{g}/articles/{n}` without list state, also
+  on its message-id URL; a thread view's is `/groups/{g}/threads/{root}`. The whole-thread page
+  `/groups/{g}/thread/{root}` has no canonical link.
 
 ## Old links (301)
 
@@ -187,7 +201,8 @@ articles; and `/groups/{g}?cursor=N` without the `cdate=` key that the reader's 
 the flat list at the newest article.
 
 The paths `/favorites` and `/nav` are built in now. A section with one of these names cannot be opened
-any more: it is no longer linked, and the webserver logs at start-up
+any more: it is no longer linked, and the webserver logs this at start-up and again whenever the
+sections are changed in Admin > Sections (each reload of the sections cache):
 
 ```
 [WEB]: Warning: section 'nav' is shadowed by the built-in path /nav and cannot be opened: rename it in Admin > Sections
