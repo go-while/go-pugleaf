@@ -1,211 +1,72 @@
 {{template "base.html" .}}
 
 {{define "breadcrumb"}}
-<nav aria-label="breadcrumb">
+<nav aria-label="Breadcrumb">
     <ol class="breadcrumb">
-        <li class="breadcrumb-item"><a href="/" class="text-decoration-none">Home</a></li>
-        <li class="breadcrumb-item"><a href="/sections" class="text-decoration-none">Sections</a></li>
+        <li class="breadcrumb-item"><a href="/">Home</a></li>
+        <li class="breadcrumb-item"><a href="/sections">Sections</a></li>
         <li class="breadcrumb-item active" aria-current="page">{{.Section.DisplayName}}</li>
     </ol>
 </nav>
 {{end}}
 
 {{define "content"}}
-<!-- Section Header -->
- <!--
-<div class="row mb-4">
-    <div class="col-12">
-        <div class="card">
-            <div class="card-header bg-primary text-white">
-                <h5 class="card-title mb-0">
-                    <i class="bi bi-folder me-2"></i>{{.Section.DisplayName}}
-                </h5>
-            </div>
-            <div class="card-body">
-                <p class="card-text">{{.Section.Description}}</p>
-                <div class="row">
-                    <div class="col-md-6">
-                        <small class="text-muted">
-                            <strong>Section:</strong> {{.Section.Name}}
-                        </small>
-                    </div>
-                    <div class="col-md-6 text-md-end">
-                        <small class="text-muted">
-                            <strong>Total Groups:</strong> {{.TotalGroups}}
-                        </small>
-                    </div>
-                </div>
-            </div>
-        </div>
+<div class="pl-page-head">
+    <div>
+        <h1>{{.Section.DisplayName}}</h1>
+        <p class="pl-page-sub">
+            {{- if .Section.Description}}{{.Section.Description}} &middot; {{end -}}
+            <span class="pl-badge">{{.TotalGroups}}</span> newsgroups
+        </p>
     </div>
-</div>
--->
-
-<!-- Section Navigation -->
-<!--
-{{if .AvailableSections}}
-<div class="row mb-4">
-    <div class="col-12">
-        <div class="card">
-            <div class="card-header bg-secondary text-white">
-                <h6 class="card-title mb-0">
-                    <i class="bi bi-list me-2"></i>Other Sections
-                </h6>
-            </div>
-            <div class="card-body">
-                <div class="btn-group flex-wrap" role="group">
-                    {{range .AvailableSections}}
-                    <a href="/{{.Name}}" class="btn btn-outline-secondary btn-sm">
-                        {{.DisplayName}}
-                    </a>
-                    {{end}}
-                </div>
-            </div>
-        </div>
-    </div>
-</div>
-{{end}}
--->
-
-<!-- Groups in Section -->
-<div class="row">
-    <div class="col-12">
-        <div class="card">
-            <div class="card-header bg-secondary text-white d-flex justify-content-between align-items-center">
-                <h6 class="card-title mb-0">
-                    <i class="bi bi-collection me-2"></i>{{.TotalGroups}} Newsgroups in {{.Section.DisplayName}}
-                </h6>
-                <div class="d-flex align-items-center gap-3">
-                    <div class="dropdown">
-                        <button class="btn btn-outline-light btn-sm dropdown-toggle" type="button" id="sortDropdown" data-bs-toggle="dropdown" aria-expanded="false">
-                            <i class="bi bi-sort-down me-1"></i>Sort By
-                        </button>
-                        <ul class="dropdown-menu" aria-labelledby="sortDropdown">
-                            <li><a class="dropdown-item{{if eq .SortBy "activity"}} active{{end}}" href="?sort=activity">Last Activity</a></li>
-                            <li><a class="dropdown-item{{if eq .SortBy "name"}} active{{end}}" href="?sort=name">Name A-Z</a></li>
-
-                            <!--
-                                NOTE: "Default Order" option commented out because currently all newsgroups
-                                in sections have sort_order=0 (hardcoded in AssignNewsgroupHandler).
-                                There's no admin interface to set custom sort orders for newsgroups within sections.
-                                Both "Default Order" and "Name A-Z" would produce identical alphabetical results.
-                                Keep this for potential future implementation of manual newsgroup ordering within sections.
-                            -->
-                            <!--<li><a class="dropdown-item{{if eq .SortBy "sort_order"}} active{{end}}" href="?sort=sort_order">Default Order</a></li>-->
-
-                        </ul>
-                    </div>
-                </div>
-            </div>
-            <div class="card-body">
-                {{if .Groups}}
-                <div class="table-responsive">
-                    <table class="table table-hover">
-                        <thead>
-                            <tr>
-                                <th>Newsgroup</th>
-                                <th>Description</th>
-                                <th class="text-end">Activity</th>
-                                <!--<th class="text-end">Sort Order</th>-->
-                                <!--<th class="text-center">Actions</th>-->
-                            </tr>
-                        </thead>
-                        <tbody>
-                            {{range .Groups}}
-                            <tr {{if .IsCategoryHeader}}class="table-warning"{{end}}>
-                                <td>
-                                    <a href="/groups/{{.NewsgroupName}}/threads" class="text-decoration-none">
-                                        <i class="bi bi-newspaper me-2"></i>{{.NewsgroupName}}
-                                    </a>
-                                    <!--
-                                    {{if .IsCategoryHeader}}
-                                        <strong><i class="bi bi-folder-fill me-2"></i>{{.NewsgroupName}}</strong>
-                                    {{else}}
-                                        <a href="/{{$.Section.Name}}/{{.NewsgroupName}}/" class="text-decoration-none">
-                                            <i class="bi bi-newspaper me-2"></i>{{.NewsgroupName}}
-                                        </a>
-                                    {{end}}
-                                    -->
-                                </td>
-                                <td>
-                                    {{if .GroupDescription}}
-                                        {{.GroupDescription}}
-                                    {{else}}
-                                        <!--<span class="text-muted">No description available</span>-->
-                                    {{end}}
-                                </td>
-                                <td class="text-end">
-                                    {{if not .IsCategoryHeader}}
-                                        <div class="d-flex flex-column align-items-end">
-                                            <small class="text-muted mb-1">
-                                                <i class="bi bi-file-text me-1"></i><span class="badge bg-secondary">{{.MessageCount}} articles</span>
-                                            </small>
-                                            <div class="text-muted small">
-                                                {{.PrintLastActivity}}
-                                            </div>
-                                        </div>
-                                    {{end}}
-                                </td>
-                                <!--
-                                <td class="text-end">
-                                    <small class="text-muted">{{.SortOrder}}</small>
-                                </td>
-                                <td class="text-center">
-                                    {{if not .IsCategoryHeader}}
-                                        <a href="/{{$.Section.Name}}/{{.NewsgroupName}}/" class="btn btn-outline-primary btn-sm">
-                                            <i class="bi bi-eye me-1"></i>View
-                                        </a>
-                                    {{end}}
-                                </td>
-                                -->
-                            </tr>
-                            {{end}}
-                        </tbody>
-                    </table>
-                </div>
-
-                <!-- Pagination -->
-                {{if .Pagination}}
-                    {{template "pagination" .}}
-                {{end}}
-
-                {{else}}
-                <div class="alert alert-info" role="alert">
-                    <i class="bi bi-info-circle me-2"></i>
-                    <strong>No groups found</strong> in this section.
-                </div>
-                {{end}}
-            </div>
-        </div>
-    </div>
+    <nav class="pl-toolbar" aria-label="Sort groups">
+        <span class="pl-muted small">Sort:</span>
+        <a href="?sort=activity" class="pl-btn pl-btn-sm{{if eq .SortBy "activity"}} pl-btn-primary{{end}}"{{if eq .SortBy "activity"}} aria-current="true"{{end}}>Last activity</a>
+        <a href="?sort=name" class="pl-btn pl-btn-sm{{if eq .SortBy "name"}} pl-btn-primary{{end}}"{{if eq .SortBy "name"}} aria-current="true"{{end}}>Name</a>
+        {{/* No "Default order" (?sort=sort_order): every newsgroup in a section has sort_order 0
+             (AssignNewsgroupHandler), so it would equal Name. */}}
+    </nav>
 </div>
 
-<!-- Quick Actions -->
-<div class="row mt-4">
-    <div class="col-12">
-        <div class="card">
-            <div class="card-header bg-light">
-                <h6 class="card-title mb-0">
-                    <i class="bi bi-lightning me-2"></i>Quick Actions
-                </h6>
-            </div>
-            <div class="card-body">
-                <div class="d-grid gap-2 d-md-flex">
-                    <a href="/groups" class="btn btn-primary">
-                        <i class="bi bi-collection me-2"></i>All Groups
-                    </a>
-                    <a href="/search" class="btn btn-secondary">
-                        <i class="bi bi-search me-2"></i>Search
-                    </a>
-                    <a href="/stats" class="btn btn-info">
-                        <i class="bi bi-bar-chart me-2"></i>Statistics
-                    </a>
-                    <a href="/" class="btn btn-outline-secondary">
-                        <i class="bi bi-house me-2"></i>Home
-                    </a>
-                </div>
-            </div>
-        </div>
+<section class="pl-panel" aria-label="Newsgroups in {{.Section.DisplayName}}">
+    {{- if .Groups}}
+    <div class="pl-table-wrap">
+        <table class="pl-table">
+            <thead>
+                <tr>
+                    <th scope="col">Newsgroup</th>
+                    <th scope="col" class="num">Articles</th>
+                    <th scope="col" class="num">Last activity</th>
+                </tr>
+            </thead>
+            <tbody>
+                {{- range .Groups}}
+                <tr>
+                    <td>
+                        <a href="/groups/{{.NewsgroupName}}/threads" class="fw-semibold">{{.NewsgroupName}}</a>
+                        {{- if .GroupDescription}}<div class="pl-muted small">{{.GroupDescription}}</div>{{end}}
+                    </td>
+                    {{- if .IsCategoryHeader}}
+                    <td class="num"></td>
+                    <td class="num"></td>
+                    {{- else}}
+                    <td class="num">{{.MessageCount}}</td>
+                    <td class="num pl-muted">{{.PrintLastActivity}}</td>
+                    {{- end}}
+                </tr>
+                {{- end}}
+            </tbody>
+        </table>
     </div>
-</div>
+    {{- else}}
+    <div class="pl-empty">
+        <i class="bi bi-inbox d-block fs-3 mb-2" aria-hidden="true"></i>
+        No newsgroups in this section yet.
+    </div>
+    {{- end}}
+</section>
+
+{{- if .Groups}}
+{{template "pagination" .}}
+{{- end}}
 {{end}}

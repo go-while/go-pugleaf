@@ -1,111 +1,74 @@
 {{template "base.html" .}}
 
 {{define "breadcrumb"}}
-<nav aria-label="breadcrumb">
+<nav aria-label="Breadcrumb">
     <ol class="breadcrumb">
-        <li class="breadcrumb-item"><a href="/" class="text-decoration-none">Home</a></li>
-        <li class="breadcrumb-item"><a href="/hierarchies" class="text-decoration-none">Hierarchies</a></li>
+        <li class="breadcrumb-item"><a href="/">Home</a></li>
+        <li class="breadcrumb-item"><a href="/hierarchies">Hierarchies</a></li>
         <li class="breadcrumb-item active" aria-current="page">{{.HierarchyName}}</li>
     </ol>
 </nav>
 {{end}}
 
 {{define "content"}}
-<!-- Navigation Menu -->
-<!--
-<div class="row mb-4">
-    <div class="col-12">
-        <div class="card">
-            <div class="card-header bg-primary text-white">
-                <h5 class="card-title mb-0">
-                    <i class="bi bi-diagram-3 me-2"></i>Hierarchy: {{.HierarchyName}}
-                </h5>
-            </div>
-            <div class="card-body">
-                <div class="btn-group" role="group" aria-label="Navigation">
-                    <a href="/hierarchies" class="btn btn-outline-secondary">
-                        <i class="bi bi-arrow-left me-1"></i>Back to Hierarchies
-                    </a>
-                    <a href="/groups" class="btn btn-outline-info">
-                        <i class="bi bi-collection me-1"></i>All Groups
-                    </a>
-                </div>
-            </div>
-        </div>
+<div class="pl-page-head">
+    <div>
+        <h1>{{.HierarchyName}}.*</h1>
+        {{- if .Pagination}}
+        <p class="pl-page-sub"><span class="pl-badge">{{.Pagination.TotalCount}}</span> groups in this hierarchy</p>
+        {{- end}}
+    </div>
+    <div class="pl-toolbar">
+        <nav class="pl-toolbar" aria-label="Sort groups">
+            <span class="pl-muted small">Sort:</span>
+            <a href="?sort=activity" class="pl-btn pl-btn-sm{{if eq .SortBy "activity"}} pl-btn-primary{{end}}"{{if eq .SortBy "activity"}} aria-current="true"{{end}}>Activity</a>
+            <a href="?sort=name" class="pl-btn pl-btn-sm{{if eq .SortBy "name"}} pl-btn-primary{{end}}"{{if eq .SortBy "name"}} aria-current="true"{{end}}>Name</a>
+        </nav>
+        <a href="/hierarchy/{{.HierarchyName}}" class="pl-btn pl-btn-sm"><i class="bi bi-diagram-3 me-1" aria-hidden="true"></i>Tree view</a>
     </div>
 </div>
--->
-{{if gt .Pagination.TotalCount 25}}
-{{template "pagination" .}}
-{{end}}
-<!-- Groups List -->
-<div class="row">
-    <div class="col-12">
-        <div class="card">
-            <div class="card-header bg-success text-white d-flex justify-content-between align-items-center">
-                <h5 class="card-title mb-0">
-                    <i class="bi bi-list me-2"></i>Groups in {{.HierarchyName}} Hierarchy</a>
-                </h5>
-                <div class="d-flex align-items-center gap-3">
-                    <div class="dropdown">
-                        <button class="btn btn-outline-light btn-sm dropdown-toggle" type="button" id="sortDropdown" data-bs-toggle="dropdown" aria-expanded="false">
-                            <i class="bi bi-sort-down me-1"></i>Sort By
-                        </button>
-                        <ul class="dropdown-menu" aria-labelledby="sortDropdown">
-                            <li><a class="dropdown-item{{if eq .SortBy "activity"}} active{{end}}" href="?sort=activity">Activity</a></li>
-                            <li><a class="dropdown-item{{if eq .SortBy "name"}} active{{end}}" href="?sort=name">Name A-Z</a></li>
-                        </ul>
-                    </div>
-                    <li><a class="btn btn-secondary" href="/hierarchy/{{.HierarchyName}}">Card View</a></li>
 
-                    {{if .Pagination}}
-                    <span class="badge bg-light text-dark">{{.Pagination.TotalCount}} total</span>
-                    {{end}}
-                </div>
-            </div>
-            <div class="card-body">
-                {{if .Groups}}
-                <div class="list-group list-group-flush">
-                    {{range .Groups}}
-                    <div class="list-group-item">
-                        <div class="d-flex w-100 justify-content-between align-items-start">
-                            <div class="flex-grow-1">
-                                <h6 class="mb-1">
-                                    <a href="/groups/{{.Name}}/threads" class="text-decoration-none">
-                                        <strong>{{.Name}}</strong>
-                                    </a>
-                                </h6>
-                                <p class="mb-1 text-muted">{{.Description}}</p>
-                            </div>
-                            <div class="d-flex flex-column align-items-end text-end">
-                                <small class="text-muted mb-1">
-                                    <i class="bi bi-file-text me-1"></i><span class="badge bg-secondary">{{.MessageCount}} | Last: #{{.LastArticle}}</span>
-                                </small>
-                                <div class="text-muted">
-                                    {{.PrintLastActivity}}
-                                </div>
-                            </div>
-                        </div>
-                    </div>
-                    {{end}}
-                </div>
-                {{else}}
-                <div class="alert alert-warning" role="alert">
-                    <h6 class="alert-heading">
-                        <i class="bi bi-exclamation-triangle me-2"></i>No Groups Found
-                    </h6>
-                    <p class="mb-3">No newsgroups found in the <strong>{{.HierarchyName}}</strong> hierarchy.</p>
-                    <a href="/hierarchies" class="btn btn-outline-primary btn-sm">
-                        <i class="bi bi-arrow-left me-1"></i>Back to Hierarchies
-                    </a>
-                </div>
-                {{end}}
-            </div>
-        </div>
-    </div>
-</div>
 {{if gt .Pagination.TotalCount 25}}
 {{template "pagination" .}}
 {{end}}
 
+<section class="pl-panel" aria-label="Groups">
+    {{- if .Groups}}
+    <div class="pl-table-wrap">
+        <table class="pl-table">
+            <thead>
+                <tr>
+                    <th scope="col">Newsgroup</th>
+                    <th scope="col" class="num">Articles</th>
+                    <th scope="col" class="num">Last article</th>
+                    <th scope="col" class="num">Last activity</th>
+                </tr>
+            </thead>
+            <tbody>
+                {{- range .Groups}}
+                <tr>
+                    <td>
+                        <a href="/groups/{{.Name}}/threads" class="fw-semibold">{{.Name}}</a>
+                        {{- if .Description}}<div class="pl-muted small">{{.Description}}</div>{{end}}
+                    </td>
+                    <td class="num">{{.MessageCount}}</td>
+                    <td class="num">{{if gt .LastArticle 0}}#{{.LastArticle}}{{else}}<span class="pl-muted">&ndash;</span>{{end}}</td>
+                    <td class="num pl-muted">{{.PrintLastActivity}}</td>
+                </tr>
+                {{- end}}
+            </tbody>
+        </table>
+    </div>
+    {{- else}}
+    <div class="pl-empty">
+        <i class="bi bi-inbox d-block fs-3 mb-2" aria-hidden="true"></i>
+        No newsgroups in the <strong>{{.HierarchyName}}</strong> hierarchy.
+        <div class="mt-2"><a href="/hierarchies" class="pl-btn pl-btn-sm"><i class="bi bi-arrow-left me-1" aria-hidden="true"></i>All hierarchies</a></div>
+    </div>
+    {{- end}}
+</section>
+
+{{if gt .Pagination.TotalCount 25}}
+{{template "pagination" .}}
+{{end}}
 {{end}}
