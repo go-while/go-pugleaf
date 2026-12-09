@@ -1,505 +1,249 @@
 {{define "admin_statistics"}}
 <!-- Statistics Tab -->
-<div class="tab-pane fade show active" id="stats" role="tabpanel" aria-labelledby="stats-tab">
+<section class="adm-tab" id="stats" aria-labelledby="stats-title">
+  <div class="pl-page-head">
+      <div>
+          <h1 id="stats-title"><i class="bi bi-bar-chart" aria-hidden="true"></i>Statistics</h1>
+          <p class="pl-page-sub">Counts, system info and the in-memory caches of this web server.</p>
+      </div>
+  </div>
+
   <!-- Statistics -->
-  <div class="row mt-3">
-      <div class="col-md-6">
-          <div class="card">
-              <div class="card-header bg-dark text-white">
-                  <h6 class="card-title mb-0">📊 Statistics</h6>
+  <div class="pl-panel">
+      <div class="pl-panel-head">
+          <h2><i class="bi bi-speedometer2" aria-hidden="true"></i>Overview</h2>
+      </div>
+      <div class="pl-panel-body">
+          <div class="adm-stats">
+              <div class="adm-stat">
+                  <span class="adm-stat-value">{{.TotalUsersCount}}</span>
+                  <span class="adm-stat-label">Total Users</span>
               </div>
-              <div class="card-body">
-                  <div class="row">
-                      <div class="col-3">
-                          <div class="text-center">
-                              <h4>{{.TotalUsersCount}}</h4>
-                              <small class="text-muted">Total Users</small>
-                          </div>
-                      </div>
-                      <div class="col-2">
-                          <div class="text-center">
-                              <h4>{{len .Newsgroups}}</h4>
-                              <small class="text-muted">Newsgroups</small>
-                          </div>
-                      </div>
-                      <div class="col-2">
-                          <div class="text-center">
-                              <h4>{{len .Providers}}</h4>
-                              <small class="text-muted">Providers</small>
-                          </div>
-                      </div>
-                      <div class="col-2">
-                          <div class="text-center">
-                              <h4>{{len .APITokens}}</h4>
-                              <small class="text-muted">API Tokens</small>
-                              <br><small class="text-success">({{.EnabledTokensCount}} enabled)</small>
-                          </div>
-                      </div>
-                      <div class="col-3">
-                          <div class="text-center">
-                              <h4>{{if .TotalAdminCount}}{{.TotalAdminCount}}{{else}}0{{end}}</h4>
-                              <small class="text-muted">Admin Users</small>
-                          </div>
-                      </div>
-                  </div>
-                  {{if .NNTPUsers}}
-                  <hr>
-                  <div class="row">
-                      <div class="col-4">
-                          <div class="text-center">
-                              <h4>{{len .NNTPUsers}}</h4>
-                              <small class="text-muted">NNTP Users</small>
-                          </div>
-                      </div>
-                      <div class="col-4">
-                          <div class="text-center">
-                              <h4>{{.ActiveNNTPUsers}}</h4>
-                              <small class="text-muted">Active NNTP</small>
-                          </div>
-                      </div>
-                      <div class="col-4">
-                          <div class="text-center">
-                              <h4>{{.PostingNNTPUsers}}</h4>
-                              <small class="text-muted">Can Post</small>
-                          </div>
-                      </div>
-                  </div>
-                  {{end}}
+              <div class="adm-stat">
+                  <span class="adm-stat-value">{{len .Newsgroups}}</span>
+                  <span class="adm-stat-label">Newsgroups</span>
               </div>
+              <div class="adm-stat">
+                  <span class="adm-stat-value">{{len .Providers}}</span>
+                  <span class="adm-stat-label">Providers</span>
+              </div>
+              <div class="adm-stat">
+                  <span class="adm-stat-value">{{len .APITokens}}</span>
+                  <span class="adm-stat-label">API Tokens ({{.EnabledTokensCount}} enabled)</span>
+              </div>
+              <div class="adm-stat">
+                  <span class="adm-stat-value">{{if .TotalAdminCount}}{{.TotalAdminCount}}{{else}}0{{end}}</span>
+                  <span class="adm-stat-label">Admin Users</span>
+              </div>
+              {{if .NNTPUsers}}
+              <div class="adm-stat">
+                  <span class="adm-stat-value">{{len .NNTPUsers}}</span>
+                  <span class="adm-stat-label">NNTP Users</span>
+              </div>
+              <div class="adm-stat">
+                  <span class="adm-stat-value">{{.ActiveNNTPUsers}}</span>
+                  <span class="adm-stat-label">Active NNTP</span>
+              </div>
+              <div class="adm-stat">
+                  <span class="adm-stat-value">{{.PostingNNTPUsers}}</span>
+                  <span class="adm-stat-label">Can Post</span>
+              </div>
+              {{end}}
           </div>
       </div>
-      <div class="col-md-6">
-          <div class="card">
-              <div class="card-header bg-dark text-white">
-                  <h6 class="card-title mb-0">ℹ️ System Info</h6>
-              </div>
-              <div class="card-body">
-                  <div class="row">
-                      <!-- TODO: Add actual system info -->
-                      <!--
-                          <p><strong>Server:</strong> <span class="text-success">Online</span></p>
-                          <p><strong>Database:</strong> <span class="text-success">Connected</span></p>
-                      -->
-                      <div class="col-12">
-                          <p><strong>Current User:</strong> {{if .CurrentUser}}{{.CurrentUser.Username}}{{else}}Unknown{{end}}</p>
-                          {{if .Uptime}}
-                          <p><strong>Uptime:</strong> {{.Uptime}}</p>
-                          {{end}}
-                          {{if .ActiveSessions}}
-                          <p><strong>Active Sessions:</strong> {{.ActiveSessions}}</p>
-                          {{end}}
-                      </div>
-                  </div>
-              </div>
-          </div>
+  </div>
+
+  <div class="pl-panel">
+      <div class="pl-panel-head">
+          <h2><i class="bi bi-info-circle" aria-hidden="true"></i>System Info</h2>
+      </div>
+      <div class="pl-panel-body">
+          <!-- TODO: Add actual system info -->
+          <!--
+              <p><strong>Server:</strong> <span class="text-success">Online</span></p>
+              <p><strong>Database:</strong> <span class="text-success">Connected</span></p>
+          -->
+          <dl class="adm-kv">
+              <dt>Current User</dt>
+              <dd>{{if .CurrentUser}}{{.CurrentUser.Username}}{{else}}Unknown{{end}}</dd>
+              {{if .Uptime}}
+              <dt>Uptime</dt>
+              <dd>{{.Uptime}}</dd>
+              {{end}}
+              {{if .ActiveSessions}}
+              <dt>Active Sessions</dt>
+              <dd>{{.ActiveSessions}}</dd>
+              {{end}}
+          </dl>
       </div>
   </div>
 
   <!-- Cache Statistics Row -->
   {{if .CacheStats}}
-  <div class="row mt-3">
+  <div class="adm-cache-grid">
       <!-- Newsgroup Cache -->
-      <div class="col-md-3">
-          {{if .NewsgroupCacheStats}}
-          <div class="card">
-              <div class="card-header bg-dark text-white">
-                  <h6 class="card-title mb-0">📁 Newsgroup Cache</h6>
-              </div>
-              <div class="card-body">
-                  <div class="row">
-                      <div class="col-6">
-                          <div class="text-center">
-                              <h4>{{.NewsgroupCacheStats.entries}}</h4>
-                              <small class="text-muted">Cached Pages</small>
-                          </div>
-                      </div>
-                      <div class="col-6">
-                          <div class="text-center">
-                              <h4>{{.NewsgroupCacheStats.max_entries}}</h4>
-                              <small class="text-muted">Max Pages</small>
-                          </div>
-                      </div>
-                  </div>
-                  <hr>
-                  <div class="row text-center">
-                      <div class="col-4">
-                          <h5>{{printf "%.1f" .NewsgroupCacheStats.hit_rate}}%</h5>
-                          <small class="text-muted">Hit Rate</small>
-                      </div>
-                      <div class="col-4">
-                          <h5>{{.NewsgroupCacheStats.hits}}</h5>
-                          <small class="text-muted">Cache Hits</small>
-                      </div>
-                      <div class="col-4">
-                          <h5>{{.NewsgroupCacheStats.misses}}</h5>
-                          <small class="text-muted">Cache Misses</small>
-                      </div>
-                  </div>
-                  <hr>
-                  <div class="row mt-2">
-                      <div class="col-6">
-                          <div class="text-center">
-                              <h5>{{.NewsgroupCacheStats.max_age}}</h5>
-                              <small class="text-muted">Max Age</small>
-                          </div>
-                      </div>
-                      <div class="col-6">
-                          <div class="text-center">
-                              <h5>{{.NewsgroupCacheStats.utilization_percent}}%</h5>
-                              <small class="text-muted">Utilization</small>
-                          </div>
-                      </div>
-                  </div>
-                  <div class="row mt-2">
-                      <div class="col-12 text-center">
-                          <h5>{{.NewsgroupCacheStats.size_human}}</h5>
-                          <small class="text-muted">Memory Usage ({{.NewsgroupCacheStats.size_bytes}} bytes)</small>
-                      </div>
-                  </div>
-                  {{if .NewsgroupCacheStats.status}}
-                  <div class="row mt-3">
-                      <div class="col-12 text-center">
-                          <span class="badge bg-success me-2">Status: {{.NewsgroupCacheStats.status}}</span>
-                      </div>
-                  </div>
-                  {{end}}
-              </div>
+      {{if .NewsgroupCacheStats}}
+      <div class="pl-panel">
+          <div class="pl-panel-head">
+              <h2><i class="bi bi-folder" aria-hidden="true"></i>Newsgroup Cache</h2>
+              {{if .NewsgroupCacheStats.status}}
+              <span class="pl-badge pl-badge-accent">Status: {{.NewsgroupCacheStats.status}}</span>
+              {{end}}
           </div>
-          {{else}}
-          <div class="card">
-              <div class="card-header bg-secondary text-white">
-                  <h6 class="card-title mb-0">📁 Newsgroup Cache</h6>
-              </div>
-              <div class="card-body text-center">
-                  <p class="text-muted">Cache not initialized</p>
-              </div>
+          <div class="pl-panel-body">
+              <dl class="adm-kv">
+                  <dt>Cached Pages</dt><dd>{{.NewsgroupCacheStats.entries}}</dd>
+                  <dt>Max Pages</dt><dd>{{.NewsgroupCacheStats.max_entries}}</dd>
+                  <dt>Hit Rate</dt><dd>{{printf "%.1f" .NewsgroupCacheStats.hit_rate}}%</dd>
+                  <dt>Cache Hits</dt><dd>{{.NewsgroupCacheStats.hits}}</dd>
+                  <dt>Cache Misses</dt><dd>{{.NewsgroupCacheStats.misses}}</dd>
+                  <dt>Max Age</dt><dd>{{.NewsgroupCacheStats.max_age}}</dd>
+                  <dt>Utilization</dt><dd>{{.NewsgroupCacheStats.utilization_percent}}%</dd>
+                  <dt>Memory Usage</dt><dd>{{.NewsgroupCacheStats.size_human}} <span class="pl-muted">({{.NewsgroupCacheStats.size_bytes}} bytes)</span></dd>
+              </dl>
           </div>
-          {{end}}
       </div>
+      {{else}}
+      <div class="pl-panel">
+          <div class="pl-panel-head">
+              <h2><i class="bi bi-folder" aria-hidden="true"></i>Newsgroup Cache</h2>
+          </div>
+          <div class="pl-empty">Cache not initialized</div>
+      </div>
+      {{end}}
 
       <!-- Article Cache Statistics -->
-      <div class="col-md-3">
-          {{if .ArticleCacheStats}}
-          <div class="card">
-              <div class="card-header bg-dark text-white">
-                  <h6 class="card-title mb-0">📄 Article Cache</h6>
-              </div>
-              <div class="card-body">
-                  <div class="row text-center">
-                      <div class="col-6">
-                          <div class="border-end">
-                              <h4>{{.ArticleCacheStats.size}}</h4>
-                              <small class="text-muted">Cached Articles</small>
-                          </div>
-                      </div>
-                      <div class="col-6">
-                          <div>
-                              <h4>{{.ArticleCacheStats.max_size}}</h4>
-                              <small class="text-muted">Max Articles</small>
-                          </div>
-                      </div>
-                  </div>
-                  <hr>
-                  <div class="row text-center">
-                      <div class="col-4">
-                          <h5>{{printf "%.0f" .ArticleCacheStats.hit_rate}}%</h5>
-                          <small class="text-muted">Hit Rate</small>
-                      </div>
-                      <div class="col-4">
-                          <h5>{{.ArticleCacheStats.hits}}</h5>
-                          <small class="text-muted">Cache Hits</small>
-                      </div>
-                      <div class="col-4">
-                          <h5>{{.ArticleCacheStats.misses}}</h5>
-                          <small class="text-muted">Cache Misses</small>
-                      </div>
-                  </div>
-                  <hr>
-                  <div class="row mt-2">
-                      <div class="col-6">
-                          <div class="text-center">
-                              <h5>{{.ArticleCacheStats.max_age}}</h5>
-                              <small class="text-muted">Max Age</small>
-                          </div>
-                      </div>
-                      <div class="col-6">
-                          <div class="text-center">
-                              <h5>{{printf "%.0f" .ArticleCacheStats.utilization_percent}}%</h5>
-                              <small class="text-muted">Utilization</small>
-                          </div>
-                      </div>
-                  </div>
-                  <div class="row mt-2">
-                      <div class="col-12 text-center">
-                          <h5>{{printf "%.2f" .ArticleCacheStats.memory_mb}} MB</h5>
-                          <small class="text-muted">Memory Usage ({{.ArticleCacheStats.total_size}} bytes)</small>
-                      </div>
-                  </div>
-                  {{if .ArticleCacheStats.status}}
-                  <div class="text-center mt-2">
-                      <span class="badge bg-success me-2">Status: {{.ArticleCacheStats.status}}</span>
-                  </div>
-                  {{end}}
-              </div>
+      {{if .ArticleCacheStats}}
+      <div class="pl-panel">
+          <div class="pl-panel-head">
+              <h2><i class="bi bi-file-text" aria-hidden="true"></i>Article Cache</h2>
+              {{if .ArticleCacheStats.status}}
+              <span class="pl-badge pl-badge-accent">Status: {{.ArticleCacheStats.status}}</span>
+              {{end}}
           </div>
-          {{else}}
-          <div class="card">
-              <div class="card-header bg-secondary text-white">
-                  <h6 class="card-title mb-0">📄 Article Cache</h6>
-              </div>
-              <div class="card-body text-center">
-                  <p class="text-muted">Cache not initialized</p>
-              </div>
+          <div class="pl-panel-body">
+              <dl class="adm-kv">
+                  <dt>Cached Articles</dt><dd>{{.ArticleCacheStats.size}}</dd>
+                  <dt>Max Articles</dt><dd>{{.ArticleCacheStats.max_size}}</dd>
+                  <dt>Hit Rate</dt><dd>{{printf "%.0f" .ArticleCacheStats.hit_rate}}%</dd>
+                  <dt>Cache Hits</dt><dd>{{.ArticleCacheStats.hits}}</dd>
+                  <dt>Cache Misses</dt><dd>{{.ArticleCacheStats.misses}}</dd>
+                  <dt>Max Age</dt><dd>{{.ArticleCacheStats.max_age}}</dd>
+                  <dt>Utilization</dt><dd>{{printf "%.0f" .ArticleCacheStats.utilization_percent}}%</dd>
+                  <dt>Memory Usage</dt><dd>{{printf "%.2f" .ArticleCacheStats.memory_mb}} MB <span class="pl-muted">({{.ArticleCacheStats.total_size}} bytes)</span></dd>
+              </dl>
           </div>
-          {{end}}
       </div>
+      {{else}}
+      <div class="pl-panel">
+          <div class="pl-panel-head">
+              <h2><i class="bi bi-file-text" aria-hidden="true"></i>Article Cache</h2>
+          </div>
+          <div class="pl-empty">Cache not initialized</div>
+      </div>
+      {{end}}
 
       <!-- Sanitized Cache -->
-      <div class="col-md-3">
-          <div class="card">
-              <div class="card-header bg-dark text-white">
-                  <h6 class="card-title mb-0">🗄️ Sanitized Content Cache</h6>
-              </div>
-              <div class="card-body">
-                  <div class="row">
-                      <div class="col-6">
-                          <div class="text-center">
-                              <h4>{{.CacheStats.entries}}</h4>
-                              <small class="text-muted">Current Entries</small>
-                          </div>
-                      </div>
-                      <div class="col-6">
-                          <div class="text-center">
-                              <h4>{{.CacheStats.max_entries}}</h4>
-                              <small class="text-muted">Max Entries</small>
-                          </div>
-                      </div>
-                  </div>
-                  <hr>
-                  <div class="row text-center">
-                      <div class="col-4">
-                          <h5>{{printf "%.1f" .CacheStats.hit_rate}}%</h5>
-                          <small class="text-muted">Hit Rate</small>
-                      </div>
-                      <div class="col-4">
-                          <h5>{{.CacheStats.hits}}</h5>
-                          <small class="text-muted">Cache Hits</small>
-                      </div>
-                      <div class="col-4">
-                          <h5>{{.CacheStats.misses}}</h5>
-                          <small class="text-muted">Cache Misses</small>
-                      </div>
-                  </div>
-                  <hr>
-                  <div class="row mt-2">
-                      <div class="col-6">
-                          <div class="text-center">
-                              <h5>{{.CacheStats.max_age}}</h5>
-                              <small class="text-muted">Max Age</small>
-                          </div>
-                      </div>
-                      <div class="col-6">
-                          <div class="text-center">
-                              <h5>{{.CacheStats.utilization_percent}}%</h5>
-                              <small class="text-muted">Utilization</small>
-                          </div>
-                      </div>
-                  </div>
-                  <div class="row mt-2">
-                      <div class="col-12 text-center">
-                          <h5>{{.CacheStats.size_human}}</h5>
-                          <small class="text-muted">Memory Usage ({{.CacheStats.size_bytes}} bytes)</small>
-                      </div>
-                  </div>
-                  {{if .CacheStats.status}}
-                  <div class="row mt-3">
-                      <div class="col-12 text-center">
-                          <span class="badge bg-success me-2">Status: {{.CacheStats.status}}</span>
-                      </div>
-                  </div>
-                  {{end}}
-              </div>
+      <div class="pl-panel">
+          <div class="pl-panel-head">
+              <h2><i class="bi bi-database" aria-hidden="true"></i>Sanitized Content Cache</h2>
+              {{if .CacheStats.status}}
+              <span class="pl-badge pl-badge-accent">Status: {{.CacheStats.status}}</span>
+              {{end}}
+          </div>
+          <div class="pl-panel-body">
+              <dl class="adm-kv">
+                  <dt>Current Entries</dt><dd>{{.CacheStats.entries}}</dd>
+                  <dt>Max Entries</dt><dd>{{.CacheStats.max_entries}}</dd>
+                  <dt>Hit Rate</dt><dd>{{printf "%.1f" .CacheStats.hit_rate}}%</dd>
+                  <dt>Cache Hits</dt><dd>{{.CacheStats.hits}}</dd>
+                  <dt>Cache Misses</dt><dd>{{.CacheStats.misses}}</dd>
+                  <dt>Max Age</dt><dd>{{.CacheStats.max_age}}</dd>
+                  <dt>Utilization</dt><dd>{{.CacheStats.utilization_percent}}%</dd>
+                  <dt>Memory Usage</dt><dd>{{.CacheStats.size_human}} <span class="pl-muted">({{.CacheStats.size_bytes}} bytes)</span></dd>
+              </dl>
           </div>
       </div>
 
       <!-- NNTP Auth Cache Statistics -->
-      <div class="col-md-3">
-          {{if .NNTPAuthCacheStats}}
-          <div class="card">
-              <div class="card-header bg-dark text-white">
-                  <h6 class="card-title mb-0">🔐 NNTP Auth Cache</h6>
-              </div>
-              <div class="card-body">
-                  <div class="row">
-                      <div class="col-6">
-                          <div class="text-center">
-                              <h4>{{.NNTPAuthCacheStats.entries}}</h4>
-                              <small class="text-muted">Cached Users</small>
-                          </div>
-                      </div>
-                      <div class="col-6">
-                          <div>
-                              <h4>Infinite</h4>
-                              <small class="text-muted">Auth Cache</small>
-                          </div>
-                      </div>
-                  </div>
-                  <hr>
-                  <div class="row text-center">
-                      <div class="col-4">
-                          <h5>{{printf "%.0f" .NNTPAuthCacheStats.hit_rate}}%</h5>
-                          <small class="text-muted">Hit Rate</small>
-                      </div>
-                      <div class="col-4">
-                          <h5>{{.NNTPAuthCacheStats.hits}}</h5>
-                          <small class="text-muted">Cache Hits</small>
-                      </div>
-                      <div class="col-4">
-                          <h5>{{.NNTPAuthCacheStats.misses}}</h5>
-                          <small class="text-muted">Cache Misses</small>
-                      </div>
-                  </div>
-                  <hr>
-                  <div class="row mt-2">
-                      <!-- DISABLED!
-                      <div class="col-6">
-                          <div class="text-center">
-                              <h5>{{.NNTPAuthCacheStats.evictions}}</h5>
-                              <small class="text-muted">Evictions</small>
-                          </div>
-                      </div>
-                      -->
-                      <div class="col-6">
-                          <div class="text-center">
-                              <h4>{{.NNTPAuthCacheStats.max_age}}</h4>
-                              <small class="text-muted">Max Age</small>
-                          </div>
-                      </div>
-                      <div class="col-6">
-                          <div class="text-center">
-                              <h5>~%</h5>
-                              <small class="text-muted">Utilization</small>
-                          </div>
-                      </div>
-                  </div>
-                  <div class="row mt-2">
-                      <div class="col-12 text-center">
-                          <h5>~MB</h5>
-                          <small class="text-muted">Memory Usage ~</small>
-                      </div>
-                  </div>
-                  {{if .NNTPAuthCacheStats.status}}
-                  <div class="text-center mt-2">
-                      <span class="badge bg-success me-2">Status: {{.NNTPAuthCacheStats.status}}</span>
-                  </div>
-                  {{end}}
-              </div>
+      {{if .NNTPAuthCacheStats}}
+      <div class="pl-panel">
+          <div class="pl-panel-head">
+              <h2><i class="bi bi-shield-lock" aria-hidden="true"></i>NNTP Auth Cache</h2>
+              {{if .NNTPAuthCacheStats.status}}
+              <span class="pl-badge pl-badge-accent">Status: {{.NNTPAuthCacheStats.status}}</span>
+              {{end}}
           </div>
-          {{else}}
-          <div class="card">
-              <div class="card-header bg-secondary text-white">
-                  <h6 class="card-title mb-0">🔐 NNTP Auth Cache</h6>
-              </div>
-              <div class="card-body text-center">
-                  <p class="text-muted">Cache not initialized</p>
-              </div>
+          <div class="pl-panel-body">
+              <dl class="adm-kv">
+                  <dt>Cached Users</dt><dd>{{.NNTPAuthCacheStats.entries}}</dd>
+                  <dt>Auth Cache</dt><dd>Infinite</dd>
+                  <dt>Hit Rate</dt><dd>{{printf "%.0f" .NNTPAuthCacheStats.hit_rate}}%</dd>
+                  <dt>Cache Hits</dt><dd>{{.NNTPAuthCacheStats.hits}}</dd>
+                  <dt>Cache Misses</dt><dd>{{.NNTPAuthCacheStats.misses}}</dd>
+                  <!-- DISABLED!
+                  <dt>Evictions</dt><dd>{{.NNTPAuthCacheStats.evictions}}</dd>
+                  -->
+                  <dt>Max Age</dt><dd>{{.NNTPAuthCacheStats.max_age}}</dd>
+                  <dt>Utilization</dt><dd>~%</dd>
+                  <dt>Memory Usage</dt><dd>~MB</dd>
+              </dl>
           </div>
-          {{end}}
       </div>
+      {{else}}
+      <div class="pl-panel">
+          <div class="pl-panel-head">
+              <h2><i class="bi bi-shield-lock" aria-hidden="true"></i>NNTP Auth Cache</h2>
+          </div>
+          <div class="pl-empty">Cache not initialized</div>
+      </div>
+      {{end}}
+
+      <!-- Message ID Cache Statistics Row -->
+      {{if .MessageIdCacheStats}}
+      <div class="pl-panel">
+          <div class="pl-panel-head">
+              <h2><i class="bi bi-fingerprint" aria-hidden="true"></i>Message ID Cache</h2>
+              {{if .MessageIdCacheStats.status}}
+              <span class="adm-actions">
+                  <span class="pl-badge pl-badge-accent">Status: {{.MessageIdCacheStats.status}}</span>
+                  <span class="pl-badge adm-badge-info">{{.MessageIdCacheStats.max_buckets}} fixed shards</span>
+              </span>
+              {{end}}
+          </div>
+          <div class="pl-panel-body">
+              <dl class="adm-kv">
+                  <dt>Cached Items</dt><dd>{{.MessageIdCacheStats.items}}</dd>
+                  <dt>Shards</dt><dd>{{.MessageIdCacheStats.total_buckets}}</dd>
+                  <dt>Items per Shard</dt><dd>{{printf "%.3f" .MessageIdCacheStats.load_factor}}</dd>
+                  <dt>Largest Shard</dt><dd>{{.MessageIdCacheStats.max_chain_length}}</dd>
+                  <dt>Largest Shard Share</dt><dd>{{printf "%.1f" .MessageIdCacheStats.utilization_percent}}%</dd>
+                  <dt>Occupied Shards</dt><dd>{{.MessageIdCacheStats.occupied_buckets}}</dd>
+                  <dt>Shard Fill</dt><dd>{{printf "%.1f" .MessageIdCacheStats.bucket_occupancy_percent}}%</dd>
+                  <dt>Shard Skew</dt><dd>{{printf "%.2f" .MessageIdCacheStats.max_load_factor}} <span class="pl-muted">(1.00 = even)</span></dd>
+              </dl>
+          </div>
+      </div>
+      {{else}}
+      <div class="pl-panel">
+          <div class="pl-panel-head">
+              <h2><i class="bi bi-fingerprint" aria-hidden="true"></i>Message ID Cache</h2>
+          </div>
+          <div class="pl-empty">Cache not initialized</div>
+      </div>
+      {{end}}
   </div>
 
-  <!-- Message ID Cache Statistics Row -->
-  <div class="row mt-3">
-      <div class="col-md-6">
-          {{if .MessageIdCacheStats}}
-          <div class="card">
-              <div class="card-header bg-dark text-white">
-                  <h6 class="card-title mb-0">🆔 Message ID Cache</h6>
-              </div>
-              <div class="card-body">
-                  <div class="row">
-                      <div class="col-6">
-                          <div class="text-center">
-                              <h4>{{.MessageIdCacheStats.items}}</h4>
-                              <small class="text-muted">Cached Items</small>
-                          </div>
-                      </div>
-                      <div class="col-6">
-                          <div class="text-center">
-                              <h4>{{.MessageIdCacheStats.total_buckets}}</h4>
-                              <small class="text-muted">Shards</small>
-                          </div>
-                      </div>
-                  </div>
-                  <hr>
-                  <div class="row text-center">
-                      <div class="col-4">
-                          <h5>{{printf "%.3f" .MessageIdCacheStats.load_factor}}</h5>
-                          <small class="text-muted">Items per Shard</small>
-                      </div>
-                      <div class="col-4">
-                          <h5>{{.MessageIdCacheStats.max_chain_length}}</h5>
-                          <small class="text-muted">Largest Shard</small>
-                      </div>
-                      <div class="col-4">
-                          <h5>{{printf "%.1f" .MessageIdCacheStats.utilization_percent}}%</h5>
-                          <small class="text-muted">Largest Shard Share</small>
-                      </div>
-                  </div>
-                  <hr>
-                  <div class="row mt-2">
-                      <div class="col-4">
-                          <div class="text-center">
-                              <h5>{{.MessageIdCacheStats.occupied_buckets}}</h5>
-                              <small class="text-muted">Occupied Shards</small>
-                          </div>
-                      </div>
-                      <div class="col-4">
-                          <div class="text-center">
-                              <h5>{{printf "%.1f" .MessageIdCacheStats.bucket_occupancy_percent}}%</h5>
-                              <small class="text-muted">Shard Fill</small>
-                          </div>
-                      </div>
-                      <div class="col-4">
-                          <div class="text-center">
-                              <h5>{{printf "%.2f" .MessageIdCacheStats.max_load_factor}}</h5>
-                              <small class="text-muted">Shard Skew (1.00 = even)</small>
-                          </div>
-                      </div>
-                  </div>
-                  {{if .MessageIdCacheStats.status}}
-                  <div class="text-center mt-2">
-                      <span class="badge bg-success me-2">Status: {{.MessageIdCacheStats.status}}</span>
-                      <span class="badge bg-info">{{.MessageIdCacheStats.max_buckets}} fixed shards</span>
-                  </div>
-                  {{end}}
-              </div>
-          </div>
-          {{else}}
-          <div class="card">
-              <div class="card-header bg-secondary text-white">
-                  <h6 class="card-title mb-0">🆔 Message ID Cache</h6>
-              </div>
-              <div class="card-body text-center">
-                  <p class="text-muted">Cache not initialized</p>
-              </div>
-          </div>
-          {{end}}
-      </div>
-  </div>
-
-  <div class="row mt-2">
-      <div class="col-12 text-center">
-          {{if or (or (or (or (eq .CacheStats.status "active") (eq .NewsgroupCacheStats.status "active")) (eq .ArticleCacheStats.status "active")) (eq .NNTPAuthCacheStats.status "active")) (eq .MessageIdCacheStats.status "active")}}
-          <form action="/admin/cache/clear" method="post" style="display: inline;">
-              <button type="submit" class="btn btn-warning">
-                  <i class="bi bi-trash"></i> Clear All Caches
-              </button>
-          </form>
-          {{end}}
-      </div>
+  {{if or (or (or (or (eq .CacheStats.status "active") (eq .NewsgroupCacheStats.status "active")) (eq .ArticleCacheStats.status "active")) (eq .NNTPAuthCacheStats.status "active")) (eq .MessageIdCacheStats.status "active")}}
+  <div class="pl-toolbar">
+      <form action="/admin/cache/clear" method="post" style="display: inline;">
+          <button type="submit" class="pl-btn pl-btn-danger">
+              <i class="bi bi-trash" aria-hidden="true"></i>Clear All Caches
+          </button>
+      </form>
   </div>
   {{end}}
-</div>
+  {{end}}
+</section>
 
 {{end}}

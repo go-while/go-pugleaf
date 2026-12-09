@@ -1,41 +1,45 @@
 {{define "admin_settings"}}
 <!-- Settings Tab -->
-<div class="tab-pane fade show active" id="settings" role="tabpanel" aria-labelledby="settings-tab">
-    <div class="mt-3">
-        <h4 class="mb-3">System Settings</h4>
+<section class="adm-tab" id="settings" aria-labelledby="settings-title">
+    <div class="pl-page-head">
+        <div>
+            <h1 id="settings-title"><i class="bi bi-gear" aria-hidden="true"></i>System Settings</h1>
+            <p class="pl-page-sub">Site options stored in the main database; most apply at once.</p>
+        </div>
+    </div>
 
-        <!-- Settings Table -->
-        <div class="table-responsive">
-            <table class="table table-striped table-hover">
-                <thead class="table-dark">
+    <!-- Settings Table -->
+    <div class="pl-panel">
+        <div class="pl-panel-head"><h2>Options</h2></div>
+        <div class="pl-table-wrap">
+            <table class="pl-table">
+                <thead>
                     <tr>
-                        <th style="width: 60%;">Option</th>
-                        <th style="width: 30%;">Actions</th>
+                        <th scope="col" style="width: 60%;">Option</th>
+                        <th scope="col" style="width: 40%;">Actions</th>
                     </tr>
                 </thead>
                 <tbody>
                     <!-- User Registration Setting -->
                     <tr>
                         <td>
-                            <strong>🚪 User Registration
+                            <strong><i class="bi bi-door-open me-1" aria-hidden="true"></i>User Registration</strong>
                             {{if .RegistrationEnabled}}
-                            <span class="badge bg-success">✅ Enabled</span>
+                            <span class="pl-badge pl-badge-accent">Enabled</span>
                             {{else}}
-                            <span class="badge bg-danger">❌ Disabled</span>
+                            <span class="pl-badge adm-badge-off">Disabled</span>
                             {{end}}
-                            <br>
-                            </strong>
-                            <span class="text-muted">Enable or disable new user registration on the platform</span>
+                            <div class="adm-help">Enable or disable new user registration on the platform</div>
                         </td>
                         <td>
                             <form action="/admin/settings" method="post" class="d-inline">
                                 <input type="hidden" name="setting" value="{{.FormFieldRegistration}}">
                                 <input type="hidden" name="{{.FormFieldRegistration}}" value="toggle">
-                                <button type="submit" class="btn btn-outline-secondary btn-sm">
+                                <button type="submit" class="pl-btn pl-btn-sm">
                                     {{if .RegistrationEnabled}}
-                                    <i class="bi bi-person-slash me-1"></i>Disable
+                                    <i class="bi bi-person-slash" aria-hidden="true"></i>Disable
                                     {{else}}
-                                    <i class="bi bi-person-plus me-1"></i>Enable
+                                    <i class="bi bi-person-plus" aria-hidden="true"></i>Enable
                                     {{end}}
                                 </button>
                             </form>
@@ -45,24 +49,23 @@
                     <!-- NNTP Hostname Setting -->
                     <tr>
                         <td>
-                            <strong>🌐 NNTP Hostname:</strong>
+                            <strong><i class="bi bi-globe me-1" aria-hidden="true"></i>NNTP Hostname:</strong>
                             {{if .CurrentHostname}}
                             <code>{{.CurrentHostname}}</code>
                             {{else}}
-                            <span class="text-muted">Not configured</span>
+                            <span class="pl-muted">Not configured</span>
                             {{end}}
-                            <br>
-                            <span class="text-muted">Set the NNTP hostname for the server</span>
-                            <br><small class="text-warning"><strong>Note:</strong> Restart Webserver and pugleaf-fetcher when updating!</small>
+                            <div class="adm-help">Set the NNTP hostname for the server</div>
+                            <div class="adm-help"><strong>Note:</strong> Restart Webserver and pugleaf-fetcher when updating!</div>
                         </td>
                         <td>
-                            <form action="/admin/settings" method="post" class="d-flex gap-1">
+                            <form action="/admin/settings" method="post" class="adm-inline">
                                 <input type="hidden" name="setting" value="{{.FormFieldHostname}}">
                                 <input type="text" class="form-control form-control-sm" name="{{.FormFieldHostname}}"
                                         placeholder="news.example.com"
-                                        value="{{.CurrentHostname}}" style="min-width: 150px;">
-                                <button type="submit" class="btn btn-outline-secondary btn-sm">
-                                    <i class="bi bi-gear"></i>
+                                        value="{{.CurrentHostname}}" aria-label="NNTP Hostname">
+                                <button type="submit" class="pl-btn pl-btn-sm" title="Save" aria-label="Save NNTP Hostname">
+                                    <i class="bi bi-check-lg" aria-hidden="true"></i>
                                 </button>
                             </form>
                         </td>
@@ -71,23 +74,22 @@
                     <!-- NNTP Server Info Setting -->
                     <tr>
                         <td>
-                            <strong>🖥️ NNTP Server Info:</strong>
+                            <strong><i class="bi bi-hdd-rack me-1" aria-hidden="true"></i>NNTP Server Info:</strong>
                             {{if .WebLocalNNTPServerAddrInfo}}
                             <code>{{.WebLocalNNTPServerAddrInfo}}</code>
                             {{else}}
-                            <span class="text-muted">Not configured</span>
+                            <span class="pl-muted">Not configured</span>
                             {{end}}
-                            <br>
-                            <span class="text-muted">Set the local NNTP server address information displayed to users</span>
+                            <div class="adm-help">Set the local NNTP server address information displayed to users</div>
                         </td>
                         <td>
-                            <form action="/admin/settings" method="post" class="d-flex gap-1">
+                            <form action="/admin/settings" method="post" class="adm-inline">
                                 <input type="hidden" name="setting" value="{{.FormFieldWebLocalNNTP}}">
                                 <input type="text" class="form-control form-control-sm" name="{{.FormFieldWebLocalNNTP}}"
                                         placeholder="news.example.com:119"
-                                        value="{{.WebLocalNNTPServerAddrInfo}}" style="min-width: 150px;">
-                                <button type="submit" class="btn btn-outline-secondary btn-sm">
-                                    <i class="bi bi-server"></i>
+                                        value="{{.WebLocalNNTPServerAddrInfo}}" aria-label="NNTP Server Info">
+                                <button type="submit" class="pl-btn pl-btn-sm" title="Save" aria-label="Save NNTP Server Info">
+                                    <i class="bi bi-check-lg" aria-hidden="true"></i>
                                 </button>
                             </form>
                         </td>
@@ -96,23 +98,22 @@
                     <!-- Abuse Contact Setting -->
                     <tr>
                         <td>
-                            <strong>📧 Abuse Contact:</strong>
+                            <strong><i class="bi bi-envelope me-1" aria-hidden="true"></i>Abuse Contact:</strong>
                             {{if .AbuseMail}}
                             <code>{{.AbuseMail}}</code>
                             {{else}}
-                            <span class="text-muted">Not configured</span>
+                            <span class="pl-muted">Not configured</span>
                             {{end}}
-                            <br>
-                            <span class="text-muted">Set the abuse contact email for complaints and reports</span>
+                            <div class="adm-help">Set the abuse contact email for complaints and reports</div>
                         </td>
                         <td>
-                            <form action="/admin/settings" method="post" class="d-flex gap-1">
+                            <form action="/admin/settings" method="post" class="adm-inline">
                                 <input type="hidden" name="setting" value="{{.FormFieldAbuseMail}}">
                                 <input type="email" class="form-control form-control-sm" name="{{.FormFieldAbuseMail}}"
                                         placeholder="abuse@example.com"
-                                        value="{{.AbuseMail}}" required style="min-width: 150px;">
-                                <button type="submit" class="btn btn-outline-secondary btn-sm">
-                                    <i class="bi bi-envelope"></i>
+                                        value="{{.AbuseMail}}" required aria-label="Abuse Contact">
+                                <button type="submit" class="pl-btn pl-btn-sm" title="Save" aria-label="Save Abuse Contact">
+                                    <i class="bi bi-check-lg" aria-hidden="true"></i>
                                 </button>
                             </form>
                         </td>
@@ -121,23 +122,21 @@
                     <!-- Article Size Limit Setting -->
                     <tr>
                         <td>
-                            <strong>📏 Article Size Limit:</strong>
-                            <code>{{.WebPostMaxArticleSize}} bytes
-                            <small class="text-muted">
+                            <strong><i class="bi bi-rulers me-1" aria-hidden="true"></i>Article Size Limit:</strong>
+                            <code>{{.WebPostMaxArticleSize}} bytes</code>
+                            <small class="pl-muted">
                                 ({{if eq .WebPostMaxArticleSize "32768"}}32KB{{else if eq .WebPostMaxArticleSize "65536"}}64KB{{else if eq .WebPostMaxArticleSize "262144"}}256KB{{else}}{{.WebPostMaxArticleSize}} bytes{{end}})
                             </small>
-                            </code>
-                            <br>
-                            <span class="text-muted">Largest article for web posts and for nntp-server (POST, and peers without their own limit); nntp-server follows it live unless it runs with -maxartsize</span>
+                            <div class="adm-help">Largest article for web posts and for nntp-server (POST, and peers without their own limit); nntp-server follows it live unless it runs with -maxartsize</div>
                         </td>
                         <td>
-                            <form action="/admin/settings" method="post" class="d-flex gap-1">
+                            <form action="/admin/settings" method="post" class="adm-inline">
                                 <input type="hidden" name="setting" value="{{.FormFieldWebPostSize}}">
                                 <input type="number" class="form-control form-control-sm" name="{{.FormFieldWebPostSize}}"
                                         placeholder="262144"
-                                        value="{{.WebPostMaxArticleSize}}" min="1024" max="16777216" style="min-width: 100px;">
-                                <button type="submit" class="btn btn-outline-secondary btn-sm">
-                                    <i class="bi bi-gear"></i>
+                                        value="{{.WebPostMaxArticleSize}}" min="1024" max="16777216" aria-label="Article Size Limit in bytes">
+                                <button type="submit" class="pl-btn pl-btn-sm" title="Save" aria-label="Save Article Size Limit">
+                                    <i class="bi bi-check-lg" aria-hidden="true"></i>
                                 </button>
                             </form>
                         </td>
@@ -146,19 +145,18 @@
                     <!-- Max Crossposts Setting -->
                     <tr>
                         <td>
-                            <strong>📰 Maximum Crossposts:</strong>
+                            <strong><i class="bi bi-diagram-2 me-1" aria-hidden="true"></i>Maximum Crossposts:</strong>
                             <code>{{.MaxCrossPosts}} newsgroups</code>
-                            <br>
-                            <span class="text-muted">Articles listing more newsgroups are rejected by the fetcher, the NNTP server and the web post form (1-{{.MaxCrossPostsLimit}}; fetcher and NNTP server pick a change up within 5 minutes)</span>
+                            <div class="adm-help">Articles listing more newsgroups are rejected by the fetcher, the NNTP server and the web post form (1-{{.MaxCrossPostsLimit}}; fetcher and NNTP server pick a change up within 5 minutes)</div>
                         </td>
                         <td>
-                            <form action="/admin/settings" method="post" class="d-flex gap-1">
+                            <form action="/admin/settings" method="post" class="adm-inline">
                                 <input type="hidden" name="setting" value="{{.FormFieldMaxCrossPosts}}">
                                 <input type="number" class="form-control form-control-sm" name="{{.FormFieldMaxCrossPosts}}"
                                         placeholder="9"
-                                        value="{{.MaxCrossPosts}}" min="1" max="{{.MaxCrossPostsLimit}}" style="min-width: 100px;">
-                                <button type="submit" class="btn btn-outline-secondary btn-sm">
-                                    <i class="bi bi-gear"></i>
+                                        value="{{.MaxCrossPosts}}" min="1" max="{{.MaxCrossPostsLimit}}" aria-label="Maximum Crossposts">
+                                <button type="submit" class="pl-btn pl-btn-sm" title="Save" aria-label="Save Maximum Crossposts">
+                                    <i class="bi bi-check-lg" aria-hidden="true"></i>
                                 </button>
                             </form>
                         </td>
@@ -167,19 +165,18 @@
                     <!-- Peer intake Date limits (INN artcutoff / DATE_FUZZ) -->
                     <tr>
                         <td>
-                            <strong>⏳ Peer article age limit:</strong>
+                            <strong><i class="bi bi-hourglass-split me-1" aria-hidden="true"></i>Peer article age limit:</strong>
                             <code>{{if .PeerDateMaxAgeHours}}{{.PeerDateMaxAgeHours}} hours{{else}}off{{end}}</code>
-                            <br>
-                            <span class="text-muted">An article a peer feeds us (IHAVE/TAKETHIS) whose Date (or Injection-Date) is older is rejected, like INN's artcutoff (default 240 = 10 days, 0 = no cutoff, at most {{.PeerDateHoursLimit}} hours; the NNTP server picks a change up within 5 minutes). A node that receives archive transfers should set 0; a date refusal (too old or in the future) is never remembered, so raising the limit brings those articles back.</span>
+                            <div class="adm-help">An article a peer feeds us (IHAVE/TAKETHIS) whose Date (or Injection-Date) is older is rejected, like INN's artcutoff (default 240 = 10 days, 0 = no cutoff, at most {{.PeerDateHoursLimit}} hours; the NNTP server picks a change up within 5 minutes). A node that receives archive transfers should set 0; a date refusal (too old or in the future) is never remembered, so raising the limit brings those articles back.</div>
                         </td>
                         <td>
-                            <form action="/admin/settings" method="post" class="d-flex gap-1">
+                            <form action="/admin/settings" method="post" class="adm-inline">
                                 <input type="hidden" name="setting" value="{{.FormFieldPeerDateMaxAge}}">
                                 <input type="number" class="form-control form-control-sm" name="{{.FormFieldPeerDateMaxAge}}"
                                         placeholder="240"
-                                        value="{{.PeerDateMaxAgeHours}}" min="0" max="{{.PeerDateHoursLimit}}" style="min-width: 100px;">
-                                <button type="submit" class="btn btn-outline-secondary btn-sm">
-                                    <i class="bi bi-gear"></i>
+                                        value="{{.PeerDateMaxAgeHours}}" min="0" max="{{.PeerDateHoursLimit}}" aria-label="Peer article age limit in hours">
+                                <button type="submit" class="pl-btn pl-btn-sm" title="Save" aria-label="Save Peer article age limit">
+                                    <i class="bi bi-check-lg" aria-hidden="true"></i>
                                 </button>
                             </form>
                         </td>
@@ -187,19 +184,18 @@
 
                     <tr>
                         <td>
-                            <strong>⏭️ Peer article future limit:</strong>
+                            <strong><i class="bi bi-skip-forward me-1" aria-hidden="true"></i>Peer article future limit:</strong>
                             <code>{{if .PeerDateMaxFutureHours}}{{.PeerDateMaxFutureHours}} hours{{else}}off{{end}}</code>
-                            <br>
-                            <span class="text-muted">An article a peer feeds us that is dated further in the future is rejected, like INN's DATE_FUZZ (0 = no limit, at most {{.PeerDateHoursLimit}} hours)</span>
+                            <div class="adm-help">An article a peer feeds us that is dated further in the future is rejected, like INN's DATE_FUZZ (0 = no limit, at most {{.PeerDateHoursLimit}} hours)</div>
                         </td>
                         <td>
-                            <form action="/admin/settings" method="post" class="d-flex gap-1">
+                            <form action="/admin/settings" method="post" class="adm-inline">
                                 <input type="hidden" name="setting" value="{{.FormFieldPeerDateMaxFuture}}">
                                 <input type="number" class="form-control form-control-sm" name="{{.FormFieldPeerDateMaxFuture}}"
                                         placeholder="24"
-                                        value="{{.PeerDateMaxFutureHours}}" min="0" max="{{.PeerDateHoursLimit}}" style="min-width: 100px;">
-                                <button type="submit" class="btn btn-outline-secondary btn-sm">
-                                    <i class="bi bi-gear"></i>
+                                        value="{{.PeerDateMaxFutureHours}}" min="0" max="{{.PeerDateHoursLimit}}" aria-label="Peer article future limit in hours">
+                                <button type="submit" class="pl-btn pl-btn-sm" title="Save" aria-label="Save Peer article future limit">
+                                    <i class="bi bi-check-lg" aria-hidden="true"></i>
                                 </button>
                             </form>
                         </td>
@@ -208,24 +204,22 @@
                     <!-- Reverse Proxy Setting -->
                     <tr>
                         <td>
-                            <strong>🔄 Reverse Proxy</strong>
+                            <strong><i class="bi bi-arrow-left-right me-1" aria-hidden="true"></i>Reverse Proxy</strong>
                             {{if .ReverseProxyAddr}}
                             <code>{{.ReverseProxyAddr}}</code>
                             {{else}}
-                            <span class="text-muted">Not configured</span>
+                            <span class="pl-muted">Not configured</span>
                             {{end}}
-                            <br>
-                            <span class="text-muted">Set the reverse proxy address for proper client IP detection and forwarding</span>
-                            <br>
+                            <div class="adm-help">Set the reverse proxy address for proper client IP detection and forwarding</div>
                         </td>
                         <td>
-                            <form action="/admin/settings" method="post" class="d-flex gap-1">
+                            <form action="/admin/settings" method="post" class="adm-inline">
                                 <input type="hidden" name="setting" value="{{.FormFieldReverseProxy}}">
                                 <input type="text" class="form-control form-control-sm" name="{{.FormFieldReverseProxy}}"
                                         placeholder="127.0.0.1, ::1"
-                                        value="{{.ReverseProxyAddr}}" style="min-width: 150px;">
-                                <button type="submit" class="btn btn-outline-secondary btn-sm">
-                                    <i class="bi bi-arrow-left-right"></i>
+                                        value="{{.ReverseProxyAddr}}" aria-label="Reverse Proxy addresses">
+                                <button type="submit" class="pl-btn pl-btn-sm" title="Save" aria-label="Save Reverse Proxy">
+                                    <i class="bi bi-check-lg" aria-hidden="true"></i>
                                 </button>
                             </form>
                         </td>
@@ -234,21 +228,19 @@
                     <!-- Reverse Proxy Client IP Header Setting -->
                     <tr>
                         <td>
-                            <strong>🧭 Client IP Header</strong>
+                            <strong><i class="bi bi-signpost-split me-1" aria-hidden="true"></i>Client IP Header</strong>
                             <code>{{if eq .ReverseProxyIPHeader "X-Real-IP"}}X-Real-IP{{else}}X-Forwarded-For{{end}}</code>
-                            <br>
-                            <span class="text-muted">The one header the client IP is taken from behind a trusted proxy. Set it to the header your proxy really sets; the other one is ignored. Restart the web server to apply.</span>
-                            <br>
+                            <div class="adm-help">The one header the client IP is taken from behind a trusted proxy. Set it to the header your proxy really sets; the other one is ignored. Restart the web server to apply.</div>
                         </td>
                         <td>
-                            <form action="/admin/settings" method="post" class="d-flex gap-1">
+                            <form action="/admin/settings" method="post" class="adm-inline">
                                 <input type="hidden" name="setting" value="{{.FormFieldReverseProxyIPHeader}}">
-                                <select class="form-select form-select-sm" name="{{.FormFieldReverseProxyIPHeader}}" style="min-width: 150px;">
+                                <select class="form-select form-select-sm" name="{{.FormFieldReverseProxyIPHeader}}" aria-label="Client IP Header">
                                     <option value="X-Forwarded-For" {{if ne .ReverseProxyIPHeader "X-Real-IP"}}selected{{end}}>X-Forwarded-For</option>
                                     <option value="X-Real-IP" {{if eq .ReverseProxyIPHeader "X-Real-IP"}}selected{{end}}>X-Real-IP</option>
                                 </select>
-                                <button type="submit" class="btn btn-outline-secondary btn-sm">
-                                    <i class="bi bi-arrow-left-right"></i>
+                                <button type="submit" class="pl-btn pl-btn-sm" title="Save" aria-label="Save Client IP Header">
+                                    <i class="bi bi-check-lg" aria-hidden="true"></i>
                                 </button>
                             </form>
                         </td>
@@ -257,25 +249,23 @@
                     <!-- Block Bad Bots Setting -->
                     <tr>
                         <td>
-                            <strong>🤖 Block Bad Bots
+                            <strong><i class="bi bi-robot me-1" aria-hidden="true"></i>Block Bad Bots</strong>
                             {{if .BlockBadBots}}
-                            <span class="badge bg-success">✅ Enabled</span>
+                            <span class="pl-badge pl-badge-accent">Enabled</span>
                             {{else}}
-                            <span class="badge bg-danger">❌ Disabled</span>
+                            <span class="pl-badge adm-badge-off">Disabled</span>
                             {{end}}
-                            <br>
-                            </strong>
-                            <span class="text-muted">Enable or disable bot detection and blocking</span>
+                            <div class="adm-help">Enable or disable bot detection and blocking</div>
                         </td>
                         <td>
                             <form action="/admin/settings" method="post" class="d-inline">
                                 <input type="hidden" name="setting" value="{{.FormFieldBlockBadBots}}">
                                 <input type="hidden" name="{{.FormFieldBlockBadBots}}" value="toggle">
-                                <button type="submit" class="btn btn-outline-secondary btn-sm">
+                                <button type="submit" class="pl-btn pl-btn-sm">
                                     {{if .BlockBadBots}}
-                                    <i class="bi bi-shield-slash me-1"></i>Disable
+                                    <i class="bi bi-shield-slash" aria-hidden="true"></i>Disable
                                     {{else}}
-                                    <i class="bi bi-shield-check me-1"></i>Enable
+                                    <i class="bi bi-shield-check" aria-hidden="true"></i>Enable
                                     {{end}}
                                 </button>
                             </form>
@@ -285,23 +275,22 @@
                     <!-- Bad Bots List Setting -->
                     <tr>
                         <td>
-                            <strong>🔍 Bad Bots List:</strong>
+                            <strong><i class="bi bi-search me-1" aria-hidden="true"></i>Bad Bots List:</strong>
                             {{if .BadBots}}
                             <code>{{.BadBots}}</code>
                             {{else}}
-                            <span class="text-muted">Using defaults</span>
+                            <span class="pl-muted">Using defaults</span>
                             {{end}}
-                            <br>
-                            <span class="text-muted">Comma-separated list of user-agent patterns to block (case-insensitive)</span>
+                            <div class="adm-help">Comma-separated list of user-agent patterns to block (case-insensitive)</div>
                         </td>
                         <td>
-                            <form action="/admin/settings" method="post" class="d-flex gap-1">
+                            <form action="/admin/settings" method="post" class="adm-inline">
                                 <input type="hidden" name="setting" value="{{.FormFieldBadBots}}">
                                 <input type="text" class="form-control form-control-sm" name="{{.FormFieldBadBots}}"
                                         placeholder="curl, wget, crawler, bot"
-                                        value="{{.BadBots}}" style="min-width: 200px;">
-                                <button type="submit" class="btn btn-outline-secondary btn-sm">
-                                    <i class="bi bi-list"></i>
+                                        value="{{.BadBots}}" aria-label="Bad Bots List">
+                                <button type="submit" class="pl-btn pl-btn-sm" title="Save" aria-label="Save Bad Bots List">
+                                    <i class="bi bi-check-lg" aria-hidden="true"></i>
                                 </button>
                             </form>
                         </td>
@@ -310,25 +299,23 @@
                     <!-- Block Bad IPs Setting -->
                     <tr>
                         <td>
-                            <strong>🌐 Block Bad IPs
+                            <strong><i class="bi bi-globe2 me-1" aria-hidden="true"></i>Block Bad IPs</strong>
                             {{if .BlockBadIPs}}
-                            <span class="badge bg-success">✅ Enabled</span>
+                            <span class="pl-badge pl-badge-accent">Enabled</span>
                             {{else}}
-                            <span class="badge bg-danger">❌ Disabled</span>
+                            <span class="pl-badge adm-badge-off">Disabled</span>
                             {{end}}
-                            <br>
-                            </strong>
-                            <span class="text-muted">Enable or disable IP/CIDR range blocking</span>
+                            <div class="adm-help">Enable or disable IP/CIDR range blocking</div>
                         </td>
                         <td>
                             <form action="/admin/settings" method="post" class="d-inline">
                                 <input type="hidden" name="setting" value="{{.FormFieldBlockBadIPs}}">
                                 <input type="hidden" name="{{.FormFieldBlockBadIPs}}" value="toggle">
-                                <button type="submit" class="btn btn-outline-secondary btn-sm">
+                                <button type="submit" class="pl-btn pl-btn-sm">
                                     {{if .BlockBadIPs}}
-                                    <i class="bi bi-shield-slash me-1"></i>Disable
+                                    <i class="bi bi-shield-slash" aria-hidden="true"></i>Disable
                                     {{else}}
-                                    <i class="bi bi-shield-check me-1"></i>Enable
+                                    <i class="bi bi-shield-check" aria-hidden="true"></i>Enable
                                     {{end}}
                                 </button>
                             </form>
@@ -338,23 +325,22 @@
                     <!-- Bad IPs List Setting -->
                     <tr>
                         <td>
-                            <strong>🚫 Bad IPs List:</strong>
+                            <strong><i class="bi bi-slash-circle me-1" aria-hidden="true"></i>Bad IPs List:</strong>
                             {{if .BadIPs}}
                             <code>{{.BadIPs}}</code>
                             {{else}}
-                            <span class="text-muted">Using defaults</span>
+                            <span class="pl-muted">Using defaults</span>
                             {{end}}
-                            <br>
-                            <span class="text-muted">Comma-separated list of IP addresses and CIDR ranges to block</span>
+                            <div class="adm-help">Comma-separated list of IP addresses and CIDR ranges to block</div>
                         </td>
                         <td>
-                            <form action="/admin/settings" method="post" class="d-flex gap-1">
+                            <form action="/admin/settings" method="post" class="adm-inline">
                                 <input type="hidden" name="setting" value="{{.FormFieldBadIPs}}">
                                 <input type="text" class="form-control form-control-sm" name="{{.FormFieldBadIPs}}"
                                         placeholder="192.168.1.0/24, 10.0.0.1, 172.16.0.0/16"
-                                        value="{{.BadIPs}}" style="min-width: 200px;">
-                                <button type="submit" class="btn btn-outline-secondary btn-sm">
-                                    <i class="bi bi-list"></i>
+                                        value="{{.BadIPs}}" aria-label="Bad IPs List">
+                                <button type="submit" class="pl-btn pl-btn-sm" title="Save" aria-label="Save Bad IPs List">
+                                    <i class="bi bi-check-lg" aria-hidden="true"></i>
                                 </button>
                             </form>
                         </td>
@@ -363,25 +349,23 @@
                     <!-- API Enabled Setting -->
                     <tr>
                         <td>
-                            <strong>🔌 API Services
+                            <strong><i class="bi bi-plug me-1" aria-hidden="true"></i>API Services</strong>
                             {{if .APIEnabled}}
-                            <span class="badge bg-success">✅ Enabled</span>
+                            <span class="pl-badge pl-badge-accent">Enabled</span>
                             {{else}}
-                            <span class="badge bg-danger">❌ Disabled</span>
+                            <span class="pl-badge adm-badge-off">Disabled</span>
                             {{end}}
-                            <br>
-                            </strong>
-                            <span class="text-muted">Enable or disable API services for external integrations</span>
+                            <div class="adm-help">Enable or disable API services for external integrations</div>
                         </td>
                         <td>
                             <form action="/admin/settings" method="post" class="d-inline">
                                 <input type="hidden" name="setting" value="{{.FormFieldAPIEnabled}}">
                                 <input type="hidden" name="{{.FormFieldAPIEnabled}}" value="toggle">
-                                <button type="submit" class="btn btn-outline-secondary btn-sm">
+                                <button type="submit" class="pl-btn pl-btn-sm">
                                     {{if .APIEnabled}}
-                                    <i class="bi bi-plug me-1"></i>Disable
+                                    <i class="bi bi-plug" aria-hidden="true"></i>Disable
                                     {{else}}
-                                    <i class="bi bi-plug-fill me-1"></i>Enable
+                                    <i class="bi bi-plug-fill" aria-hidden="true"></i>Enable
                                     {{end}}
                                 </button>
                             </form>
@@ -391,103 +375,98 @@
                 </tbody>
             </table>
         </div>
-
-        <!-- Maintenance Utilities Section -->
-        <div class="mt-4">
-            <h5 class="mb-3">🔧 Maintenance Utilities</h5>
-            <div class="table-responsive">
-                <table class="table table-striped">
-                    <thead class="table-secondary">
-                        <tr>
-                            <th style="width: 30%;">Utility</th>
-                            <th style="width: 20%;">Actions</th>
-                        </tr>
-                    </thead>
-                    <tbody>
-                        <tr>
-                            <td>
-                                <strong>Hierarchy Management</strong>
-                                <br>
-                                <span class="text-muted">Rebuild hierarchy cache and restore descriptions</span>
-                            </td>
-                            <td>
-                                <div class="d-flex gap-2">
-                                    <form action="/admin/hierarchies/update" method="post" class="d-inline">
-                                        <button type="submit" class="btn btn-outline-secondary btn-sm">
-                                            <i class="bi bi-arrow-clockwise me-1"></i>Rebuild Cache
-                                        </button>
-                                    </form>
-                                    <form action="/admin/hierarchies/restore-descriptions" method="post" class="d-inline">
-                                        <button type="submit" class="btn btn-outline-primary btn-sm">
-                                            <i class="bi bi-journal-arrow-down me-1"></i>Restore Descriptions
-                                        </button>
-                                    </form>
-                                </div>
-                            </td>
-                        </tr>
-                        <tr>
-                            <td>
-                                <strong>Fix Newsgroup Activity (FNA), all newsgroups</strong>
-                                <br>
-                                <span class="text-muted">Sets the last activity of every newsgroup with articles to its
-                                    newest visible article, e.g. after importing old articles. Runs in the background;
-                                    the groups tab keeps a per-group FNA button, and
-                                    <code>-update-newsgroups-activity N</code> does the same offline.</span>
-                            </td>
-                            <td>
-                                <form method="POST" action="/admin/maintenance/start" class="d-inline">
-                                    <input type="hidden" name="job" value="FNA">
-                                    <button type="submit" class="btn btn-outline-primary btn-sm text-nowrap"
-                                            {{if .Maintenance.Running}}disabled{{end}}>
-                                        <i class="bi bi-clock me-1"></i>FNA all groups
-                                    </button>
-                                </form>
-                            </td>
-                        </tr>
-                        <tr>
-                            <td>
-                                <strong>Fix Thread Activity (FTA), all newsgroups</strong>
-                                <br>
-                                <span class="text-muted">Sets the last activity of every thread to its newest visible
-                                    article, in every newsgroup with articles. Runs in the background; the groups tab
-                                    keeps a per-group FTA button.</span>
-                            </td>
-                            <td>
-                                <form method="POST" action="/admin/maintenance/start" class="d-inline">
-                                    <input type="hidden" name="job" value="FTA">
-                                    <button type="submit" class="btn btn-outline-info btn-sm text-nowrap"
-                                            {{if .Maintenance.Running}}disabled{{end}}>
-                                        <i class="bi bi-arrow-clockwise me-1"></i>FTA all groups
-                                    </button>
-                                </form>
-                            </td>
-                        </tr>
-                        {{if .Maintenance.Kind}}
-                        <tr>
-                            <td>
-                                <strong>{{.Maintenance.Kind}} {{if .Maintenance.Running}}running{{else if .Maintenance.Stopped}}stopped{{else}}finished{{end}}</strong>
-                                <br>
-                                <span class="text-muted">{{.Maintenance.Processed}} / {{.Maintenance.Total}} newsgroups,
-                                    {{.Maintenance.Updated}} updated, {{.Maintenance.Failed}} failed;
-                                    started {{.Maintenance.Started.Format "2006-01-02 15:04:05"}}{{if not .Maintenance.Running}},
-                                    ended {{.Maintenance.Finished.Format "2006-01-02 15:04:05"}}{{end}}
-                                    (reload the page for the current numbers)</span>
-                            </td>
-                            <td>
-                                {{if .Maintenance.Running}}
-                                <form method="POST" action="/admin/maintenance/stop" class="d-inline">
-                                    <button type="submit" class="btn btn-outline-danger btn-sm">Stop</button>
-                                </form>
-                                {{end}}
-                            </td>
-                        </tr>
-                        {{end}}
-                    </tbody>
-                </table>
-            </div>
-        </div>
     </div>
 
-</div>
+    <!-- Maintenance Utilities Section -->
+    <div class="pl-panel">
+        <div class="pl-panel-head"><h2><i class="bi bi-wrench" aria-hidden="true"></i>Maintenance Utilities</h2></div>
+        <div class="pl-table-wrap">
+            <table class="pl-table">
+                <thead>
+                    <tr>
+                        <th scope="col" style="width: 60%;">Utility</th>
+                        <th scope="col" style="width: 40%;">Actions</th>
+                    </tr>
+                </thead>
+                <tbody>
+                    <tr>
+                        <td>
+                            <strong>Hierarchy Management</strong>
+                            <div class="adm-help">Rebuild hierarchy cache and restore descriptions</div>
+                        </td>
+                        <td>
+                            <div class="adm-actions">
+                                <form action="/admin/hierarchies/update" method="post" class="d-inline">
+                                    <button type="submit" class="pl-btn pl-btn-sm">
+                                        <i class="bi bi-arrow-clockwise" aria-hidden="true"></i>Rebuild Cache
+                                    </button>
+                                </form>
+                                <form action="/admin/hierarchies/restore-descriptions" method="post" class="d-inline">
+                                    <button type="submit" class="pl-btn pl-btn-sm">
+                                        <i class="bi bi-journal-arrow-down" aria-hidden="true"></i>Restore Descriptions
+                                    </button>
+                                </form>
+                            </div>
+                        </td>
+                    </tr>
+                    <tr>
+                        <td>
+                            <strong>Fix Newsgroup Activity (FNA), all newsgroups</strong>
+                            <div class="adm-help">Sets the last activity of every newsgroup with articles to its
+                                newest visible article, e.g. after importing old articles. Runs in the background;
+                                the groups tab keeps a per-group FNA button, and
+                                <code>-update-newsgroups-activity N</code> does the same offline.</div>
+                        </td>
+                        <td>
+                            <form method="POST" action="/admin/maintenance/start" class="d-inline">
+                                <input type="hidden" name="job" value="FNA">
+                                <button type="submit" class="pl-btn pl-btn-sm"
+                                        {{if .Maintenance.Running}}disabled{{end}}>
+                                    <i class="bi bi-clock" aria-hidden="true"></i>FNA all groups
+                                </button>
+                            </form>
+                        </td>
+                    </tr>
+                    <tr>
+                        <td>
+                            <strong>Fix Thread Activity (FTA), all newsgroups</strong>
+                            <div class="adm-help">Sets the last activity of every thread to its newest visible
+                                article, in every newsgroup with articles. Runs in the background; the groups tab
+                                keeps a per-group FTA button.</div>
+                        </td>
+                        <td>
+                            <form method="POST" action="/admin/maintenance/start" class="d-inline">
+                                <input type="hidden" name="job" value="FTA">
+                                <button type="submit" class="pl-btn pl-btn-sm"
+                                        {{if .Maintenance.Running}}disabled{{end}}>
+                                    <i class="bi bi-arrow-clockwise" aria-hidden="true"></i>FTA all groups
+                                </button>
+                            </form>
+                        </td>
+                    </tr>
+                    {{if .Maintenance.Kind}}
+                    <tr>
+                        <td>
+                            <strong>{{.Maintenance.Kind}} {{if .Maintenance.Running}}running{{else if .Maintenance.Stopped}}stopped{{else}}finished{{end}}</strong>
+                            <div class="adm-help">{{.Maintenance.Processed}} / {{.Maintenance.Total}} newsgroups,
+                                {{.Maintenance.Updated}} updated, {{.Maintenance.Failed}} failed;
+                                started {{.Maintenance.Started.Format "2006-01-02 15:04:05"}}{{if not .Maintenance.Running}},
+                                ended {{.Maintenance.Finished.Format "2006-01-02 15:04:05"}}{{end}}
+                                (reload the page for the current numbers)</div>
+                        </td>
+                        <td>
+                            {{if .Maintenance.Running}}
+                            <form method="POST" action="/admin/maintenance/stop" class="d-inline">
+                                <button type="submit" class="pl-btn pl-btn-sm pl-btn-danger"><i class="bi bi-stop-circle" aria-hidden="true"></i>Stop</button>
+                            </form>
+                            {{end}}
+                        </td>
+                    </tr>
+                    {{end}}
+                </tbody>
+            </table>
+        </div>
+    </div>
+</section>
 
 {{end}}
