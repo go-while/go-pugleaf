@@ -445,18 +445,11 @@
     // loaded with a list state, or from a list URL).
     var shownDeep = deepLinkPath(window.location.href);
 
-    // deepListShows reports whether the list pane is a deep-link list that holds the article of
-    // the bare article path: the deep link of that path, or one whose rows include its article.
+    // deepListShows reports whether the list pane is the deep-link list of the bare article
+    // path. Only the same deep link counts: another deep link's list may hold the article's
+    // row and still differ (a flat list positioned at another article).
     function deepListShows(path) {
-        if (!shownDeep) {
-            return false;
-        }
-        if (shownDeep === path) {
-            return true;
-        }
-        var m = /\/articles\/(\d+)$/.exec(path);
-        var list = document.getElementById('pl-list');
-        return !!(m && list && list.querySelector('#article-' + m[1]));
+        return shownDeep !== '' && shownDeep === path;
     }
 
     var PANE_IDS = { list: 'pl-list', article: 'pl-article' };
@@ -690,9 +683,9 @@
         // Back/forward: the list pane reloads when the list of the URL differs from the one it
         // shows (or the URL is no article URL), the article pane whenever it is an article URL
         // or an article is shown. A change of the hash alone is ignored. The list of a bare
-        // article URL is its deep link: kept only when the list pane is a deep-link list that
-        // holds that article (a click to an article of another thread keeps the list; restoring
-        // that URL from history must not).
+        // article URL is its deep link: kept only when the list pane was loaded by that same
+        // deep link (a click to an article of another thread keeps the list; restoring that URL
+        // from history must not).
         window.addEventListener('popstate', function () {
             var href = window.location.href;
             var now = window.location.pathname + window.location.search;
