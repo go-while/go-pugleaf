@@ -74,7 +74,12 @@ func (s *WebServer) getBaseTemplateData(c *Context, title string) TemplateData {
 	// Load available sections for global navigation
 	var availableSections []*models.Section
 	if sections, err := s.DB.GetHeaderSections(); err == nil {
-		availableSections = sections
+		for _, sec := range sections {
+			// a section named like a built-in path cannot be opened (loadSectionsCache warns)
+			if sec != nil && !knownNonSectionPaths[sec.Name] {
+				availableSections = append(availableSections, sec)
+			}
+		}
 	}
 
 	// Load available AI models for conditional navigation

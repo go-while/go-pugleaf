@@ -804,6 +804,11 @@ func (s *WebServer) loadSectionsCache() {
 	m := make(map[string]bool, len(sections))
 	for _, section := range sections {
 		m[section.Name] = true
+		if knownNonSectionPaths[section.Name] {
+			// A section created before its name became a built-in path (e.g. "favorites", "nav")
+			// is shadowed by that path; renaming it is allowed in the admin sections tab.
+			log.Printf("[WEB]: Warning: section '%s' is shadowed by the built-in path /%s and cannot be opened: rename it in Admin > Sections", section.Name, section.Name)
+		}
 	}
 	s.sectionsCache.Store(&m)
 

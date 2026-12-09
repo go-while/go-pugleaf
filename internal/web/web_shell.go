@@ -138,7 +138,8 @@ func adminNav(path, tab string) []ShellNavItem {
 }
 
 // shellHierarchies returns the largest hierarchies (from the hierarchy cache), sorted by name.
-// The list is read at most once per shellHierTTL; a failed read keeps the last list.
+// The list is reused for shellHierTTL (requests racing at expiry may each read it once); a
+// failed read keeps the last list.
 func (s *WebServer) shellHierarchies() []ShellNavItem {
 	now := time.Now()
 	old := s.shellHier.Load()

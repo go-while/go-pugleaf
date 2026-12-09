@@ -10,6 +10,8 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+
+	"github.com/go-while/go-pugleaf/internal/models"
 )
 
 // shellPart returns the text between the first open and the following close of body, or "".
@@ -223,5 +225,25 @@ func TestShellHelpers(t *testing.T) {
 		if got := active(adminNav(tc.path, tc.tab)); !reflect.DeepEqual(got, tc.want) {
 			t.Errorf("adminNav(%q, %q) active = %v, want %v", tc.path, tc.tab, got, tc.want)
 		}
+	}
+}
+
+// TestShellShadowedSectionNotLinked: a section created before its name became a built-in path
+// ("nav", "favorites") is not linked from the navigation, where it could only 404.
+func TestShellShadowedSectionNotLinked(t *testing.T) {
+	db := w0DB(t)
+	if err := db.InsertSection(&models.Section{Name: "nav", DisplayName: "Shadowed nav", ShowInHeader: true}); err != nil {
+		t.Fatalf("InsertSection nav: %v", err)
+	}
+	t.Cleanup(func() {
+		if sec, err := db.GetSectionByName("nav"); err == nil && sec != nil {
+			if err := db.DeleteSection(sec.ID); err != nil {
+				t.Errorf("DeleteSection nav: %v", err)
+			}
+		}
+	})
+	body := w0Do(t, w0Req{Path: "/"}).Body.String()
+	if strings.Contains(body, `href="/nav"`) || strings.Contains(body, "Shadowed nav") {
+		t.Errorf("navigation links the shadowed section nav")
 	}
 }
