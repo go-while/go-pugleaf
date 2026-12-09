@@ -216,6 +216,19 @@ func TestCopy(t *testing.T) {
 	if got, want := state(t, data), "1=<a2@x>(body 2) 2=<a1@x>(body 1) 3=<a3@x>(body 3) 11=<a4@x>(body 4) count=4 last=11 high=11"; got != want {
 		t.Errorf("after last_num 10: %s, want %s", got, want)
 	}
+	// an installed overview-only row (no body) gets the article of the backup and keeps its
+	// number; a complete installed row with downloaded=0 (recover-db -reorder-by-datesent) stays
+	execAll(t, database.GroupDBFile(data, group),
+		"INSERT INTO articles (article_num, message_id, subject, downloaded) VALUES (12, '<a5@x>', 's5', 0)",
+		"INSERT INTO articles (article_num, message_id, subject, body_text, downloaded) VALUES (13, '<a6@x>', 's6', 'mine', 0)")
+	five := filepath.Join(root, "five")
+	makeBackup(t, five, 1, 2, 3, 4, 5, 6)
+	if err := run(five, data, ""); err != nil {
+		t.Fatal(err)
+	}
+	if got, want := state(t, data), "1=<a2@x>(body 2) 2=<a1@x>(body 1) 3=<a3@x>(body 3) 11=<a4@x>(body 4) 12=<a5@x>(body 5) 13=<a6@x>(mine) count=6 last=13 high=13"; got != want {
+		t.Errorf("after the overview-only row: %s, want %s", got, want)
+	}
 }
 
 // TestWALBackup: the names in the backup's main database are read also when they are only in its

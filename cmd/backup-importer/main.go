@@ -179,7 +179,7 @@ func selected(name, groupsFlag string) bool {
 }
 
 // copyGroup copies the articles of one backup group the installed group does not have and
-// returns how many were copied. A group without a backup database or without rows is skipped;
+// returns how many were copied (also into installed overview-only rows). A group without a backup database or without rows is skipped;
 // a group the installed main database does not have is created.
 func copyGroup(db *database.Database, backupDir, name, desc string) (n int64, err error) {
 	file := database.GroupDBFile(backupDir, name)
@@ -239,13 +239,26 @@ func copyGroup(db *database.Database, backupDir, name, desc string) (n int64, er
 		if _, err := conn.ExecContext(ctx, "BEGIN IMMEDIATE"); err != nil {
 			return n, err
 		}
-		var c int64
-		res, err := conn.ExecContext(ctx, `INSERT OR IGNORE INTO main.articles (article_num, `+articleColumns+`)
+		// an installed overview-only row (no body; downloaded=0 alone does not say so: recover-db
+		// -reorder-by-datesent writes complete rows with it) gets the article of the backup row with
+		// its message-id if that has a body, and keeps its number
+		var c, f int64
+		res, err := conn.ExecContext(ctx, `UPDATE main.articles AS a SET subject = b.subject, from_header = b.from_header,
+			date_sent = b.date_sent, date_string = b.date_string, "references" = b."references", bytes = b.bytes, lines = b.lines,
+			path = b.path, headers_json = b.headers_json, body_text = b.body_text, downloaded = b.downloaded
+			FROM bak.articles AS b WHERE b.message_id = a.message_id AND COALESCE(a.body_text, '') = ''
+			AND COALESCE(b.body_text, '') <> '' AND b.article_num BETWEEN ? AND ?`, start, end)
+		if err == nil {
+			f, err = res.RowsAffected()
+		}
+		if err == nil {
+			res, err = conn.ExecContext(ctx, `INSERT OR IGNORE INTO main.articles (article_num, `+articleColumns+`)
 			SELECT (SELECT MAX(last_num, COALESCE((SELECT MAX(article_num) FROM main.articles), 0)) FROM main.article_num_seq WHERE id = 1)
 				+ ROW_NUMBER() OVER (ORDER BY article_num), `+articleColumns+` FROM bak.articles b
 			WHERE b.article_num BETWEEN ? AND ?
 				AND NOT EXISTS (SELECT 1 FROM main.articles m WHERE m.message_id = b.message_id)
 			ORDER BY article_num`, start, end)
+		}
 		if err == nil {
 			c, err = res.RowsAffected()
 		}
@@ -256,7 +269,7 @@ func copyGroup(db *database.Database, backupDir, name, desc string) (n int64, er
 			_, rerr := conn.ExecContext(ctx, "ROLLBACK")
 			return n, errors.Join(err, rerr)
 		}
-		if n += c; end == hi.Int64 {
+		if n += c + f; end == hi.Int64 {
 			break
 		}
 	}
