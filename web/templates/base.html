@@ -22,10 +22,10 @@
 
 <body class="pl-body pl-mode-{{$mode}}">
     <a class="pl-skip" href="#main">Skip to content</a>
-    <input type="checkbox" id="pl-nav-toggle" class="pl-nav-toggle" aria-hidden="true" tabindex="-1">
+    <input type="checkbox" id="pl-nav-toggle" class="pl-nav-toggle" aria-label="Navigation" aria-controls="pl-sidebar">
 
     <header class="pl-header">
-        <label for="pl-nav-toggle" class="pl-icon-btn pl-nav-btn" title="Navigation"><i class="bi bi-list" aria-hidden="true"></i><span class="visually-hidden">Navigation</span></label>
+        <label for="pl-nav-toggle" class="pl-icon-btn pl-nav-btn" title="Navigation" aria-hidden="true"><i class="bi bi-list"></i></label>
         <a class="pl-brand" href="/">
             <img src="/static/logos/pug.svg" width="32" height="32" alt="">
             <span>go-pugleaf</span>
@@ -71,7 +71,21 @@
     </header>
 
     <div class="pl-shell">
-        <aside class="pl-sidebar" aria-label="Sidebar">
+        <aside class="pl-sidebar" id="pl-sidebar" aria-label="Sidebar">
+            <nav class="pl-side-section pl-side-mobile" aria-labelledby="pl-side-browse">
+                <h2 id="pl-side-browse" class="pl-side-title">Browse</h2>
+                <ul class="pl-side-list">
+                    <li><a href="/groups"><i class="bi bi-collection" aria-hidden="true"></i><span class="pl-side-label">Groups</span></a></li>
+                    <li><a href="/hierarchies"><i class="bi bi-diagram-3" aria-hidden="true"></i><span class="pl-side-label">Hierarchies</span></a></li>
+                    {{- if .AvailableSections}}
+                    <li><a href="/sections"><i class="bi bi-bookmarks" aria-hidden="true"></i><span class="pl-side-label">Sections</span></a></li>
+                    {{- end}}
+                    <li><a href="/SiteNews"><i class="bi bi-newspaper" aria-hidden="true"></i><span class="pl-side-label">News</span></a></li>
+                    {{- if and .User .AvailableAIModels}}
+                    <li><a href="/aichat"><i class="bi bi-chat-dots" aria-hidden="true"></i><span class="pl-side-label">AI chat</span></a></li>
+                    {{- end}}
+                </ul>
+            </nav>
             {{- with .Shell}}
             {{- if eq .Mode "admin"}}
             <nav class="pl-side-section" aria-labelledby="pl-side-admin">

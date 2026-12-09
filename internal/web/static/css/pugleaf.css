@@ -464,21 +464,29 @@ button.pl-btn { cursor: pointer; font: inherit; }
     box-shadow: 0 0 0 2px color-mix(in srgb, var(--pl-focus) 25%, transparent);
 }
 
-/* Navigation toggle (no JS needed): the checkbox drives the off-canvas sidebar */
-.pl-nav-toggle {
-    position: absolute;
-    width: 1px;
-    height: 1px;
-    opacity: 0;
-    pointer-events: none;
-}
+/* Navigation toggle (no JS needed): the checkbox drives the off-canvas sidebar. It exists only
+ * below 768px, visually hidden but focusable; its focus ring is drawn on the header button. */
+.pl-nav-toggle { display: none; }
 .pl-nav-btn { display: none; }
 .pl-scrim { display: none; }
+.pl-side-mobile { display: none; }
 
 @media (max-width: 767.98px) {
     :root { --pl-header-h: 48px; }
     .pl-header { gap: 8px; padding: 0 8px; }
+    .pl-nav-toggle {
+        display: block;
+        position: absolute;
+        top: 0;
+        left: 0;
+        width: 1px;
+        height: 1px;
+        opacity: 0;
+        pointer-events: none;
+    }
+    .pl-nav-toggle:focus-visible ~ .pl-header .pl-nav-btn { outline: 2px solid var(--pl-focus); outline-offset: 2px; }
     .pl-nav-btn { display: inline-flex; }
+    .pl-side-mobile { display: block; }
     .pl-brand span, .pl-topnav, .pl-menu-name { display: none; }
     .pl-search { flex: 1 1 auto; }
     .pl-shell { grid-template-columns: minmax(0, 1fr); }
@@ -491,10 +499,11 @@ button.pl-btn { cursor: pointer; font: inherit; }
         width: min(85vw, 300px);
         height: auto;
         transform: translateX(-100%);
-        transition: transform .2s ease;
+        visibility: hidden; /* closed: out of the tab order too */
+        transition: transform .2s ease, visibility .2s;
         box-shadow: var(--pl-shadow);
     }
-    .pl-nav-toggle:checked ~ .pl-shell .pl-sidebar { transform: none; }
+    .pl-nav-toggle:checked ~ .pl-shell .pl-sidebar { transform: none; visibility: visible; }
     .pl-nav-toggle:checked ~ .pl-shell .pl-scrim {
         display: block;
         position: fixed;
