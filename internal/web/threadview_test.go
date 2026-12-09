@@ -96,7 +96,7 @@ var tvGuideArts = []tvArt{{1, 0, 0}, {2, 1, 0}, {3, 1, 0}, {4, 2, 0}, {5, 2, 0},
 func TestThreadViewGuides(t *testing.T) {
 	ls := tvState(t, "", ListViewThreads)
 	ls.Selected = 5
-	rows, omitted := flattenThread(tvTree(t, tvGuideArts), ls, false, 0)
+	rows, omitted := flattenThread(tvTree(t, tvGuideArts), ls, false, ListThreadRowBudget)
 	if omitted != 0 {
 		t.Errorf("omitted %d, want 0", omitted)
 	}
@@ -152,7 +152,7 @@ func TestThreadViewHiddenPlaceholder(t *testing.T) {
 	tree := tvTree(t, arts)
 	ls := tvState(t, "", ListViewThreads)
 
-	rows, _ := flattenThread(tree, ls, false, 0)
+	rows, _ := flattenThread(tree, ls, false, ListThreadRowBudget)
 	var hidden *ThreadRow
 	for i := range rows {
 		if rows[i].ArticleNum == 5 {
@@ -171,7 +171,7 @@ func TestThreadViewHiddenPlaceholder(t *testing.T) {
 		t.Errorf("child of the hidden article: %+v", rows[4])
 	}
 
-	admin, _ := flattenThread(tree, ls, true, 0)
+	admin, _ := flattenThread(tree, ls, true, ListThreadRowBudget)
 	if r := admin[3]; r.ArticleNum != 5 || !r.Hidden || r.Subject != "subject 5" || r.From != "Author 5" || r.Href == "" || r.Spam != 1 {
 		t.Errorf("hidden row for an admin = %+v", r)
 	}
@@ -209,8 +209,27 @@ func TestThreadViewBudget(t *testing.T) {
 	if len(rows) != 10 || omitted != 21 {
 		t.Errorf("budget 10: %d rows, %d omitted, want 10 and 21", len(rows), omitted)
 	}
-	if rows, omitted = flattenThread(tree, ls, false, 0); len(rows) != 31 || omitted != 0 {
-		t.Errorf("default budget: %d rows, %d omitted", len(rows), omitted)
+	if rows, omitted = flattenThread(tree, ls, false, ListThreadRowBudget); len(rows) != 31 || omitted != 0 {
+		t.Errorf("thread budget: %d rows, %d omitted", len(rows), omitted)
+	}
+	// A full page: the next thread gets budget 0 and adds no rows, whatever its size.
+	for _, used := range []int{ListPageRowBudget, ListPageRowBudget + 1, ListPageRowBudget * 3} {
+		budget := nextThreadBudget(used)
+		if rows, omitted = flattenThread(tree, ls, false, budget); len(rows) != 0 || omitted != 31 {
+			t.Errorf("page full (used %d, budget %d): %d rows, %d omitted, want 0 and 31", used, budget, len(rows), omitted)
+		}
+	}
+	if rows, omitted = flattenThread(tree, ls, false, -1); len(rows) != 0 || omitted != 31 {
+		t.Errorf("budget -1: %d rows, %d omitted, want 0 and 31", len(rows), omitted)
+	}
+	// The page bound holds over many large threads: 50 threads of 31 rows give 1000 rows.
+	used := 0
+	for i := 0; i < 50; i++ {
+		r, _ := flattenThread(tree, ls, false, nextThreadBudget(used))
+		used += len(r)
+	}
+	if used != ListPageRowBudget {
+		t.Errorf("50 threads of 31 rows: %d rows on the page, want %d", used, ListPageRowBudget)
 	}
 
 	// A reply chain deeper than listMaxGuides keeps the innermost guides only.
@@ -218,7 +237,7 @@ func TestThreadViewBudget(t *testing.T) {
 	for n := int64(2); n <= 100; n++ {
 		deep = append(deep, tvArt{n, n - 1, 0})
 	}
-	rows, _ = flattenThread(tvTree(t, deep), ls, false, 0)
+	rows, _ = flattenThread(tvTree(t, deep), ls, false, ListThreadRowBudget)
 	last := rows[len(rows)-1]
 	if len(rows) != 100 || last.Depth != 99 || len(last.Guides) != listMaxGuides || last.Guides[listMaxGuides-1] != GuideElbow {
 		t.Fatalf("deep chain: %d rows, last depth %d, %d guides", len(rows), last.Depth, len(last.Guides))
@@ -385,7 +404,7 @@ func TestThreadViewSortWithinPage(t *testing.T) {
 	}
 
 	tree := tvTree(t, tvGuideArts) // root subject "subject 1"
-	treeRows, _ := flattenThread(tree, ls, false, 0)
+	treeRows, _ := flattenThread(tree, ls, false, ListThreadRowBudget)
 	blocks := []ThreadBlock{
 		{Root: 1, Rows: treeRows},
 		{Root: 20},

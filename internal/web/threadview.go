@@ -450,17 +450,18 @@ func nextThreadBudget(used int) int {
 
 // flattenThread returns the rows of the expanded thread tree in display order (depth first,
 // children in the tree's order: date, then number) with their connector guides, and how many
-// nodes the budget left out. budget < 1 means ListThreadRowBudget. showHidden is the viewer's
-// right to see hidden articles (admins); see threadRow for the placeholder rule. The tree is
-// only read.
+// nodes the budget left out. budget is the most rows returned: pass nextThreadBudget(used) on a
+// page, ListThreadRowBudget for the single thread view. budget < 1 returns no rows and reports
+// every node as omitted, so a full page stays full. showHidden is the viewer's right to see
+// hidden articles (admins); see threadRow for the placeholder rule. The tree is only read.
 func flattenThread(tree *database.ThreadTree, ls ListState, showHidden bool, budget int) ([]ThreadRow, int) {
 	if tree == nil || tree.RootNode == nil {
 		return nil, 0
 	}
+	total := max(tree.TotalNodes, len(tree.NodeMap), 1)
 	if budget < 1 {
-		budget = ListThreadRowBudget
+		return nil, total
 	}
-	total := max(tree.TotalNodes, len(tree.NodeMap))
 
 	type frame struct {
 		node  *database.TreeNode
