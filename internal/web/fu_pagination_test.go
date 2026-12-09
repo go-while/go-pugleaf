@@ -154,35 +154,29 @@ func fuPaginationBigGroup(t *testing.T, count int) string {
 	return group
 }
 
-// TestFuPaginationGroupPageHugePage: /groups/:group?page=5000 still answers 200, and the page
-// it serves links no page above the clamp bound (D1).
+// TestFuPaginationGroupPageHugePage: /groups/:group?page=N answers 200 for every N, also far
+// above the old clamp bound. The group (no thread index) opens in the reader's flat view, which
+// pages by keyset cursor, not by page number: ?page= is ignored, the newest page is served, and
+// no link carries a page number, so none can point above a bound the handler would rewrite (D1).
+// (The clamp bound of the page-numbered lists is covered by TestFuPaginationBoundedLinks.)
 func TestFuPaginationGroupPageHugePage(t *testing.T) {
-	bound := maxOffsetArticles/LIMIT_groupPage + 1
 	group := fuPaginationBigGroup(t, 5000*LIMIT_groupPage)
 
-	for _, page := range []string{"1", "5000", "100000000000000000"} {
+	for _, page := range []string{"1", "2", "5000", "100000000000000000", "-1", "x"} {
 		rec := w0Do(t, w0Req{Path: "/groups/" + group + "?page=" + page})
 		if rec.Code != http.StatusOK {
 			t.Fatalf("GET /groups/%s?page=%s = %d, want 200", group, page, rec.Code)
 		}
 		body := rec.Body.String()
-		if strings.Contains(body, `href="?page=5000"`) {
-			t.Errorf("?page=%s: body links page 5000, which the clamp rewrites to %d", page, bound)
+		if !strings.Contains(body, "fuPagination article") || !strings.Contains(body, `<tr id="article-1"`) {
+			t.Errorf("?page=%s: the newest page was not served: %.1500s", page, body)
 		}
-		for _, above := range []int{bound + 1, bound + 2} {
-			if strings.Contains(body, fmt.Sprintf(`href="?page=%d"`, above)) {
-				t.Errorf("?page=%s: body links page %d, above the clamp bound %d", page, above, bound)
-			}
+		if adfPageHrefRe.MatchString(body) {
+			t.Errorf("?page=%s: a link carries a page number: %.1500s", page, body)
 		}
-		if !strings.Contains(body, fmt.Sprintf("<strong>%d</strong>", bound)) {
-			t.Errorf("?page=%s: body does not say the listing is limited to %d pages: %.1500s", page, bound, body)
+		if strings.Contains(body, "Page "+page) {
+			t.Errorf("?page=%s: the flat view labels a page number", page)
 		}
-	}
-
-	// Page 1 keeps a usable Last link, pointing at the bound rather than at page 5000.
-	rec := w0Do(t, w0Req{Path: "/groups/" + group + "?page=1"})
-	if !strings.Contains(rec.Body.String(), fmt.Sprintf(`href="?page=%d"`, bound)) {
-		t.Errorf("page 1 has no Last link to page %d: %.1500s", bound, rec.Body.String())
 	}
 }
 
