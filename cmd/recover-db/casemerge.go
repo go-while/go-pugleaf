@@ -41,7 +41,8 @@ const (
 	caseMergePage = 1000
 	// caseMergeLookupChunk is how many message-ids one article number query binds.
 	caseMergeLookupChunk = 500
-	// caseMergeHistoryPoll is the pause between two looks at the history writer's queue.
+	// caseMergeHistoryPoll is the pause between two looks at the history writer's queue (and
+	// at the batch writer's task of a group, waitCaseBatchIdle).
 	caseMergeHistoryPoll = 25 * time.Millisecond
 )
 
@@ -639,6 +640,12 @@ func storeMissingArticles(ctx context.Context, db *database.Database, group stri
 			}
 			return nil, 0, fmt.Errorf("store into '%s': %w", group, err)
 		}
+		// WaitCommitted returns once the rows are inserted, before the batch writes their
+		// threads rows, history and newsgroup counters: wait for the whole batch, so the
+		// thread rebuild and the main database changes that follow never run beside it.
+		if err := waitCaseBatchIdle(ctx, db, group, caseMergeCommitTimeout); err != nil {
+			return nil, 0, err
+		}
 	}
 
 	groupDB, err = db.GetGroupDB(group)
@@ -660,6 +667,36 @@ func storeMissingArticles(ctx context.Context, db *database.Database, group stri
 		return nil, stored, fmt.Errorf("%d of %d articles are not in '%s' after the commit", missing, len(mids), group)
 	}
 	return nums, stored, nil
+}
+
+// waitCaseBatchIdle waits until the batch writer has no article of group queued and no batch
+// of it running (BatchTasks.BATCHprocessing is cleared only after the threading, history and
+// counter phases of processNewsgroupBatch). It is called after WaitCommitted, when every
+// article handed over has left the queue.
+func waitCaseBatchIdle(ctx context.Context, db *database.Database, group string, timeout time.Duration) error {
+	task := db.Batch.GetOrCreateTasksMapKey(group)
+	if task == nil {
+		return fmt.Errorf("no batch task for '%s'", group)
+	}
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	tick := time.NewTicker(caseMergeHistoryPoll)
+	defer tick.Stop()
+	for {
+		task.Mux.RLock()
+		idle := !task.BATCHprocessing && len(task.BATCHchan) == 0
+		task.Mux.RUnlock()
+		if idle {
+			return nil
+		}
+		select {
+		case <-ctx.Done():
+			return fmt.Errorf("%w: waiting for the batch writer of '%s'", errCaseMergeStopped, group)
+		case <-timer.C:
+			return fmt.Errorf("batch writer of '%s' still busy after %v", group, timeout)
+		case <-tick.C:
+		}
+	}
 }
 
 // lookupArticleNums returns message-id -> article_num for those of mids that gdb stores, one
