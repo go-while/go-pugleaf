@@ -169,7 +169,7 @@ func rlGroup(t *testing.T, prefix string, arts []rlArt, threaded bool) string {
 	return group
 }
 
-// rlGet serves path (GET) with cookies and returns the recorder.
+// rlGet serves path (GET) with cookies and returns status, body and headers.
 func rlGet(t *testing.T, path string, cookies ...*http.Cookie) (int, string, http.Header) {
 	t.Helper()
 	rec := w0Do(t, w0Req{Path: path, Cookies: cookies})
@@ -453,7 +453,8 @@ func TestReaderListEscaping(t *testing.T) {
 		if !strings.Contains(body, "&lt;script&gt;alert(1)&lt;/script&gt;") {
 			t.Errorf("%s lacks the escaped subject", path)
 		}
-		if !strings.Contains(body, `href="/groups/`+strings.ReplaceAll(group, "&", "&amp;")+`/articles/1`) {
+		// html/template writes & and + inside attributes as &amp; and &#43;.
+		if !strings.Contains(body, `href="/groups/`+strings.NewReplacer("&", "&amp;", "+", "&#43;").Replace(group)+`/articles/1`) {
 			t.Errorf("%s lacks the escaped article link: %.2000s", path, body)
 		}
 	}
