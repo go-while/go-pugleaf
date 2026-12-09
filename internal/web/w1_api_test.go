@@ -221,13 +221,24 @@ func TestW1APISectionTreeValidGroup(t *testing.T) {
 		}
 	}()
 
+	// The section tree page redirects to the reader's thread view, which renders the thread.
 	rec := w0Do(t, w0Req{Path: "/" + sectionName + "/" + group + "/tree/1"})
+	want := "/groups/" + group + "/threads/1"
+	if rec.Code != http.StatusMovedPermanently || rec.Header().Get("Location") != want {
+		t.Fatalf("status %d Location %q, want 301 to %s; body: %.500s", rec.Code, rec.Header().Get("Location"), want, rec.Body.String())
+	}
+	rec = w0Do(t, w0Req{Path: want})
 	body := rec.Body.String()
 	if rec.Code != http.StatusOK {
-		t.Fatalf("status %d, want 200; body: %.500s", rec.Code, body)
+		t.Fatalf("thread view status %d, want 200; body: %.500s", rec.Code, body)
 	}
-	if strings.Contains(body, "Section Not Found") || !strings.Contains(body, "thread-tree") {
-		t.Fatalf("tree page not rendered: %.500s", body)
+	if strings.Contains(body, "Section Not Found") || !strings.Contains(body, `role="treegrid"`) ||
+		!strings.Contains(body, `id="article-2"`) || !strings.Contains(body, "w1api tree root") {
+		t.Fatalf("thread view not rendered: %.500s", body)
+	}
+	// A root that is not a number is still answered 400 by the section route.
+	if rec := w0Do(t, w0Req{Path: "/" + sectionName + "/" + group + "/tree/x"}); rec.Code != http.StatusBadRequest {
+		t.Fatalf("section tree with a bad root = %d, want 400", rec.Code)
 	}
 }
 

@@ -14,6 +14,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -50,8 +51,10 @@ const (
 	DatePageMaxLimit = 1000
 )
 
-// dbDateFormat is how the writers store articles.date_sent and thread_cache dates (UTC text);
-// the keyset cursor of GetOverviewsByDatePage is compared in this format.
+// dbDateFormat is how most writers store articles.date_sent and thread_cache dates (UTC text).
+// A time.Time bound through the driver (cmd/recover-db -reorder-by-datesent) is stored in the
+// driver's form "2006-01-02 15:04:05.999999999-07:00" instead, so the keyset cursor of
+// GetOverviewsByDatePage carries the stored text itself (DateCursor.Key), not this format.
 const dbDateFormat = "2006-01-02 15:04:05"
 
 // ErrUnknownThreadSort is returned by GetThreadRootsPage for a sort it does not know.
@@ -71,11 +74,10 @@ type ThreadRootEntry struct {
 
 // ThreadRootsPage is one page of thread roots.
 type ThreadRootsPage struct {
-	Entries    []*ThreadRootEntry
-	Total      int64 // thread_cache rows of the group; hidden roots included, so an upper bound
-	Offset     int   // the offset actually used (clamped to 0..ThreadRootsMaxOffset)
-	Limit      int   // the limit actually used (clamped to 1..ThreadRootsMaxLimit)
-	FromMemory bool  // served from MemThreadCache
+	Entries []*ThreadRootEntry
+	Total   int64 // thread_cache rows of the group; hidden roots included, so an upper bound
+	Offset  int   // the offset actually used (clamped to 0..ThreadRootsMaxOffset)
+	Limit   int   // the limit actually used (clamped to 1..ThreadRootsMaxLimit)
 }
 
 // ThreadChildList is the child list of one thread from thread_cache.child_articles.
@@ -155,12 +157,11 @@ func clampThreadRootsWindow(offset, limit int) (int, int) {
 // (ThreadSortActivity or ThreadSortReplies), newest/largest first with desc. offset and limit
 // are clamped (see ThreadRootsPage.Offset/Limit). Hidden roots and roots whose article row is
 // gone are not listed and do not count for the offset. An empty thread_cache (a -no-threading
-// group) returns an empty page without error.
-//
-// Activity DESC (the default list) is served from MemThreadCache when that cache holds a
-// fresh window starting at offset 0 that covers the whole page; this call never refreshes the
-// cache (RefreshThreadCache runs one query per root), so otherwise the thread_cache index
-// serves the page.
+// group) returns an empty page without error. Every page comes from the thread_cache index.
+// MemThreadCache is not consulted: UpdateThreadMetadata (batch writes) does store entries there,
+// but a cached window is only readable with the Expiry that RefreshThreadCache sets, and that
+// runs only from GetCachedThreads, which has no production caller since the reader replaced
+// the old thread list.
 func (db *Database) GetThreadRootsPage(groupDB *GroupDB, sort string, desc bool, offset, limit int) (*ThreadRootsPage, error) {
 	if groupDB == nil || groupDB.DB == nil {
 		return nil, fmt.Errorf("GetThreadRootsPage: no group database")
@@ -170,17 +171,6 @@ func (db *Database) GetThreadRootsPage(groupDB *GroupDB, sort string, desc bool,
 	}
 	offset, limit = clampThreadRootsWindow(offset, limit)
 	page := &ThreadRootsPage{Offset: offset, Limit: limit}
-
-	if sort == ThreadSortActivity && desc && db.MemThreadCache != nil {
-		if metas, total, ok := db.MemThreadCache.threadListWindow(groupDB.Newsgroup, offset, limit); ok {
-			entries, err := db.threadRootEntriesFromMeta(groupDB, metas)
-			if err != nil {
-				return nil, err
-			}
-			page.Entries, page.Total, page.FromMemory = entries, total, true
-			return page, nil
-		}
-	}
 
 	if err := RetryableQueryRowScan(groupDB.DB, query_threadRootsCount, nil, &page.Total); err != nil {
 		return nil, fmt.Errorf("GetThreadRootsPage(%s): count: %w", groupDB.Newsgroup, err)
@@ -213,62 +203,6 @@ func (db *Database) GetThreadRootsPage(groupDB *GroupDB, sort string, desc bool,
 		return nil, fmt.Errorf("GetThreadRootsPage(%s): rows: %w", groupDB.Newsgroup, err)
 	}
 	return page, nil
-}
-
-// threadListWindow returns copies of the cached metadata of the roots offset..offset+limit-1
-// of group, in cache order, and the cached thread count. ok is false unless the group's
-// cache is fresh, its window starts at offset 0 (RefreshThreadCache skips hidden roots, so
-// only a window from the start numbers the visible roots like the thread_cache query does),
-// the page lies inside the window and every root on it has metadata.
-func (mem *MemCachedThreads) threadListWindow(group string, offset, limit int) ([]ThreadCacheEntry, int64, bool) {
-	mem.mux.RLock()
-	defer mem.mux.RUnlock()
-	gc, exists := mem.Groups[group]
-	if !exists || gc == nil || gc.CacheWindowOffset != 0 || !time.Now().Before(gc.Expiry) {
-		return nil, 0, false
-	}
-	if offset < 0 || limit < 1 || offset+limit > len(gc.ThreadRoots) {
-		return nil, 0, false
-	}
-	out := make([]ThreadCacheEntry, 0, limit)
-	for _, root := range gc.ThreadRoots[offset : offset+limit] {
-		meta, ok := gc.ThreadMeta[root]
-		if !ok || meta == nil {
-			return nil, 0, false
-		}
-		e := *meta
-		e.ThreadRoot = root
-		out = append(out, e)
-	}
-	return out, gc.CountThreads, true
-}
-
-// threadRootEntriesFromMeta loads the root overviews of metas (one batched query) and returns
-// the entries in metas order. A root that is gone or hidden since the cache was filled is
-// left out.
-func (db *Database) threadRootEntriesFromMeta(groupDB *GroupDB, metas []ThreadCacheEntry) ([]*ThreadRootEntry, error) {
-	nums := make([]int64, len(metas))
-	for i := range metas {
-		nums[i] = metas[i].ThreadRoot
-	}
-	ovs, err := db.GetOverviewsByArticleNums(groupDB, nums)
-	if err != nil {
-		return nil, err
-	}
-	out := make([]*ThreadRootEntry, 0, len(metas))
-	for i := range metas {
-		ov := ovs[metas[i].ThreadRoot]
-		if ov == nil || ov.Hide != 0 {
-			continue
-		}
-		out = append(out, &ThreadRootEntry{
-			Root:         ov,
-			MessageCount: metas[i].MessageCount,
-			Replies:      threadCacheReplyCount(metas[i].ChildArticles),
-			LastActivity: metas[i].LastActivity,
-		})
-	}
-	return out, nil
 }
 
 // placeholders returns "?,?,...,?" with n marks (n >= 1).
@@ -420,8 +354,9 @@ func (db *Database) GetOverviewsByArticleNums(groupDB *GroupDB, nums []int64) (m
 	return out, nil
 }
 
-// scanOverviews runs query (columns overviewCols) and passes every row to add.
-func (db *Database) scanOverviews(groupDB *GroupDB, what, query string, args []interface{}, add func(*models.Overview)) error {
+// scanOverviews runs query (columns overviewCols, then one column per extra destination) and
+// passes every row to add; extra holds that row's values while add runs.
+func (db *Database) scanOverviews(groupDB *GroupDB, what, query string, args []interface{}, add func(*models.Overview), extra ...interface{}) error {
 	rows, err := RetryableQuery(groupDB.DB, query, args...)
 	if err != nil {
 		return fmt.Errorf("%s(%s): %w", what, groupDB.Newsgroup, err)
@@ -430,7 +365,7 @@ func (db *Database) scanOverviews(groupDB *GroupDB, what, query string, args []i
 	for rows.Next() {
 		o := &models.Overview{}
 		dest, finish := overviewDest(o)
-		if err := rows.Scan(dest...); err != nil {
+		if err := rows.Scan(append(dest, extra...)...); err != nil {
 			return fmt.Errorf("%s(%s): scan: %w", what, groupDB.Newsgroup, err)
 		}
 		finish()
@@ -442,40 +377,136 @@ func (db *Database) scanOverviews(groupDB *GroupDB, what, query string, args []i
 	return nil
 }
 
-// datePageQuery returns the query of GetOverviewsByDatePage. The order is the order of
-// idx_articles_hide_date (hide, date_sent DESC) with its implicit rowid: date DESC with
-// article_num ASC forward, date ASC with article_num DESC backward, so there is no sort step.
-// With a cursor the first date condition bounds the index range; the OR then skips the
-// cursor's own date up to and including the cursor article.
-func datePageQuery(asc, cursor bool) string {
-	order := "a.date_sent DESC, a.article_num ASC"
-	where := "a.hide = 0"
-	if asc {
-		order = "a.date_sent ASC, a.article_num DESC"
+// DateCursorNull is the date key of a cursor in the block of NULL-dated rows.
+const DateCursorNull = "null"
+
+// DateCursor is a keyset position of GetOverviewsByDatePage: the last row of a page, by its
+// date and article number. It is the key itself, so a page continues after it even when that
+// row has expired or was hidden since. The zero value starts at the beginning.
+type DateCursor struct {
+	Num  int64     // article number; <= 0 means no cursor
+	Null bool      // the row's date_sent is NULL (legacy rows): the cursor lies in the NULL block
+	Date time.Time // the row's date_sent (when not Null); the zero date is a valid key
+	// Key is the row's date_sent exactly as stored (when not Null), the text the keyset
+	// compares with; "" means Date in dbDateFormat (UTC).
+	Key string
+}
+
+// DateKey returns the cursor's date as links carry it and the keyset compares it: Key (the
+// stored text), else Date as "2006-01-02 15:04:05" (UTC), or DateCursorNull.
+func (c DateCursor) DateKey() string {
+	if c.Null {
+		return DateCursorNull
 	}
-	if cursor {
+	if c.Key != "" {
+		return c.Key
+	}
+	return c.Date.UTC().Format(dbDateFormat)
+}
+
+// dateKeyMaxLen bounds a date key; the longest stored form,
+// "2006-01-02T15:04:05.999999999-07:00", has 35 bytes.
+const dateKeyMaxLen = 40
+
+// dateKeyRe is the shape of a stored date_sent text: dbDateFormat, or the driver's timestamp
+// forms (space or T separator, optional fractional seconds, optional Z or +hh:mm/-hh:mm offset).
+var dateKeyRe = regexp.MustCompile(`^[0-9]{4}-[0-9]{2}-[0-9]{2}[ T][0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]{1,9})?(Z|[+-][0-9]{2}:[0-9]{2})?$`)
+
+// ParseDateCursor returns the cursor of article num with date key key (a DateKey). ok is false
+// unless num > 0 and key is DateCursorNull or a valid date in one of the stored forms of
+// dateKeyRe (the zero date "0001-01-01 00:00:00" included). The key is kept verbatim as Key,
+// so the keyset compares the same text the previous page's last row has.
+func ParseDateCursor(num int64, key string) (DateCursor, bool) {
+	if num <= 0 {
+		return DateCursor{}, false
+	}
+	if key == DateCursorNull {
+		return DateCursor{Num: num, Null: true}, true
+	}
+	if len(key) > dateKeyMaxLen {
+		return DateCursor{}, false
+	}
+	m := dateKeyRe.FindStringSubmatch(key)
+	if m == nil {
+		return DateCursor{}, false
+	}
+	layout := "2006-01-02" + key[10:11] + "15:04:05.999999999"
+	if m[2] != "" {
+		layout += "Z07:00"
+	}
+	d, err := time.Parse(layout, key)
+	if err != nil {
+		return DateCursor{}, false
+	}
+	return DateCursor{Num: num, Date: d.UTC(), Key: key}, true
+}
+
+// datePageQuery returns one segment query of GetOverviewsByDatePage: the dated rows, or with
+// null the NULL-dated rows. The dated order is the order of idx_articles_hide_date (hide,
+// date_sent DESC) with its implicit rowid: date DESC with article_num ASC forward, date ASC with
+// article_num DESC backward. The NULL rows are one key of that index, so they come in rowid
+// order (article_num ASC forward, DESC backward). No segment has a sort step. With a cursor,
+// the dated segment's first date condition bounds the index range and the OR skips the cursor's
+// own date up to and including the cursor article; the NULL segment continues after the
+// cursor's number. The date conditions compare the stored text (DateCursor.Key), so they
+// follow the ORDER BY whatever text form a row's date_sent was written in. The extra last
+// column is that text (NULL in the NULL segment), the key of the next cursor.
+func datePageQuery(asc, null, cursor bool) string {
+	var where, order string
+	switch {
+	case null:
+		where = "a.hide = 0 AND a.date_sent IS NULL"
+		order = "a.article_num ASC"
 		if asc {
-			where += " AND a.date_sent >= ? AND (a.date_sent > ? OR a.article_num < ?)"
-		} else {
-			where += " AND a.date_sent <= ? AND (a.date_sent < ? OR a.article_num > ?)"
+			order = "a.article_num DESC"
+		}
+		if cursor {
+			if asc {
+				where += " AND a.article_num < ?"
+			} else {
+				where += " AND a.article_num > ?"
+			}
+		}
+	default:
+		where = "a.hide = 0 AND a.date_sent IS NOT NULL"
+		order = "a.date_sent DESC, a.article_num ASC"
+		if asc {
+			order = "a.date_sent ASC, a.article_num DESC"
+		}
+		if cursor {
+			if asc {
+				where += " AND a.date_sent >= ? AND (a.date_sent > ? OR a.article_num < ?)"
+			} else {
+				where += " AND a.date_sent <= ? AND (a.date_sent < ? OR a.article_num > ?)"
+			}
 		}
 	}
-	return `SELECT ` + overviewCols + ` FROM articles AS a WHERE ` + where + ` ORDER BY ` + order + ` LIMIT ?`
+	return `SELECT ` + overviewCols + `, CAST(a.date_sent AS TEXT) FROM articles AS a WHERE ` + where + ` ORDER BY ` + order + ` LIMIT ?`
+}
+
+// datePageSegment is one query of a GetOverviewsByDatePage call.
+type datePageSegment struct {
+	null   bool
+	cursor bool
+	args   []interface{}
 }
 
 // GetOverviewsByDatePage returns one page of the visible articles of the group sorted by date
-// (newest first unless asc), the flat list of groups without a thread index. It is keyset
-// paged: cursorNum <= 0 starts at the beginning; otherwise (cursorDate, cursorNum) is the last
-// row of the previous page (its DateSent and ArticleNum) and the page continues after it.
-// limit is clamped to 1..DatePageMaxLimit (DatePageDefaultLimit for a limit < 1). more
-// reports whether rows follow the page.
+// (newest first unless asc), the flat list of the reader. It is keyset paged: a cursor with
+// Num <= 0 starts at the beginning; otherwise cur is the last row of the previous page (the
+// next cursor an earlier call returned) and the page continues after it, whether or not that
+// row still exists or is visible. Rows whose date_sent is NULL (legacy rows) are listed once,
+// after all dated rows (newest first) or before them (asc), by article number. limit is clamped
+// to 1..DatePageMaxLimit (DatePageDefaultLimit for a limit < 1). next is the cursor of the
+// page's last row (the zero cursor for an empty page); more reports whether rows follow.
 //
-// cursorDate is compared in the writers' storage format (UTC "2006-01-02 15:04:05"). A row
-// whose date_sent is NULL (no current writer stores one) sorts after all dated rows (DESC) and
-// is only listed on a page reached without a cursor.
-func (db *Database) GetOverviewsByDatePage(groupDB *GroupDB, cursorDate time.Time, cursorNum int64, limit int, asc bool) ([]*models.Overview, bool, error) {
+// Dates are compared as the stored text: next.Key is the last row's date_sent as stored, and a
+// cursor's DateKey is compared with date_sent verbatim, so paging follows ORDER BY date_sent
+// also in a group whose rows were written in different text forms (dbDateFormat and the
+// driver's "2006-01-02 15:04:05.999999999-07:00").
+func (db *Database) GetOverviewsByDatePage(groupDB *GroupDB, cur DateCursor, limit int, asc bool) (ovs []*models.Overview, next DateCursor, more bool, err error) {
 	if groupDB == nil || groupDB.DB == nil {
-		return nil, false, fmt.Errorf("GetOverviewsByDatePage: no group database")
+		return nil, DateCursor{}, false, fmt.Errorf("GetOverviewsByDatePage: no group database")
 	}
 	if limit < 1 {
 		limit = DatePageDefaultLimit
@@ -483,24 +514,63 @@ func (db *Database) GetOverviewsByDatePage(groupDB *GroupDB, cursorDate time.Tim
 	if limit > DatePageMaxLimit {
 		limit = DatePageMaxLimit
 	}
-	var args []interface{}
-	cursor := cursorNum > 0
-	if cursor {
-		d := cursorDate.UTC().Format(dbDateFormat)
-		args = append(args, d, d, cursorNum)
+	dated := datePageSegment{}
+	nulls := datePageSegment{null: true}
+	var segs []datePageSegment
+	switch {
+	case cur.Num <= 0:
+		segs = []datePageSegment{dated, nulls}
+	case cur.Null:
+		segs = []datePageSegment{{null: true, cursor: true, args: []interface{}{cur.Num}}}
+		if asc {
+			segs = append(segs, dated)
+		}
+	default:
+		d := cur.DateKey()
+		segs = []datePageSegment{{cursor: true, args: []interface{}{d, d, cur.Num}}}
+		if !asc {
+			segs = append(segs, nulls)
+		}
 	}
-	args = append(args, limit+1)
+	if asc && cur.Num <= 0 {
+		segs = []datePageSegment{nulls, dated}
+	}
+
 	out := make([]*models.Overview, 0, limit+1)
-	if err := db.scanOverviews(groupDB, "GetOverviewsByDatePage", datePageQuery(asc, cursor), args, func(o *models.Overview) {
-		out = append(out, o)
-	}); err != nil {
-		return nil, false, err
+	isNull := make([]bool, 0, limit+1)
+	keys := make([]string, 0, limit+1)
+	var key sql.NullString
+	for _, sg := range segs {
+		need := limit + 1 - len(out)
+		if need <= 0 {
+			break
+		}
+		args := append(append([]interface{}{}, sg.args...), need)
+		if err := db.scanOverviews(groupDB, "GetOverviewsByDatePage", datePageQuery(asc, sg.null, sg.cursor), args, func(o *models.Overview) {
+			out = append(out, o)
+			isNull = append(isNull, sg.null)
+			keys = append(keys, key.String)
+		}, &key); err != nil {
+			return nil, DateCursor{}, false, err
+		}
 	}
-	more := len(out) > limit
+	more = len(out) > limit
 	if more {
-		out = out[:limit]
+		out, isNull, keys = out[:limit], isNull[:limit], keys[:limit]
 	}
-	return out, more, nil
+	if n := len(out); n > 0 {
+		last := out[n-1]
+		next = DateCursor{Num: last.ArticleNum, Null: isNull[n-1]}
+		if !next.Null {
+			next.Date = last.DateSent.UTC()
+			// A stored text that is no valid link key (no writer stores one) falls back to
+			// Date in dbDateFormat.
+			if c, ok := ParseDateCursor(last.ArticleNum, keys[n-1]); ok && !c.Null {
+				next.Key = c.Key
+			}
+		}
+	}
+	return out, next, more, nil
 }
 
 // query_threadRootOf finds the thread of an article; root rows have child_article = root.

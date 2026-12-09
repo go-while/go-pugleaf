@@ -127,14 +127,23 @@ func TestAdfXSSThreadTreeJSUsesTextContent(t *testing.T) {
 	}
 }
 
-// TestAdfXSSCSPHeader: pages and the preview JSON carry the D1 Content-Security-Policy, and the
-// pages that load thread-tree.js still render.
+// TestAdfXSSCSPHeader: pages, reader fragments, the legacy tree redirect and the preview JSON
+// carry the D1 Content-Security-Policy, and the reader's thread view still renders.
 func TestAdfXSSCSPHeader(t *testing.T) {
 	group := adfXSSNewGroup(t)
+	// The legacy tree URL answers a redirect, with the same policy.
+	rec := w0Do(t, w0Req{Path: "/groups/" + group + "/tree/1"})
+	if rec.Code != http.StatusMovedPermanently {
+		t.Fatalf("GET /groups/%s/tree/1 = %d, want 301", group, rec.Code)
+	}
+	if csp := rec.Header().Get("Content-Security-Policy"); csp != adfXSSWantCSP {
+		t.Fatalf("legacy tree redirect: Content-Security-Policy\n got %q\nwant %q", csp, adfXSSWantCSP)
+	}
 	for _, path := range []string{
 		"/",
 		"/groups/" + group,
-		"/groups/" + group + "/tree/1",
+		"/groups/" + group + "?pane=list",
+		"/groups/" + group + "/threads/1",
 		"/groups/" + group + "/articles/1/preview",
 	} {
 		rec := w0Do(t, w0Req{Path: path})
@@ -151,9 +160,10 @@ func TestAdfXSSCSPHeader(t *testing.T) {
 			t.Fatalf("GET %s: Content-Security-Policy\n got %q\nwant %q", path, csp, adfXSSWantCSP)
 		}
 	}
-	// The tree page renders the node with its preview container (thread-tree.js hooks into it).
-	rec := w0Do(t, w0Req{Path: "/groups/" + group + "/tree/1"})
-	if body := rec.Body.String(); !strings.Contains(body, "thread-tree") || !strings.Contains(body, "adf xss root") {
-		t.Fatalf("tree page not rendered: %.500s", body)
+	// The thread view renders the root as a row of the treegrid.
+	rec = w0Do(t, w0Req{Path: "/groups/" + group + "/threads/1"})
+	if body := rec.Body.String(); !strings.Contains(body, `role="treegrid"`) || !strings.Contains(body, `id="article-1"`) ||
+		!strings.Contains(body, "adf xss root") {
+		t.Fatalf("thread view not rendered: %.500s", body)
 	}
 }

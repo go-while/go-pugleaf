@@ -53,22 +53,10 @@ func (s *WebServer) decrementSpam(c *Context) {
 						redirectURL += "&tab=spam"
 					}
 				}
-			} else if strings.Contains(referer, "/threads") {
-				// Preserve pagination for threads view
-				redirectURL = "/groups/" + group + "/threads"
-				if parsedURL.RawQuery != "" {
-					redirectURL += "?" + parsedURL.RawQuery
-				}
-				// Add anchor for the specific thread (threads use thread- prefix)
-				redirectURL += "#thread-" + strconv.FormatInt(articleNum, 10)
 			} else {
-				// Preserve pagination for group view
-				redirectURL = "/groups/" + group
-				if parsedURL.RawQuery != "" {
-					redirectURL += "?" + parsedURL.RawQuery
-				}
-				// Add anchor for the specific article (group view uses article- prefix)
-				redirectURL += "#article-" + strconv.FormatInt(articleNum, 10)
+				// Back to the reader page of the Referer with its list state and the row
+				// anchor (readerReturnURL in webgroupPage.go).
+				redirectURL = readerReturnURL(c, referer, group, articleNum, true)
 			}
 		} else {
 			log.Printf("Error parsing referer URL: %v", err)
@@ -120,22 +108,10 @@ func (s *WebServer) unhideArticle(c *Context) {
 						redirectURL += "&tab=spam"
 					}
 				}
-			} else if strings.Contains(referer, "/threads") {
-				// Preserve pagination for threads view
-				redirectURL = "/groups/" + group + "/threads"
-				if parsedURL.RawQuery != "" {
-					redirectURL += "?" + parsedURL.RawQuery
-				}
-				// Add anchor for the specific thread (threads use thread- prefix)
-				redirectURL += "#thread-" + strconv.FormatInt(articleNum, 10)
 			} else {
-				// Preserve pagination for group view
-				redirectURL = "/groups/" + group
-				if parsedURL.RawQuery != "" {
-					redirectURL += "?" + parsedURL.RawQuery
-				}
-				// Add anchor for the specific article (group view uses article- prefix)
-				redirectURL += "#article-" + strconv.FormatInt(articleNum, 10)
+				// Back to the reader page of the Referer with its list state and the row
+				// anchor (readerReturnURL in webgroupPage.go).
+				redirectURL = readerReturnURL(c, referer, group, articleNum, true)
 			}
 		} else {
 			log.Printf("Error parsing referer URL: %v", err)

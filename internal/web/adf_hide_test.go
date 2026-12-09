@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"strings"
 	"testing"
@@ -155,27 +156,75 @@ func TestAdfHideArticleRoutesAdmin(t *testing.T) {
 	}
 }
 
+// adfHideFollow serves path, expects a 301 to want and serves the target with the same cookies.
+func adfHideFollow(t *testing.T, path, want string, cookies []*http.Cookie) *httptest.ResponseRecorder {
+	t.Helper()
+	rec := w0Do(t, w0Req{Path: path, Cookies: cookies})
+	if rec.Code != http.StatusMovedPermanently || rec.Header().Get("Location") != want {
+		t.Fatalf("%s = %d Location %q, want 301 to %q", path, rec.Code, rec.Header().Get("Location"), want)
+	}
+	adfHideNoSecret(t, "redirect "+path, rec.Body.String())
+	return w0Do(t, w0Req{Path: want, Cookies: cookies})
+}
+
+// TestAdfHideTreePage: the legacy tree pages redirect to the reader's thread view, which (like
+// every reader fragment) answers a hidden root with the same 404 as a missing one for
+// non-admins, so neither its data nor its existence leaks; the visible reply stays readable in
+// the flat list. Admins get the thread with the hidden subject.
 func TestAdfHideTreePage(t *testing.T) {
 	f := adfHideSeed(t)
-	for _, path := range []string{"/groups/" + f.group + "/tree/1", "/" + f.section + "/" + f.group + "/tree/1"} {
-		rec := w0Do(t, w0Req{Path: path})
-		body := rec.Body.String()
-		if rec.Code != http.StatusOK {
-			t.Fatalf("anonymous %s = %d, want 200: %.500s", path, rec.Code, body)
+	thread := "/groups/" + f.group + "/threads/1"
+	_, userCookie := w0NewUser(t, false)
+	for _, who := range []struct {
+		label   string
+		cookies []*http.Cookie
+	}{{"anonymous", nil}, {"user", []*http.Cookie{userCookie}}} {
+		for _, path := range []string{"/groups/" + f.group + "/tree/1", "/" + f.section + "/" + f.group + "/tree/1"} {
+			rec := adfHideFollow(t, path, thread, who.cookies)
+			if rec.Code != http.StatusNotFound {
+				t.Fatalf("%s %s -> %s = %d, want 404: %.500s", who.label, path, thread, rec.Code, rec.Body.String())
+			}
+			adfHideNoSecret(t, who.label+" "+thread, rec.Body.String())
 		}
-		if !strings.Contains(body, "[hidden article]") {
-			t.Fatalf("anonymous %s lacks [hidden article]: %.2000s", path, body)
+		rec := w0Do(t, w0Req{Path: thread + "?pane=list", Cookies: who.cookies})
+		if rec.Code != http.StatusNotFound {
+			t.Errorf("%s %s?pane=list = %d, want 404", who.label, thread, rec.Code)
 		}
-		adfHideNoSecret(t, "anonymous "+path, body)
-		if !strings.Contains(body, "adf hide visible reply") {
-			t.Fatalf("anonymous %s lacks the visible reply", path)
+		if rec.Header().Get("X-Robots-Tag") != "noindex" {
+			t.Errorf("%s %s?pane=list: X-Robots-Tag %q, want noindex", who.label, thread, rec.Header().Get("X-Robots-Tag"))
+		}
+		adfHideNoSecret(t, who.label+" "+thread+"?pane=list", rec.Body.String())
+		// The group's lists (pages and list fragments, also asked to open the hidden root): the
+		// hidden root is not listed, the visible reply is.
+		for _, path := range []string{"/groups/" + f.group, "/groups/" + f.group + "?view=flat", "/groups/" + f.group + "?expand=all",
+			"/groups/" + f.group + "?open=1", "/groups/" + f.group + "?pane=list&open=1"} {
+			rec := w0Do(t, w0Req{Path: path, Cookies: who.cookies})
+			if rec.Code != http.StatusOK {
+				t.Fatalf("%s %s = %d, want 200", who.label, path, rec.Code)
+			}
+			adfHideNoSecret(t, who.label+" "+path, rec.Body.String())
+			if strings.Contains(rec.Body.String(), `id="article-1"`) {
+				t.Errorf("%s %s lists the hidden root", who.label, path)
+			}
+		}
+		if body := w0Do(t, w0Req{Path: "/groups/" + f.group + "?view=flat", Cookies: who.cookies}).Body.String(); !strings.Contains(body, "adf hide visible reply") {
+			t.Errorf("%s flat list lacks the visible reply", who.label)
 		}
 	}
+
 	_, adminCookie := w0NewUser(t, true)
-	rec := w0Do(t, w0Req{Path: "/groups/" + f.group + "/tree/1", Cookies: []*http.Cookie{adminCookie}})
-	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), adfHideSecretSubject) ||
-		strings.Contains(rec.Body.String(), "[hidden article]") {
-		t.Fatalf("admin tree page = %d, want 200 with the hidden subject and no [hidden article]", rec.Code)
+	admin := []*http.Cookie{adminCookie}
+	rec := adfHideFollow(t, "/groups/"+f.group+"/tree/1", thread, admin)
+	body := rec.Body.String()
+	if rec.Code != http.StatusOK || !strings.Contains(body, adfHideSecretSubject) || strings.Contains(body, "[hidden article]") {
+		t.Fatalf("admin thread view = %d, want 200 with the hidden subject and no [hidden article]", rec.Code)
+	}
+	if !strings.Contains(body, "adf hide visible reply") || !strings.Contains(body, `id="article-2"`) {
+		t.Fatalf("admin thread view lacks the visible reply: %.3000s", body)
+	}
+	if rec := w0Do(t, w0Req{Path: thread + "?pane=list", Cookies: admin}); rec.Code != http.StatusOK ||
+		!strings.Contains(rec.Body.String(), `<tbody id="thread-1"`) || !strings.Contains(rec.Body.String(), adfHideSecretSubject) {
+		t.Fatalf("admin list fragment of the hidden thread = %d, want 200 with its tbody", rec.Code)
 	}
 }
 
@@ -337,17 +386,31 @@ func TestAdfHideThreadTreeAPIGroupChecks(t *testing.T) {
 }
 
 // TestAdfTreePageMissingRoot: a thread root that does not exist (expired, deleted, or an old
-// number a crawler remembers) answers 404 on the group and the section tree page, not 500.
+// number a crawler remembers) answers 404 on the thread view the group and the section tree
+// pages redirect to, not 500; so do a zero and a negative root.
 func TestAdfTreePageMissingRoot(t *testing.T) {
 	f := adfHideSeed(t)
+	missing := "/groups/" + f.group + "/threads/999999"
 	for _, path := range []string{"/groups/" + f.group + "/tree/999999", "/" + f.section + "/" + f.group + "/tree/999999"} {
-		rec := w0Do(t, w0Req{Path: path})
+		rec := adfHideFollow(t, path, missing, nil)
 		if rec.Code != http.StatusNotFound {
-			t.Errorf("%s = %d, want 404: %.300s", path, rec.Code, rec.Body.String())
+			t.Errorf("%s -> %s = %d, want 404: %.300s", path, missing, rec.Code, rec.Body.String())
 		}
 	}
-	// The existing thread still renders.
-	if rec := w0Do(t, w0Req{Path: "/groups/" + f.group + "/tree/1"}); rec.Code != http.StatusOK {
-		t.Errorf("existing thread = %d, want 200", rec.Code)
+	for _, path := range []string{"/groups/" + f.group + "/threads/0", "/groups/" + f.group + "/threads/-5"} {
+		if rec := w0Do(t, w0Req{Path: path}); rec.Code != http.StatusNotFound {
+			t.Errorf("%s = %d, want 404", path, rec.Code)
+		}
 	}
+	// The existing thread still renders (its root is hidden: for an admin), and so does the
+	// visible reply on its own for everybody.
+	_, adminCookie := w0NewUser(t, true)
+	if rec := adfHideFollow(t, "/groups/"+f.group+"/tree/1", "/groups/"+f.group+"/threads/1", []*http.Cookie{adminCookie}); rec.Code != http.StatusOK {
+		t.Errorf("existing thread (admin) = %d, want 200", rec.Code)
+	}
+	rec := w0Do(t, w0Req{Path: "/groups/" + f.group + "/threads/2"})
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "adf hide visible reply") {
+		t.Errorf("visible reply of a hidden root = %d, want 200 with the reply", rec.Code)
+	}
+	adfHideNoSecret(t, "anonymous thread view of the reply", rec.Body.String())
 }
