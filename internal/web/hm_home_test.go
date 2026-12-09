@@ -7,7 +7,7 @@ import (
 )
 
 // TestHmHomeAndMemorial: the home page carries the quick links and this node's site news,
-// not the old development checklists or the node list; the tribute moved to /SiteMemory,
+// not the old development checklists, the node list or RockSolid branding; the tribute moved to /SiteMemory,
 // which every page links from its footer.
 func TestHmHomeAndMemorial(t *testing.T) {
 	rec := w0Do(t, w0Req{Path: "/"})
@@ -18,6 +18,15 @@ func TestHmHomeAndMemorial(t *testing.T) {
 	for _, gone := range []string{"Development Updates", "Network Nodes", "- [x]", "Gateway Goes Live"} {
 		if strings.Contains(body, gone) {
 			t.Errorf("home page still contains %q", gone)
+		}
+	}
+	content := shellPart(body, "<main", "</main>")
+	if content == "" {
+		t.Fatal("home page lacks <main>")
+	}
+	for _, gone := range []string{"RockSolid", "🚀"} {
+		if strings.Contains(content, gone) {
+			t.Errorf("home page content still contains %q", gone)
 		}
 	}
 	for _, want := range []string{`href="/groups"`, `href="/SiteNews"`, "Site News", `href="/SiteMemory"`} {
