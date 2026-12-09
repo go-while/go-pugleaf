@@ -10,6 +10,8 @@ package main
 import (
 	"context"
 	"database/sql"
+	"database/sql/driver"
+	"errors"
 	"fmt"
 	"log"
 	"os"
@@ -129,9 +131,16 @@ func runCaseMergeMode(db *database.Database, dataDir, groupArg string, force, ve
 // copyCaseVariants creates the lowercase group lower when it is missing, copies the articles
 // of every other spelling into it, rebuilds its threads and sets its counters.
 func copyCaseVariants(db *database.Database, dataDir, lower string, spellings []*models.Newsgroup, hist *history.History, verbose bool) error {
+	tmpl := spellings[0] // the settings of the target: an active spelling, if there is one
+	for _, s := range spellings {
+		if s.Active {
+			tmpl = s
+			break
+		}
+	}
 	target, err := db.MainDBGetNewsgroup(lower)
 	if err != nil {
-		g := *spellings[0]
+		g := *tmpl
 		g.ID, g.Name, g.Hierarchy, g.MessageCount, g.LastArticle, g.HighWater, g.LowWater = 0, lower, "", 0, 0, 0, 1
 		if err := db.InsertNewsgroup(&g); err != nil {
 			return fmt.Errorf("create '%s': %w", lower, err)
@@ -158,11 +167,20 @@ func copyCaseVariants(db *database.Database, dataDir, lower string, spellings []
 	if _, err := db.RebuildThreadsFromScratch(lower, verbose, nil); err != nil {
 		return fmt.Errorf("rebuild threads: %w", err)
 	}
-	var count, last int64
-	if err := database.RetryableQueryRowScan(tgdb.DB, `SELECT COUNT(*), COALESCE(MAX(article_num), 0) FROM articles`, nil, &count, &last); err != nil {
+	if !target.Active && tmpl.Active { // the group stays listed when any spelling was active
+		if err := db.UpdateNewsgroupActive(lower, true); err != nil {
+			return err
+		}
+		if err := db.UpdateNewsgroupStatus(lower, tmpl.Status); err != nil {
+			return err
+		}
+	}
+	var count, last, high int64
+	if err := database.RetryableQueryRowScan(tgdb.DB, `SELECT COUNT(*), COALESCE(MAX(article_num), 0),
+		MAX(COALESCE(MAX(article_num), 0), COALESCE((SELECT last_num FROM article_num_seq WHERE id = 1), 0)) FROM articles`, nil, &count, &last, &high); err != nil {
 		return err
 	}
-	_, err = database.RetryableExec(db.GetMainDB(), `UPDATE newsgroups SET message_count = ?, last_article = ?, high_water = ? WHERE id = ?`, count, last, last, target.ID)
+	_, err = database.RetryableExec(db.GetMainDB(), `UPDATE newsgroups SET message_count = ?, last_article = ?, high_water = ? WHERE id = ?`, count, last, high, target.ID)
 	return err
 }
 
@@ -189,23 +207,42 @@ func copyCaseVariant(db *database.Database, dataDir string, tgdb *database.Group
 	defer func() {
 		if _, err := conn.ExecContext(ctx, `DETACH DATABASE v`); err != nil {
 			log.Printf("[RECOVER] detach '%s': %v", v.Name, err)
+			_ = conn.Raw(func(any) error { return driver.ErrBadConn }) // discarded, never pooled attached
 		}
 	}()
 	cols, err := articleColumns(ctx, conn)
 	if err != nil {
 		return 0, err
 	}
-	var base int64
-	if err := conn.QueryRowContext(ctx, `SELECT MAX(COALESCE((SELECT last_num FROM article_num_seq WHERE id = 1), 0), COALESCE((SELECT MAX(article_num) FROM articles), 0))`).Scan(&base); err != nil {
-		return 0, err
-	}
 	list := strings.Join(cols, ", ")
-	res, err := conn.ExecContext(ctx, `INSERT INTO main.articles (article_num, `+list+`) SELECT ? + ROW_NUMBER() OVER (ORDER BY article_num), `+list+
-		` FROM v.articles WHERE message_id NOT IN (SELECT message_id FROM main.articles) ORDER BY article_num`, base)
+	// target rows without a body (overview only) get the variant's complete row, number kept
+	err = caseChunks(ctx, conn, `SELECT x.article_num FROM main.articles x JOIN v.articles a ON a.message_id = x.message_id
+		WHERE COALESCE(x.body_text, '') = '' AND COALESCE(a.body_text, '') != ''%s ORDER BY x.article_num`, func(tx *sql.Tx, nums []int64) error {
+		for _, num := range nums {
+			if _, err := tx.ExecContext(ctx, `UPDATE main.articles SET (`+list+`) = (SELECT `+list+` FROM v.articles a WHERE a.message_id = articles.message_id) WHERE article_num = ?`, num); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
 	if err != nil {
 		return 0, err
 	}
-	n, err := res.RowsAffected()
+	var n int64
+	err = caseChunks(ctx, conn, `SELECT x.article_num FROM v.articles x
+		WHERE NOT EXISTS (SELECT 1 FROM main.articles t WHERE t.message_id = x.message_id)%s ORDER BY x.article_num`, func(tx *sql.Tx, nums []int64) error {
+		var base int64 // numbered after the highest number the target ever used
+		if err := tx.QueryRowContext(ctx, `SELECT MAX(COALESCE((SELECT last_num FROM article_num_seq WHERE id = 1), 0), COALESCE((SELECT MAX(article_num) FROM articles), 0))`).Scan(&base); err != nil {
+			return err
+		}
+		for i, num := range nums {
+			if _, err := tx.ExecContext(ctx, `INSERT INTO main.articles (article_num, `+list+`) SELECT ?, `+list+` FROM v.articles WHERE article_num = ?`, base+int64(i)+1, num); err != nil {
+				return err
+			}
+		}
+		n += int64(len(nums))
+		return nil
+	})
 	if err != nil || hist == nil {
 		return n, err
 	}
@@ -224,6 +261,39 @@ func copyCaseVariant(db *database.Database, dataDir string, tgdb *database.Group
 		hist.RemoveArticleAt(mid, v.ID, vnum)
 	}
 	return n, hrows.Err()
+}
+
+// caseChunks runs query (its %s takes the article_num bound of the next batch) for batches of
+// up to 5000 article numbers and hands each batch to do in a transaction of its own.
+func caseChunks(ctx context.Context, conn *sql.Conn, query string, do func(tx *sql.Tx, nums []int64) error) error {
+	bound, args := "", []any{}
+	for {
+		var nums []int64
+		rows, err := conn.QueryContext(ctx, fmt.Sprintf(query, bound)+" LIMIT 5000", args...)
+		for err == nil && rows.Next() {
+			var n int64
+			err = rows.Scan(&n)
+			nums = append(nums, n)
+		}
+		if rows != nil {
+			err = errors.Join(err, rows.Err(), rows.Close())
+		}
+		if err != nil || len(nums) == 0 {
+			return err
+		}
+		tx, err := conn.BeginTx(ctx, nil)
+		if err != nil {
+			return err
+		}
+		if err := do(tx, nums); err != nil {
+			_ = tx.Rollback()
+			return err
+		}
+		if err := tx.Commit(); err != nil {
+			return err
+		}
+		bound, args = " AND x.article_num > ?", []any{nums[len(nums)-1]}
+	}
 }
 
 // articleColumns returns the quoted columns of the target's articles table but article_num.

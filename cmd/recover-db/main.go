@@ -171,7 +171,7 @@ func main() {
 		convertMaxMB        = flag.Int("convert-pagesize-max-mb", 0, "With -convert-pagesize: leave group databases larger than this many MiB as they are (0 = no limit)")
 		convertMinMB        = flag.Int("convert-pagesize-min-mb", database.DefaultConvertPageSizeMinMB, "With -convert-pagesize: leave group databases smaller than this many MiB as they are, only counted (0 = no minimum): a small database grows with large pages")
 		convertLargestFirst = flag.Bool("convert-largest-first", false, "With -convert-pagesize: convert the largest group databases first")
-		mergeCaseVariants   = flag.Bool("merge-case-variants", false, "List newsgroups whose names differ only in case (-group: $all, prefix* or a name, compared lowercased); with -force and an explicit -data merge each into its lowercase spelling (created if missing): articles copied (message-ids it has are skipped), history re-pointed, threads rebuilt, section/favorite/post_queue rows moved, then the variant's database files and newsgroups row removed. No backup: snapshot first; after a crash run it again. Stop importers and the fetcher first, restart web and NNTP server afterwards")
+		mergeCaseVariants   = flag.Bool("merge-case-variants", false, "List newsgroups whose names differ only in case (-group: $all, prefix* or a name, compared lowercased; needs an explicit -data); with -force merge each into its lowercase spelling (created if missing, active if any spelling was): articles copied (message-ids it has are skipped, its rows without a body filled), history re-pointed, threads rebuilt, section/favorite/post_queue rows moved, then the variant's database files and newsgroups row removed; its spam list rows and user spam flags are dropped (the articles keep their spam/hide counters). No backup: snapshot first; after a crash run it again. Stop importers and the fetcher first, restart web and NNTP server afterwards")
 	)
 	flag.Parse()
 
@@ -219,8 +219,18 @@ func main() {
 	if *convertPageSize {
 		modes = append(modes, "-convert-pagesize")
 	}
-	if *mergeCaseVariants && *force {
-		modes = append(modes, "-merge-case-variants") // without -force it only lists
+	if *mergeCaseVariants {
+		if len(modes) > 0 || *parseDates || *scanOutOfOrderCheck {
+			fmt.Fprintf(os.Stderr, "Error: -merge-case-variants is a mode of its own: no other mode with it\n")
+			os.Exit(2)
+		}
+		if !(dbSet || dataSet) {
+			fmt.Fprintf(os.Stderr, "Error: -merge-case-variants needs an explicit -data <dir>, also to list\n")
+			os.Exit(2)
+		}
+		if *force {
+			modes = append(modes, "-merge-case-variants") // without -force it only lists
+		}
 	}
 	if len(modes) > 0 && (!(dbSet || dataSet) || !*force) {
 		fmt.Fprintf(os.Stderr, "Refusing write modes %s on data directory '%s'\n", strings.Join(modes, " "), resolvedDataDir)

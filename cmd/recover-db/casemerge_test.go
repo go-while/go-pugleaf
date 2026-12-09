@@ -2,21 +2,21 @@ package main
 
 import (
 	"os"
+	"path/filepath"
 	"reflect"
 	"testing"
 
 	"github.com/go-while/go-pugleaf/internal/database"
+	"github.com/go-while/go-pugleaf/internal/history"
 	"github.com/go-while/go-pugleaf/internal/models"
 )
 
-// Two spellings merge into net.general (overlapping articles); digitalmars.D has no twin; a
-// second run changes nothing. All data lives below t.TempDir() (adfOptOpenDB).
-func TestCaseMergeVariantsIntoLowercase(t *testing.T) {
-	db := adfOptOpenDB(t)
-	dir := db.GetDataDir()
+// cmGroups creates the newsgroups (name -> active) and returns name -> id.
+func cmGroups(t *testing.T, db *database.Database, groups map[string]bool) map[string]int64 {
+	t.Helper()
 	ids := map[string]int64{}
-	for _, name := range []string{"net.general", "NET.general", "Net.General", "digitalmars.D"} {
-		if err := db.InsertNewsgroup(&models.Newsgroup{Name: name, Active: true}); err != nil {
+	for name, active := range groups {
+		if err := db.InsertNewsgroup(&models.Newsgroup{Name: name, Active: active, Status: "y"}); err != nil {
 			t.Fatalf("InsertNewsgroup %s: %v", name, err)
 		}
 		ng, err := db.MainDBGetNewsgroup(name)
@@ -25,63 +25,128 @@ func TestCaseMergeVariantsIntoLowercase(t *testing.T) {
 		}
 		ids[name] = ng.ID
 	}
-	insert := func(group string, num int64, mid, refs, body string) {
-		t.Helper()
-		gdb, err := db.GetGroupDB(group)
-		if err != nil {
-			t.Fatalf("GetGroupDB %s: %v", group, err)
-		}
-		if _, err := gdb.DB.Exec(`INSERT INTO articles (article_num, message_id, subject, from_header, date_sent, date_string, "references", headers_json, body_text)
-			VALUES (?, ?, 'cm', 'x@cm.invalid', '2024-01-01 10:00:00', '2024-01-01 10:00:00 +0000', ?, ?, ?)`, num, mid, refs, "Message-ID: "+mid+"\nNewsgroups: "+group, body); err != nil {
-			t.Fatalf("insert %s into %s: %v", mid, group, err)
-		}
-		if err := db.ForceCloseGroupDB(gdb); err != nil {
-			t.Fatalf("ForceCloseGroupDB %s: %v", group, err)
-		}
+	return ids
+}
+
+// cmInsert stores one article (an empty body: an overview-only row) and closes the database.
+func cmInsert(t *testing.T, db *database.Database, group string, num int64, mid, refs, body string) {
+	t.Helper()
+	gdb, err := db.GetGroupDB(group)
+	if err != nil {
+		t.Fatalf("GetGroupDB %s: %v", group, err)
 	}
-	insert("net.general", 1, "<a@cm>", "", "a")
-	insert("net.general", 2, "<b@cm>", "", "b of the target")
-	insert("NET.general", 1, "<b@cm>", "", "b of the variant")
-	insert("NET.general", 2, "<c@cm>", "<a@cm>", "c")
-	insert("Net.General", 1, "<c@cm>", "<a@cm>", "c")
-	insert("Net.General", 5, "<d@cm>", "", "d")
-	insert("digitalmars.D", 1, "<dm@cm>", "", "dm")
+	if _, err := gdb.DB.Exec(`INSERT INTO articles (article_num, message_id, subject, from_header, date_sent, date_string, "references", headers_json, body_text)
+		VALUES (?, ?, 'cm', 'x@cm.invalid', '2024-01-01 10:00:00', '2024-01-01 10:00:00 +0000', ?, ?, ?)`, num, mid, refs, "Message-ID: "+mid+"\nNewsgroups: "+group, body); err != nil {
+		t.Fatalf("insert %s into %s: %v", mid, group, err)
+	}
+	if err := db.ForceCloseGroupDB(gdb); err != nil {
+		t.Fatalf("ForceCloseGroupDB %s: %v", group, err)
+	}
+}
+
+// cmArticles returns message-id -> number and message-id -> "headers|body|root <thread root>".
+func cmArticles(t *testing.T, db *database.Database, group string) (map[string]int64, map[string]string) {
+	t.Helper()
+	gdb, err := db.GetGroupDB(group)
+	if err != nil {
+		t.Fatalf("GetGroupDB: %v", err)
+	}
+	defer gdb.Return()
+	rows, err := gdb.DB.Query(`SELECT a.message_id, a.article_num, a.headers_json, a.body_text, COALESCE((SELECT r.message_id FROM threads th
+		JOIN articles r ON r.article_num = th.root_article WHERE th.child_article = a.article_num AND th.root_article != a.article_num LIMIT 1), '') FROM articles a`)
+	if err != nil {
+		t.Fatalf("select: %v", err)
+	}
+	defer rows.Close()
+	nums, arts := map[string]int64{}, map[string]string{}
+	for rows.Next() {
+		var mid, headers, body, root string
+		var num int64
+		if err := rows.Scan(&mid, &num, &headers, &body, &root); err != nil {
+			t.Fatalf("scan: %v", err)
+		}
+		nums[mid], arts[mid] = num, headers+"|"+body+"|root "+root
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatalf("rows: %v", err)
+	}
+	return nums, arts
+}
+
+// Two spellings merge into net.general (overlapping articles, an overview-only target row);
+// digitalmars.D has no twin. The copy step runs twice before the merge (a partly done run),
+// then the merge runs twice: numbers, rows and the history tokens stay the same.
+func TestCaseMergeVariantsIntoLowercase(t *testing.T) {
+	db := adfOptOpenDB(t)
+	dir := db.GetDataDir()
+	ids := cmGroups(t, db, map[string]bool{"net.general": true, "NET.general": true, "Net.General": true, "digitalmars.D": true})
+	cmInsert(t, db, "net.general", 1, "<a@cm>", "", "a")
+	cmInsert(t, db, "net.general", 2, "<b@cm>", "", "b of the target")
+	cmInsert(t, db, "net.general", 3, "<e@cm>", "", "") // overview only
+	cmInsert(t, db, "NET.general", 1, "<b@cm>", "", "b of the variant")
+	cmInsert(t, db, "NET.general", 2, "<c@cm>", "<a@cm>", "c")
+	cmInsert(t, db, "NET.general", 3, "<e@cm>", "", "e complete")
+	cmInsert(t, db, "Net.General", 1, "<c@cm>", "<a@cm>", "c")
+	cmInsert(t, db, "Net.General", 5, "<d@cm>", "", "d")
+	cmInsert(t, db, "digitalmars.D", 1, "<dm@cm>", "", "dm")
 	if _, err := db.GetMainDB().Exec(`INSERT INTO sections (name, display_name) VALUES ('cms', 'cms')`); err != nil {
 		t.Fatalf("insert section: %v", err)
 	}
 	if _, err := db.GetMainDB().Exec(`INSERT INTO section_groups (section_id, newsgroup_name) SELECT id, 'NET.general' FROM sections WHERE name = 'cms'`); err != nil {
 		t.Fatalf("insert section_groups: %v", err)
 	}
+	history.ENABLE_HISTORY = true
+	cfg := history.DefaultConfig()
+	cfg.HistoryDir = filepath.Join(dir, "history")
+	h, err := history.NewHistory(cfg, nil)
+	if err != nil {
+		t.Fatalf("NewHistory: %v", err)
+	}
+	tid, vid1, vid2 := ids["net.general"], ids["NET.general"], ids["Net.General"]
+	for _, tok := range []struct {
+		mid      string
+		gid, num int64
+	}{{"<a@cm>", tid, 1}, {"<b@cm>", tid, 2}, {"<e@cm>", tid, 3}, {"<b@cm>", vid1, 1}, {"<c@cm>", vid1, 2}, {"<e@cm>", vid1, 3}, {"<c@cm>", vid2, 1}, {"<d@cm>", vid2, 5}} {
+		h.AddArticleAt(tok.mid, tok.gid, tok.num)
+	}
+	if err := h.Close(); err != nil {
+		t.Fatalf("history close: %v", err)
+	}
 
-	state := func() (map[string]string, map[string]int64, string) {
-		t.Helper()
-		gdb, err := db.GetGroupDB("net.general")
-		if err != nil {
-			t.Fatalf("GetGroupDB: %v", err)
+	groups, err := db.MainDBGetAllNewsgroups()
+	if err != nil {
+		t.Fatalf("MainDBGetAllNewsgroups: %v", err)
+	}
+	spellings := findCaseVariants(groups, "$all")["net.general"]
+	var partial map[string]int64
+	for run := 1; run <= 2; run++ {
+		if err := copyCaseVariants(db, dir, "net.general", spellings, nil, false); err != nil {
+			t.Fatalf("copy run %d: %v", run, err)
 		}
-		defer gdb.Return()
-		rows, err := gdb.DB.Query(`SELECT a.message_id, a.article_num, a.headers_json, a.body_text, COALESCE((SELECT r.message_id FROM threads th
-			JOIN articles r ON r.article_num = th.root_article WHERE th.child_article = a.article_num AND th.root_article != a.article_num LIMIT 1), '') FROM articles a`)
-		if err != nil {
-			t.Fatalf("select: %v", err)
+		nums, _ := cmArticles(t, db, "net.general")
+		if run == 2 && !reflect.DeepEqual(nums, partial) {
+			t.Fatalf("second copy changed the numbers: %v -> %v", partial, nums)
 		}
-		defer rows.Close()
-		arts := map[string]string{}
-		nums := map[int64]bool{}
-		for rows.Next() {
-			var mid, headers, body, root string
-			var num int64
-			if err := rows.Scan(&mid, &num, &headers, &body, &root); err != nil {
-				t.Fatalf("scan: %v", err)
-			}
-			if nums[num] {
-				t.Fatalf("article number %d used twice", num)
-			}
-			nums[num] = true
-			arts[mid] = headers + "|" + body + "|root " + root
+		partial = nums
+	}
+	if partial["<e@cm>"] != 3 {
+		t.Fatalf("<e@cm> numbered %d, want its target number 3 kept", partial["<e@cm>"])
+	}
+
+	want := map[string]string{
+		"<a@cm>": "Message-ID: <a@cm>\nNewsgroups: net.general|a|root ",
+		"<b@cm>": "Message-ID: <b@cm>\nNewsgroups: net.general|b of the target|root ",
+		"<c@cm>": "Message-ID: <c@cm>\nNewsgroups: NET.general|c|root <a@cm>",
+		"<d@cm>": "Message-ID: <d@cm>\nNewsgroups: Net.General|d|root ",
+		"<e@cm>": "Message-ID: <e@cm>\nNewsgroups: NET.general|e complete|root ",
+	}
+	for run := 1; run <= 2; run++ {
+		if code := runCaseMergeMode(db, dir, "$all", true, false); code != 0 {
+			t.Fatalf("run %d: exit code %d", run, code)
 		}
-		if err := rows.Err(); err != nil {
-			t.Fatalf("rows: %v", err)
+		nums, arts := cmArticles(t, db, "net.general")
+		if !reflect.DeepEqual(arts, want) || !reflect.DeepEqual(nums, partial) {
+			t.Fatalf("run %d: net.general\n%v %v\nwant\n%v %v", run, arts, nums, want, partial)
 		}
 		groups, err := db.MainDBGetAllNewsgroups()
 		if err != nil {
@@ -90,41 +155,56 @@ func TestCaseMergeVariantsIntoLowercase(t *testing.T) {
 		names := map[string]int64{}
 		for _, g := range groups {
 			names[g.Name] = g.ID
-			if g.Name == "net.general" && g.MessageCount != 4 {
-				t.Fatalf("net.general message_count = %d, want 4", g.MessageCount)
+			if g.Name == "net.general" && (g.MessageCount != 5 || int64(g.HighWater) < partial["<d@cm>"]) {
+				t.Fatalf("run %d: net.general message_count %d high_water %d", run, g.MessageCount, g.HighWater)
 			}
 		}
-		var section string
-		if err := db.GetMainDB().QueryRow(`SELECT newsgroup_name FROM section_groups`).Scan(&section); err != nil {
-			t.Fatalf("section_groups: %v", err)
-		}
-		return arts, names, section
-	}
-
-	for run := 1; run <= 2; run++ {
-		if code := runCaseMergeMode(db, dir, "$all", true, false); code != 0 {
-			t.Fatalf("run %d: exit code %d", run, code)
-		}
-		arts, names, section := state()
-		want := map[string]string{
-			"<a@cm>": "Message-ID: <a@cm>\nNewsgroups: net.general|a|root ",
-			"<b@cm>": "Message-ID: <b@cm>\nNewsgroups: net.general|b of the target|root ",
-			"<c@cm>": "Message-ID: <c@cm>\nNewsgroups: NET.general|c|root <a@cm>",
-			"<d@cm>": "Message-ID: <d@cm>\nNewsgroups: Net.General|d|root ",
-		}
-		if !reflect.DeepEqual(arts, want) {
-			t.Fatalf("run %d: net.general articles\n%v\nwant\n%v", run, arts, want)
-		}
-		if want := map[string]int64{"net.general": ids["net.general"], "digitalmars.D": ids["digitalmars.D"]}; !reflect.DeepEqual(names, want) {
+		if want := map[string]int64{"net.general": tid, "digitalmars.D": ids["digitalmars.D"]}; !reflect.DeepEqual(names, want) {
 			t.Fatalf("run %d: newsgroups %v, want %v", run, names, want)
 		}
-		if section != "net.general" {
-			t.Fatalf("run %d: section lists %q, want net.general", run, section)
+		var section string
+		if err := db.GetMainDB().QueryRow(`SELECT newsgroup_name FROM section_groups`).Scan(&section); err != nil || section != "net.general" {
+			t.Fatalf("run %d: section lists %q (%v), want net.general", run, section, err)
 		}
 		for _, v := range []string{"NET.general", "Net.General"} {
 			if _, err := os.Stat(database.GroupDBFile(dir, v)); !os.IsNotExist(err) {
 				t.Fatalf("run %d: database file of %s still there: %v", run, v, err)
 			}
 		}
+	}
+
+	h, err = history.NewHistory(cfg, nil)
+	if err != nil {
+		t.Fatalf("NewHistory: %v", err)
+	}
+	defer h.Close()
+	for mid, num := range partial {
+		locs, err := h.LookupLocations(mid)
+		if want := []history.Location{{GroupID: tid, ArticleNum: num}}; err != nil || !reflect.DeepEqual(locs, want) {
+			t.Fatalf("history of %s = %v (%v), want %v", mid, locs, err, want)
+		}
+	}
+}
+
+// Without a lowercase spelling the target is created, and active although the spelling that
+// sorts first is not.
+func TestCaseMergeCreatesActiveTarget(t *testing.T) {
+	db := adfOptOpenDB(t)
+	dir := db.GetDataDir()
+	cmGroups(t, db, map[string]bool{"ALT.foo": false, "Alt.Foo": true})
+	cmInsert(t, db, "ALT.foo", 1, "<f1@cm>", "", "f1")
+	cmInsert(t, db, "Alt.Foo", 1, "<f2@cm>", "<f1@cm>", "f2")
+	if code := runCaseMergeMode(db, dir, "$all", true, false); code != 0 {
+		t.Fatalf("exit code %d", code)
+	}
+	groups, err := db.MainDBGetAllNewsgroups()
+	if err != nil {
+		t.Fatalf("MainDBGetAllNewsgroups: %v", err)
+	}
+	if len(groups) != 1 || groups[0].Name != "alt.foo" || !groups[0].Active || groups[0].MessageCount != 2 {
+		t.Fatalf("newsgroups after the merge: %+v, want only an active alt.foo with 2 articles", groups)
+	}
+	if _, arts := cmArticles(t, db, "alt.foo"); len(arts) != 2 || arts["<f2@cm>"] != "Message-ID: <f2@cm>\nNewsgroups: Alt.Foo|f2|root <f1@cm>" {
+		t.Fatalf("alt.foo = %v", arts)
 	}
 }

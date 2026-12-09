@@ -17,12 +17,15 @@ Every name that exists in more than one spelling (`net.general`, `NET.general`, 
 is merged into its lowercase spelling, which is created when missing. Names with one spelling
 (`digitalmars.D`) are not touched. `-group` is `$all`, `prefix*` or one name, compared lowercased.
 
-Per variant: its articles are copied into the target (`INSERT ... SELECT` over `ATTACH`, numbered
-after the target's highest number; message-ids the target has are skipped), its history entries
-(`DIR/history`, if present) are re-pointed to the target, the target's threads are rebuilt and
-its counters set. After all copies: the variant's `section_groups`, `user_favorite_groups` and
-`post_queue` rows move to the target, its database files and its `newsgroups` row are removed
-(with its `spam` and `user_spam_flags` rows; the spam/hide counters travel with the articles).
+Per variant, over `ATTACH` in batches of 5000 articles: target rows without a body get the
+variant's complete row (same message-id, number kept), then the articles the target lacks are
+copied, numbered after the target's highest number ever used. Its history entries (`DIR/history`,
+if present) are re-pointed to the target, the target's threads are rebuilt and its counters set;
+the target is made active when any spelling was. After all copies: the variant's
+`section_groups`, `user_favorite_groups` and `post_queue` rows move to the target, its database
+files and its `newsgroups` row are removed. Its `spam` list rows and `user_spam_flags` are dropped,
+not moved: the articles keep their spam/hide counters, but the admin spam list loses those entries
+and users can flag them again. Both modes need an explicit `-data`; no other mode runs with it.
 
 There is no backup and no failsafe: take a snapshot first. Every step can run again, so after a
 crash or an error run it again. Stop the importers and the fetcher first; restart the web server
