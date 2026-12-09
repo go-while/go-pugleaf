@@ -222,10 +222,44 @@
         renderAll();
     }
 
-    // Logged in: offer to import the list this browser still holds.
-    function importBanner(list) {
+    // serverNames returns the names of the logged-in user's favorites shown on this page: the
+    // sidebar list (#pl-user-favs) and, on /favorites, the table rows.
+    function serverNames() {
+        var names = {};
+        document.querySelectorAll('#pl-user-favs .pl-side-label').forEach(function (el) {
+            names[el.textContent] = true;
+        });
+        document.querySelectorAll('tr[data-pl-fav-row]').forEach(function (tr) {
+            var n = tr.getAttribute('data-pl-fav-group');
+            if (n) {
+                names[n] = true;
+            }
+        });
+        return names;
+    }
+
+    // afterImport runs on the page an import redirected to (?fav_imported=1). It drops from the
+    // browser's list only the names that are now in the user's server list and keeps the rest,
+    // so names the import could not take (list full, unknown or inactive groups) are not lost.
+    // It returns the names kept.
+    function afterImport() {
+        var have = serverNames();
+        var rest = load().filter(function (n) {
+            return !Object.prototype.hasOwnProperty.call(have, n);
+        });
+        if (rest.length === 0) {
+            clearStored();
+        } else {
+            save(rest);
+        }
+        return rest;
+    }
+
+    // Logged in: offer to import the list this browser still holds. full (?fav=full): the
+    // server list has no room, so say that plainly instead of offering an import that cannot fit.
+    function importBanner(list, full) {
         var main = document.getElementById('main');
-        if (!main || list.length === 0 || sessionFlag(DISMISS_KEY)) {
+        if (!main || list.length === 0 || (!full && sessionFlag(DISMISS_KEY))) {
             return;
         }
         var box = document.createElement('section');
@@ -248,14 +282,19 @@
         ret.value = location.pathname + location.search;
         form.appendChild(ret);
         form.appendChild(icon('star'));
-        form.appendChild(text('span', 'flex-grow-1',
-            (list.length === 1 ? '1 favorite group is' : list.length + ' favorite groups are') +
-            ' saved in this browser. Import into your account?'));
-        var submit = document.createElement('button');
-        submit.type = 'submit';
-        submit.className = 'pl-btn pl-btn-sm pl-btn-primary';
-        submit.textContent = 'Import';
-        form.appendChild(submit);
+        var count = list.length === 1 ? '1 favorite group' : list.length + ' favorite groups';
+        if (full) {
+            form.appendChild(text('span', 'flex-grow-1', 'Your favorites list is full: ' + count +
+                ' saved in this browser did not fit. Remove some favorites to import the rest later.'));
+        } else {
+            form.appendChild(text('span', 'flex-grow-1', count + (list.length === 1 ? ' is' : ' are') +
+                ' saved in this browser. Import into your account?'));
+            var submit = document.createElement('button');
+            submit.type = 'submit';
+            submit.className = 'pl-btn pl-btn-sm pl-btn-primary';
+            submit.textContent = 'Import';
+            form.appendChild(submit);
+        }
         var later = document.createElement('button');
         later.type = 'button';
         later.className = 'pl-btn pl-btn-sm';
@@ -338,10 +377,18 @@
 
     var params = new URLSearchParams(location.search);
     if (loggedIn) {
+        var full = params.get('fav') === 'full';
         if (params.get('fav_imported') === '1') {
-            clearStored();
+            var rest = afterImport();
+            if (full) {
+                importBanner(rest, true);
+            } else if (rest.length > 0) {
+                // The import had room, so the server refused these (unknown or inactive groups):
+                // keep them, but do not offer them again in this browser session.
+                sessionFlag(DISMISS_KEY, true);
+            }
         } else {
-            importBanner(load());
+            importBanner(load(), full);
         }
         dragReorder();
     } else {
