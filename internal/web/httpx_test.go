@@ -1070,10 +1070,10 @@ var httpxFallbackRoutes = []string{
 // TestHttpxProductionRouteTable registers the converted production table (no conflict panic)
 // and checks that representative requests reach the intended pattern.
 func TestHttpxProductionRouteTable(t *testing.T) {
-	// 151 registrations (setupRoutes also has one commented-out api.GET): 149 of setupRoutes
+	// 149 registrations (setupRoutes also has one commented-out api.GET): 147 of setupRoutes
 	// itself plus the two of setupReaderRoutes.
-	if n := len(httpxMainRoutes) + len(httpxFallbackRoutes); n != 151 {
-		t.Errorf("route table has %d registrations, want 151", n)
+	if n := len(httpxMainRoutes) + len(httpxFallbackRoutes); n != 149 {
+		t.Errorf("route table has %d registrations, want 149", n)
 	}
 	r := NewRouter()
 	r.Use(SecureHeaders(SecureConfig{}))
