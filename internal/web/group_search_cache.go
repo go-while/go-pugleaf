@@ -10,7 +10,9 @@ package web
 // Invalidation: groupSearchIndex.invalidate (the admin newsgroup handlers call it after a change)
 // clears the cache together with the snapshot, so an admin sees the change at once. Other changes
 // (groups the fetcher adds, counters) show up when the entry expires, that is within T plus the
-// age of the snapshot the entry was cut from (at most groupSearchTTL). Errors are not cached.
+// age of the snapshot the entry was cut from (at most groupSearchTTL: only a fresh snapshot feeds
+// the cache, never the stale one a search gets while another rebuilds, nor the old items kept
+// after a failed rebuild). Errors are not cached.
 //
 // Memory bound. Two limits keep the cache small whatever the terms and the number of groups:
 //   - An entry keeps the number of all matches but only the first groupSearchCacheMaxHits of them
@@ -154,6 +156,9 @@ func (c *groupSearchCache) lookup(key string, gen uint64, now time.Time, page, p
 // takes, so a result of an old snapshot never lands after a clear), or the entry alone is larger
 // than the byte budget. hits must not be changed afterwards.
 func (c *groupSearchCache) put(key string, snapGen uint64, gen *atomic.Uint64, at time.Time, total int, hits []groupSearchHit) {
+	// The key may share the request's query string (TrimSpace and ToLower can return a part of
+	// their input), which would keep that whole string alive: store a copy of len(key) bytes.
+	key = strings.Clone(key)
 	bytes := groupSearchCacheEntryBytes + len(key) + cap(hits)*groupSearchHitBytes
 	for i := range hits {
 		bytes += len(hits[i].name) + len(hits[i].description)

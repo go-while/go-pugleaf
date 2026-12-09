@@ -356,6 +356,116 @@ func TestGroupSearchCacheInvalidate(t *testing.T) {
 	nilIndex.invalidate() // a server without an index: no panic
 }
 
+// TestGroupSearchCacheKeyOwnMemory: the stored key is a copy, not a part of the request's
+// term (TrimSpace and ToLower return parts of their input), so an entry does not keep a large
+// query string alive while it is charged len(key) bytes.
+func TestGroupSearchCacheKeyOwnMemory(t *testing.T) {
+	f := &gsFake{now: time.Unix(1e9, 0), items: gscItems("own", 3)}
+	x := gscIndex(f, 50, gscTTL)
+	term := strings.Repeat(" ", 1<<16) + "own.g0001" + strings.Repeat(" ", 1<<16)
+	if _, total := gscSearch(t, x, term, 1); total != 1 {
+		t.Fatalf("total %d, want 1", total)
+	}
+	x.cache.mu.Lock()
+	var stored []string
+	for el := x.cache.lru.Front(); el != nil; el = el.Next() {
+		stored = append(stored, el.Value.(*groupSearchEntry).key)
+	}
+	for k := range x.cache.byKey {
+		stored = append(stored, k)
+	}
+	x.cache.mu.Unlock()
+	if len(stored) != 2 {
+		t.Fatalf("stored keys %q, want one entry", stored)
+	}
+	lo := uintptr(unsafe.Pointer(unsafe.StringData(term)))
+	for _, k := range stored {
+		if k != "own.g0001" {
+			t.Fatalf("stored key %q", k)
+		}
+		if p := uintptr(unsafe.Pointer(unsafe.StringData(k))); p >= lo && p < lo+uintptr(len(term)) {
+			t.Errorf("stored key shares the memory of the %d-byte term", len(term))
+		}
+	}
+}
+
+// TestGroupSearchCacheFailedRebuildNotCached: after an invalidate (an admin change) a failed
+// rebuild keeps answering from the old items, but those results are not cached under the new
+// generation: the next successful rebuild shows the change.
+func TestGroupSearchCacheFailedRebuildNotCached(t *testing.T) {
+	f := &gsFake{now: time.Unix(1e9, 0), items: gscItems("fail", 2)}
+	x := gscIndex(f, 50, gscTTL)
+	if _, total := gscSearch(t, x, "fail", 1); total != 2 {
+		t.Fatalf("first search: total %d, want 2", total)
+	}
+	f.set(func(f *gsFake) { f.items, f.err = gscItems("fail", 1), fmt.Errorf("boom") })
+	x.invalidate()
+	for range 2 {
+		if _, total := gscSearch(t, x, "fail", 1); total != 2 {
+			t.Fatalf("failed rebuild: total %d, want the old items (2)", total)
+		}
+	}
+	if st := x.cache.stats(); st.Entries != 0 {
+		t.Fatalf("results of the old items after a failed rebuild were cached (%d entries)", st.Entries)
+	}
+	f.set(func(f *gsFake) { f.err = nil; f.now = f.now.Add(groupSearchTTL) })
+	if _, total := gscSearch(t, x, "fail", 1); total != 1 {
+		t.Errorf("after the next successful rebuild: total %d, want the changed list (1)", total)
+	}
+	if st := x.cache.stats(); st.Entries != 1 {
+		t.Errorf("after the successful rebuild: %d entries, want 1", st.Entries)
+	}
+}
+
+// TestGroupSearchCacheStaleSnapshotNotCached: a search that gets the stale snapshot while
+// another search rebuilds it answers from it but does not cache that answer.
+func TestGroupSearchCacheStaleSnapshotNotCached(t *testing.T) {
+	f := &gsFake{now: time.Unix(1e9, 0), items: []groupSearchItem{gsItem("one.group", 1)}}
+	x := gscIndex(f, 50, gscTTL)
+	if _, total := gscSearch(t, x, "group", 1); total != 1 {
+		t.Fatalf("first search: total %d", total)
+	}
+	entered, release := make(chan struct{}), make(chan struct{})
+	x.load = func() ([]groupSearchItem, error) {
+		close(entered)
+		<-release
+		return []groupSearchItem{gsItem("one.group", 1), gsItem("two.group", 1)}, nil
+	}
+	f.set(func(f *gsFake) { f.now = f.now.Add(groupSearchTTL) })
+	done := make(chan int, 1)
+	go func() {
+		_, total, err := x.search("two.", 1, 50)
+		if err != nil {
+			total = -1
+		}
+		done <- total
+	}()
+	select {
+	case <-entered:
+	case <-time.After(testWait):
+		close(release)
+		t.Fatal("the rebuild did not start")
+	}
+	if _, total := gscSearch(t, x, ".group", 1); total != 1 {
+		t.Errorf("search during the rebuild: total %d, want the stale snapshot (1)", total)
+	}
+	if st := x.cache.stats(); st.Entries != 1 {
+		t.Errorf("during the rebuild: %d entries, want 1 (the answer of the stale snapshot is not cached)", st.Entries)
+	}
+	close(release)
+	select {
+	case total := <-done:
+		if total != 1 {
+			t.Errorf("rebuilding search for two.: total %d, want 1", total)
+		}
+	case <-time.After(testWait):
+		t.Fatal("the rebuilding search did not return")
+	}
+	if _, total := gscSearch(t, x, ".group", 1); total != 2 {
+		t.Errorf("after the rebuild: total %d, want 2 (not the stale answer)", total)
+	}
+}
+
 // TestGroupSearchCacheParallel: parallel searches, invalidates and resizes give the right
 // answers (run with -race).
 func TestGroupSearchCacheParallel(t *testing.T) {

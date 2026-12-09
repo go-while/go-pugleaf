@@ -144,6 +144,10 @@ type groupSearchSnapshot struct {
 	at    time.Time
 	gen   uint64 // groupSearchIndex.gen when the build started
 	items []groupSearchItem
+	// fallback: a failed rebuild re-labelled the previous items with at and gen (so the next
+	// rebuild waits for ttl); the items are older than at and maybe from before an invalidate,
+	// so results cut from them are not cached.
+	fallback bool
 }
 
 // groupSearchIndex serves group name searches from a snapshot. The first search builds it
@@ -205,7 +209,7 @@ func (x *groupSearchIndex) snapshot() (*groupSearchSnapshot, error) {
 			return nil, err
 		}
 		log.Printf("[WEB]: group search: rebuild failed, keeping the snapshot of %d groups: %v", len(cur.items), err)
-		x.snap.Store(&groupSearchSnapshot{at: x.now(), gen: gen, items: cur.items})
+		x.snap.Store(&groupSearchSnapshot{at: x.now(), gen: gen, items: cur.items, fallback: true})
 		return cur, nil
 	}
 	slices.SortFunc(items, func(a, b groupSearchItem) int {
@@ -243,7 +247,10 @@ func (x *groupSearchIndex) search(term string, page, pageSize int) ([]*models.Ne
 	if err != nil {
 		return nil, 0, err
 	}
-	collect := x.cache.enabled()
+	// Only a fresh snapshot of real data feeds the cache: not the stale one a search gets while
+	// another rebuilds, nor a fallback after a failed rebuild. So a cached result is at most
+	// groupSearchTTL older than its entry, and never from before an invalidate.
+	collect := !snap.fallback && x.fresh(snap) && x.cache.enabled()
 	var hits []groupSearchHit // the first groupSearchCacheMaxHits matches, for the cache
 	// A page past the last possible one starts after every item (no overflow of page*pageSize).
 	start := len(snap.items)
