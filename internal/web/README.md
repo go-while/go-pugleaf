@@ -205,7 +205,8 @@ the cookie. The login lockout uses `users.login_attempt_at`, not `updated_at`.
 | `web_threadPage.go` | the whole-thread page `/groups/{g}/thread/{root}` |
 | `web_groupThreadsPage.go`, `web_threadTreePage.go` | the 301s of the old thread list and tree views; `web_threadTreePage.go` also serves the JSON `/api/thread-tree` |
 | `web_favorites.go` | favorites page, forms and star data |
-| `web_searchPage.go` | search (newsgroup names) |
+| `web_groupsPage.go`, `group_search_index.go` | groups listing and the top bar group search `/groups?q=` (in-memory name index) |
+| `web_searchPage.go` | the 301 of the old `/search` to `/groups?q=` |
 | `web_sitePostPage.go` | web posting: validation, the RFC 5536 header block (`buildWebPostHeaders`), reservation and the post queue |
 | `web_aichatPage.go` | AI chat proxy and its per-user/model history |
 
