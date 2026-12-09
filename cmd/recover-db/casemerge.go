@@ -78,6 +78,7 @@ func runCaseMergeMode(db *database.Database, dataDir, groupArg string, force, ve
 	}
 
 	var hist *history.History
+	var before history.HistoryStats
 	histDir := filepath.Join(dataDir, "history")
 	if _, err := os.Stat(filepath.Join(histDir, "hashdb_0.sqlite3")); err == nil {
 		history.ENABLE_HISTORY = true
@@ -87,6 +88,7 @@ func runCaseMergeMode(db *database.Database, dataDir, groupArg string, force, ve
 			log.Printf("[RECOVER] open history %s: %v", histDir, err)
 			return 1
 		}
+		before = hist.GetStats()
 	}
 	// copy every variant first and close the history (that flushes its writes), so no
 	// variant is deleted before its articles and history entries are in the target
@@ -102,8 +104,16 @@ func runCaseMergeMode(db *database.Database, dataDir, groupArg string, force, ve
 		}
 	}
 	if hist != nil {
-		if err := hist.Close(); err != nil {
-			log.Printf("[RECOVER] close history: %v (run it again)", err)
+		// Close returns write errors only in admission mode; a dropped op is missing from the
+		// committed counter
+		err := hist.Close()
+		after := hist.GetStats()
+		queued := after.TotalAdds + after.TotalRemoves - before.TotalAdds - before.TotalRemoves
+		if committed := after.TotalCommitted - before.TotalCommitted; err == nil && committed != queued {
+			err = fmt.Errorf("%d of %d ops committed", committed, queued)
+		}
+		if err != nil {
+			log.Printf("[RECOVER] history: %v; nothing was removed (run it again)", err)
 			return 1
 		}
 	}
@@ -124,7 +134,7 @@ func runCaseMergeMode(db *database.Database, dataDir, groupArg string, force, ve
 			log.Printf("[RECOVER] '%s' merged into '%s' and removed", v.Name, lower)
 		}
 	}
-	log.Printf("[RECOVER] -merge-case-variants: done; restart the web server and the NNTP server")
+	log.Printf("[RECOVER] -merge-case-variants: done; start the stopped writers again (web server, NNTP server, fetcher, importers)")
 	return 0
 }
 
@@ -260,7 +270,28 @@ func copyCaseVariant(db *database.Database, dataDir string, tgdb *database.Group
 		hist.AddArticleAt(mid, targetID, tnum)
 		hist.RemoveArticleAt(mid, v.ID, vnum)
 	}
-	return n, hrows.Err()
+	if err := errors.Join(hrows.Err(), hrows.Close()); err != nil {
+		return n, err
+	}
+	// history tokens of expired articles that expire-news trims later: its schedule goes with the variant
+	var pending bool
+	if err := conn.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM v.sqlite_schema WHERE type = 'table' AND name = 'expire_history_pending')`).Scan(&pending); err != nil || !pending {
+		return n, err
+	}
+	prows, err := conn.QueryContext(ctx, `SELECT message_id, article_num FROM v.expire_history_pending WHERE group_id = ?`, v.ID)
+	if err != nil {
+		return n, err
+	}
+	defer prows.Close()
+	for prows.Next() {
+		var mid string
+		var vnum int64
+		if err := prows.Scan(&mid, &vnum); err != nil {
+			return n, err
+		}
+		hist.RemoveArticleAt(mid, v.ID, vnum)
+	}
+	return n, prows.Err()
 }
 
 // caseChunks runs query (its %s takes the article_num bound of the next batch) for batches of
