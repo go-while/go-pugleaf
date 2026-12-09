@@ -253,8 +253,10 @@ func TestShellShadowedSectionNotLinked(t *testing.T) {
 		t.Fatalf("CreateSectionGroup: %v", err)
 	}
 	for _, path := range []string{"/nav/" + group + "/", "/nav/" + group + "/articles/1", "/nav/" + group + "/tree/1"} {
-		if rec := w0Do(t, w0Req{Path: path}); rec.Code != http.StatusNotFound {
-			t.Errorf("GET %s: status %d, want 404", path, rec.Code)
+		// the section's own 404, not a later one (no group DB exists for the group)
+		rec := w0Do(t, w0Req{Path: path})
+		if rec.Code != http.StatusNotFound || !strings.Contains(rec.Body.String(), "Section not found") {
+			t.Errorf("GET %s: status %d, 'Section not found' shown: %t", path, rec.Code, strings.Contains(rec.Body.String(), "Section not found"))
 		}
 	}
 
