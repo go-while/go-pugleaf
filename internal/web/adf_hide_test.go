@@ -103,26 +103,52 @@ func (f adfHideFixture) articlePaths() map[string]string {
 	return map[string]string{
 		"by number":             "/groups/" + f.group + "/articles/1",
 		"by message-id":         "/groups/" + f.group + "/message/" + mid,
-		"section by number":     "/" + f.section + "/" + f.group + "/articles/1",
-		"section by message-id": "/" + f.section + "/" + f.group + "/message/" + mid,
+		"article pane":          "/groups/" + f.group + "/articles/1?pane=article",
+		"list pane":             "/groups/" + f.group + "/articles/1?pane=list",
+		"message-id pane":       "/groups/" + f.group + "/message/" + mid + "?pane=article",
 		"preview":               "/groups/" + f.group + "/articles/1/preview",
+		"whole thread (root 1)": "/groups/" + f.group + "/thread/1",
+	}
+}
+
+// sectionArticlePaths are the section article routes of the hidden article and the reader
+// URLs they redirect to (decision 1: 301 after the section and group checks; the article view
+// decides about the article).
+func (f adfHideFixture) sectionArticlePaths() map[string][2]string {
+	mid := url.PathEscape(f.hiddenMID)
+	return map[string][2]string{
+		"section by number":     {"/" + f.section + "/" + f.group + "/articles/1", "/groups/" + f.group + "/articles/1"},
+		"section by message-id": {"/" + f.section + "/" + f.group + "/message/" + mid, "/groups/" + f.group + "/message/" + mid},
 	}
 }
 
 func TestAdfHideArticleRoutesAnonymousAndUser(t *testing.T) {
 	f := adfHideSeed(t)
 	_, userCookie := w0NewUser(t, false)
-	for name, path := range f.articlePaths() {
-		for _, who := range []struct {
-			label   string
-			cookies []*http.Cookie
-		}{{"anonymous", nil}, {"user", []*http.Cookie{userCookie}}} {
+	for _, who := range []struct {
+		label   string
+		cookies []*http.Cookie
+	}{{"anonymous", nil}, {"user", []*http.Cookie{userCookie}}} {
+		for name, path := range f.articlePaths() {
 			rec := w0Do(t, w0Req{Path: path, Cookies: who.cookies})
 			if rec.Code != http.StatusNotFound {
 				t.Errorf("%s %s (%s) = %d, want 404", who.label, name, path, rec.Code)
 			}
 			adfHideNoSecret(t, who.label+" "+name, rec.Body.String())
 		}
+		for name, p := range f.sectionArticlePaths() {
+			rec := adfHideFollow(t, p[0], p[1], who.cookies)
+			if rec.Code != http.StatusNotFound {
+				t.Errorf("%s %s (%s -> %s) = %d, want 404", who.label, name, p[0], p[1], rec.Code)
+			}
+			adfHideNoSecret(t, who.label+" "+name, rec.Body.String())
+		}
+	}
+	// A missing article answers exactly the same page as the hidden one.
+	hidden := w0Do(t, w0Req{Path: "/groups/" + f.group + "/articles/1"}).Body.String()
+	missing := w0Do(t, w0Req{Path: "/groups/" + f.group + "/articles/999"})
+	if missing.Code != http.StatusNotFound || adfHideMain(missing.Body.String()) != adfHideMain(hidden) {
+		t.Errorf("missing article = %d, want the 404 page of the hidden one", missing.Code)
 	}
 	// The API variant of the preview (API enabled) answers the same 404.
 	lo1CoreSetAPIEnabled(t, "true")
@@ -136,23 +162,52 @@ func TestAdfHideArticleRoutesAnonymousAndUser(t *testing.T) {
 	}
 }
 
+// adfHideMain returns the <main> element of a page (the part that differs between pages; the
+// footer carries the time).
+func adfHideMain(body string) string {
+	i, j := strings.Index(body, "<main"), strings.Index(body, "</main>")
+	if i < 0 || j < i {
+		return body
+	}
+	return body[i:j]
+}
+
+// Counter markup of the article actions (pane_article.html).
+func adfHideSpamCount(n int) string {
+	return fmt.Sprintf(`Spam <span class="pl-art-count">%d</span>`, n)
+}
+func adfHideHideCount(n int) string {
+	return fmt.Sprintf(`Hide <span class="pl-art-count">%d</span>`, n)
+}
+
 func TestAdfHideArticleRoutesAdmin(t *testing.T) {
 	f := adfHideSeed(t)
 	_, adminCookie := w0NewUser(t, true)
+	admin := []*http.Cookie{adminCookie}
 	for name, path := range f.articlePaths() {
-		rec := w0Do(t, w0Req{Path: path, Cookies: []*http.Cookie{adminCookie}})
+		rec := w0Do(t, w0Req{Path: path, Cookies: admin})
 		if rec.Code != http.StatusOK {
 			t.Errorf("admin %s (%s) = %d, want 200", name, path, rec.Code)
 		}
 	}
-	rec := w0Do(t, w0Req{Path: "/groups/" + f.group + "/articles/1", Cookies: []*http.Cookie{adminCookie}})
-	body := rec.Body.String()
-	if !strings.Contains(body, "👁️ 1") || !strings.Contains(body, "🚩 1") {
-		t.Fatalf("admin article page lacks the counters 🚩 1 / 👁️ 1: %.2000s", body)
+	for name, p := range f.sectionArticlePaths() {
+		if rec := adfHideFollow(t, p[0], p[1], admin); rec.Code != http.StatusOK {
+			t.Errorf("admin %s (%s -> %s) = %d, want 200", name, p[0], p[1], rec.Code)
+		}
 	}
-	rec = w0Do(t, w0Req{Path: "/groups/" + f.group + "/message/" + url.PathEscape(f.hiddenMID), Cookies: []*http.Cookie{adminCookie}})
-	if !strings.Contains(rec.Body.String(), "👁️ 1") {
-		t.Fatal("admin article-by-message-id page lacks the hide counter 👁️ 1")
+	const badge = `<span class="pl-badge pl-hidden-badge">hidden</span>`
+	for _, path := range []string{"/groups/" + f.group + "/articles/1", "/groups/" + f.group + "/articles/1?pane=article"} {
+		body := w0Do(t, w0Req{Path: path, Cookies: admin}).Body.String()
+		if !strings.Contains(body, adfHideHideCount(1)) || !strings.Contains(body, adfHideSpamCount(1)) || !strings.Contains(body, badge) {
+			t.Fatalf("admin %s lacks the counters Spam 1 / Hide 1 or the hidden badge: %.3000s", path, body)
+		}
+		if !strings.Contains(body, adfHideSecretSubject) || !strings.Contains(body, adfHideSecretBody) {
+			t.Errorf("admin %s lacks the hidden article's subject or body", path)
+		}
+	}
+	rec := w0Do(t, w0Req{Path: "/groups/" + f.group + "/message/" + url.PathEscape(f.hiddenMID), Cookies: admin})
+	if !strings.Contains(rec.Body.String(), adfHideHideCount(1)) {
+		t.Fatal("admin article-by-message-id page lacks the hide counter Hide 1")
 	}
 }
 
@@ -352,20 +407,24 @@ func TestAdfHideVisibleSpamCounter(t *testing.T) {
 	_, cookie := w0NewUser(t, false)
 	ck := []*http.Cookie{cookie}
 	rec := w0Do(t, w0Req{Path: path, Cookies: ck})
-	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "🚩 0") {
-		t.Fatalf("visible article before the flag = %d, want 200 with 🚩 0", rec.Code)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), adfHideSpamCount(0)) {
+		t.Fatalf("visible article before the flag = %d, want 200 with Spam 0", rec.Code)
 	}
 	if err := w0DB(t).IncrementArticleSpam(f.group, 2); err != nil {
 		t.Fatalf("IncrementArticleSpam: %v", err)
 	}
 	// The article itself is cached by now; the counter must still come from the DB.
 	rec = w0Do(t, w0Req{Path: path, Cookies: ck})
-	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "🚩 1") {
-		t.Fatalf("visible article after IncrementArticleSpam = %d, want 200 with 🚩 1", rec.Code)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), adfHideSpamCount(1)) {
+		t.Fatalf("visible article after IncrementArticleSpam = %d, want 200 with Spam 1", rec.Code)
 	}
 	rec = w0Do(t, w0Req{Path: "/groups/" + f.group + "/message/" + url.PathEscape(f.visibleMID), Cookies: ck})
-	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "🚩 1") {
-		t.Fatalf("visible article by message-id = %d, want 200 with 🚩 1", rec.Code)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), adfHideSpamCount(1)) {
+		t.Fatalf("visible article by message-id = %d, want 200 with Spam 1", rec.Code)
+	}
+	rec = w0Do(t, w0Req{Path: path + "?pane=article", Cookies: ck})
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), adfHideSpamCount(1)) {
+		t.Fatalf("article pane of the visible article = %d, want 200 with Spam 1", rec.Code)
 	}
 }
 

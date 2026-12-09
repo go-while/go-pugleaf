@@ -233,7 +233,7 @@ func TestFuPaginationThreadExactPage(t *testing.T) {
 		t.Fatalf("GET /groups/%s/thread/1 = %d, want 200", group, rec.Code)
 	}
 	body := rec.Body.String()
-	if strings.Contains(body, `href="?page=2"`) {
+	if strings.Contains(body, `/thread/1?page=2"`) {
 		t.Errorf("a thread with %d replies links page 2, which holds neither a reply nor the root",
 			ThreadMessages_perPage)
 	}
@@ -255,9 +255,9 @@ func TestFuPaginationThreadExactPage(t *testing.T) {
 			ThreadMessages_perPage, body2)
 	}
 	// Every reply has the subject "Re: fuPagination thread root"; the last one (article_num
-	// replies+1) is identified by its "#<num>" badge.
+	// replies+1) is identified by its element id.
 	if !strings.Contains(body2, "Re: fuPagination thread root") ||
-		!strings.Contains(body2, fmt.Sprintf(`<span class="text-light">#%d</span>`, ThreadMessages_perPage+1)) {
+		!strings.Contains(body2, fmt.Sprintf(`id="article-%d"`, ThreadMessages_perPage+1)) {
 		t.Errorf("?page=2 of a %d-reply thread rendered without the last reply: %.2000s",
 			ThreadMessages_perPage, body2)
 	}
@@ -271,7 +271,7 @@ func TestFuPaginationThreadOneOverPage(t *testing.T) {
 	if rec.Code != http.StatusOK {
 		t.Fatalf("GET /groups/%s/thread/1 = %d, want 200", group, rec.Code)
 	}
-	if !strings.Contains(rec.Body.String(), `href="?page=2"`) {
+	if !strings.Contains(rec.Body.String(), `href="/groups/`+group+`/thread/1?page=2"`) {
 		t.Fatalf("a thread with %d replies does not link page 2: %.1500s",
 			ThreadMessages_perPage+1, rec.Body.String())
 	}

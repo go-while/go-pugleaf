@@ -868,9 +868,11 @@ func TestReaderListWrapRows(t *testing.T) {
 
 // TestReaderListSpamHideReturn: the spam, hide, decrement-spam and unhide actions go back to
 // the reader URL of the Referer with its list state (plain values of view/sort/order/page/
-// cursor/open/expand and a valid cursor key cdate only) and the row anchor; the legacy threads URL becomes ?view=threads; a
-// Referer of another site or group, or with hostile values, returns to the group's reader URL;
-// the admin spam tab keeps its own rules.
+// cursor/open/expand and a valid cursor key cdate only) and the row anchor #article-N (on every
+// reader view: list rows are id="article-N"); the legacy threads URL becomes ?view=threads; an
+// article page Referer returns to that article page (reader_article_test.go covers the
+// article and whole-thread Referers in full); a Referer of another site or group, or with
+// hostile values, returns to the group's reader URL; the admin spam tab keeps its own rules.
 func TestReaderListSpamHideReturn(t *testing.T) {
 	group := rlGroup(t, "rlreturn", []rlArt{{num: 1}, {num: 2, parent: 1}, {num: 3, parent: 1}}, true)
 	g := "/groups/" + group
@@ -897,9 +899,9 @@ func TestReaderListSpamHideReturn(t *testing.T) {
 		{g + "?view=flat&cursor=3&cdate=2026-10-02+00%3A00%3A00", g + "?cdate=2026-10-02+00%3A00%3A00&cursor=3&view=flat#article-2"},
 		{g + "?view=flat&cursor=3&cdate=null", g + "?cdate=null&cursor=3&view=flat#article-2"},
 		{g + "?view=flat&cursor=3&cdate=2026-10-02%0d%0a", g + "?cursor=3&view=flat#article-2"},
-		{g + "/threads/1?sort=lines", g + "/threads/1?sort=lines#thread-2"},
-		{g + "/threads?page=2", g + "?page=2&view=threads#thread-2"},
-		{g + "/articles/3?expand=all&page=4", g + "?expand=all&page=4#article-2"},
+		{g + "/threads/1?sort=lines", g + "/threads/1?sort=lines#article-2"},
+		{g + "/threads?page=2", g + "?page=2&view=threads#article-2"},
+		{g + "/articles/3?expand=all&page=4", g + "/articles/3?expand=all&page=4#article-2"},
 		{"https://evil.example" + g + "?open=1", g + "#article-2"},
 		{"//evil.example" + g + "?open=1", g + "#article-2"},
 		{"/groups/" + group + "x?open=1", g + "#article-2"},
