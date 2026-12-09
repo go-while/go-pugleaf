@@ -516,7 +516,7 @@ func TestFavScript(t *testing.T) {
 		t.Fatal(err)
 	}
 	js := string(src)
-	for _, want := range []string{"pugleaf.favorites.v1", "/favorites/import", "fav_imported", "encodeURIComponent", "pl-guest-favs", "#pl-user-favs", "data-pl-fav-group"} {
+	for _, want := range []string{"pugleaf.favorites.v1", "/favorites/import", "fav_imported", "encodeURIComponent", "pl-guest-favs", "#pl-user-favs", "data-pl-fav-group", "new Set("} {
 		if !strings.Contains(js, want) {
 			t.Errorf("favorites.js lacks %q", want)
 		}

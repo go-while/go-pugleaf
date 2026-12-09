@@ -29,12 +29,13 @@
         if (!Array.isArray(parsed)) {
             return [];
         }
-        var seen = {};
+        // A Set, not a plain object: names like "__proto__" or "hasOwnProperty" are valid.
+        var seen = new Set();
         var list = [];
         for (var i = 0; i < parsed.length && list.length < MAX; i++) {
             var n = parsed[i];
-            if (validName(n) && !Object.prototype.hasOwnProperty.call(seen, n)) {
-                seen[n] = true;
+            if (validName(n) && !seen.has(n)) {
+                seen.add(n);
                 list.push(n);
             }
         }
@@ -223,16 +224,16 @@
     }
 
     // serverNames returns the names of the logged-in user's favorites shown on this page: the
-    // sidebar list (#pl-user-favs) and, on /favorites, the table rows.
+    // sidebar list (#pl-user-favs) and, on /favorites, the table rows, as a Set.
     function serverNames() {
-        var names = {};
+        var names = new Set();
         document.querySelectorAll('#pl-user-favs .pl-side-label').forEach(function (el) {
-            names[el.textContent] = true;
+            names.add(el.textContent);
         });
         document.querySelectorAll('tr[data-pl-fav-row]').forEach(function (tr) {
             var n = tr.getAttribute('data-pl-fav-group');
             if (n) {
-                names[n] = true;
+                names.add(n);
             }
         });
         return names;
@@ -245,7 +246,7 @@
     function afterImport() {
         var have = serverNames();
         var rest = load().filter(function (n) {
-            return !Object.prototype.hasOwnProperty.call(have, n);
+            return !have.has(n);
         });
         if (rest.length === 0) {
             clearStored();

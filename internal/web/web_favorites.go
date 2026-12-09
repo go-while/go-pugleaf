@@ -14,6 +14,7 @@ package web
 import (
 	"database/sql"
 	"errors"
+	"fmt"
 	"log"
 	"net/http"
 	"net/url"
@@ -137,29 +138,33 @@ func (s *WebServer) favStarData(c *Context, group string) FavStarData {
 
 // favGroupID resolves name to its newsgroup id when the viewer may open the group: it exists
 // and is active, or exists at all for admins (the rule of checkGroupAccess, without opening the
-// group DB). ok is false otherwise; a database error other than "no such group" is logged.
-func (s *WebServer) favGroupID(c *Context, name string) (id int64, ok bool) {
+// group DB). ok is false when the name is invalid or no such group is visible (sql.ErrNoRows);
+// any other database error is returned as err, so callers answer 500 instead of "not found".
+func (s *WebServer) favGroupID(c *Context, name string) (id int64, ok bool, err error) {
 	if !validFavGroupName(name) {
-		return 0, false
+		return 0, false, nil
 	}
 	if s.isAdminRequest(c) {
 		gid, err := s.DB.GetNewsgroupID(name)
-		if err != nil {
-			if !errors.Is(err, sql.ErrNoRows) {
-				log.Printf("[WEB]: favorites: look up group %q: %v", name, err)
-			}
-			return 0, false
+		if errors.Is(err, sql.ErrNoRows) {
+			return 0, false, nil
 		}
-		return int64(gid), true
+		if err != nil {
+			return 0, false, fmt.Errorf("look up group %q: %w", name, err)
+		}
+		return int64(gid), true, nil
 	}
 	g, err := s.DB.GetActiveNewsgroupByName(name)
-	if err != nil || g == nil {
-		if err != nil && !errors.Is(err, sql.ErrNoRows) {
-			log.Printf("[WEB]: favorites: look up group %q: %v", name, err)
-		}
-		return 0, false
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, false, nil
 	}
-	return g.ID, true
+	if err != nil {
+		return 0, false, fmt.Errorf("look up active group %q: %w", name, err)
+	}
+	if g == nil {
+		return 0, false, nil
+	}
+	return g.ID, true, nil
 }
 
 // favReturnURL is the redirect target of a favorites POST: the form's "return" field through
@@ -224,8 +229,8 @@ func (s *WebServer) favOwnGroupID(c *Context, userID int64, name string) (id int
 			return f.NewsgroupID, true, true, nil
 		}
 	}
-	id, ok = s.favGroupID(c, name)
-	return id, false, ok, nil
+	id, ok, err = s.favGroupID(c, name)
+	return id, false, ok, err
 }
 
 // favoritesPage serves GET /favorites: the user's favorites with move, remove and add forms,
@@ -266,12 +271,16 @@ func (s *WebServer) favoritesAdd(c *Context) {
 	if session == nil {
 		return
 	}
-	id, ok := s.favGroupID(c, c.PostForm("group"))
+	id, ok, err := s.favGroupID(c, c.PostForm("group"))
+	if err != nil {
+		s.favWriteFailed(c, "add", session.UserID, err)
+		return
+	}
 	if !ok {
 		s.favGroupNotFound(c)
 		return
 	}
-	err := s.DB.AddFavoriteGroup(session.UserID, id)
+	err = s.DB.AddFavoriteGroup(session.UserID, id)
 	if errors.Is(err, database.ErrFavoritesFull) {
 		c.Redirect(http.StatusSeeOther, favReturnURL(c.PostForm("return"), url.Values{favNoteKey: {"full"}}))
 		return
@@ -423,7 +432,14 @@ func (s *WebServer) favoritesImport(c *Context) {
 			continue // already a favorite, or a repeat
 		}
 		have[n] = true
-		if id, ok := s.favGroupID(c, n); ok {
+		id, ok, err := s.favGroupID(c, n)
+		if err != nil {
+			// Abort the whole import: no fav_imported redirect, so favorites.js keeps the
+			// browser's list for another try.
+			s.favWriteFailed(c, "import", session.UserID, err)
+			return
+		}
+		if ok {
 			ids = append(ids, id)
 		}
 	}
