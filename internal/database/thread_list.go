@@ -14,6 +14,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -50,8 +51,10 @@ const (
 	DatePageMaxLimit = 1000
 )
 
-// dbDateFormat is how the writers store articles.date_sent and thread_cache dates (UTC text);
-// the keyset cursor of GetOverviewsByDatePage is compared in this format.
+// dbDateFormat is how most writers store articles.date_sent and thread_cache dates (UTC text).
+// A time.Time bound through the driver (cmd/recover-db -reorder-by-datesent) is stored in the
+// driver's form "2006-01-02 15:04:05.999999999-07:00" instead, so the keyset cursor of
+// GetOverviewsByDatePage carries the stored text itself (DateCursor.Key), not this format.
 const dbDateFormat = "2006-01-02 15:04:05"
 
 // ErrUnknownThreadSort is returned by GetThreadRootsPage for a sort it does not know.
@@ -351,8 +354,9 @@ func (db *Database) GetOverviewsByArticleNums(groupDB *GroupDB, nums []int64) (m
 	return out, nil
 }
 
-// scanOverviews runs query (columns overviewCols) and passes every row to add.
-func (db *Database) scanOverviews(groupDB *GroupDB, what, query string, args []interface{}, add func(*models.Overview)) error {
+// scanOverviews runs query (columns overviewCols, then one column per extra destination) and
+// passes every row to add; extra holds that row's values while add runs.
+func (db *Database) scanOverviews(groupDB *GroupDB, what, query string, args []interface{}, add func(*models.Overview), extra ...interface{}) error {
 	rows, err := RetryableQuery(groupDB.DB, query, args...)
 	if err != nil {
 		return fmt.Errorf("%s(%s): %w", what, groupDB.Newsgroup, err)
@@ -361,7 +365,7 @@ func (db *Database) scanOverviews(groupDB *GroupDB, what, query string, args []i
 	for rows.Next() {
 		o := &models.Overview{}
 		dest, finish := overviewDest(o)
-		if err := rows.Scan(dest...); err != nil {
+		if err := rows.Scan(append(dest, extra...)...); err != nil {
 			return fmt.Errorf("%s(%s): scan: %w", what, groupDB.Newsgroup, err)
 		}
 		finish()
@@ -383,20 +387,35 @@ type DateCursor struct {
 	Num  int64     // article number; <= 0 means no cursor
 	Null bool      // the row's date_sent is NULL (legacy rows): the cursor lies in the NULL block
 	Date time.Time // the row's date_sent (when not Null); the zero date is a valid key
+	// Key is the row's date_sent exactly as stored (when not Null), the text the keyset
+	// compares with; "" means Date in dbDateFormat (UTC).
+	Key string
 }
 
-// DateKey returns the cursor's date as links carry it: the storage format "2006-01-02 15:04:05"
-// (UTC), or DateCursorNull.
+// DateKey returns the cursor's date as links carry it and the keyset compares it: Key (the
+// stored text), else Date as "2006-01-02 15:04:05" (UTC), or DateCursorNull.
 func (c DateCursor) DateKey() string {
 	if c.Null {
 		return DateCursorNull
 	}
+	if c.Key != "" {
+		return c.Key
+	}
 	return c.Date.UTC().Format(dbDateFormat)
 }
 
+// dateKeyMaxLen bounds a date key; the longest stored form,
+// "2006-01-02T15:04:05.999999999-07:00", has 35 bytes.
+const dateKeyMaxLen = 40
+
+// dateKeyRe is the shape of a stored date_sent text: dbDateFormat, or the driver's timestamp
+// forms (space or T separator, optional fractional seconds, optional Z or +hh:mm/-hh:mm offset).
+var dateKeyRe = regexp.MustCompile(`^[0-9]{4}-[0-9]{2}-[0-9]{2}[ T][0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]{1,9})?(Z|[+-][0-9]{2}:[0-9]{2})?$`)
+
 // ParseDateCursor returns the cursor of article num with date key key (a DateKey). ok is false
-// unless num > 0 and key is DateCursorNull or exactly a "2006-01-02 15:04:05" date (the zero
-// date "0001-01-01 00:00:00" included).
+// unless num > 0 and key is DateCursorNull or a valid date in one of the stored forms of
+// dateKeyRe (the zero date "0001-01-01 00:00:00" included). The key is kept verbatim as Key,
+// so the keyset compares the same text the previous page's last row has.
 func ParseDateCursor(num int64, key string) (DateCursor, bool) {
 	if num <= 0 {
 		return DateCursor{}, false
@@ -404,14 +423,22 @@ func ParseDateCursor(num int64, key string) (DateCursor, bool) {
 	if key == DateCursorNull {
 		return DateCursor{Num: num, Null: true}, true
 	}
-	if len(key) != len(dbDateFormat) {
+	if len(key) > dateKeyMaxLen {
 		return DateCursor{}, false
 	}
-	d, err := time.Parse(dbDateFormat, key)
-	if err != nil || d.Format(dbDateFormat) != key {
+	m := dateKeyRe.FindStringSubmatch(key)
+	if m == nil {
 		return DateCursor{}, false
 	}
-	return DateCursor{Num: num, Date: d}, true
+	layout := "2006-01-02" + key[10:11] + "15:04:05.999999999"
+	if m[2] != "" {
+		layout += "Z07:00"
+	}
+	d, err := time.Parse(layout, key)
+	if err != nil {
+		return DateCursor{}, false
+	}
+	return DateCursor{Num: num, Date: d.UTC(), Key: key}, true
 }
 
 // datePageQuery returns one segment query of GetOverviewsByDatePage: the dated rows, or with
@@ -421,7 +448,9 @@ func ParseDateCursor(num int64, key string) (DateCursor, bool) {
 // order (article_num ASC forward, DESC backward). No segment has a sort step. With a cursor,
 // the dated segment's first date condition bounds the index range and the OR skips the cursor's
 // own date up to and including the cursor article; the NULL segment continues after the
-// cursor's number.
+// cursor's number. The date conditions compare the stored text (DateCursor.Key), so they
+// follow the ORDER BY whatever text form a row's date_sent was written in. The extra last
+// column is that text (NULL in the NULL segment), the key of the next cursor.
 func datePageQuery(asc, null, cursor bool) string {
 	var where, order string
 	switch {
@@ -452,7 +481,7 @@ func datePageQuery(asc, null, cursor bool) string {
 			}
 		}
 	}
-	return `SELECT ` + overviewCols + ` FROM articles AS a WHERE ` + where + ` ORDER BY ` + order + ` LIMIT ?`
+	return `SELECT ` + overviewCols + `, CAST(a.date_sent AS TEXT) FROM articles AS a WHERE ` + where + ` ORDER BY ` + order + ` LIMIT ?`
 }
 
 // datePageSegment is one query of a GetOverviewsByDatePage call.
@@ -471,7 +500,10 @@ type datePageSegment struct {
 // to 1..DatePageMaxLimit (DatePageDefaultLimit for a limit < 1). next is the cursor of the
 // page's last row (the zero cursor for an empty page); more reports whether rows follow.
 //
-// Dates are compared in the writers' storage format (UTC "2006-01-02 15:04:05").
+// Dates are compared as the stored text: next.Key is the last row's date_sent as stored, and a
+// cursor's DateKey is compared with date_sent verbatim, so paging follows ORDER BY date_sent
+// also in a group whose rows were written in different text forms (dbDateFormat and the
+// driver's "2006-01-02 15:04:05.999999999-07:00").
 func (db *Database) GetOverviewsByDatePage(groupDB *GroupDB, cur DateCursor, limit int, asc bool) (ovs []*models.Overview, next DateCursor, more bool, err error) {
 	if groupDB == nil || groupDB.DB == nil {
 		return nil, DateCursor{}, false, fmt.Errorf("GetOverviewsByDatePage: no group database")
@@ -494,7 +526,7 @@ func (db *Database) GetOverviewsByDatePage(groupDB *GroupDB, cur DateCursor, lim
 			segs = append(segs, dated)
 		}
 	default:
-		d := cur.Date.UTC().Format(dbDateFormat)
+		d := cur.DateKey()
 		segs = []datePageSegment{{cursor: true, args: []interface{}{d, d, cur.Num}}}
 		if !asc {
 			segs = append(segs, nulls)
@@ -506,6 +538,8 @@ func (db *Database) GetOverviewsByDatePage(groupDB *GroupDB, cur DateCursor, lim
 
 	out := make([]*models.Overview, 0, limit+1)
 	isNull := make([]bool, 0, limit+1)
+	keys := make([]string, 0, limit+1)
+	var key sql.NullString
 	for _, sg := range segs {
 		need := limit + 1 - len(out)
 		if need <= 0 {
@@ -515,19 +549,25 @@ func (db *Database) GetOverviewsByDatePage(groupDB *GroupDB, cur DateCursor, lim
 		if err := db.scanOverviews(groupDB, "GetOverviewsByDatePage", datePageQuery(asc, sg.null, sg.cursor), args, func(o *models.Overview) {
 			out = append(out, o)
 			isNull = append(isNull, sg.null)
-		}); err != nil {
+			keys = append(keys, key.String)
+		}, &key); err != nil {
 			return nil, DateCursor{}, false, err
 		}
 	}
 	more = len(out) > limit
 	if more {
-		out, isNull = out[:limit], isNull[:limit]
+		out, isNull, keys = out[:limit], isNull[:limit], keys[:limit]
 	}
 	if n := len(out); n > 0 {
 		last := out[n-1]
 		next = DateCursor{Num: last.ArticleNum, Null: isNull[n-1]}
 		if !next.Null {
 			next.Date = last.DateSent.UTC()
+			// A stored text that is no valid link key (no writer stores one) falls back to
+			// Date in dbDateFormat.
+			if c, ok := ParseDateCursor(last.ArticleNum, keys[n-1]); ok && !c.Null {
+				next.Key = c.Key
+			}
 		}
 	}
 	return out, next, more, nil

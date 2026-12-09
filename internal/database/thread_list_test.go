@@ -7,6 +7,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"net/url"
 	"reflect"
 	"sort"
 	"strings"
@@ -471,29 +472,53 @@ func TestThreadListDatePageCursorGone(t *testing.T) {
 	}
 }
 
-// TestThreadListParseDateCursor: links carry only a positive number with "null" or an exact
-// storage-format date; anything else is no cursor.
+// TestThreadListParseDateCursor: links carry only a positive number with "null" or a date in
+// one of the stored text forms (dbDateFormat, the driver's timestamp forms), kept verbatim;
+// anything else is no cursor.
 func TestThreadListParseDateCursor(t *testing.T) {
+	noon := time.Date(2026, 10, 2, 12, 0, 0, 0, time.UTC)
 	for _, tc := range []struct {
-		num int64
-		key string
-		ok  bool
+		num  int64
+		key  string
+		ok   bool
+		date time.Time // checked when not zero
 	}{
-		{5, "2026-10-02 00:00:00", true},
-		{5, "0001-01-01 00:00:00", true},
-		{5, "9999-12-31 23:59:59", true},
-		{5, "null", true},
-		{0, "2026-10-02 00:00:00", false},
-		{-1, "null", false},
-		{5, "", false},
-		{5, "NULL", false},
-		{5, "2026-10-02", false},
-		{5, "2026-10-02T00:00:00", false},
-		{5, "2026-13-02 00:00:00", false},
-		{5, "2026-02-30 00:00:00", false},
-		{5, "2026-10-02 00:00:00 ", false},
-		{5, " 2026-10-02 00:00:0", false},
-		{5, "+026-10-02 00:00:00", false},
+		{5, "2026-10-02 00:00:00", true, time.Time{}},
+		{5, "0001-01-01 00:00:00", true, time.Time{}},
+		{5, "9999-12-31 23:59:59", true, time.Time{}},
+		{5, "null", true, time.Time{}},
+		{5, "2026-10-02 12:00:00", true, noon},
+		{5, "2026-10-02T12:00:00", true, noon},
+		{5, "2026-10-02 12:00:00+00:00", true, noon},
+		{5, "2026-10-02T14:00:00+02:00", true, noon},
+		{5, "2026-10-02 07:00:00-05:00", true, noon},
+		{5, "2026-10-02T12:00:00Z", true, noon},
+		{5, "2026-10-02 12:00:00.5", true, noon.Add(500 * time.Millisecond)},
+		{5, "2026-10-02T12:00:00.123456789+00:00", true, noon.Add(123456789)},
+		{0, "2026-10-02 00:00:00", false, time.Time{}},
+		{-1, "null", false, time.Time{}},
+		{5, "", false, time.Time{}},
+		{5, "NULL", false, time.Time{}},
+		{5, "2026-10-02", false, time.Time{}},
+		{5, "2026-10-02 12:00", false, time.Time{}},
+		{5, "2026-13-02 00:00:00", false, time.Time{}},
+		{5, "2026-02-30 00:00:00", false, time.Time{}},
+		{5, "2026-10-02 25:00:00", false, time.Time{}},
+		{5, "2026-10-02 1:00:00", false, time.Time{}},
+		{5, "2026-10-02  12:00:00", false, time.Time{}},
+		{5, "2026-10-02 00:00:00 ", false, time.Time{}},
+		{5, " 2026-10-02 00:00:0", false, time.Time{}},
+		{5, "+026-10-02 00:00:00", false, time.Time{}},
+		{5, "2026-10-02 12:00:00 +00:00", false, time.Time{}},
+		{5, "2026-10-02 12:00:00+0000", false, time.Time{}},
+		{5, "2026-10-02 12:00:00+00", false, time.Time{}},
+		{5, "2026-10-02 12:00:00+", false, time.Time{}},
+		{5, "2026-10-02 12:00:00+25:00", false, time.Time{}},
+		{5, "2026-10-02 12:00:00.", false, time.Time{}},
+		{5, "2026-10-02 12:00:00.1234567890", false, time.Time{}},
+		{5, "2026-10-02 12:00:00+00:00\n", false, time.Time{}},
+		{5, "2026-10-02 12:00:00+00:00' OR 1=1 --", false, time.Time{}},
+		{5, "2026-10-02 12:00:00" + strings.Repeat("0", 30), false, time.Time{}},
 	} {
 		cur, ok := ParseDateCursor(tc.num, tc.key)
 		if ok != tc.ok {
@@ -502,6 +527,126 @@ func TestThreadListParseDateCursor(t *testing.T) {
 		}
 		if ok && (cur.Num != tc.num || cur.DateKey() != tc.key) {
 			t.Errorf("ParseDateCursor(%d, %q) = %+v (key %q): does not round-trip", tc.num, tc.key, cur, cur.DateKey())
+		}
+		if ok && !tc.date.IsZero() && !cur.Date.Equal(tc.date) {
+			t.Errorf("ParseDateCursor(%d, %q) date %v, want %v", tc.num, tc.key, cur.Date, tc.date)
+		}
+	}
+	// A cursor built from a date alone (no stored text) keys in dbDateFormat.
+	if k := (DateCursor{Num: 1, Date: noon}).DateKey(); k != "2026-10-02 12:00:00" {
+		t.Errorf("DateKey without Key = %q", k)
+	}
+}
+
+// TestThreadListDatePageStoredForms: date_sent written in the driver's text form ("...+00:00",
+// as a time.Time bound through mattn/go-sqlite3 stores it, e.g. by recover-db
+// -reorder-by-datesent) next to dbDateFormat rows and NULL rows. Same-second blocks larger than
+// the page and straddling page boundaries are listed exactly once in both directions, carrying
+// the cursor through its link form (url.Values encoding, so the '+' of an offset survives), and
+// paging ends.
+func TestThreadListDatePageStoredForms(t *testing.T) {
+	db, gdb := tlGroup(t)
+	const blockA = "2026-10-02 12:00:00+00:00" // stored as text, 7 rows (one hidden)
+	stored := map[int64]string{
+		1:  "2026-10-01 12:00:00",
+		2:  "2026-10-03 12:00:00",
+		30: "2026-10-02 12:00:00", // the same second as blockA in dbDateFormat
+		31: "2026-10-02 12:00:00", // the same second as blockA in dbDateFormat
+		40: tlNullDate,
+		41: tlNullDate,
+	}
+	for n := int64(10); n <= 16; n++ {
+		stored[n] = blockA
+	}
+	var arts []tlArt
+	for num, d := range stored {
+		a := tlArt{num: num, date: d}
+		if num == 13 {
+			a.hide = 1
+		}
+		arts = append(arts, a)
+	}
+	// Block B: 5 rows whose date the driver writes from a time.Time.
+	for n := int64(20); n <= 24; n++ {
+		arts = append(arts, tlArt{num: n})
+	}
+	tlInsertArts(t, gdb, arts)
+	blockB := time.Date(2026, 10, 2, 13, 0, 0, 0, time.UTC)
+	if _, err := RetryableExec(gdb.DB, `UPDATE articles SET date_sent = ? WHERE article_num BETWEEN 20 AND 24`, blockB); err != nil {
+		t.Fatalf("bind time.Time: %v", err)
+	}
+	var text string
+	if err := RetryableQueryRowScan(gdb.DB, `SELECT CAST(date_sent AS TEXT) FROM articles WHERE article_num = 20`, nil, &text); err != nil {
+		t.Fatalf("stored text of 20: %v", err)
+	}
+	if text != "2026-10-02 13:00:00+00:00" {
+		t.Fatalf("driver stored %q, want the offset form", text)
+	}
+	for n := int64(20); n <= 24; n++ {
+		stored[n] = text
+	}
+
+	// The expected order is ORDER BY date_sent on the stored text: dated rows newest first
+	// (article number ascending within a date), then the NULL rows by number.
+	var dated, nulls []int64
+	for num, d := range stored {
+		switch {
+		case num == 13:
+		case d == tlNullDate:
+			nulls = append(nulls, num)
+		default:
+			dated = append(dated, num)
+		}
+	}
+	sort.Slice(dated, func(i, j int) bool {
+		a, b := stored[dated[i]], stored[dated[j]]
+		if a != b {
+			return a > b
+		}
+		return dated[i] < dated[j]
+	})
+	sort.Slice(nulls, func(i, j int) bool { return nulls[i] < nulls[j] })
+	wantDesc := append(dated, nulls...)
+	wantAsc := make([]int64, len(wantDesc))
+	for i, num := range wantDesc {
+		wantAsc[len(wantDesc)-1-i] = num
+	}
+
+	for _, asc := range []bool{false, true} {
+		want := wantDesc
+		if asc {
+			want = wantAsc
+		}
+		for _, limit := range []int{1, 2, 3, 4, 5, 100} {
+			var got []int64
+			var cur DateCursor
+			for pages := 0; ; pages++ {
+				if pages > len(want)+1 {
+					t.Fatalf("asc=%v limit %d: no end after %d pages (got %v)", asc, limit, pages, got)
+				}
+				ovs, next, more, err := db.GetOverviewsByDatePage(gdb, cur, limit, asc)
+				if err != nil {
+					t.Fatalf("asc=%v limit %d: %v", asc, limit, err)
+				}
+				for _, o := range ovs {
+					got = append(got, o.ArticleNum)
+				}
+				if !more {
+					break
+				}
+				link := url.Values{"cdate": {next.DateKey()}}.Encode()
+				q, err := url.ParseQuery(link)
+				if err != nil {
+					t.Fatalf("asc=%v limit %d: link %q: %v", asc, limit, link, err)
+				}
+				var ok bool
+				if cur, ok = ParseDateCursor(next.Num, q.Get("cdate")); !ok || cur.DateKey() != next.DateKey() {
+					t.Fatalf("asc=%v limit %d: cursor %+v does not survive its link %q (%+v, %v)", asc, limit, next, link, cur, ok)
+				}
+			}
+			if !reflect.DeepEqual(got, want) {
+				t.Errorf("asc=%v limit %d: %v, want %v", asc, limit, got, want)
+			}
 		}
 	}
 }
