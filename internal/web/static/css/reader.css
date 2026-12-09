@@ -286,9 +286,34 @@ a.pl-twisty:hover, [data-pl-twisty-local]:hover { background: var(--pl-hover); c
 .pl-art-spam-badge { margin-left: 6px; color: #b4262c; }
 [data-bs-theme="dark"] .pl-art-spam-badge { color: #f08a8e; }
 
-.pl-art-actions { display: flex; flex-wrap: wrap; gap: 6px; margin: 8px 0; }
+/* The bar under From: date, size and article number, then the actions; wraps on narrow screens. */
+.pl-art-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; margin-top: 6px; }
+.pl-art-facts {
+    display: flex;
+    flex: 1 1 auto;
+    flex-wrap: wrap;
+    align-items: center;
+    min-width: 0;
+    margin: 0;
+    font-size: .82rem;
+}
+.pl-art-facts > div { display: inline-flex; min-width: 0; }
+.pl-art-facts > div + div::before {
+    content: "\00b7";
+    content: "\00b7" / "";
+    padding: 0 .5em;
+    color: var(--pl-muted);
+}
+.pl-art-facts dd { margin: 0; min-width: 0; overflow-wrap: anywhere; }
+.pl-art-actions { display: flex; flex-wrap: wrap; gap: 6px; }
 .pl-art-form { display: inline-flex; margin: 0; }
-.pl-art-count { font-variant-numeric: tabular-nums; font-weight: 600; }
+.pl-art-count {
+    margin-left: .4em;
+    padding-left: .4em;
+    border-left: 1px solid currentColor;
+    font-variant-numeric: tabular-nums;
+    font-weight: 600;
+}
 
 .pl-art-details {
     margin: 8px 0;

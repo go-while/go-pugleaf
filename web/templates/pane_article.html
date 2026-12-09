@@ -51,39 +51,44 @@
         </h2>
         <dl class="pl-art-meta">
             <div><dt>From</dt><dd>{{.Article.PrintSanitized "fromheader" .Group}}</dd></div>
-            <div><dt>Date</dt><dd>{{.Article.PrintSanitized "date_string" .Group}}</dd></div>
-            <div><dt>Size</dt><dd>{{.Article.Lines}} lines, {{.Article.Bytes}} bytes</dd></div>
-            <div><dt>Article</dt><dd><a href="{{.Href}}">#{{.Num}}</a></dd></div>
         </dl>
+        {{- /* One bar: the facts (labels for screen readers only) and, for posters, the actions. */}}
+        <div class="pl-art-bar">
+            <dl class="pl-art-facts">
+                <div><dt class="visually-hidden">Date</dt><dd>{{.Article.PrintSanitized "date_string" .Group}}</dd></div>
+                <div><dt class="visually-hidden">Size</dt><dd>{{.Article.Lines}} lines, {{.Article.Bytes}} bytes</dd></div>
+                <div><dt class="visually-hidden">Article</dt><dd><a href="{{.Href}}">#{{.Num}}</a></dd></div>
+            </dl>
+            {{- if .CanPost}}
+            <div class="pl-art-actions" role="group" aria-label="Article actions">
+                <form method="POST" action="/SitePost" class="pl-art-form">
+                    <input type="hidden" name="newsgroup" value="{{.Group}}">
+                    <input type="hidden" name="reply_to" value="{{.Num}}">
+                    <input type="hidden" name="message_id" value="{{.Article.MessageID}}">
+                    <button type="submit" class="pl-btn pl-btn-sm pl-btn-primary" title="Reply to this article"><i class="bi bi-reply" aria-hidden="true"></i> Reply</button>
+                </form>
+                <form method="POST" action="{{.ActionURL "spam"}}" class="pl-art-form">
+                    <button type="submit" class="pl-btn pl-btn-sm" title="Flag article as spam"><i class="bi bi-flag" aria-hidden="true"></i> Spam <span class="pl-art-count">{{.Spam}}</span></button>
+                </form>
+                {{- if .IsAdmin}}
+                {{- if gt .Spam 0}}
+                <form method="POST" action="{{.ActionURL "decrement-spam"}}" class="pl-art-form">
+                    <button type="submit" class="pl-btn pl-btn-sm" title="Decrement spam counter"><i class="bi bi-dash-circle" aria-hidden="true"></i> Not spam</button>
+                </form>
+                <form method="POST" action="{{.ActionURL "hide"}}" class="pl-art-form">
+                    <button type="submit" class="pl-btn pl-btn-sm pl-btn-danger" title="Hide article"><i class="bi bi-eye-slash" aria-hidden="true"></i> Hide <span class="pl-art-count">{{.Hide}}</span></button>
+                </form>
+                {{- end}}
+                {{- if gt .Hide 0}}
+                <form method="POST" action="{{.ActionURL "unhide"}}" class="pl-art-form">
+                    <button type="submit" class="pl-btn pl-btn-sm" title="Unhide article"><i class="bi bi-eye" aria-hidden="true"></i> Unhide</button>
+                </form>
+                {{- end}}
+                {{- end}}
+            </div>
+            {{- end}}
+        </div>
     </header>
-    {{- if .CanPost}}
-    <div class="pl-art-actions" role="group" aria-label="Article actions">
-        <form method="POST" action="/SitePost" class="pl-art-form">
-            <input type="hidden" name="newsgroup" value="{{.Group}}">
-            <input type="hidden" name="reply_to" value="{{.Num}}">
-            <input type="hidden" name="message_id" value="{{.Article.MessageID}}">
-            <button type="submit" class="pl-btn pl-btn-sm pl-btn-primary" title="Reply to this article"><i class="bi bi-reply" aria-hidden="true"></i> Reply</button>
-        </form>
-        <form method="POST" action="{{.ActionURL "spam"}}" class="pl-art-form">
-            <button type="submit" class="pl-btn pl-btn-sm" title="Flag article as spam"><i class="bi bi-flag" aria-hidden="true"></i> Spam <span class="pl-art-count">{{.Spam}}</span></button>
-        </form>
-        {{- if .IsAdmin}}
-        {{- if gt .Spam 0}}
-        <form method="POST" action="{{.ActionURL "decrement-spam"}}" class="pl-art-form">
-            <button type="submit" class="pl-btn pl-btn-sm" title="Decrement spam counter"><i class="bi bi-dash-circle" aria-hidden="true"></i> Not spam</button>
-        </form>
-        <form method="POST" action="{{.ActionURL "hide"}}" class="pl-art-form">
-            <button type="submit" class="pl-btn pl-btn-sm pl-btn-danger" title="Hide article"><i class="bi bi-eye-slash" aria-hidden="true"></i> Hide <span class="pl-art-count">{{.Hide}}</span></button>
-        </form>
-        {{- end}}
-        {{- if gt .Hide 0}}
-        <form method="POST" action="{{.ActionURL "unhide"}}" class="pl-art-form">
-            <button type="submit" class="pl-btn pl-btn-sm" title="Unhide article"><i class="bi bi-eye" aria-hidden="true"></i> Unhide</button>
-        </form>
-        {{- end}}
-        {{- end}}
-    </div>
-    {{- end}}
     <details class="pl-art-details">
         <summary>Message details</summary>
         <dl class="pl-art-headers">

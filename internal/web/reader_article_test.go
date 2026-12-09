@@ -58,7 +58,7 @@ func TestReaderArticlePage(t *testing.T) {
 		`<div class="pl-reader pl-reader-article"`,
 		`<div class="pl-article pl-article-view" id="pl-article" data-pl-article data-pl-title="ra second" data-pl-num="2" data-pl-href="` + g + `/articles/2">`,
 		`<h2 class="pl-art-subject">ra second`,
-		"<dt>From</dt>", "<dt>Date</dt>", "<dt>Size</dt>",
+		"<dt>From</dt>", `<dt class="visually-hidden">Date</dt>`, `<dt class="visually-hidden">Size</dt>`,
 		`<details class="pl-art-details">`, "<dt>Message-ID</dt>", "<dt>Path</dt>", "<dt>References</dt>", "Full headers",
 		`<pre class="pl-body pl-art-body"><span class="pl-line">rl body</span>`,
 		`<link rel="canonical" href="` + g + `/articles/2">`,
@@ -447,6 +447,95 @@ func TestReaderArticleForms(t *testing.T) {
 	body = raGetOK(t, g+"/articles/3", adminCookie)
 	if !strings.Contains(body, `<form method="POST" action="`+g+`/articles/3/unhide" class="pl-art-form">`) {
 		t.Errorf("admin hidden article 3 lacks the unhide form")
+	}
+}
+
+// raBars returns the fact-and-action bars (<div class="pl-art-bar">...</div>) of body in page
+// order, each up to its matching </div>; an unbalanced bar ends at the end of body.
+func raBars(body string) []string {
+	const open = `<div class="pl-art-bar">`
+	var bars []string
+	for rest := body; ; {
+		i := strings.Index(rest, open)
+		if i < 0 {
+			return bars
+		}
+		rest = rest[i:]
+		depth, j := 0, 0
+		for j < len(rest) {
+			switch {
+			case strings.HasPrefix(rest[j:], "<div"):
+				depth++
+				j += len("<div")
+			case strings.HasPrefix(rest[j:], "</div>"):
+				depth--
+				j += len("</div>")
+			default:
+				j++
+			}
+			if depth == 0 {
+				break
+			}
+		}
+		bars = append(bars, rest[:j])
+		rest = rest[j:]
+	}
+}
+
+// TestReaderArticleMetaBar: date, size and article number sit in one bar with the actions (the
+// article page, its pane fragment and the whole-thread page), each fact labelled for screen
+// readers; From stays outside the bar; guests get the bar with the facts and no form.
+func TestReaderArticleMetaBar(t *testing.T) {
+	group := rlGroup(t, "rabar", []rlArt{{num: 1}, {num: 2, parent: 1, spam: 1}}, true)
+	g := "/groups/" + group
+	facts := []string{
+		`<dl class="pl-art-facts">`,
+		`<dt class="visually-hidden">Date</dt><dd>`,
+		`<dt class="visually-hidden">Size</dt><dd>3 lines, 100 bytes</dd>`,
+		`<dt class="visually-hidden">Article</dt><dd><a href="` + g + `/articles/2">#2</a></dd>`,
+	}
+	_, userCookie := w0NewUser(t, false)
+	_, adminCookie := w0NewUser(t, true)
+	for _, path := range []string{g + "/articles/2", g + "/articles/2?pane=article", g + "/thread/1"} {
+		for _, who := range []struct {
+			name    string
+			cookies []*http.Cookie
+			forms   []string
+		}{
+			{"guest", nil, nil},
+			{"user", []*http.Cookie{userCookie}, []string{`action="/SitePost"`, `action="` + g + `/articles/2/spam"`, adfHideSpamCount(1)}},
+			{"admin", []*http.Cookie{adminCookie}, []string{`action="/SitePost"`, `action="` + g + `/articles/2/spam"`,
+				`action="` + g + `/articles/2/decrement-spam"`, `action="` + g + `/articles/2/hide"`, adfHideHideCount(0)}},
+		} {
+			body := raGetOK(t, path, who.cookies...)
+			var bar string
+			for _, b := range raBars(body) { // the thread page has one bar per article
+				if strings.Contains(b, `href="`+g+`/articles/2">#2</a>`) {
+					bar = b
+				}
+			}
+			if bar == "" {
+				t.Errorf("%s %s: no bar of article 2: %.3000s", who.name, path, body)
+				continue
+			}
+			if !strings.HasSuffix(bar, "</div>") {
+				t.Errorf("%s %s: the bar of article 2 is not closed: %s", who.name, path, bar)
+			}
+			for _, want := range append(facts, who.forms...) {
+				if !strings.Contains(bar, want) {
+					t.Errorf("%s %s: the bar lacks %s: %s", who.name, path, want, bar)
+				}
+			}
+			if strings.Contains(bar, "<dt>From</dt>") || strings.Contains(bar, "Poster 2") {
+				t.Errorf("%s %s: From is in the bar: %s", who.name, path, bar)
+			}
+			if who.forms == nil && (strings.Contains(bar, "<form") || strings.Contains(bar, "pl-art-actions")) {
+				t.Errorf("%s %s: the guest bar has actions: %s", who.name, path, bar)
+			}
+			if who.forms != nil && strings.Count(bar, `<div class="pl-art-actions" role="group" aria-label="Article actions">`) != 1 {
+				t.Errorf("%s %s: the bar lacks the actions group: %s", who.name, path, bar)
+			}
+		}
 	}
 }
 
