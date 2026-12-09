@@ -251,11 +251,13 @@
         });
     }
 
-    // Logged in: offer to import the browser's names that are not on the server yet. full
-    // (?fav=full): the server list has no room, so say that plainly instead of offering an
-    // import that cannot fit. imported (?fav_imported=1, wording only): the server had room, so
-    // the names left were refused (unknown or inactive groups); say so without an Import button.
-    // Later pages offer them again until "Not now" (this session) or "Forget them".
+    // Logged in: offer to import the browser's names that are not on the server yet. The script
+    // does not know the server list's size, so a normal page offers the import even when the
+    // list already holds 200 groups; the server then answers with ?fav=full. full (?fav=full,
+    // from the query only): the banner says the list is full and has no Import button.
+    // imported (?fav_imported=1, wording only): the names left are reported as refused (unknown
+    // or inactive groups), also without an Import button. Later pages offer them again until
+    // "Not now" (this session) or "Forget them".
     function importBanner(list, full, imported) {
         var main = document.getElementById('main');
         if (!main || list.length === 0 || (!full && sessionFlag(DISMISS_KEY))) {
