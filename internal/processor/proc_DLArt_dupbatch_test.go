@@ -19,6 +19,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -311,6 +312,7 @@ func TestDLArtDupBatchOneLookupPerRange(t *testing.T) {
 	const high = 1500
 	group := dlFakeNewGroup()
 	e := dlFakeSetup(t, group, &dlFake{high: high}, nil)
+	logs := postCommitCaptureLog(t)
 
 	var mu sync.Mutex
 	var sizes []int // message-ids per lookup call
@@ -356,6 +358,11 @@ func TestDLArtDupBatchOneLookupPerRange(t *testing.T) {
 	}
 	e.wantStoredRange(1, 1000)
 	e.wantProgress(1000)
+	// every duplicate is counted before the run ends (the run's summary line), not only the
+	// ones received before the feeder's release
+	if want := "processed 1000 articles [gotQueued=-1] (dups: 1000, gots: 0,"; !strings.Contains(logs.String(), want) {
+		t.Errorf("the re-fetch's summary line does not count all duplicates: no %q in the log", want)
+	}
 
 	// 3. stored and new articles: one lookup of the 600 ids, only the 500 new ones fetched
 	if err := e.run(901, high); err != nil {

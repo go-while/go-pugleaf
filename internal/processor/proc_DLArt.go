@@ -925,6 +925,19 @@ forProcessing:
 		case gotQueued = <-notifyChan:
 		case <-releaseChan:
 			//log.Printf("DownloadArticles: releaseChan triggered '%s'", newsgroup)
+			// Nothing was queued but duplicates. The feeder has returned, so every item it
+			// handed is in groupBatch.ReturnQ already: count the ones not received yet, so
+			// dups is complete (the batched check hands a whole range of duplicates at once;
+			// a range of only duplicates and a dropped reply line moves the progress only
+			// with dups > 0, downloadRangeDone).
+			for received < handed.Load() {
+				item := <-groupBatch.ReturnQ
+				received++
+				if item != nil && item.Error == errIsDuplicateError {
+					dups++
+					outcomes.done(item.ArticleNum)
+				}
+			}
 			break forProcessing
 		case lerr := <-lookupErrChan:
 			// The dupe check of the listing failed (a local database error): like a failed
