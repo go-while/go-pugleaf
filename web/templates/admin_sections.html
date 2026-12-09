@@ -1,291 +1,253 @@
 {{define "admin_sections"}}
 <!-- Sections Management Tab -->
-<div class="tab-pane fade show active" id="sections" role="tabpanel" aria-labelledby="sections-tab">
+<section class="adm-tab" id="sections" aria-labelledby="sections-title">
+  <div class="pl-page-head">
+      <div>
+          <h1 id="sections-title"><i class="bi bi-tags" aria-hidden="true"></i>Section Management</h1>
+          <p class="pl-page-sub">Sections group newsgroups under their own page and header link.</p>
+      </div>
+      <div class="pl-toolbar">
+          <span class="pl-badge">{{len .Sections}} sections</span>
+      </div>
+  </div>
 
   <!-- Create New Section -->
-  <div class="row mt-3">
-      <div class="col-12">
-          <div class="card">
-              <div class="card-header bg-dark text-white">
-                  <h5 class="card-title mb-0">📂 Create New Section</h5>
+  <div class="pl-panel">
+      <div class="pl-panel-head">
+          <h2><i class="bi bi-plus-square" aria-hidden="true"></i>Create New Section</h2>
+      </div>
+      <div class="pl-panel-body">
+          <form method="POST" action="/admin/sections?tab=sections" class="pl-form adm-form-wide">
+              <div class="adm-form-grid">
+                  <div>
+                      <label for="section_name" class="form-label">Section Name</label>
+                      <input type="text" class="form-control form-control-sm" id="section_name" name="name" required maxlength="50"
+                             placeholder="e.g., comp.lang">
+                  </div>
+                  <div>
+                      <label for="section_display_name" class="form-label">Display Name</label>
+                      <input type="text" class="form-control form-control-sm" id="section_display_name" name="display_name" required maxlength="100"
+                             placeholder="e.g., Computer Languages">
+                  </div>
+                  <div>
+                      <label for="section_description" class="form-label">Description</label>
+                      <input type="text" class="form-control form-control-sm" id="section_description" name="description" maxlength="255"
+                             placeholder="Brief description of this section">
+                  </div>
+                  <div>
+                      <label for="section_sort_order" class="form-label">Sort Order</label>
+                      <input type="number" class="form-control form-control-sm" id="section_sort_order" name="sort_order"
+                             min="0" max="999" value="0">
+                  </div>
               </div>
-              <div class="card-body">
-                  <form method="POST" action="/admin/sections?tab=sections">
-                      <div class="row">
-                          <div class="col-md-3">
-                              <div class="mb-3">
-                                  <label for="section_name" class="form-label">Section Name</label>
-                                  <input type="text" class="form-control" id="section_name" name="name" required maxlength="50"
-                                         placeholder="e.g., comp.lang">
+              <div class="adm-form-foot">
+                  <button type="submit" class="pl-btn pl-btn-primary"><i class="bi bi-plus-lg" aria-hidden="true"></i>Create</button>
+                  <div class="form-check mb-0">
+                      <input class="form-check-input" type="checkbox" id="section_show_in_header" name="show_in_header">
+                      <input type="hidden" name="enable_local_spool" value="on">
+                      <label class="form-check-label" for="section_show_in_header">
+                          Show in Header Navigation
+                      </label>
+                  </div>
+                  <!-- LEGACY RSLIGHT OPTION -->
+                  <!--
+                  <div class="col-md-4">
+                      <div class="form-check">
+                          <input class="form-check-input" type="checkbox" id="section_enable_local_spool" name="enable_local_spool">
+                          <label class="form-check-label" for="section_enable_local_spool">
+                              Enable Local Spool (legacy option from old rslight without use)
+                          </label>
+                      </div>
+                  </div>
+                  -->
+              </div>
+          </form>
+      </div>
+  </div>
+
+  <!-- Sections List -->
+  <div class="pl-panel">
+      <div class="pl-panel-head">
+          <h2><i class="bi bi-list-ul" aria-hidden="true"></i>Sections</h2>
+      </div>
+      {{if .Sections}}
+      <div class="pl-table-wrap">
+          <table class="pl-table">
+              <thead>
+                  <tr>
+                      <th scope="col" class="num">Sort</th>
+                      <th scope="col">Name</th>
+                      <th scope="col">Display Name</th>
+                      <th scope="col">Description</th>
+                      <th scope="col">Groups</th>
+                      <th scope="col">Header</th>
+                      <th scope="col">Local Spool</th>
+                      <th scope="col">Created</th>
+                      <th scope="col" class="adm-actions-col">Actions</th>
+                  </tr>
+              </thead>
+              <tbody>
+                  {{range .Sections}}
+                  <tr>
+                      <td class="num"><strong>{{.SortOrder}}</strong></td>
+                      <td><code>{{.Name}}</code></td>
+                      <td><strong>{{.DisplayName}}</strong></td>
+                      <td>{{.Description}}</td>
+                      <td class="nowrap">
+                          <span class="pl-badge adm-badge-info">
+                              {{if gt .GroupCount 0}}{{.GroupCount}} groups{{else}}No groups{{end}}
+                          </span>
+                      </td>
+                      <td>
+                          {{if .ShowInHeader}}
+                          <span class="pl-badge pl-badge-accent">Yes</span>
+                          {{else}}
+                          <span class="pl-badge">No</span>
+                          {{end}}
+                      </td>
+                      <td>
+                          {{if .EnableLocalSpool}}
+                          <span class="pl-badge pl-badge-accent">Yes</span>
+                          {{else}}
+                          <span class="pl-badge">No</span>
+                          {{end}}
+                      </td>
+                      <td class="nowrap">{{.CreatedAt.Format "2006-01-02 15:04"}}</td>
+                      <td class="adm-actions-col">
+                          <div class="adm-actions" role="group" aria-label="Actions for {{.DisplayName}}">
+                              <a href="#editSectionModal{{.ID}}" class="pl-btn pl-btn-sm" role="button"
+                                      data-bs-toggle="modal" data-bs-target="#editSectionModal{{.ID}}">
+                                  <i class="bi bi-pencil" aria-hidden="true"></i>Edit
+                              </a>
+                            {{if not .ShowInHeader}}
+                              <form method="POST" action="/admin/sections/delete?tab=sections" style="display: inline;">
+                                  <input type="hidden" name="id" value="{{.ID}}">
+                                  <button type="submit" class="pl-btn pl-btn-sm pl-btn-danger"
+                                          onclick="return confirm('Are you sure you want to delete this section? All newsgroup assignments will be removed.')">
+                                      <i class="bi bi-trash" aria-hidden="true"></i>Delete
+                                  </button>
+                              </form>
+                            {{else}}
+                            <form style="display: inline;">
+                                <button disabled type="submit" class="pl-btn pl-btn-sm pl-btn-danger" title="Remove the section from the header before deleting it">
+                                    <i class="bi bi-trash" aria-hidden="true"></i>Delete
+                                </button>
+                            </form>
+                            {{end}}
+                          </div>
+                      </td>
+                  </tr>
+                  {{end}}
+              </tbody>
+          </table>
+      </div>
+
+      {{range .Sections}}
+      <!-- Edit Section Modal -->
+      <div class="modal fade adm-modal" id="editSectionModal{{.ID}}" tabindex="-1" aria-labelledby="editSectionModal{{.ID}}-title">
+          <div class="modal-dialog modal-lg">
+              <div class="modal-content">
+                  <div class="modal-header">
+                      <h2 class="modal-title" id="editSectionModal{{.ID}}-title">Edit Section: {{.DisplayName}}</h2>
+                      <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Close"></button>
+                  </div>
+                  <form method="POST" action="/admin/sections/update?tab=sections">
+                      <div class="modal-body pl-form adm-form-wide">
+                          <input type="hidden" name="id" value="{{.ID}}">
+                          <div class="adm-form-grid">
+                              <div>
+                                  <label class="form-label" for="s{{.ID}}-name">Section Name</label>
+                                  <input type="text" class="form-control form-control-sm" id="s{{.ID}}-name" name="name" value="{{.Name}}" required maxlength="50">
+                              </div>
+                              <div>
+                                  <label class="form-label" for="s{{.ID}}-display">Display Name</label>
+                                  <input type="text" class="form-control form-control-sm" id="s{{.ID}}-display" name="display_name" value="{{.DisplayName}}" required maxlength="100">
                               </div>
                           </div>
-                          <div class="col-md-3">
-                              <div class="mb-3">
-                                  <label for="section_display_name" class="form-label">Display Name</label>
-                                  <input type="text" class="form-control" id="section_display_name" name="display_name" required maxlength="100"
-                                         placeholder="e.g., Computer Languages">
-                              </div>
+                          <div>
+                              <label class="form-label" for="s{{.ID}}-desc">Description</label>
+                              <input type="text" class="form-control form-control-sm" id="s{{.ID}}-desc" name="description" value="{{.Description}}" maxlength="255">
                           </div>
-                          <div class="col-md-4">
-                              <div class="mb-3">
-                                  <label for="section_description" class="form-label">Description</label>
-                                  <input type="text" class="form-control" id="section_description" name="description" maxlength="255"
-                                         placeholder="Brief description of this section">
+                          <div class="adm-form-grid">
+                              <div>
+                                  <label class="form-label" for="s{{.ID}}-sort">Sort Order</label>
+                                  <input type="number" class="form-control form-control-sm" id="s{{.ID}}-sort" name="sort_order" value="{{.SortOrder}}" min="0" max="999">
                               </div>
-                          </div>
-                          <div class="col-md-1">
-                              <div class="mb-3">
-                                  <label for="section_sort_order" class="form-label">Sort Order</label>
-                                  <input type="number" class="form-control" id="section_sort_order" name="sort_order"
-                                         min="0" max="999" value="0">
+                              <div class="form-check adm-check-cell">
+                                  <input class="form-check-input" type="checkbox" id="s{{.ID}}-header" name="show_in_header" {{if .ShowInHeader}}checked{{end}}>
+                                  <input type="hidden" name="enable_local_spool" value="on">
+                                  <label class="form-check-label" for="s{{.ID}}-header">Show in Header</label>
                               </div>
-                          </div>
-                          <div class="col-md-1">
-                              <div class="mb-3">
-                                  <label class="form-label">&nbsp;</label>
-                                  <div>
-                                      <button type="submit" class="btn btn-purple" style="background-color: #6f42c1; border-color: #6f42c1;">Create</button>
+                              <!-- LEGACY RSLIGHT OPTION -->
+                              <!--
+                              <div class="col-md-4">
+                                  <div class="form-check mt-4">
+                                      <input class="form-check-input" type="checkbox" name="enable_local_spool" {{if .EnableLocalSpool}}checked{{end}}>
+                                      <label class="form-check-label">Enable Local Spool</label>
                                   </div>
                               </div>
+                              -->
                           </div>
                       </div>
-                      <div class="row">
-                          <div class="col-md-4">
-                              <div class="form-check">
-                                  <input class="form-check-input" type="checkbox" id="section_show_in_header" name="show_in_header">
-                                  <input type="hidden" name="enable_local_spool" value="on">
-                                  <label class="form-check-label" for="section_show_in_header">
-                                      Show in Header Navigation
-                                  </label>
-                              </div>
-                          </div>
-                          <!-- LEGACY RSLIGHT OPTION -->
-                          <!--
-                          <div class="col-md-4">
-                              <div class="form-check">
-                                  <input class="form-check-input" type="checkbox" id="section_enable_local_spool" name="enable_local_spool">
-                                  <label class="form-check-label" for="section_enable_local_spool">
-                                      Enable Local Spool (legacy option from old rslight without use)
-                                  </label>
-                              </div>
-                          </div>
-                          -->
+                      <div class="modal-footer">
+                          <a href="#sections-title" class="pl-btn" role="button" data-bs-dismiss="modal">Cancel</a>
+                          <button type="submit" class="pl-btn pl-btn-primary"><i class="bi bi-check-lg" aria-hidden="true"></i>Update Section</button>
                       </div>
                   </form>
               </div>
           </div>
       </div>
-  </div>
-
-  <!-- Sections List -->
-  <div class="row mt-3">
-      <div class="col-12">
-          <div class="card">
-              <div class="card-header bg-dark text-white">
-                  <div class="d-flex justify-content-between align-items-center">
-                      <h6 class="card-title mb-0">📂 Section Management</h6>
-                      <span class="badge bg-light text-dark">{{len .Sections}} sections</span>
-                  </div>
-              </div>
-              <div class="card-body">
-                  {{if .Sections}}
-                  <div class="table-responsive">
-                      <table class="table table-striped table-hover">
-                          <thead>
-                              <tr>
-                                  <th>Sort</th>
-                                  <th>Name</th>
-                                  <th>Display Name</th>
-                                  <th>Description</th>
-                                  <th>Groups</th>
-                                  <th>Header</th>
-                                  <th>Local Spool</th>
-                                  <th>Created</th>
-                                  <th>Actions</th>
-                              </tr>
-                          </thead>
-                          <tbody>
-                              {{range .Sections}}
-                              <tr>
-                                  <td><strong>{{.SortOrder}}</strong></td>
-                                  <td><code>{{.Name}}</code></td>
-                                  <td><strong>{{.DisplayName}}</strong></td>
-                                  <td>{{.Description}}</td>
-                                  <td>
-                                      <span class="badge bg-info">
-                                          {{if gt .GroupCount 0}}{{.GroupCount}} groups{{else}}No groups{{end}}
-                                      </span>
-                                  </td>
-                                  <td>
-                                      {{if .ShowInHeader}}
-                                      <span class="badge bg-success">Yes</span>
-                                      {{else}}
-                                      <span class="badge bg-secondary">No</span>
-                                      {{end}}
-                                  </td>
-                                  <td>
-                                      {{if .EnableLocalSpool}}
-                                      <span class="badge bg-success">Yes</span>
-                                      {{else}}
-                                      <span class="badge bg-secondary">No</span>
-                                      {{end}}
-                                  </td>
-                                  <td>{{.CreatedAt.Format "2006-01-02 15:04"}}</td>
-                                  <td>
-                                      <div class="btn-group btn-group-sm" role="group">
-                                          <button type="button" class="btn btn-outline-primary btn-sm"
-                                                  data-bs-toggle="modal" data-bs-target="#editSectionModal{{.ID}}">
-                                              Edit
-                                          </button>
-                                        &nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;
-                                        {{if not .ShowInHeader}}
-                                          <form method="POST" action="/admin/sections/delete?tab=sections" style="display: inline;">
-                                              <input type="hidden" name="id" value="{{.ID}}">
-                                              <button type="submit" class="btn btn-outline-danger btn-sm"
-                                                      onclick="return confirm('Are you sure you want to delete this section? All newsgroup assignments will be removed.')">
-                                                  Delete
-                                              </button>
-                                          </form>
-                                        {{else}}
-                                        <form style="display: inline;">
-                                            <button disabled type="submit" class="btn btn-outline-danger btn-sm">
-                                                Delete
-                                            </button>
-                                        </form>
-                                        {{end}}
-                                      </div>
-                                  </td>
-                              </tr>
-
-                              <!-- Edit Section Modal -->
-                              <div class="modal fade" id="editSectionModal{{.ID}}" tabindex="-1">
-                                  <div class="modal-dialog modal-lg">
-                                      <div class="modal-content">
-                                          <div class="modal-header">
-                                              <h5 class="modal-title">Edit Section: {{.DisplayName}}</h5>
-                                              <button type="button" class="btn-close" data-bs-dismiss="modal"></button>
-                                          </div>
-                                          <form method="POST" action="/admin/sections/update?tab=sections">
-                                              <div class="modal-body">
-                                                  <input type="hidden" name="id" value="{{.ID}}">
-                                                  <div class="row">
-                                                      <div class="col-md-6">
-                                                          <div class="mb-3">
-                                                              <label class="form-label">Section Name</label>
-                                                              <input type="text" class="form-control" name="name" value="{{.Name}}" required maxlength="50">
-                                                          </div>
-                                                      </div>
-                                                      <div class="col-md-6">
-                                                          <div class="mb-3">
-                                                              <label class="form-label">Display Name</label>
-                                                              <input type="text" class="form-control" name="display_name" value="{{.DisplayName}}" required maxlength="100">
-                                                          </div>
-                                                      </div>
-                                                  </div>
-                                                  <div class="mb-3">
-                                                      <label class="form-label">Description</label>
-                                                      <input type="text" class="form-control" name="description" value="{{.Description}}" maxlength="255">
-                                                  </div>
-                                                  <div class="row">
-                                                      <div class="col-md-4">
-                                                          <div class="mb-3">
-                                                              <label class="form-label">Sort Order</label>
-                                                              <input type="number" class="form-control" name="sort_order" value="{{.SortOrder}}" min="0" max="999">
-                                                          </div>
-                                                      </div>
-                                                      <div class="col-md-4">
-                                                          <div class="form-check mt-4">
-                                                              <input class="form-check-input" type="checkbox" name="show_in_header" {{if .ShowInHeader}}checked{{end}}>
-                                                              <input type="hidden" name="enable_local_spool" value="on">
-                                                              <label class="form-check-label">Show in Header</label>
-                                                          </div>
-                                                      </div>
-                                                      <!-- LEGACY RSLIGHT OPTION -->
-                                                      <!--
-                                                      <div class="col-md-4">
-                                                          <div class="form-check mt-4">
-                                                              <input class="form-check-input" type="checkbox" name="enable_local_spool" {{if .EnableLocalSpool}}checked{{end}}>
-                                                              <label class="form-check-label">Enable Local Spool</label>
-                                                          </div>
-                                                      </div>
-                                                      -->
-                                                  </div>
-                                              </div>
-                                              <div class="modal-footer">
-                                                  <button type="button" class="btn btn-secondary" data-bs-dismiss="modal">Cancel</button>
-                                                  <button type="submit" class="btn btn-primary">Update Section</button>
-                                              </div>
-                                          </form>
-                                      </div>
-                                  </div>
-                              </div>
-                              {{end}}
-                          </tbody>
-                      </table>
-                  </div>
-                  {{else}}
-                  <p class="text-muted">No sections found. Create your first section above.</p>
-                  {{end}}
-              </div>
-          </div>
+      {{end}}
+      {{else}}
+      <div class="pl-panel-body">
+      <p class="pl-muted mb-0">No sections found. Create your first section above.</p>
       </div>
+      {{end}}
   </div>
 
   <!-- Newsgroup Assignment -->
-  <div class="row mt-3">
-      <div class="col-12">
-          <div class="card">
-              <div class="card-header bg-dark text-white">
-                  <h6 class="card-title mb-0">🔗 Newsgroup Assignment</h6>
-              </div>
-              <div class="card-body">
-                  {{if .Sections}}
+  <div class="pl-panel">
+      <div class="pl-panel-head">
+          <h2><i class="bi bi-link-45deg" aria-hidden="true"></i>Newsgroup Assignment</h2>
+      </div>
+      <div class="pl-panel-body">
+          {{if .Sections}}
 
-                  <!-- Bulk Assignment Form -->
-                  <div class="mb-4">
-                      <form method="POST" action="/admin/sections/assign?tab=sections">
-                          <div class="row">
-                              <div class="col-md-6">
-                                  <label class="form-label">Newsgroup Pattern:</label>
-                                  <input type="text" class="form-control" name="newsgroup_pattern" required
-                                         placeholder="e.g., comp.lang.% or specific.group.name"
-                                         title="Use % as wildcard (e.g., comp.% assigns all groups starting with 'comp.') or enter a specific group name">
-                                  <div class="form-text">
-                                      <small>
-                                          <strong>Examples:</strong> <code>comp.%</code> (all comp.* groups),
-                                          <code>alt.binaries.%</code> (all alt.binaries.* groups), or
-                                          <code>misc.test</code> (specific group)
-                                      </small>
-                                  </div>
-                              </div>
-                              <div class="col-md-4">
-                                  <label class="form-label">Assign to Section:</label>
-                                  <select class="form-select" name="section_id" required>
-                                      <option value="">Choose a section...</option>
-                                      {{range .Sections}}
-                                      <option value="{{.ID}}">{{.DisplayName}}</option>
-                                      {{end}}
-                                  </select>
-                              </div>
-                              <div class="col-md-2">
-                                  <label class="form-label">&nbsp;</label>
-                                  <div>
-                                      <button type="submit" class="btn btn-info">Assign</button>
-                                  </div>
-                              </div>
-                          </div>
-                      </form>
+          <!-- Bulk Assignment Form -->
+          <form method="POST" action="/admin/sections/assign?tab=sections" class="pl-form adm-form-wide">
+              <div class="adm-form-grid">
+                  <div>
+                      <label class="form-label" for="assign_newsgroup_pattern">Newsgroup Pattern</label>
+                      <input type="text" class="form-control form-control-sm" id="assign_newsgroup_pattern" name="newsgroup_pattern" required
+                             placeholder="e.g., comp.lang.% or specific.group.name"
+                             title="Use % as wildcard (e.g., comp.% assigns all groups starting with 'comp.') or enter a specific group name">
+                      <div class="form-text">
+                          <strong>Examples:</strong> <code>comp.%</code> (all comp.* groups),
+                          <code>alt.binaries.%</code> (all alt.binaries.* groups), or
+                          <code>misc.test</code> (specific group)
+                      </div>
                   </div>
-
-
-                  {{else}}
-                  <div class="alert alert-info">
-                      <strong>No sections found.</strong> Create sections first before assigning newsgroups.
+                  <div>
+                      <label class="form-label" for="assign_section_id">Assign to Section</label>
+                      <select class="form-select form-select-sm" id="assign_section_id" name="section_id" required>
+                          <option value="">Choose a section...</option>
+                          {{range .Sections}}
+                          <option value="{{.ID}}">{{.DisplayName}}</option>
+                          {{end}}
+                      </select>
                   </div>
-                  {{end}}
               </div>
+              <div class="adm-form-foot">
+                  <button type="submit" class="pl-btn pl-btn-primary"><i class="bi bi-link" aria-hidden="true"></i>Assign</button>
+              </div>
+          </form>
+
+          {{else}}
+          <div class="alert alert-info mb-0">
+              <strong>No sections found.</strong> Create sections first before assigning newsgroups.
           </div>
+          {{end}}
       </div>
   </div>
-</div>
+</section>
 {{end}}

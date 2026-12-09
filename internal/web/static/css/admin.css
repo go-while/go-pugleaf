@@ -1,1 +1,228 @@
-/* Admin pages (plan web-redesign; filled by the admin-reskin slice). */
+/* Admin pages (plan web-redesign, slice admin-reskin). The shared components (pl-page-head,
+ * pl-panel, pl-table, pl-btn, pl-badge, pl-form, ...) live in pugleaf.css; this file holds only
+ * what the admin pages need on top of them. Every rule is scoped to the admin shell. */
+
+/* Page sections: one per tab or page, the page head names it. */
+.pl-mode-admin .adm-tab > .pl-page-head { margin-bottom: 12px; }
+.pl-mode-admin .pl-page-head h1 { font-size: 1.25rem; }
+.pl-mode-admin .pl-page-head h1 .bi { margin-right: 6px; color: var(--pl-muted); }
+.pl-mode-admin .pl-panel-head h2 .bi,
+.pl-mode-admin .pl-panel-head h3 .bi { margin-right: 6px; color: var(--pl-muted); }
+.pl-mode-admin .pl-panel-head .pl-page-sub { margin: 0; font-size: .8rem; }
+.pl-mode-admin .pl-panel-body > :last-child { margin-bottom: 0; }
+
+/* Buttons: icon + label spacing, disabled state, compact rows of actions. */
+.pl-mode-admin .pl-btn { gap: 6px; }
+.pl-mode-admin .pl-btn:disabled,
+.pl-mode-admin .pl-btn.disabled {
+    opacity: .55;
+    cursor: not-allowed;
+    pointer-events: none;
+}
+.pl-mode-admin .pl-btn-sm .bi { font-size: .85rem; }
+.pl-mode-admin .adm-actions {
+    display: inline-flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 4px;
+}
+.pl-mode-admin .adm-actions form,
+.pl-mode-admin .adm-inline form { display: inline-flex; margin: 0; }
+.pl-mode-admin .adm-inline {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px;
+}
+.pl-mode-admin .adm-inline .form-control,
+.pl-mode-admin .adm-inline .form-select { width: auto; min-width: 140px; flex: 1 1 160px; }
+
+/* Tables: long lists scroll inside their panel so the sticky header stays visible. */
+.pl-mode-admin .adm-scroll { max-height: 70vh; overflow: auto; }
+.pl-mode-admin .pl-table td { vertical-align: middle; }
+.pl-mode-admin .pl-table td.adm-top { vertical-align: top; }
+.pl-mode-admin .pl-table .adm-check { width: 1%; }
+.pl-mode-admin .pl-table .adm-actions-col { width: 1%; white-space: nowrap; }
+.pl-mode-admin .pl-table tr.adm-row-off td { color: var(--pl-muted); }
+.pl-mode-admin .pl-table code { font-size: .8rem; word-break: break-all; }
+.pl-mode-admin .pl-table .form-control-sm,
+.pl-mode-admin .pl-table .form-select-sm { font-size: .8rem; }
+
+/* Status badges on top of pl-badge / pl-badge-accent. */
+.pl-mode-admin .adm-badge-off {
+    background: #fbe9ea;
+    border-color: transparent;
+    color: #8f1d22;
+}
+.pl-mode-admin .adm-badge-warn {
+    background: #fdf1d8;
+    border-color: transparent;
+    color: #6b4a00;
+}
+.pl-mode-admin .adm-badge-info {
+    background: #e3eefb;
+    border-color: transparent;
+    color: #1d4a7c;
+}
+[data-bs-theme="dark"] .pl-mode-admin .adm-badge-off { background: #4a2124; color: #f6c5c7; }
+[data-bs-theme="dark"] .pl-mode-admin .adm-badge-warn { background: #47391a; color: #f3dca6; }
+[data-bs-theme="dark"] .pl-mode-admin .adm-badge-info { background: #1f3550; color: #c3dbf5; }
+
+/* Forms: pl-form keeps one column; adm-form-grid lays short fields side by side. */
+.pl-mode-admin .pl-form.adm-form-wide { max-width: none; }
+.pl-mode-admin .adm-form-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
+    gap: 12px 16px;
+    align-items: start;
+}
+.pl-mode-admin .adm-form-grid > * { margin-top: 0 !important; }
+.pl-mode-admin .adm-form-grid .adm-span { grid-column: 1 / -1; }
+.pl-mode-admin .form-check-label { font-weight: normal; }
+.pl-mode-admin .form-text { font-size: .78rem; }
+.pl-mode-admin .adm-form-foot {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+    padding-top: 4px;
+}
+
+/* Statistic tiles and key/value lists. */
+.pl-mode-admin .adm-stats {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(160px, 1fr));
+    gap: 10px;
+}
+.pl-mode-admin .adm-stat {
+    padding: 10px 12px;
+    background: var(--pl-surface);
+    border: 1px solid var(--pl-border);
+    border-radius: var(--pl-radius);
+}
+.pl-mode-admin .adm-stat-value {
+    display: block;
+    font-size: 1.15rem;
+    font-weight: 600;
+    font-variant-numeric: tabular-nums;
+}
+.pl-mode-admin .adm-stat-label { display: block; color: var(--pl-muted); font-size: .78rem; }
+.pl-mode-admin .adm-kv {
+    display: grid;
+    grid-template-columns: max-content minmax(0, 1fr);
+    gap: 4px 16px;
+    margin: 0;
+}
+.pl-mode-admin .adm-kv dt { color: var(--pl-muted); font-weight: 600; font-size: .8rem; }
+.pl-mode-admin .adm-kv dd { margin: 0; font-variant-numeric: tabular-nums; }
+
+/* Help text blocks and pre-formatted configuration snippets. */
+.pl-mode-admin .adm-help { color: var(--pl-muted); font-size: .8rem; }
+.pl-mode-admin .adm-pre {
+    max-height: 320px;
+    margin: 0;
+    padding: 8px 10px;
+    overflow: auto;
+    background: var(--pl-surface-2);
+    border: 1px solid var(--pl-border);
+    border-radius: var(--pl-radius);
+    font-size: .78rem;
+    white-space: pre;
+}
+
+/* Bootstrap modals and alerts follow the shell's tokens. */
+.pl-mode-admin .modal-content {
+    background: var(--pl-surface);
+    border-color: var(--pl-border);
+    color: var(--pl-text);
+}
+.pl-mode-admin .modal-header,
+.pl-mode-admin .modal-footer { border-color: var(--pl-border); padding: 10px 14px; }
+.pl-mode-admin .modal-title { font-size: 1rem; font-weight: 600; }
+.pl-mode-admin .alert { padding: 8px 12px; font-size: .85rem; }
+
+/* Panels: a second body below a table, pagers inside panels, collapsible help panels. */
+.pl-mode-admin .adm-panel-sep { border-top: 1px solid var(--pl-border); }
+.pl-mode-admin .adm-pager-wrap { border-top: 1px solid var(--pl-border); padding-top: 0; padding-bottom: 0; }
+.pl-mode-admin .adm-bulk { border-bottom: 1px solid var(--pl-border); }
+.pl-mode-admin .adm-details > summary { cursor: pointer; list-style: none; }
+.pl-mode-admin .adm-details > summary::-webkit-details-marker { display: none; }
+.pl-mode-admin .adm-details > summary::after {
+    content: "\F282"; /* bi-chevron-down */
+    font-family: "bootstrap-icons";
+    color: var(--pl-muted);
+    transition: transform .15s ease;
+}
+.pl-mode-admin .adm-details[open] > summary::after { transform: rotate(180deg); }
+.pl-mode-admin .adm-details:not([open]) > summary { border-bottom: 0; border-radius: var(--pl-radius); }
+
+/* Grids of panels and of form fields. */
+.pl-mode-admin .adm-cache-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(280px, 1fr));
+    gap: 0 16px;
+    align-items: start;
+}
+.pl-mode-admin .adm-config-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(320px, 1fr));
+    gap: 12px 16px;
+}
+.pl-mode-admin .adm-form-grid-3 { grid-template-columns: repeat(auto-fill, minmax(140px, 1fr)); }
+.pl-mode-admin .adm-check-cell { align-self: end; margin-bottom: 6px; }
+.pl-mode-admin .adm-wrap { max-width: 16rem; overflow-wrap: anywhere; }
+.pl-mode-admin .adm-pre-wrap { white-space: pre-wrap; overflow-wrap: anywhere; }
+.pl-mode-admin .adm-toggle-on .bi { color: var(--pl-accent); }
+
+/* Edit rows and modals open without JavaScript too: the Edit links point at the row or the
+ * modal (#id), and :target shows it; with JavaScript Bootstrap handles the click instead. */
+.pl-mode-admin tr.adm-edit-row > td { background: var(--pl-surface-2); }
+.pl-mode-admin tr.adm-edit-row:hover > td { background: var(--pl-surface-2); }
+.pl-mode-admin tr.collapse.adm-edit-row:target { display: table-row; visibility: visible; }
+.pl-mode-admin .modal.adm-modal:target {
+    display: block;
+    opacity: 1;
+    overflow-y: auto;
+    background: rgba(0, 0, 0, .45);
+}
+.pl-mode-admin .modal.adm-modal:target .modal-dialog { transform: none; }
+
+/* Peering statistics (admin_peer_stats.html): plain SVG bars, tiles and the per-peer table. */
+.pl-mode-admin .ps-chart { width: 100%; height: 150px; display: block; }
+.pl-mode-admin .ps-acc { fill: #2e8b57; }
+.pl-mode-admin .ps-bad { fill: #b8860b; }
+.pl-mode-admin .ps-den { fill: #b22222; }
+.pl-mode-admin .ps-grid { stroke: rgba(128, 128, 128, .35); stroke-width: .5; }
+.pl-mode-admin .ps-wrap { overflow-wrap: anywhere; word-break: break-word; }
+.pl-mode-admin .ps-tiles { display: flex; flex-wrap: wrap; gap: 8px; }
+.pl-mode-admin .ps-tile { flex: 1 0 auto; padding: 4px 10px; text-align: center; white-space: nowrap; }
+.pl-mode-admin .ps-tile-denied { border-color: #b22222; }
+.pl-mode-admin .ps-legend {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: space-between;
+    gap: 4px 12px;
+    margin-top: 4px;
+}
+.pl-mode-admin .ps-key {
+    display: inline-block;
+    width: 10px;
+    height: 10px;
+    margin: 0 4px 0 8px;
+    border-radius: 2px;
+    vertical-align: baseline;
+}
+.pl-mode-admin .ps-key-acc { background: #2e8b57; }
+.pl-mode-admin .ps-key-bad { background: #b8860b; }
+.pl-mode-admin .ps-key-den { background: #b22222; }
+.pl-mode-admin .ps-table td, .pl-mode-admin .ps-table th { white-space: nowrap; }
+.pl-mode-admin .ps-table td:not(.ps-name), .pl-mode-admin .ps-table th:not(:first-child) {
+    text-align: right;
+    font-variant-numeric: tabular-nums;
+}
+.pl-mode-admin .ps-table td.ps-name { white-space: normal; max-width: 14rem; overflow-wrap: anywhere; }
+
+@media (max-width: 767.98px) {
+    .pl-mode-admin .adm-scroll { max-height: none; }
+    .pl-mode-admin .adm-kv { grid-template-columns: minmax(0, 1fr); }
+}
