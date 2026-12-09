@@ -160,6 +160,7 @@ func TestAdminPagesFormsKept(t *testing.T) {
 			`action="/admin/sections/update?tab=sections"`, `action="/admin/sections/delete?tab=sections"`,
 			`action="/admin/sections/assign?tab=sections"`, `name="newsgroup_pattern"`,
 			fmt.Sprintf(`id="editSectionModal%d"`, section.ID), fmt.Sprintf(`href="#editSectionModal%d"`, section.ID),
+			fmt.Sprintf(`data-bs-dismiss="modal" data-bs-target="#editSectionModal%d"`, section.ID),
 		}},
 		{"/admin?tab=sitenews", []string{
 			`action="/admin/sitenews?tab=sitenews"`, `id="date_published" name="date_published"`,
@@ -178,6 +179,7 @@ func TestAdminPagesFormsKept(t *testing.T) {
 			`name="nntp_user_search"`, `action="/admin/nntpusers/update?tab=nntpusers"`,
 			`action="/admin/nntpusers/delete?tab=nntpusers"`, `name="posting" value="off"`, `name="web_user_id"`,
 			`id="editNNTPUserModal` + nid + `"`, `data-bs-target="#editNNTPUserModal` + nid + `"`,
+			`data-bs-dismiss="modal" data-bs-target="#editNNTPUserModal` + nid + `"`,
 		}},
 		{"/admin?tab=aimodels", []string{
 			`action="/admin/aimodels?tab=aimodels"`, `action="/admin/aimodels/sync?tab=aimodels"`,
@@ -201,6 +203,10 @@ func TestAdminPagesFormsKept(t *testing.T) {
 			`href="/admin/peers/stats?range=7d"`, "peers enabled", `href="/admin/peers"`,
 		}},
 	}
+	// The pages whose modals have Cancel links, so the dismiss check below is not vacuous there.
+	withDismiss := func(path string) bool {
+		return strings.Contains(path, "tab=sections") || strings.Contains(path, "tab=nntpusers")
+	}
 	for _, tc := range cases {
 		body := adminPagesGet(t, cookie, tc.path)
 		for _, want := range tc.wants {
@@ -208,7 +214,39 @@ func TestAdminPagesFormsKept(t *testing.T) {
 				t.Errorf("%s lacks %q", tc.path, want)
 			}
 		}
+		if n := adminPagesDismissLinks(t, tc.path, body); n == 0 && withDismiss(tc.path) {
+			t.Errorf("%s has no modal Cancel link to check", tc.path)
+		}
 	}
+}
+
+// adminPagesDismissLink is a link that closes a modal; adminPagesModalStart is the start of a
+// modal element with its id.
+var (
+	adminPagesDismissLink = regexp.MustCompile(`<a\b[^>]*data-bs-dismiss="modal"[^>]*>`)
+	adminPagesModalStart  = regexp.MustCompile(`<div class="modal\b[^"]*" id="([^"]+)"`)
+)
+
+// adminPagesDismissLinks checks every modal-closing link of body and returns how many it saw.
+// Bootstrap's dismiss handler takes its target from data-bs-target, else from the href, before it
+// looks for the enclosing modal; the Cancel links keep an href to another element (the no-JS
+// :target fallback), so each must name its own modal in data-bs-target or the dialog stays open.
+func adminPagesDismissLinks(t *testing.T, path, body string) int {
+	t.Helper()
+	links := adminPagesDismissLink.FindAllStringIndex(body, -1)
+	for _, l := range links {
+		tag := body[l[0]:l[1]]
+		starts := adminPagesModalStart.FindAllStringSubmatch(body[:l[0]], -1)
+		if len(starts) == 0 {
+			t.Errorf("%s: modal dismiss link outside a modal: %s", path, tag)
+			continue
+		}
+		id := starts[len(starts)-1][1]
+		if !strings.Contains(tag, `data-bs-target="#`+id+`"`) {
+			t.Errorf("%s: dismiss link of modal %s does not target it: %s", path, id, tag)
+		}
+	}
+	return len(links)
 }
 
 // adminPagesEmoji matches the emoji blocks the old admin templates used (pictographs, dingbats,
