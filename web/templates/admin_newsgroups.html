@@ -425,6 +425,15 @@
                             placeholder="0" min="0" max="20000000">
                     <div class="form-text">0 = no per-group limit. Checked for articles posted or fed over NNTP.</div>
                 </div>
+                <div>
+                    <label for="newsgroup_status" class="form-label">Status</label>
+                    <select class="form-select form-select-sm" id="newsgroup_status" name="status">
+                        <option value="y" selected>y - Local postings and articles from peers are allowed</option>
+                        <option value="m">m - Moderated (all postings must be approved)</option>
+                        <option value="n">n - No local postings, only articles from peers</option>
+                    </select>
+                    <div class="form-text">Other statuses (j, x, =group) can be set with Edit.</div>
+                </div>
                 <div class="form-check adm-check-cell">
                     <input class="form-check-input" type="checkbox" id="newsgroup_active" name="active" checked>
                     <label class="form-check-label" for="newsgroup_active">

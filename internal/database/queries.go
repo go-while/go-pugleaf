@@ -150,10 +150,16 @@ const query_HierarchyRecount = `INSERT INTO hierarchies (name, description, grou
 		VALUES (?, '', (SELECT COUNT(*) FROM newsgroups WHERE hierarchy = ? AND active = 1), CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
 		ON CONFLICT(name) DO UPDATE SET group_count = excluded.group_count, last_updated = CURRENT_TIMESTAMP`
 
+// InsertNewsgroup inserts g into the main newsgroups table and counts it into its hierarchy.
+// A blank (after trim) g.Status is stored, and set in g, as "y", the column default: NNTP
+// intake accepts only y, m and n and would drop every article for a group with an empty status.
 func (db *Database) InsertNewsgroup(g *models.Newsgroup) error {
 	// Auto-populate hierarchy from newsgroup name if not set
 	if g.Hierarchy == "" {
 		g.Hierarchy = ExtractHierarchyFromGroupName(g.Name)
+	}
+	if strings.TrimSpace(g.Status) == "" {
+		g.Status = "y"
 	}
 	// The group and its hierarchy count go in one transaction: the hierarchies table is
 	// what the Usenet page lists, and until 2026-10-23 only the admin button filled it.
