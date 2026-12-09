@@ -156,6 +156,13 @@ func (s *WebServer) sectionPage(c *Context) {
 // callers open the group DB next, which would create files for any name.
 // On failure it renders the 404 page and returns false. It never opens a group DB.
 func (s *WebServer) sectionGroupAllowed(c *Context, sectionName, groupName string) (*models.Section, bool) {
+	// A section named like a built-in path is shadowed by it (sectionPage answers 404 the same
+	// way): its nested pages are not served either, so none links back to its dead root.
+	if knownNonSectionPaths[sectionName] {
+		s.renderError(c, http.StatusNotFound, "Section not found",
+			"The section '"+sectionName+"' does not exist.")
+		return nil, false
+	}
 	section, err := s.DB.GetSectionByName(sectionName)
 	if err != nil {
 		s.renderError(c, http.StatusNotFound, "Section not found",

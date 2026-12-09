@@ -242,6 +242,22 @@ func TestShellShadowedSectionNotLinked(t *testing.T) {
 			}
 		}
 	})
+	// an old nested URL of the shadowed section is not served either (its breadcrumb would
+	// link the dead /nav root)
+	navSec, err := db.GetSectionByName("nav")
+	if err != nil || navSec == nil {
+		t.Fatalf("GetSectionByName nav: %v %v", navSec, err)
+	}
+	group := w0NewGroup(t, true)
+	if err := db.CreateSectionGroup(&models.SectionGroup{SectionID: navSec.ID, NewsgroupName: group}); err != nil {
+		t.Fatalf("CreateSectionGroup: %v", err)
+	}
+	for _, path := range []string{"/nav/" + group + "/", "/nav/" + group + "/articles/1", "/nav/" + group + "/tree/1"} {
+		if rec := w0Do(t, w0Req{Path: path}); rec.Code != http.StatusNotFound {
+			t.Errorf("GET %s: status %d, want 404", path, rec.Code)
+		}
+	}
+
 	plain := strings.ReplaceAll(w0Name("shellsec"), ".", "")
 	if err := db.InsertSection(&models.Section{Name: plain, DisplayName: "Plain section", ShowInHeader: true}); err != nil {
 		t.Fatalf("InsertSection %s: %v", plain, err)
