@@ -365,7 +365,7 @@
                     <label for="expiry_days" class="form-label">Expiry Days</label>
                     <input type="number" class="form-control form-control-sm" id="expiry_days" name="expiry_days"
                             placeholder="0" min="0" max="365">
-                    <div class="form-text">0 = no per-group expiry (used by expire-news -respect-expiry).</div>
+                    <div class="form-text">0 = no per-group expiry.</div>
                 </div>
                 <div>
                     <label for="max_articles" class="form-label">Max Articles</label>
@@ -377,7 +377,7 @@
                     <label for="max_art_size" class="form-label">Max Art Size (bytes)</label>
                     <input type="number" class="form-control form-control-sm" id="max_art_size" name="max_art_size"
                             placeholder="0" min="0" max="20000000">
-                    <div class="form-text">0 = no per-group limit (the server limit still applies).</div>
+                    <div class="form-text">0 = no per-group limit. Checked for articles posted or fed over NNTP.</div>
                 </div>
                 <div class="form-check adm-check-cell">
                     <input class="form-check-input" type="checkbox" id="newsgroup_active" name="active" checked>
