@@ -663,6 +663,46 @@ func (p *ProgressDB) GetProgressForBackend(backendName string) ([]*ProgressEntry
 	return entries, nil
 }
 
+// The statements of DeleteNewsgroup: every row of one newsgroup name, for all providers.
+const (
+	query_deleteNewsgroupProgress     = `DELETE FROM progress WHERE newsgroup_name = ?`
+	query_deleteNewsgroupFetchRetries = `DELETE FROM fetch_retries WHERE newsgroup_name = ?`
+	query_deleteNewsgroupFetchStalls  = `DELETE FROM fetch_stalls WHERE newsgroup_name = ?`
+)
+
+// DeleteNewsgroup removes the fetch progress, the fetch retries and the fetch stalls of
+// newsgroup (the exact name, every provider) in one transaction and returns how many rows
+// went. recover-db -merge-case-variants calls it for a spelling it merges away. The provider
+// cache of this process (EnableProviderCache) is emptied, so the next read loads from the
+// database; the cache of another process is not reached.
+func (p *ProgressDB) DeleteNewsgroup(newsgroup string) (int64, error) {
+	var removed int64
+	err := RetryableTransactionExec(p.db, func(tx *sql.Tx) error {
+		removed = 0 // the body runs again after a retryable error
+		for _, q := range []string{query_deleteNewsgroupProgress, query_deleteNewsgroupFetchRetries, query_deleteNewsgroupFetchStalls} {
+			res, err := tx.Exec(q, newsgroup)
+			if err != nil {
+				return err
+			}
+			n, err := res.RowsAffected()
+			if err != nil {
+				return err
+			}
+			removed += n
+		}
+		return nil
+	})
+	if err != nil {
+		return 0, fmt.Errorf("delete progress of '%s': %w", newsgroup, err)
+	}
+	p.cacheMu.Lock()
+	if p.caches != nil {
+		p.caches = make(map[string]*providerProgress)
+	}
+	p.cacheMu.Unlock()
+	return removed, nil
+}
+
 // Close closes the progress database
 func (p *ProgressDB) Close() error {
 	if p.db != nil {

@@ -165,12 +165,13 @@ func main() {
 		dataDir             = flag.String("data", "./data", "Data directory to open (the write modes require it given explicitly)")
 		scanOutOfOrderCheck = flag.Bool("scan-out-of-order-overview", false, "Scan newsgroups for articles with out-of-order date_sent values")
 		reorderByDateSent   = flag.Bool("reorder-by-datesent", false, "Reorder all articles by date_sent and write to new database file with .new extension")
-		force               = flag.Bool("force", false, "Required, together with an explicit -data (or the deprecated -db), by the write modes -repair, -rebuild-threads, -rewritedates, -reorder-by-datesent, -convert-pagesize")
+		force               = flag.Bool("force", false, "Required, together with an explicit -data (or the deprecated -db), by the write modes -repair, -rebuild-threads, -rewritedates, -reorder-by-datesent, -convert-pagesize; turns the -merge-case-variants dry run into the merge")
 		convertPageSize     = flag.Bool("convert-pagesize", false, "Rewrite the group databases of -group with the page size -sqlite-page-size (VACUUM; needs up to about twice the file size in extra disk space while it runs) and exit; a database another process has open is skipped (stop the web, NNTP server, fetcher and importers first)")
 		pageSize            = flag.Int("sqlite-page-size", database.DefaultSQLitePageSize, "SQLite page size for -convert-pagesize and for group databases created by this run (a power of two, 4096-65536)")
 		convertMaxMB        = flag.Int("convert-pagesize-max-mb", 0, "With -convert-pagesize: leave group databases larger than this many MiB as they are (0 = no limit)")
 		convertMinMB        = flag.Int("convert-pagesize-min-mb", database.DefaultConvertPageSizeMinMB, "With -convert-pagesize: leave group databases smaller than this many MiB as they are, only counted (0 = no minimum): a small database grows with large pages")
 		convertLargestFirst = flag.Bool("convert-largest-first", false, "With -convert-pagesize: convert the largest group databases first")
+		mergeCaseVariants   = flag.Bool("merge-case-variants", false, "Merge newsgroups whose names differ only in case into one target (the lowercase spelling if it exists, else the spelling with the most articles), limited by -group (names compared lowercased). Without -force a dry run: lists every lowercase name with more than one spelling, its target and the article counts, and changes nothing. With -force (and an explicit -data) each variant's group database is backed up to <data>/case-merge-backup/<time>/, its articles are copied into the target (message-ids the target has are skipped), the target's threads are rebuilt, the history index (if <data>/history exists) is re-pointed, and then the variant's newsgroups row, section/favorite/spam/post_queue links (moved to the target), fetch progress rows and database files are removed. A variant that fails is left in place; re-running is safe. Stop importers and the fetcher first, restart web and NNTP server afterwards")
 	)
 	flag.Parse()
 
@@ -213,10 +214,33 @@ func main() {
 		os.Exit(2)
 	}
 
+	// -merge-case-variants is a mode of its own: it is not combined with the other modes
+	if *mergeCaseVariants {
+		var other []string
+		other = append(other, recoverWriteModes(*repair, *rebuildThreads, *rewriteDates, *reorderByDateSent)...)
+		if *parseDates {
+			other = append(other, "-parsedates")
+		}
+		if *scanOutOfOrderCheck {
+			other = append(other, "-scan-out-of-order-overview")
+		}
+		if *convertPageSize {
+			other = append(other, "-convert-pagesize")
+		}
+		if len(other) > 0 {
+			fmt.Fprintf(os.Stderr, "Error: -merge-case-variants cannot be combined with %s\n", strings.Join(other, " "))
+			os.Exit(2)
+		}
+	}
+
 	// Write modes need an explicit data directory and -force (D13)
 	modes := recoverWriteModes(*repair, *rebuildThreads, *rewriteDates, *reorderByDateSent)
 	if *convertPageSize {
 		modes = append(modes, "-convert-pagesize")
+	}
+	if *mergeCaseVariants && *force {
+		// without -force -merge-case-variants is a dry run
+		modes = append(modes, "-merge-case-variants")
 	}
 	if len(modes) > 0 && (!(dbSet || dataSet) || !*force) {
 		fmt.Fprintf(os.Stderr, "Refusing write modes %s on data directory '%s'\n", strings.Join(modes, " "), resolvedDataDir)
@@ -242,6 +266,10 @@ func main() {
 	db, err := database.OpenDatabase(dbConfig)
 	if err != nil {
 		log.Fatalf("Failed to initialize database: %v", err)
+	}
+	if *mergeCaseVariants {
+		// -group selects lowercase names here (casemerge.go), not single groups
+		recoverExit(db, runCaseMergeMode(db, resolvedDataDir, *newsgroup, *force, *verbose))
 	}
 	var newsgroups []*models.Newsgroup
 	isWildcard := strings.HasSuffix(*newsgroup, "*")
