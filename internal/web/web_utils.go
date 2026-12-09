@@ -74,12 +74,7 @@ func (s *WebServer) getBaseTemplateData(c *Context, title string) TemplateData {
 	// Load available sections for global navigation
 	var availableSections []*models.Section
 	if sections, err := s.DB.GetHeaderSections(); err == nil {
-		for _, sec := range sections {
-			// a section named like a built-in path cannot be opened (loadSectionsCache warns)
-			if sec != nil && !knownNonSectionPaths[sec.Name] {
-				availableSections = append(availableSections, sec)
-			}
-		}
+		availableSections = openableSections(sections)
 	}
 
 	// Load available AI models for conditional navigation
@@ -110,6 +105,19 @@ func (s *WebServer) getBaseTemplateData(c *Context, title string) TemplateData {
 	data.Shell = s.buildShell(c, data.User, data.IsAdmin)
 
 	return data
+}
+
+// openableSections returns the sections that can be opened: a section named like a built-in
+// path (knownNonSectionPaths, e.g. "favorites") is shadowed by it and only 404s, so it is never
+// linked (loadSectionsCache logs a warning for it). The input slice is not modified.
+func openableSections(sections []*models.Section) []*models.Section {
+	out := make([]*models.Section, 0, len(sections))
+	for _, sec := range sections {
+		if sec != nil && !knownNonSectionPaths[sec.Name] {
+			out = append(out, sec)
+		}
+	}
+	return out
 }
 
 // requireAdminAuth checks authentication and admin permissions for admin handlers

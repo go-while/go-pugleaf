@@ -47,7 +47,7 @@ func (s *WebServer) sectionsPage(c *Context) {
 		Sections []*models.Section
 	}{
 		TemplateData: s.getBaseTemplateData(c, "All Sections"),
-		Sections:     sections,
+		Sections:     openableSections(sections),
 	}
 
 	s.renderPage(c, http.StatusOK, data, "sections.html")

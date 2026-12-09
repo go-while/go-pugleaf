@@ -255,8 +255,9 @@ func TestShellShadowedSectionNotLinked(t *testing.T) {
 		w0Srv.refreshSectionsCache()
 	})
 	w0Srv.refreshSectionsCache()
-	// the home page and a section page (which used to pass its own section list)
-	for _, path := range []string{"/", "/" + plain} {
+	// the home page, a section page (which used to pass its own section list) and the
+	// sections directory (which lists every section)
+	for _, path := range []string{"/", "/" + plain, "/sections"} {
 		rec := w0Do(t, w0Req{Path: path})
 		body := rec.Body.String()
 		if rec.Code != http.StatusOK {
