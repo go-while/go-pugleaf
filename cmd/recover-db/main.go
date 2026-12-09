@@ -171,7 +171,7 @@ func main() {
 		convertMaxMB        = flag.Int("convert-pagesize-max-mb", 0, "With -convert-pagesize: leave group databases larger than this many MiB as they are (0 = no limit)")
 		convertMinMB        = flag.Int("convert-pagesize-min-mb", database.DefaultConvertPageSizeMinMB, "With -convert-pagesize: leave group databases smaller than this many MiB as they are, only counted (0 = no minimum): a small database grows with large pages")
 		convertLargestFirst = flag.Bool("convert-largest-first", false, "With -convert-pagesize: convert the largest group databases first")
-		mergeCaseVariants   = flag.Bool("merge-case-variants", false, "Merge newsgroups whose names differ only in case into one target (the lowercase spelling if it exists, else the spelling with the most articles), limited by -group (names compared lowercased). Without -force a dry run: lists every lowercase name with more than one spelling, its target and the article counts, and changes nothing. With -force (and an explicit -data) each variant's group database is backed up to <data>/case-merge-backup/<time>/, its articles are copied into the target (message-ids the target has are skipped), the target's threads are rebuilt, the history index (if <data>/history exists) is re-pointed, and then the variant's newsgroups row, section/favorite/spam/post_queue links (moved to the target), fetch progress rows and database files are removed. A variant that fails is left in place; re-running is safe. Stop importers and the fetcher first, restart web and NNTP server afterwards")
+		mergeCaseVariants   = flag.Bool("merge-case-variants", false, "Merge newsgroups whose names differ only in case into one target (the lowercase spelling if it exists, else the spelling with the most articles), limited by -group (names compared lowercased; a comma list may mix names and prefix* items). Without -force a dry run: opens every database read-only, lists every lowercase name with more than one spelling, its target and the article counts, and changes nothing (a main database with pending migrations is not read: exit 1). With -force (and an explicit -data) each variant's group database is backed up to <data>/case-merge-backup/<time>/, its articles are copied into the target (message-ids the target has are skipped), the target's threads are rebuilt, the history index (if <data>/history exists) is re-pointed, and then the variant's newsgroups row, section/favorite/spam/post_queue links (moved to the target), fetch progress rows and database files are removed. A variant that fails is left in place; re-running is safe. Stop importers and the fetcher first, restart web and NNTP server afterwards")
 	)
 	flag.Parse()
 
@@ -252,6 +252,12 @@ func main() {
 	mainConfig := config.NewDefaultConfig()
 	log.Printf("go-pugleaf Database Recovery Tool (version: %s)", mainConfig.AppVersion)
 
+	if *mergeCaseVariants && !*force {
+		// the dry run opens every database read-only, never through OpenDatabase (that
+		// migrates and initializes the main database)
+		os.Exit(runCaseMergeDryRun(resolvedDataDir, *newsgroup))
+	}
+
 	// Initialize database connection
 	dbConfig := database.DefaultDBConfig()
 	dbConfig.DataDir = resolvedDataDir
@@ -269,7 +275,7 @@ func main() {
 	}
 	if *mergeCaseVariants {
 		// -group selects lowercase names here (casemerge.go), not single groups
-		recoverExit(db, runCaseMergeMode(db, resolvedDataDir, *newsgroup, *force, *verbose))
+		recoverExit(db, runCaseMergeMode(db, resolvedDataDir, *newsgroup, *verbose))
 	}
 	var newsgroups []*models.Newsgroup
 	isWildcard := strings.HasSuffix(*newsgroup, "*")
