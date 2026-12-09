@@ -20,13 +20,11 @@ import (
 //     Handles "/groups/:group/tree/:threadRoot" route for thread tree view
 //   - func (s *WebServer) sectionThreadTreePage(c *Context) (line ~1670)
 //     Handles "/:section/:group/tree/:threadRoot" route for section thread tree view
-//   - func (s *WebServer) threadTreeDemoPage(c *Context) (line ~1526)
-//     Handles "/demo/thread-tree" route for thread tree demo functionality
 //   - func (s *WebServer) handleThreadTreeAPI(c *Context) (line ~1532)
 //     Handles "/api/thread-tree" API endpoint for thread tree data
 //
-// This file will handle all thread tree view functionality, including tree rendering,
-// tree API endpoints, and tree demo pages.
+// This file will handle all thread tree view functionality, including tree rendering
+// and tree API endpoints.
 // handleThreadTreeAPI handles the tree view API endpoint
 func (s *WebServer) handleThreadTreeAPI(c *Context) {
 	groupName := c.Query("group")
@@ -148,17 +146,6 @@ func (s *WebServer) sectionThreadTreePage(c *Context) {
 		return
 	}
 	c.Redirect(http.StatusMovedPermanently, "/groups/"+url.PathEscape(groupName)+"/threads/"+strconv.FormatInt(threadRoot, 10))
-}
-
-// threadTreeDemoPage serves the tree view demo page verbatim from the embedded templates.
-func (s *WebServer) threadTreeDemoPage(c *Context) {
-	page, err := readTemplateFile("thread-tree-demo.html")
-	if err != nil {
-		log.Printf("[WEB]: thread-tree-demo.html: %v", err)
-		c.Status(http.StatusNotFound)
-		return
-	}
-	c.Data(http.StatusOK, htmlContentType, page)
 }
 
 // Subject of the placeholder overview treeOverviewFiller gives a node whose article row exists
