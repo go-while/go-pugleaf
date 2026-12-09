@@ -98,10 +98,8 @@ func TestSitePagesRenderInShell(t *testing.T) {
 		"/sections",
 		"/" + section.Name,
 		"/" + section.Name + "?sort=name",
-		"/search",
-		"/search?q=" + url.QueryEscape(group) + "&searchType=groups",
-		"/search?q=" + url.QueryEscape(group),
-		"/search?q=sitepagesnothingmatches",
+		"/groups?q=" + url.QueryEscape(group),
+		"/groups?q=sitepagesnothingmatches",
 		"/SiteHelp",
 		"/SiteNews",
 		"/SiteMemory",
@@ -175,8 +173,8 @@ func TestSitePagesPaginationHrefs(t *testing.T) {
 	}
 }
 
-// TestSitePagesOwnPagerHrefs: the hierarchy tree and the search results keep the hrefs of
-// their own pagers (sort and query carried along).
+// TestSitePagesOwnPagerHrefs: the hierarchy tree and the group search results keep the hrefs
+// of their own pagers (sort and query carried along).
 func TestSitePagesOwnPagerHrefs(t *testing.T) {
 	tree := HierarchyTreePageData{
 		TemplateData:   TemplateData{Title: "Hierarchy: comp"},
@@ -204,27 +202,24 @@ func TestSitePagesOwnPagerHrefs(t *testing.T) {
 		t.Errorf("hierarchy tree pager hrefs (default sort) %q, want %q", got, want)
 	}
 
-	search := SearchPageData{
-		TemplateData: TemplateData{Title: "Search"},
-		Query:        "a b&c",
-		SearchType:   "groups",
-		Results:      []*models.Newsgroup{{Name: "comp.lang.go", MessageCount: 7}},
-		ResultCount:  150,
-		HasResults:   true,
+	search := GroupsPageData{
+		TemplateData: TemplateData{Title: "Groups matching a b&c"},
+		Query:        `a b&c"<x>`,
+		Groups:       []*models.Newsgroup{{Name: "comp.lang.go", MessageCount: 7}},
+		GroupCount:   150,
 		Pagination:   models.NewPaginationInfo(2, 50, 150),
 	}
-	body = sitePagesExec(t, search, "search.html")
-	want = []string{
-		"?q=a%20b%26c&searchType=groups&page=1",
-		"?q=a%20b%26c&searchType=groups&page=1",
-		"?q=a%20b%26c&searchType=groups&page=3",
-		"?q=a%20b%26c&searchType=groups&page=3",
-	}
+	body = sitePagesExec(t, search, "groups.html", "pagination.html")
+	first, last := "?q=a%20b%26c%22%3cx%3e&page=1", "?q=a%20b%26c%22%3cx%3e&page=3"
+	want = []string{first, first, last, last, first, first, last, last} // above and below the list
 	if got := sitePagesHrefs(body, "?q="); !reflect.DeepEqual(got, want) {
-		t.Errorf("search pager hrefs %q, want %q", got, want)
+		t.Errorf("group search pager hrefs %q, want %q", got, want)
 	}
-	if !strings.Contains(body, `href="/groups/comp.lang.go"`) {
-		t.Error("search results lack the group link /groups/comp.lang.go")
+	if got := sitePagesHrefs(body, "?page="); len(got) != 0 {
+		t.Errorf("group search pager has links without q: %q", got)
+	}
+	if !strings.Contains(body, `href="/groups/comp.lang.go/threads"`) {
+		t.Error("search results lack the group link /groups/comp.lang.go/threads")
 	}
 }
 
@@ -234,7 +229,7 @@ func TestSitePagesEscaping(t *testing.T) {
 	const evil = `"<b>x`
 	const evilEsc = `&#34;&lt;b&gt;x`
 
-	// A group whose name and description carry markup, found by the search page.
+	// A group whose name and description carry markup, found by the group search.
 	group := w0Name("w0grp") + evil
 	if _, err := database.RetryableExec(w0DB(t).GetMainDB(),
 		"INSERT INTO newsgroups(name, description, last_article, message_count, active, hierarchy) VALUES (?, ?, 0, 0, 1, ?)",
@@ -246,7 +241,8 @@ func TestSitePagesEscaping(t *testing.T) {
 			t.Errorf("cleanup: delete %q: %v", group, err)
 		}
 	})
-	path := "/search?" + url.Values{"q": {group}, "searchType": {"groups"}}.Encode()
+	w0Srv.groupSearch.invalidate()
+	path := "/groups?" + url.Values{"q": {group}}.Encode()
 	rec := w0Do(t, w0Req{Path: path})
 	if rec.Code != http.StatusOK {
 		t.Fatalf("GET %s: status %d", path, rec.Code)

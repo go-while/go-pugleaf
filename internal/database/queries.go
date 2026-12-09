@@ -1715,16 +1715,6 @@ func (db *Database) GetTotalThreadsCount() (int64, error) {
 	return totalThreads, nil
 }
 
-// SearchNewsgroups searches for newsgroups by name pattern with pagination
-const query_SearchNewsgroups = `
-		SELECT name, description, last_article, message_count, active, expiry_days, max_articles, max_art_size, status, created_at, updated_at
-		FROM newsgroups
-		WHERE active = 1 AND (name LIKE ? COLLATE NOCASE
-		OR description LIKE ? COLLATE NOCASE)
-		ORDER BY message_count DESC, name ASC
-		LIMIT ? OFFSET ?
-	` // SearchNewsgroups searches for newsgroups by name pattern with pagination
-
 // Search queries with description (patterns come from escapeLike, hence ESCAPE)
 const query_SearchNewsgroupsWithDesc = `
 		SELECT name, description, last_article, message_count, active, expiry_days, max_articles, max_art_size, status, created_at, updated_at
@@ -1761,19 +1751,6 @@ const query_SearchNewsgroupsAdminNameOnly = `
 		ORDER BY message_count DESC, name ASC
 		LIMIT ? OFFSET ?
 	`
-
-const query_SearchNewsgroupsAdmin = `
-		SELECT name, description, last_article, message_count, active, expiry_days, max_articles, max_art_size, status, created_at, updated_at
-		FROM newsgroups
-		WHERE (name LIKE ? COLLATE NOCASE
-		OR description LIKE ? COLLATE NOCASE)
-		ORDER BY message_count DESC, name ASC
-		LIMIT ? OFFSET ?
-	`
-
-func (db *Database) SearchNewsgroups(searchTerm string, limit, offset int, admin bool) ([]*models.Newsgroup, error) {
-	return db.SearchNewsgroupsWithOptions(searchTerm, limit, offset, admin, false)
-}
 
 // SearchNewsgroupsWithOptions searches for newsgroups with configurable options
 func (db *Database) SearchNewsgroupsWithOptions(searchTerm string, limit, offset int, admin bool, searchDescription bool) ([]*models.Newsgroup, error) {
@@ -1833,14 +1810,6 @@ func (db *Database) SearchNewsgroupsWithOptions(searchTerm string, limit, offset
 
 	return groups, rows.Err()
 }
-
-// CountSearchNewsgroups counts total newsgroups matching search pattern
-const query_CountSearchNewsgroups = `
-		SELECT COUNT(*)
-		FROM newsgroups
-		WHERE active = 1 AND (name LIKE ? COLLATE NOCASE
-		OR description LIKE ? COLLATE NOCASE)
-	`
 
 // Count queries with description
 const query_CountSearchNewsgroupsWithDesc = `
@@ -1925,10 +1894,6 @@ func escapeLike(s string) string {
 		b.WriteByte(c)
 	}
 	return b.String()
-}
-
-func (db *Database) CountSearchNewsgroups(searchTerm string) (int, error) {
-	return db.CountSearchNewsgroupsWithOptions(searchTerm, false, false)
 }
 
 // CountSearchNewsgroupsWithOptions counts newsgroups with configurable options
