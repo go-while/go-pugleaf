@@ -387,6 +387,27 @@ func TestThreadViewWithSort(t *testing.T) {
 	}
 }
 
+// TestThreadViewExplicitState: an Explicit list state keeps at least ?view= in its URLs when it
+// is the default; a non-default state is unchanged; without Explicit the default is bare.
+func TestThreadViewExplicitState(t *testing.T) {
+	ls := tvState(t, "", ListViewThreads)
+	if got := ls.ArticleHref(5); got != "/groups/a%22b%3Cc/articles/5" {
+		t.Errorf("default ArticleHref = %q, want the bare URL", got)
+	}
+	ls.Explicit = true
+	if got := ls.ArticleHref(5); got != "/groups/a%22b%3Cc/articles/5?view=threads" {
+		t.Errorf("explicit default ArticleHref = %q, want ?view=threads", got)
+	}
+	if got := ls.WithSort(ListSortSubject).ArticleHref(5); got != "/groups/a%22b%3Cc/articles/5?sort=subject" {
+		t.Errorf("explicit non-default ArticleHref = %q, want only ?sort=subject", got)
+	}
+	f := tvState(t, "", ListViewFlat)
+	f.Explicit = true
+	if got := f.Href(); got != "/groups/a%22b%3Cc?view=flat" {
+		t.Errorf("explicit flat default Href = %q, want ?view=flat", got)
+	}
+}
+
 func TestThreadViewSortWithinPage(t *testing.T) {
 	ls := tvState(t, "", ListViewFlat)
 	ovs := []*models.Overview{

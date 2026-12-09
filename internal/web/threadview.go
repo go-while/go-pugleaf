@@ -76,6 +76,9 @@ type ListState struct {
 	Open      int64  // threads view: root of the expanded thread (0: none)
 	ExpandAll bool   // threads view: ?expand=all, every thread of the page expanded
 	Selected  int64  // highlighted article (from the article URL, never from the query)
+	// Explicit: the article URL gave a list state, so its links keep one (at least ?view=)
+	// even when it is the default: a bare article URL is a deep link with a list of its own.
+	Explicit bool
 
 	defaultView string // the group's default view: a parameter equal to it is left out of URLs
 }
@@ -181,7 +184,7 @@ func parseListState(group string, q url.Values, defaultView string) ListState {
 
 // Query returns the query parameters of ls that differ from the defaults, so the default
 // state has a bare URL and parseListState(ls.Group, ls.Query(), default view) gives ls back
-// (without Selected).
+// (without Selected and Explicit); an Explicit default state is ?view=<view>.
 func (ls ListState) Query() url.Values {
 	q := url.Values{}
 	if ls.View != ls.defaultViewOrThreads() {
@@ -206,6 +209,10 @@ func (ls ListState) Query() url.Values {
 	} else if ls.Cursor > 0 {
 		q.Set("cursor", strconv.FormatInt(ls.Cursor, 10))
 		q.Set(readerCursorKeyParam, ls.CursorKey)
+	}
+	if ls.Explicit && len(q) == 0 {
+		// The default state, given explicitly: a bare article URL would be a deep link.
+		q.Set("view", ls.View)
 	}
 	return q
 }

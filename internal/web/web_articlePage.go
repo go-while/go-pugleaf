@@ -257,6 +257,7 @@ func (s *WebServer) serveArticle(c *Context, groupDB *database.GroupDB, groupNam
 	q := c.Request.URL.Query()
 	ls := parseListState(groupName, q, readerDefaultView(hasIndex))
 	ls.Selected = num
+	ls.Explicit = articleListStateGiven(q) // the links of this page keep the given state
 
 	root, rootFound, err := s.DB.GetThreadRootOf(groupDB, num)
 	if err != nil {
@@ -266,7 +267,7 @@ func (s *WebServer) serveArticle(c *Context, groupDB *database.GroupDB, groupNam
 
 	var list *ReaderList
 	if pane != readerPaneArticle {
-		list, err = s.articleList(groupDB, ls, articleListStateGiven(q), num, root, rootFound, showHidden, hasIndex)
+		list, err = s.articleList(groupDB, ls, ls.Explicit, num, root, rootFound, showHidden, hasIndex)
 		if err != nil {
 			log.Printf("[WEB]: article: list of %s for %d: %v", groupName, num, err)
 			if pane == readerPaneList {

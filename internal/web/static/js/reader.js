@@ -435,12 +435,13 @@
     // one counter for both panes. Starting one aborts every load of the one before and drops
     // its results, success and failure alike: only the latest navigation changes a pane, the
     // address bar or falls back to a page load. A navigation may load both panes
-    // (back/forward, or a list navigation that supersedes a pending article load); it pushes
-    // its URL once, after all of its loads are in. article is the article URL it loads while
-    // loads are left.
+    // (back/forward, or a list navigation that supersedes a pending article-pane load); it
+    // pushes its URL once, after all of its loads are in. article is the URL whose article
+    // pane it loads (an article, or a list URL's group summary) while loads are left.
     var navState = { gen: 0, ctrls: [], left: 0, article: '' };
 
-    // pendingArticle returns the article URL a navigation in flight loads, or ''.
+    // pendingArticle returns the URL whose article pane (an article, or the group summary of a
+    // list URL) a navigation in flight loads, or ''.
     function pendingArticle() {
         return navState.left > 0 ? navState.article : '';
     }
@@ -546,7 +547,8 @@
 
     // listNavTarget returns the URL a list navigation (sort, view, pager, twisty, back to the
     // list) loads. While the article pane shows an article (or a navigation in flight loads
-    // one), a link to the group's list becomes that article's URL with the link's list state,
+    // one; a pending summary load means the article is going away), a link to the group's list
+    // becomes that article's URL with the link's list state,
     // so the article stays and the address bar names both panes; a bare list link names the
     // group's default view explicitly (a bare article URL is a deep link with a list of its own).
     function listNavTarget(href) {
@@ -581,32 +583,27 @@
     }
 
     // listKey is the list state the list pane shows, as its rows link it (ListState.Query,
-    // normalized by the server), or null when it has no article row.
+    // normalized by the server; an explicit default state is ?view=, a deep link's thread has
+    // none), in listQuery form, or null when it has no article row.
     function listKey() {
         var g = grid();
         var a = g ? g.querySelector('tbody a.pl-subject') : null;
         if (!a) {
             return null;
         }
-        return new URL(a.href, window.location.href).search;
+        return listQuery(a.href);
     }
 
     // List navigation: sort, view, pager, expand all, back to the list --------------------
 
     // listNavigate loads the list pane for the list link href (listNavTarget), pushes the
     // target and focuses the row with id focusId when it is given and still there. When it
-    // supersedes a pending article load, it loads that article's pane too.
+    // supersedes a navigation that was loading the article pane (an article, or the group
+    // summary after Back to a list URL), it loads the target's article pane too: the article
+    // of an article URL, else the summary, so the pushed URL and both panes agree.
     function listNavigate(href, focusId) {
         var target = listNavTarget(href);
-        var withArticle = false;
-        if (pendingArticle()) {
-            try {
-                withArticle = isArticlePath(new URL(target, window.location.href).pathname);
-            } catch (e) {
-                withArticle = false;
-            }
-        }
-        navigate(target, { list: true, article: withArticle, push: true, focusId: focusId });
+        navigate(target, { list: true, article: !!pendingArticle(), push: true, focusId: focusId });
     }
 
     document.addEventListener('click', function (ev) {
@@ -670,7 +667,9 @@
             }
             shownURL = now;
             if (isArticlePath(window.location.pathname)) {
-                var reloadList = listKey() !== window.location.search;
+                // listQuery form on both sides: a deep link ("") differs from an explicit
+                // default state ("?view=threads").
+                var reloadList = listKey() !== listQuery(href);
                 if (!reloadList) {
                     shownList = listQuery(href);
                 }

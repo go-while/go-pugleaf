@@ -343,6 +343,64 @@ func TestReaderArticleNavigation(t *testing.T) {
 	}
 }
 
+// TestReaderArticleExplicitListState: an article page whose URL gives a list state, even the
+// default one (?view=threads, ?sort=activity), keeps a state in every article link it
+// generates (list rows, thread and group navigation), at least ?view=, so following one (no
+// script, a new tab) keeps the group list instead of turning into a deep link; a bare article
+// URL's links stay bare (deep links).
+func TestReaderArticleExplicitListState(t *testing.T) {
+	group := rlGroup(t, "raexplicit", []rlArt{{num: 1}, {num: 2, parent: 1}, {num: 3}}, true)
+	g := "/groups/" + group
+	a := func(n int) string { return fmt.Sprintf("%s/articles/%d", g, n) }
+	row := func(href string) string { return `<a class="pl-subject" href="` + href + `">` }
+	const prevT, parentT, olderT, newerT = "Previous article in this thread", "The article this one replies to", "Older article in this group", "Newer article in this group"
+	for _, q := range []string{"?view=threads", "?sort=activity", "?page=1"} {
+		for _, path := range []string{a(2) + q, a(2) + q + "&pane=list", a(2) + q + "&pane=article"} {
+			body := raGetOK(t, path)
+			var want []string
+			if !strings.Contains(path, "pane=article") {
+				want = append(want, row(a(1)+"?view=threads"), row(a(3)+"?view=threads"))
+			}
+			if !strings.Contains(path, "pane=list") {
+				want = append(want, raNav(a(1)+"?view=threads", prevT), raNav(a(1)+"?view=threads", parentT),
+					raNav(a(1)+"?view=threads", olderT), raNav(a(3)+"?view=threads", newerT))
+			}
+			for _, w := range want {
+				if !strings.Contains(body, w) {
+					t.Errorf("%s lacks %s", path, w)
+				}
+			}
+			for _, bare := range []string{row(a(1)), row(a(3)), `href="` + a(1) + `" data-pl-article-nav`, `href="` + a(3) + `" data-pl-article-nav`} {
+				if strings.Contains(body, bare) {
+					t.Errorf("%s has the bare link %s", path, bare)
+				}
+			}
+		}
+	}
+
+	// The flat default of a group without thread index, given explicitly.
+	flat := rlGroup(t, "raexplicitflat", []rlArt{{num: 1}, {num: 2}, {num: 3}}, false)
+	gf := "/groups/" + flat
+	body := raGetOK(t, gf+"/articles/2?view=flat")
+	for _, w := range []string{row(gf + "/articles/1?view=flat"), row(gf + "/articles/3?view=flat"),
+		raNav(gf+"/articles/1?view=flat", olderT), raNav(gf+"/articles/3?view=flat", newerT)} {
+		if !strings.Contains(body, w) {
+			t.Errorf("flat group ?view=flat lacks %s", w)
+		}
+	}
+
+	// A bare article URL: the deep link's thread rows and the navigation stay bare.
+	body = raGetOK(t, a(2))
+	for _, w := range []string{row(a(1)), raNav(a(1), prevT), raNav(a(1), olderT), raNav(a(3), newerT)} {
+		if !strings.Contains(body, w) {
+			t.Errorf("bare article page lacks %s", w)
+		}
+	}
+	if regexp.MustCompile(`href="` + regexp.QuoteMeta(g) + `/articles/\d+\?`).MatchString(body) {
+		t.Errorf("bare article page has an article link with a list state")
+	}
+}
+
 // TestReaderArticleForms: the reply, spam and admin forms keep today's actions, methods and
 // field names; guests get none.
 func TestReaderArticleForms(t *testing.T) {
