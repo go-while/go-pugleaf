@@ -24,8 +24,6 @@ import (
 //   Creates base template data used by all page handlers
 // - func (s *WebServer) renderError(c *Context, statusCode int, message string, errstring string) (line ~1280)
 //   Renders error pages with consistent formatting
-// - func (s *WebServer) renderTemplate(c *Context, templateName string, data interface{}) (line ~1308)
-//   Renders templates with base template data
 // - func (s *WebServer) GetGroupCount() int (line ~1320)
 //   Returns the total number of active newsgroups
 // - func referencesAnyInThread(references string, threadMessageIDs map[string]bool) bool (line ~1329)
@@ -159,11 +157,6 @@ func (s *WebServer) renderError(c *Context, statusCode int, message string, errs
 		log.Printf("[WEB]: Error rendering error template: %v", err)
 		c.String(statusCode, "Error: %s - %s", message, errstring)
 	}
-}
-
-// renderTemplate renders a template with base template data
-func (s *WebServer) renderTemplate(c *Context, templateName string, data interface{}) {
-	s.renderPage(c, http.StatusOK, data, templateName)
 }
 
 // GetGroupCount returns the total number of active newsgroups

@@ -708,6 +708,21 @@ func TestHttpxAccessLog(t *testing.T) {
 	}
 }
 
+// TestHttpxCSPNoExternalHosts: the policy names no other origin (plan web-redesign, decision 4):
+// stylesheets and fonts come from /static; scripts keep 'self' 'unsafe-inline'.
+func TestHttpxCSPNoExternalHosts(t *testing.T) {
+	for _, bad := range []string{"http:", "https:", "cdn.jsdelivr.net", "fonts.googleapis.com", "fonts.gstatic.com"} {
+		if strings.Contains(contentSecurityPolicy, bad) {
+			t.Errorf("Content-Security-Policy %q contains %q", contentSecurityPolicy, bad)
+		}
+	}
+	for _, want := range []string{"script-src 'self' 'unsafe-inline'; ", "style-src 'self' 'unsafe-inline'; ", "font-src 'self' data:; "} {
+		if !strings.Contains(contentSecurityPolicy, want) {
+			t.Errorf("Content-Security-Policy %q lacks %q", contentSecurityPolicy, want)
+		}
+	}
+}
+
 func TestHttpxSecureHeaders(t *testing.T) {
 	want := map[string]string{
 		"X-Frame-Options":         "DENY",
@@ -1036,8 +1051,6 @@ var httpxMainRoutes = []string{
 	"POST /SitePostSubmit",
 	"GET /sections",
 	"GET /sections/{$}",
-	"GET /demo/thread-tree",
-	"GET /demo/thread-tree/{$}",
 	"GET /api/thread-tree",
 	// setupReaderRoutes (web_readerRoutes.go)
 	"GET /groups/{group}/threads/{threadRoot}",
@@ -1057,10 +1070,10 @@ var httpxFallbackRoutes = []string{
 // TestHttpxProductionRouteTable registers the converted production table (no conflict panic)
 // and checks that representative requests reach the intended pattern.
 func TestHttpxProductionRouteTable(t *testing.T) {
-	// 151 registrations (setupRoutes also has one commented-out api.GET): 149 of setupRoutes
+	// 149 registrations (setupRoutes also has one commented-out api.GET): 147 of setupRoutes
 	// itself plus the two of setupReaderRoutes.
-	if n := len(httpxMainRoutes) + len(httpxFallbackRoutes); n != 151 {
-		t.Errorf("route table has %d registrations, want 151", n)
+	if n := len(httpxMainRoutes) + len(httpxFallbackRoutes); n != 149 {
+		t.Errorf("route table has %d registrations, want 149", n)
 	}
 	r := NewRouter()
 	r.Use(SecureHeaders(SecureConfig{}))

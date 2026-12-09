@@ -86,20 +86,6 @@ type GroupPageData struct {
 	Pagination *models.PaginationInfo
 }
 
-// ArticlePageData represents data for article page
-type ArticlePageData struct {
-	TemplateData
-	GroupName   string
-	GroupPtr    *string
-	ArticleNum  int64
-	Article     *models.Article
-	Thread      []*models.Overview
-	PrevArticle int64
-	NextArticle int64
-	ArticleSpam int // spam counter, read from the group DB (not from the cached Article)
-	ArticleHide int // hide counter, read from the group DB (not from the cached Article)
-}
-
 // StatsPageData represents data for stats page
 type StatsPageData struct {
 	TemplateData
@@ -192,28 +178,6 @@ type SectionPageData struct {
 	SortBy      string
 }
 
-// SectionGroupPageData represents data for group page within a section
-type SectionGroupPageData struct {
-	TemplateData
-	Section     *models.Section
-	GroupName   string
-	Articles    []*models.Overview
-	Pagination  *models.PaginationInfo
-	GroupExists bool
-}
-
-// SectionArticlePageData represents data for article page within a section
-type SectionArticlePageData struct {
-	TemplateData
-	Section     *models.Section
-	GroupName   string
-	ArticleNum  int64
-	Article     *models.Article
-	Thread      []*models.Overview
-	PrevArticle int64
-	NextArticle int64
-}
-
 // SearchPageData represents data for search page
 type SearchPageData struct {
 	TemplateData
@@ -230,13 +194,14 @@ type SearchPageData struct {
 var DefaultReverseProxy = []string{"127.0.0.0/8", "::1", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "fc00::/7"}
 
 // contentSecurityPolicy is sent on every response (SecureHeaders in NewWebServer). Scripts and
-// styles keep 'unsafe-inline' because templates still use inline <script> blocks and on*= handlers;
-// the external hosts are the stylesheet/font CDNs the base templates load. No external script, no
-// fetch/XHR to other origins, no plugins, no framing, forms post only to this site.
+// styles keep 'unsafe-inline' because templates still use inline <script> blocks and on*= handlers.
+// Stylesheets and fonts (Bootstrap, Bootstrap Icons) are served from /static: no external host.
+// No external script, no fetch/XHR to other origins, no plugins, no framing, forms post only to
+// this site.
 const contentSecurityPolicy = "default-src 'self'; " +
 	"script-src 'self' 'unsafe-inline'; " +
-	"style-src 'self' 'unsafe-inline' https://cdn.jsdelivr.net https://fonts.googleapis.com; " +
-	"font-src 'self' data: https://cdn.jsdelivr.net https://fonts.gstatic.com; " +
+	"style-src 'self' 'unsafe-inline'; " +
+	"font-src 'self' data:; " +
 	"img-src 'self' data:; " +
 	"connect-src 'self'; " +
 	"object-src 'none'; " +
@@ -556,10 +521,6 @@ func (s *WebServer) setupRoutes() {
 	s.Router.POST(routeSitePostSubmit, s.sitePostSubmit) // Handle form submission
 	s.Router.GET("/sections", s.sectionsPage)
 	s.Router.GET("/sections/{$}", s.sectionsPage)
-
-	// Demo and testing routes
-	s.Router.GET("/demo/thread-tree", s.threadTreeDemoPage)
-	s.Router.GET("/demo/thread-tree/{$}", s.threadTreeDemoPage)
 
 	// Tree view API routes
 	s.Router.GET("/api/thread-tree", s.requireAPIEnabled(), s.handleThreadTreeAPI)
