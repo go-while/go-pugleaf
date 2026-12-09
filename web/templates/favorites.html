@@ -1,0 +1,135 @@
+{{template "base.html" .}}
+
+{{define "breadcrumb"}}
+<nav aria-label="breadcrumb">
+    <ol class="breadcrumb">
+        <li class="breadcrumb-item"><a href="/">Home</a></li>
+        <li class="breadcrumb-item active" aria-current="page">Favorites</li>
+    </ol>
+</nav>
+{{end}}
+
+{{define "content"}}
+<div class="pl-page-head">
+    <div>
+        <h1><i class="bi bi-star me-2" aria-hidden="true"></i>Favorites</h1>
+        {{- if .User}}
+        <p class="pl-page-sub">Your favorite groups, in the order of the sidebar. {{.Count}} of {{.Max}}.</p>
+        {{- else}}
+        <p class="pl-page-sub">Favorite groups you star are kept in this browser.</p>
+        {{- end}}
+    </div>
+</div>
+
+{{- if .Imported}}
+<div class="alert alert-success py-2" role="status" id="pl-fav-note-imported">
+    <i class="bi bi-check-circle me-1" aria-hidden="true"></i>The favorites saved in this browser were imported into your account.
+</div>
+{{- end}}
+{{- if .Full}}
+<div class="alert alert-warning py-2" role="status" id="pl-fav-note-full">
+    <i class="bi bi-exclamation-triangle me-1" aria-hidden="true"></i>Your favorites list is full ({{.Max}} groups). Remove a group to make room for another.
+</div>
+{{- end}}
+
+{{- if .User}}
+<section class="pl-panel" aria-labelledby="pl-fav-list-title">
+    <div class="pl-panel-head">
+        <h2 id="pl-fav-list-title">Your favorites</h2>
+        <span class="pl-badge">{{.Count}} / {{.Max}}</span>
+    </div>
+    {{- if .Rows}}
+    <div class="pl-table-wrap">
+        <table class="pl-table" id="pl-fav-table">
+            <thead>
+                <tr>
+                    <th scope="col" class="num">#</th>
+                    <th scope="col">Group</th>
+                    <th scope="col">Description</th>
+                    <th scope="col" class="num">Articles</th>
+                    <th scope="col"><span class="visually-hidden">Actions</span></th>
+                </tr>
+            </thead>
+            <tbody>
+                {{- $ret := .ReturnTo}}
+                {{- range $r := .Rows}}
+                <tr data-pl-fav-row data-pl-fav-group="{{$r.Name}}">
+                    <td class="num pl-muted">{{$r.Pos}}</td>
+                    <td class="nowrap">
+                        {{- if $r.Available}}
+                        <a href="/groups/{{$r.Name}}">{{$r.Name}}</a>
+                        {{- else}}
+                        <span class="pl-muted">{{$r.Name}}</span> <span class="pl-badge">unavailable</span>
+                        {{- end}}
+                    </td>
+                    <td class="truncate" title="{{$r.Description}}">{{$r.Description}}</td>
+                    <td class="num">{{if $r.Available}}{{$r.MessageCount}}{{end}}</td>
+                    <td class="nowrap">
+                        <div class="pl-toolbar">
+                            <form method="post" action="/favorites/move">
+                                <input type="hidden" name="group" value="{{$r.Name}}">
+                                <input type="hidden" name="dir" value="up">
+                                <input type="hidden" name="return" value="{{$ret}}">
+                                <button type="submit" class="pl-btn pl-btn-sm" title="Move up"{{if $r.First}} disabled{{end}}><i class="bi bi-arrow-up" aria-hidden="true"></i><span class="visually-hidden">Move {{$r.Name}} up</span></button>
+                            </form>
+                            <form method="post" action="/favorites/move">
+                                <input type="hidden" name="group" value="{{$r.Name}}">
+                                <input type="hidden" name="dir" value="down">
+                                <input type="hidden" name="return" value="{{$ret}}">
+                                <button type="submit" class="pl-btn pl-btn-sm" title="Move down"{{if $r.Last}} disabled{{end}}><i class="bi bi-arrow-down" aria-hidden="true"></i><span class="visually-hidden">Move {{$r.Name}} down</span></button>
+                            </form>
+                            <form method="post" action="/favorites/remove">
+                                <input type="hidden" name="group" value="{{$r.Name}}">
+                                <input type="hidden" name="return" value="{{$ret}}">
+                                <button type="submit" class="pl-btn pl-btn-sm pl-btn-danger" title="Remove"><i class="bi bi-trash" aria-hidden="true"></i><span class="visually-hidden">Remove {{$r.Name}}</span></button>
+                            </form>
+                        </div>
+                    </td>
+                </tr>
+                {{- end}}
+            </tbody>
+        </table>
+    </div>
+    <form method="post" action="/favorites/reorder" id="pl-fav-reorder" class="pl-panel-body pl-toolbar" hidden>
+        <input type="hidden" name="order" id="pl-fav-order" value="">
+        <input type="hidden" name="return" value="{{.ReturnTo}}">
+        <span class="pl-muted">The order changed.</span>
+        <button type="submit" class="pl-btn pl-btn-sm pl-btn-primary">Save order</button>
+        <a class="pl-btn pl-btn-sm" href="/favorites">Cancel</a>
+    </form>
+    {{- else}}
+    <p class="pl-empty">No favorites yet. Star a group on its page, or add one by name below.</p>
+    {{- end}}
+</section>
+
+<section class="pl-panel" aria-labelledby="pl-fav-add-title">
+    <div class="pl-panel-head">
+        <h2 id="pl-fav-add-title">Add a group</h2>
+    </div>
+    <form method="post" action="/favorites/add" class="pl-panel-body pl-toolbar">
+        <label for="pl-fav-add-group" class="visually-hidden">Newsgroup name</label>
+        <input type="text" class="form-control form-control-sm w-auto" id="pl-fav-add-group" name="group" required maxlength="255" placeholder="e.g. comp.lang.go" autocomplete="off" spellcheck="false">
+        <input type="hidden" name="return" value="{{.ReturnTo}}">
+        <button type="submit" class="pl-btn pl-btn-sm pl-btn-primary"{{if ge .Count .Max}} disabled{{end}}><i class="bi bi-plus-lg" aria-hidden="true"></i>Add</button>
+    </form>
+</section>
+{{- else}}
+<section class="pl-panel" aria-labelledby="pl-fav-guest-title" id="pl-fav-guest">
+    <div class="pl-panel-head">
+        <h2 id="pl-fav-guest-title">Favorites in this browser</h2>
+    </div>
+    <ul class="pl-list" id="pl-fav-guest-list" hidden></ul>
+    <p class="pl-empty" id="pl-fav-guest-empty" hidden>No favorites in this browser yet. Star a group on its page to keep it here.</p>
+    <p class="pl-empty" id="pl-fav-guest-nojs">Favorites without an account are kept in your browser and need JavaScript to show.</p>
+</section>
+<section class="pl-panel">
+    <div class="pl-panel-body">
+        <p class="mb-2">Log in to keep your favorites on the server, in every browser. Favorites saved in this browser can be imported after you log in.</p>
+        <a class="pl-btn pl-btn-primary" href="{{.LoginURL}}"><i class="bi bi-box-arrow-in-right" aria-hidden="true"></i>Log in</a>
+        {{- if .RegistrationEnabled}}
+        <a class="pl-btn" href="/register">Register</a>
+        {{- end}}
+    </div>
+</section>
+{{- end}}
+{{end}}
