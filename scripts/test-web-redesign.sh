@@ -27,7 +27,11 @@ case "$DATA" in */*/*) echo "refusing DATA=$DATA (one directory below the checko
 [ -L "$DATA" ] && { echo "refusing DATA=$DATA (is a symlink)"; exit 2; }
 case "$PORT" in ""|*[!0-9]*) echo "refusing PORT=$PORT"; exit 2 ;; esac
 [ "$PORT" = 11980 ] && { echo "refusing the default web port 11980"; exit 2; }
-for t in go curl sqlite3 timeout getent script awk sed grep; do command -v "$t" >/dev/null || { echo "missing tool: $t"; exit 2; }; done
+for t in go curl timeout getent awk sed grep; do command -v "$t" >/dev/null || { echo "missing tool: $t"; exit 2; }; done
+# usermgr reads passwords from a terminal: script(1) (util-linux) or python3's pty module gives it one
+if command -v script >/dev/null; then PTY=script
+elif command -v python3 >/dev/null; then PTY=python3
+else echo "missing tool: script (util-linux) or python3"; exit 2; fi
 # the default config blocks User-Agents containing "curl" (BadBots): send a neutral one everywhere
 curl() { command curl -A 'pugleaf-smoke/1.0' --max-time 60 "$@"; }
 # processor.SetHostname wants an FQDN (not localhost, not an IP) that resolves (net.LookupIP)
@@ -60,8 +64,10 @@ SLICE_A="X01 X02 X03 X04"
 pass() { PASSES=$((PASSES+1)); echo "PASS $1 [$2] $3"; }
 fail() { FAILS=$((FAILS+1)); FAILED="$FAILED $1"; echo "FAIL $1 [$2] $3 :: ${4:-}"; }
 info() { echo "INFO $1 [$2] $3"; }
-q() { sqlite3 -cmd '.timeout 5000' "$DB" "$1"; }
-gq() { sqlite3 -cmd '.timeout 5000' "$1" "$2"; }
+# SQL on the scratch DBs: sqlite3 when installed, else the small helper built below (sqlq)
+SQLQ=(sqlite3 -cmd '.timeout 5000')
+gq() { "${SQLQ[@]}" "$1" "$2"; }
+q() { gq "$DB" "$1"; }
 code() { curl -s -o /dev/null -w '%{http_code}' "$@"; }
 location() { curl -s -o /dev/null -D - "$@" | tr -d '\r' | awk 'tolower($1)=="location:"{print $2; exit}'; }
 # fetch URL [curl args]: status in ST, headers in $HDRS, body in $BODY
@@ -116,6 +122,80 @@ for tool in web usermgr mbox-importer; do
   go build -o "$BIN_DIR/$out" -ldflags "-X main.appVersion=$VER" "./cmd/$tool" >"$DATA_ABS/build-$out.log" 2>&1 \
     || die "go build ./cmd/$tool" "$DATA_ABS/build-$out.log"
 done
+if ! command -v sqlite3 >/dev/null; then
+  # sqlq DB SQL: runs SQL (several statements for writes) on DB and prints the rows of a SELECT
+  # or PRAGMA like sqlite3 does ('|' between columns, NULL empty). It is built from the scratch
+  # root, inside the module, with the module's own SQLite driver.
+  mkdir -p "$DATA_ABS/sqlq" || exit 2
+  cat >"$DATA_ABS/sqlq/main.go" <<'GO'
+package main
+
+import (
+	"database/sql"
+	"fmt"
+	"os"
+	"strings"
+
+	_ "github.com/mattn/go-sqlite3"
+)
+
+func main() {
+	if len(os.Args) != 3 {
+		fmt.Fprintln(os.Stderr, "usage: sqlq DB SQL")
+		os.Exit(2)
+	}
+	db, err := sql.Open("sqlite3", "file:"+os.Args[1]+"?_busy_timeout=5000")
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+	defer db.Close()
+	stmt := strings.TrimSpace(os.Args[2])
+	up := strings.ToUpper(stmt)
+	if !strings.HasPrefix(up, "SELECT") && !strings.HasPrefix(up, "PRAGMA") {
+		if _, err := db.Exec(stmt); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		return
+	}
+	rows, err := db.Query(stmt)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+	defer rows.Close()
+	cols, err := rows.Columns()
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+	vals := make([]sql.NullString, len(cols))
+	ptrs := make([]any, len(cols))
+	for i := range vals {
+		ptrs[i] = &vals[i]
+	}
+	for rows.Next() {
+		if err := rows.Scan(ptrs...); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		parts := make([]string, len(vals))
+		for i, v := range vals {
+			parts[i] = v.String
+		}
+		fmt.Println(strings.Join(parts, "|"))
+	}
+	if err := rows.Err(); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+}
+GO
+  go build -o "$BIN_DIR/sqlq" "$DATA/sqlq" >"$DATA_ABS/build-sqlq.log" 2>&1 || die "go build sqlq" "$DATA_ABS/build-sqlq.log"
+  SQLQ=("$BIN_DIR/sqlq")
+  info S00 setup "sqlite3 is not installed: using the sqlq helper"
+fi
 
 # ---------------------------------------------------------------- schema, users, groups
 # first start creates the schema; everything else is seeded while the server is stopped
@@ -129,7 +209,12 @@ stop_server
 mkuser() { # name email password [-admin]
   local cmd
   cmd=$(printf '%q ' "$BIN_DIR/usermgr" -data "$DATA_ABS" -create -username "$1" -email "$2" ${4:+"$4"})
-  ( cd "$RUN" && { printf '%s\n%s\n' "$3" "$3"; sleep 4; } | timeout 120 script -qec "$cmd" /dev/null ) >>"$DATA_ABS/usermgr.log" 2>&1
+  if [ "$PTY" = script ]; then
+    ( cd "$RUN" && { printf '%s\n%s\n' "$3" "$3"; sleep 4; } | timeout 120 script -qec "$cmd" /dev/null ) >>"$DATA_ABS/usermgr.log" 2>&1
+  else
+    ( cd "$RUN" && { printf '%s\n%s\n' "$3" "$3"; sleep 4; } | timeout 120 python3 -I -c 'import pty, sys; sys.exit(pty.spawn(sys.argv[1:]) >> 8)' \
+        "$BIN_DIR/usermgr" -data "$DATA_ABS" -create -username "$1" -email "$2" ${4:+"$4"} ) >>"$DATA_ABS/usermgr.log" 2>&1
+  fi
 }
 mkuser webuiadmin webuiadmin@webui.invalid "$PW_ADMIN" -admin   # user id 1
 mkuser webuiuser webuiuser@webui.invalid "$PW_USER"
