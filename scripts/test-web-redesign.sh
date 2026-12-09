@@ -41,7 +41,7 @@ fi
 # cmd/web renames ./.update and shuts down when it exists (monitorUpdateFile): never touch it
 [ -e ./.update ] && { echo "refusing to run: ./.update exists in $(pwd)"; exit 2; }
 # refuse to test against anything but a free port: a running server there would get the checks
-command curl -fs --max-time 5 "$BASE/ping" >/dev/null 2>&1 && { echo "refusing to run: something already answers on $BASE"; exit 2; }
+[ "$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 "$BASE/ping" 2>/dev/null)" = 000 ] || { echo "refusing to run: something already answers on $BASE"; exit 2; }
 
 rm -rf -- "$DATA"; mkdir -p "$DATA/run" "$DATA/bin" "$DATA/in" || exit 2
 DATA_ABS=$(cd "$DATA" && pwd -P)
@@ -83,7 +83,7 @@ start_server() {
   ( cd "$RUN" && exec "$BIN_DIR/webserver" -data "$DATA_ABS" -webport "$PORT" -nntphostname "$NNTPHOST" ) >>"$LOG" 2>&1 &
   PID=$!
   for _ in $(seq 1 90); do
-    command curl -fs --max-time 5 "$BASE/ping" >/dev/null 2>&1 && return 0
+    curl -fs --max-time 5 "$BASE/ping" >/dev/null 2>&1 && return 0
     alive || return 1
     sleep 1
   done
