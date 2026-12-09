@@ -72,9 +72,13 @@ type ListState struct {
 	Order     string // ListOrderAsc or ListOrderDesc
 	Page      int    // threads view: 1-based page, clamped to the thread offset cap; flat view: 1
 	Cursor    int64  // flat view: article number of the last row of the previous page (0: start)
+	CursorKey string // flat view: the cursor's date key (?cdate=, database.DateCursor.DateKey); set iff Cursor > 0
 	Open      int64  // threads view: root of the expanded thread (0: none)
 	ExpandAll bool   // threads view: ?expand=all, every thread of the page expanded
 	Selected  int64  // highlighted article (from the article URL, never from the query)
+	// Explicit: the article URL gave a list state, so its links keep one (at least ?view=)
+	// even when it is the default: a bare article URL is a deep link with a list of its own.
+	Explicit bool
 
 	defaultView string // the group's default view: a parameter equal to it is left out of URLs
 }
@@ -135,9 +139,11 @@ func parsePositive(s string) int64 {
 
 // parseListState reads the list state of group from q. defaultView (ListViewThreads when
 // the group has a thread index, else ListViewFlat) applies when ?view= is missing or invalid.
-// A cursor implies the flat view. Every value is validated: an unknown sort or order falls
-// back to the view's default, numbers that do not parse or are not positive count as unset,
-// the page is clamped, and parameters that do not apply to the view are dropped.
+// A cursor implies the flat view; it is kept only together with a valid date key (?cdate=,
+// database.ParseDateCursor), so a cursor without one (old links, edited URLs) starts at the
+// newest page. Every value is validated: an unknown sort or order falls back to the view's
+// default, numbers that do not parse or are not positive count as unset, the page is clamped,
+// and parameters that do not apply to the view are dropped.
 func parseListState(group string, q url.Values, defaultView string) ListState {
 	if defaultView != ListViewFlat {
 		defaultView = ListViewThreads
@@ -151,7 +157,9 @@ func parseListState(group string, q url.Values, defaultView string) ListState {
 	}
 	if c := parsePositive(q.Get("cursor")); c > 0 {
 		ls.View = ListViewFlat
-		ls.Cursor = c
+		if cur, ok := database.ParseDateCursor(c, q.Get(readerCursorKeyParam)); ok {
+			ls = ls.WithCursor(cur)
+		}
 	}
 	ls.Sort = q.Get("sort")
 	if !listSortValid(ls.View, ls.Sort) {
@@ -176,7 +184,7 @@ func parseListState(group string, q url.Values, defaultView string) ListState {
 
 // Query returns the query parameters of ls that differ from the defaults, so the default
 // state has a bare URL and parseListState(ls.Group, ls.Query(), default view) gives ls back
-// (without Selected).
+// (without Selected and Explicit); an Explicit default state is ?view=<view>.
 func (ls ListState) Query() url.Values {
 	q := url.Values{}
 	if ls.View != ls.defaultViewOrThreads() {
@@ -200,6 +208,11 @@ func (ls ListState) Query() url.Values {
 		}
 	} else if ls.Cursor > 0 {
 		q.Set("cursor", strconv.FormatInt(ls.Cursor, 10))
+		q.Set(readerCursorKeyParam, ls.CursorKey)
+	}
+	if ls.Explicit && len(q) == 0 {
+		// The default state, given explicitly: a bare article URL would be a deep link.
+		q.Set("view", ls.View)
 	}
 	return q
 }
@@ -275,13 +288,28 @@ func (ls ListState) WithPage(p int) ListState {
 	return ls
 }
 
-// WithCursor returns ls continuing after article c (flat view).
-func (ls ListState) WithCursor(c int64) ListState {
-	if c < 0 {
-		c = 0
+// WithCursor returns ls continuing after the keyset position cur (flat view): the cursor and
+// its date key. A cursor with Num <= 0 (the zero DateCursor) starts at the newest page.
+func (ls ListState) WithCursor(cur database.DateCursor) ListState {
+	if cur.Num <= 0 {
+		ls.Cursor, ls.CursorKey = 0, ""
+		return ls
 	}
-	ls.Cursor = c
+	ls.Cursor, ls.CursorKey = cur.Num, cur.DateKey()
 	return ls
+}
+
+// DateCursor returns the flat view's keyset position of ls: the zero DateCursor without a
+// (valid) cursor.
+func (ls ListState) DateCursor() database.DateCursor {
+	if ls.Cursor <= 0 {
+		return database.DateCursor{}
+	}
+	cur, ok := database.ParseDateCursor(ls.Cursor, ls.CursorKey)
+	if !ok {
+		return database.DateCursor{}
+	}
+	return cur
 }
 
 // WithOpen returns ls with thread root expanded (0 closes it).
@@ -312,7 +340,7 @@ func (ls ListState) WithSort(sortKey string) ListState {
 		ls.Order = listDefaultOrder(sortKey)
 	}
 	if newSort, newDesc := ls.GroupSort(); newSort != oldSort || newDesc != oldDesc {
-		ls.Page, ls.Cursor, ls.Open = 1, 0, 0
+		ls.Page, ls.Cursor, ls.CursorKey, ls.Open = 1, 0, "", 0
 	}
 	return ls
 }
@@ -325,7 +353,7 @@ func (ls ListState) WithView(view string) ListState {
 	ls.View = view
 	ls.Sort = listDefaultSort(view)
 	ls.Order = listDefaultOrder(ls.Sort)
-	ls.Page, ls.Cursor, ls.Open, ls.ExpandAll = 1, 0, 0, false
+	ls.Page, ls.Cursor, ls.CursorKey, ls.Open, ls.ExpandAll = 1, 0, "", 0, false
 	return ls
 }
 

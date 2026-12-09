@@ -2,34 +2,24 @@
 package web
 
 import (
-	"database/sql"
-	"errors"
 	"log"
 	"net/http"
+	"net/url"
 	"strconv"
 
-	"github.com/go-while/go-pugleaf/internal/database"
 	"github.com/go-while/go-pugleaf/internal/models"
 )
 
 // This file should contain the sections page related functions from server.go:
 var LIMIT_sectionPage = 128
-var LIMIT_sectionGroupPage = 128
 
-// Functions to be moved from server.go:
-//   - func (s *WebServer) sectionsPage(c *Context) (line ~893)
-//     Handles "/sections" route to display all available sections
-//   - func (s *WebServer) sectionPage(c *Context) (line ~932)
-//     Handles "/:section" route to display groups in a specific section
-//   - func (s *WebServer) sectionGroupPage(c *Context) (line ~1027)
-//     Handles "/:section/:group/" route to display articles in a section's group
-//   - func (s *WebServer) sectionArticlePage(c *Context) (line ~1123)
-//     Handles "/:section/:group/articles/:articleNum" route for section articles
-//   - func (s *WebServer) sectionArticleByMessageIdPage(c *Context) (line ~1204)
-//     Handles "/:section/:group/message/:messageId" route for section articles by message ID
-//
-// This file will handle all section-related functionality, including section listing,
-// section group views, and section article views.
+// Section routes (decision 1 of plan web-redesign):
+//   - /sections lists the sections (sectionsPage);
+//   - /{section} and /{section}/ list the groups of a section (sectionPage);
+//   - /{section}/{group}/, /{section}/{group}/articles/{n} and /{section}/{group}/message/{mid}
+//     answer 301 to the matching /groups/... URL of the reader after the section membership
+//     and group checks (sectionGroupAllowed: 404 as before), so unknown sections, groups
+//     outside the section and inactive groups keep their 404.
 
 // Section-based handlers (legacy compatibility)
 
@@ -195,214 +185,49 @@ func (s *WebServer) sectionGroupAllowed(c *Context, sectionName, groupName strin
 	return nil, false
 }
 
-// sectionGroupPage handles /:section/:group/ - shows articles in a group within a section
-func (s *WebServer) sectionGroupPage(c *Context) {
-	sectionName := c.Param("section")
-	groupName := c.Param("group")
-
-	// Get section info and verify the group belongs to it
-	section, ok := s.sectionGroupAllowed(c, sectionName, groupName)
-	if !ok {
-		return // Error response already sent by sectionGroupAllowed
-	}
-
-	// Get group database
-	groupDB, err := s.DB.GetGroupDB(groupName)
-	if err != nil {
-		s.renderError(c, http.StatusNotFound, "Group database not found",
-			"The group '"+groupName+"' database does not exist. Try importing data first.")
-		return
-	}
-	defer groupDB.Return()
-	// Get pagination parameters
-	page := 1
-	var lastArticleNum int64
-
-	if p := c.Query("page"); p != "" && p != "1" {
-		if parsed, err := strconv.Atoi(p); err == nil && parsed > 1 {
-			page = clampOffsetPage(parsed, LIMIT_sectionGroupPage, maxOffsetArticles)
-		}
-	}
-
-	// Support cursor-based pagination
-	if cursor := c.Query("cursor"); cursor != "" {
-		if parsed, err := strconv.ParseInt(cursor, 10, 64); err == nil && parsed > 0 {
-			lastArticleNum = parsed
-			page = 0 // Indicate cursor-based pagination
-		}
-	}
-
-	// Handle page-based to cursor conversion for compatibility
-	if page > 1 && lastArticleNum == 0 {
-		skipCount := (page - 1) * LIMIT_sectionGroupPage
-		var cursorArticleNum int64
-		err = database.RetryableQueryRowScan(groupDB.DB, `
-			SELECT article_num FROM articles
-			WHERE hide = 0
-			ORDER BY article_num DESC
-			LIMIT 1 OFFSET ?`, []interface{}{skipCount - 1}, &cursorArticleNum)
-		if err != nil {
-			// No row at that offset (a page past the real end) or a failed read: serve
-			// the newest page and label it page 1, not the requested number (FU:E17).
-			if !errors.Is(err, sql.ErrNoRows) {
-				log.Printf("[WEB]: sectionGroupPage: page %d cursor lookup in %s: %v", page, groupName, err)
-			}
-			lastArticleNum = 0
-			page = 1
-		} else {
-			lastArticleNum = cursorArticleNum
-		}
-	}
-
-	// Get articles (overview data) for this group with pagination
-	articles, totalCount, _, err := s.DB.GetOverviewsPaginated(groupDB, lastArticleNum, LIMIT_sectionGroupPage)
-	if err != nil {
-		log.Printf("[WEB]: sectionGroupPage: GetOverviewsPaginated(last=%d): %v", lastArticleNum, err)
-		s.renderError(c, http.StatusInternalServerError, "Database Error", publicErrorDetail)
-		return
-	}
-
-	var pagination *models.PaginationInfo
-	if page > 0 {
-		// Page-based pagination. maxOffsetArticles is the same bound the clamp above
-		// applies, so the template links no page the clamp would rewrite (D1).
-		pagination = models.NewPaginationInfo(page, LIMIT_sectionGroupPage, totalCount, maxOffsetArticles)
-	} else {
-		// Cursor-based pagination
-		pagination = &models.PaginationInfo{
-			CurrentPage:   1,
-			PageSize:      LIMIT_sectionGroupPage,
-			TotalCount:    totalCount,
-			TotalPages:    (totalCount + LIMIT_sectionGroupPage - 1) / LIMIT_sectionGroupPage,
-			LinkablePages: maxOffsetArticles/LIMIT_sectionGroupPage + 1,
-			// cursor mode has no linkable neighbours (FU:E12, D15)
-			HasNext: false,
-			HasPrev: false,
-		}
-	}
-
-	data := SectionGroupPageData{
-		TemplateData: s.getBaseTemplateData(c, section.DisplayName+" - "+groupName),
-		Section:      section,
-		GroupName:    groupName,
-		Articles:     articles,
-		Pagination:   pagination,
-		GroupExists:  true,
-	}
-
-	s.renderPage(c, http.StatusOK, data, "section-group.html", "pagination.html")
+// sectionGroupPath is the reader URL of groupName (/groups/{group}), the group escaped as one
+// path segment.
+func sectionGroupPath(groupName string) string {
+	return "/groups/" + url.PathEscape(groupName)
 }
 
-// sectionArticlePage handles /:section/:group/articles/:articleNum - shows a specific article
-func (s *WebServer) sectionArticlePage(c *Context) {
-	sectionName := c.Param("section")
+// sectionGroupPage answers /{section}/{group}/ with a permanent redirect to the group's reader
+// /groups/{group} after the section membership and group checks (404 as before). No query
+// parameter is carried over.
+func (s *WebServer) sectionGroupPage(c *Context) {
 	groupName := c.Param("group")
-	articleNumStr := c.Param("articleNum")
+	if _, ok := s.sectionGroupAllowed(c, c.Param("section"), groupName); !ok {
+		return // Error response already sent by sectionGroupAllowed
+	}
+	c.Redirect(http.StatusMovedPermanently, sectionGroupPath(groupName))
+}
 
-	// Parse article number
-	articleNum, err := strconv.ParseInt(articleNumStr, 10, 64)
+// sectionArticlePage answers /{section}/{group}/articles/{articleNum} with a permanent
+// redirect to /groups/{group}/articles/{articleNum}: a number that does not parse is 400, then
+// the section membership and group checks (404), as before. Whether the article exists (or is
+// hidden) is decided by the article view, so the redirect tells nothing about it.
+func (s *WebServer) sectionArticlePage(c *Context) {
+	groupName := c.Param("group")
+	articleNum, err := strconv.ParseInt(c.Param("articleNum"), 10, 64)
 	if err != nil {
 		s.renderError(c, http.StatusBadRequest, "Invalid Article Number",
 			"The article number must be a valid integer.")
 		return
 	}
-
-	// Get section info and verify the group belongs to it
-	section, ok := s.sectionGroupAllowed(c, sectionName, groupName)
-	if !ok {
+	if _, ok := s.sectionGroupAllowed(c, c.Param("section"), groupName); !ok {
 		return // Error response already sent by sectionGroupAllowed
 	}
-
-	// Get group database
-	groupDB, err := s.DB.GetGroupDB(groupName)
-	if err != nil {
-		s.renderError(c, http.StatusNotFound, "Group database not found",
-			"The group '"+groupName+"' database does not exist.")
-		return
-	}
-	defer groupDB.Return()
-	// Get the article
-	article, err := s.DB.GetArticleByNum(groupDB, articleNum)
-	if err != nil {
-		s.renderError(c, http.StatusNotFound, "Article not found",
-			"Article "+articleNumStr+" not found in group '"+groupName+"'. It may not have been imported yet.")
-		return
-	}
-	// Hidden articles are not found for non-admins (flags from the group DB, not the cached article).
-	if _, hide, err := s.DB.GetArticleFlags(groupDB, articleNum); err != nil || s.articleHiddenFor(c, hide) {
-		if err != nil && !errors.Is(err, sql.ErrNoRows) {
-			log.Printf("[WEB]: sectionArticlePage: GetArticleFlags(%s/%d): %v", groupName, articleNum, err)
-		}
-		s.renderError(c, http.StatusNotFound, "Article not found",
-			"Article "+articleNumStr+" not found in group '"+groupName+"'. It may not have been imported yet.")
-		return
-	}
-
-	// Get subject for title without HTML escaping (for proper browser title display)
-	subjectText := article.GetCleanSubject()
-
-	data := SectionArticlePageData{
-		TemplateData: s.getBaseTemplateData(c, section.DisplayName+" - "+groupName+" - "+subjectText),
-		Section:      section,
-		GroupName:    groupName,
-		ArticleNum:   articleNum,
-		Article:      article,
-		Thread:       []*models.Overview{}, // TODO: Implement threading
-		PrevArticle:  0,                    // TODO: Implement navigation
-		NextArticle:  0,                    // TODO: Implement navigation
-	}
-
-	s.renderTemplate(c, "section-article.html", data)
+	c.Redirect(http.StatusMovedPermanently, sectionGroupPath(groupName)+"/articles/"+strconv.FormatInt(articleNum, 10))
 }
 
+// sectionArticleByMessageIdPage answers /{section}/{group}/message/{messageId} with a
+// permanent redirect to /groups/{group}/message/{messageId} (the message-id escaped as one
+// path segment) after the section membership and group checks (404 as before). The article
+// view decides whether the article exists.
 func (s *WebServer) sectionArticleByMessageIdPage(c *Context) {
-	sectionName := c.Param("section")
 	groupName := c.Param("group")
-	messageId := c.Param("messageId")
-
-	// Get section info and verify the group belongs to it
-	section, ok := s.sectionGroupAllowed(c, sectionName, groupName)
-	if !ok {
+	if _, ok := s.sectionGroupAllowed(c, c.Param("section"), groupName); !ok {
 		return // Error response already sent by sectionGroupAllowed
 	}
-
-	// Get group database
-	groupDB, err := s.DB.GetGroupDB(groupName)
-	if err != nil {
-		s.renderError(c, http.StatusNotFound, "Group database not found",
-			"The group '"+groupName+"' database does not exist.")
-		return
-	}
-	defer groupDB.Return()
-	// Get the article by message ID
-	article, err := s.DB.GetArticleByMessageID(groupDB, messageId)
-	if err != nil {
-		s.renderError(c, http.StatusNotFound, "Article not found",
-			"Article with message ID '"+messageId+"' not found in group '"+groupName+"'. It may not have been imported yet.")
-		return
-	}
-	// Hidden articles are not found for non-admins (flags from the group DB, not the cached article).
-	if _, _, hide, err := s.DB.GetArticleFlagsByMessageID(groupDB, messageId); err != nil || s.articleHiddenFor(c, hide) {
-		if err != nil && !errors.Is(err, sql.ErrNoRows) {
-			log.Printf("[WEB]: sectionArticleByMessageIdPage: GetArticleFlagsByMessageID(%s): %v", groupName, err)
-		}
-		s.renderError(c, http.StatusNotFound, "Article not found",
-			"Article with message ID '"+messageId+"' not found in group '"+groupName+"'. It may not have been imported yet.")
-		return
-	}
-
-	// Get subject for title without HTML escaping (for proper browser title display)
-	subjectText := article.GetCleanSubject()
-	data := SectionArticlePageData{
-		TemplateData: s.getBaseTemplateData(c, section.DisplayName+" - "+groupName+" - "+subjectText),
-		Section:      section,
-		GroupName:    groupName,
-		ArticleNum:   article.ArticleNums[groupDB.NewsgroupPtr],
-		Article:      article,
-		Thread:       []*models.Overview{}, // TODO: Implement threading
-		PrevArticle:  0,                    // TODO: Implement navigation
-		NextArticle:  0,                    // TODO: Implement navigation
-	}
-
-	s.renderTemplate(c, "section-article.html", data)
+	c.Redirect(http.StatusMovedPermanently, sectionGroupPath(groupName)+"/message/"+url.PathEscape(c.Param("messageId")))
 }

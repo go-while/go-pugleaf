@@ -1,8 +1,9 @@
 {{template "base.html" .}}
 {{/* The reader of one group (plan web-redesign): header with the favorites star, the list pane
-     (pane_threadlist.html), a splitter and the article pane. Data: web.ReaderPageData
-     (web_readerPage.go). Wave 2 shows the group summary in the article pane; selecting a row
-     opens the article page. "nav_tree" is the /nav/tree fragment of the sidebar tree. */}}
+     (pane_threadlist.html), a splitter and the article pane (pane_article.html: the article of an
+     article URL, else the group summary). Data: web.ReaderPageData (web_readerPage.go,
+     web_articlePage.go). On an article URL the reader carries pl-reader-article: on a narrow
+     screen the article comes first. "nav_tree" is the /nav/tree fragment of the sidebar tree. */}}
 
 {{define "layout"}}panes{{end}}
 
@@ -16,7 +17,7 @@
 {{end}}
 
 {{define "content"}}
-<div class="pl-reader" data-pl-reader data-pl-split-root>
+<div class="pl-reader{{if .Article}} pl-reader-article{{end}}" data-pl-reader data-pl-split-root{{with .DefaultView}} data-pl-default-view="{{.}}"{{end}}>
     <header class="pl-reader-head">
         <div class="pl-reader-title">
             <i class="bi bi-chat-left-text pl-muted" aria-hidden="true"></i>
@@ -35,19 +36,11 @@
     </section>
     <div class="pl-splitter" data-pl-splitter="--pl-list-h" data-pl-orient="y" role="separator" tabindex="0" aria-orientation="horizontal" aria-controls="pl-list-pane" aria-label="Resize the message list"></div>
     <section class="pl-pane pl-pane-article" id="pl-article-pane" aria-label="Article">
-        <div class="pl-article-empty">
-            <i class="bi bi-envelope-open pl-article-empty-icon" aria-hidden="true"></i>
-            <h2>{{.Group}}</h2>
-            {{- with .Info}}
-            {{- with .Description}}
-            <p class="pl-article-empty-desc">{{.}}</p>
-            {{- end}}
-            {{- if .MessageCount}}
-            <p class="pl-muted"><span class="pl-badge">{{.MessageCount}}</span> articles</p>
-            {{- end}}
-            {{- end}}
-            <p class="pl-muted">Select an article in the list to read it.</p>
-        </div>
+        {{- if .Article}}
+        {{- template "pane_article" .Article}}
+        {{- else}}
+        {{- template "pane_article_empty" .}}
+        {{- end}}
     </section>
 </div>
 {{end}}

@@ -266,8 +266,8 @@ func TestThreadViewHrefRoundTrip(t *testing.T) {
 			"sort=subject&page=2",
 			"sort=lines&order=asc&page=1001",
 			"view=flat&sort=from&order=desc",
-			"cursor=99&sort=subject&order=desc",
-			"view=flat&sort=date&order=asc&cursor=7",
+			"cursor=99&cdate=2026-10-02+11%3A12%3A13&sort=subject&order=desc",
+			"view=flat&sort=date&order=asc&cursor=7&cdate=null",
 		} {
 			ls := tvState(t, raw, dv)
 			ls.Selected = 5 // never in a URL
@@ -319,8 +319,15 @@ func TestThreadViewParseClamp(t *testing.T) {
 		{"page=abc&open=-4", ListViewThreads, ListState{View: ListViewThreads, Sort: ListSortActivity, Order: ListOrderDesc, Page: 1}},
 		{"page=99999999999999999999999", ListViewThreads, ListState{View: ListViewThreads, Sort: ListSortActivity, Order: ListOrderDesc, Page: 1}},
 		{"page=99999999", ListViewThreads, ListState{View: ListViewThreads, Sort: ListSortActivity, Order: ListOrderDesc, Page: maxPage}},
-		{"cursor=12&page=4&open=3&expand=all&sort=replies", ListViewThreads,
-			ListState{View: ListViewFlat, Sort: ListSortDate, Order: ListOrderDesc, Page: 1, Cursor: 12}},
+		{"cursor=12&cdate=2026-10-02+11%3A12%3A13&page=4&open=3&expand=all&sort=replies", ListViewThreads,
+			ListState{View: ListViewFlat, Sort: ListSortDate, Order: ListOrderDesc, Page: 1, Cursor: 12, CursorKey: "2026-10-02 11:12:13"}},
+		// A cursor without a valid date key (an old link, an edited URL) still means the flat
+		// view, but no cursor: the list starts at the newest page.
+		{"cursor=12", ListViewThreads, ListState{View: ListViewFlat, Sort: ListSortDate, Order: ListOrderDesc, Page: 1}},
+		{"cursor=12&cdate=2026-13-02+11%3A12%3A13", ListViewThreads, ListState{View: ListViewFlat, Sort: ListSortDate, Order: ListOrderDesc, Page: 1}},
+		{"cursor=12&cdate=NULL", ListViewFlat, ListState{View: ListViewFlat, Sort: ListSortDate, Order: ListOrderDesc, Page: 1}},
+		{"cdate=null", ListViewFlat, ListState{View: ListViewFlat, Sort: ListSortDate, Order: ListOrderDesc, Page: 1}},
+		{"cursor=12&cdate=null", ListViewFlat, ListState{View: ListViewFlat, Sort: ListSortDate, Order: ListOrderDesc, Page: 1, Cursor: 12, CursorKey: "null"}},
 		{"sort=date", ListViewThreads, ListState{View: ListViewThreads, Sort: ListSortActivity, Order: ListOrderDesc, Page: 1}},
 		{"sort=subject", ListViewFlat, ListState{View: ListViewFlat, Sort: ListSortSubject, Order: ListOrderAsc, Page: 1}},
 		{"view=threads&sort=from", ListViewFlat, ListState{View: ListViewThreads, Sort: ListSortFrom, Order: ListOrderAsc, Page: 1}},
@@ -366,13 +373,38 @@ func TestThreadViewWithSort(t *testing.T) {
 	if s := page3.WithSort(ListSortDate); !reflect.DeepEqual(s, page3) {
 		t.Errorf("a sort the view does not have changes nothing: %+v", s)
 	}
-	f := tvState(t, "cursor=40", ListViewThreads).WithSort(ListSortDate)
-	if f.Order != ListOrderAsc || f.Cursor != 0 {
+	f := tvState(t, "cursor=40&cdate=null", ListViewThreads)
+	if f.Cursor != 40 || f.CursorKey != "null" {
+		t.Fatalf("flat view with a cursor: %+v", f)
+	}
+	f = f.WithSort(ListSortDate)
+	if f.Order != ListOrderAsc || f.Cursor != 0 || f.CursorKey != "" {
 		t.Errorf("toggle date in the flat view: %+v", f)
 	}
 	v := page3.WithView(ListViewFlat)
 	if v.View != ListViewFlat || v.Sort != ListSortDate || v.Page != 1 || v.Open != 0 || v.Href() != "/groups/a%22b%3Cc?view=flat" {
 		t.Errorf("WithView(flat): %+v %q", v, v.Href())
+	}
+}
+
+// TestThreadViewExplicitState: an Explicit list state keeps at least ?view= in its URLs when it
+// is the default; a non-default state is unchanged; without Explicit the default is bare.
+func TestThreadViewExplicitState(t *testing.T) {
+	ls := tvState(t, "", ListViewThreads)
+	if got := ls.ArticleHref(5); got != "/groups/a%22b%3Cc/articles/5" {
+		t.Errorf("default ArticleHref = %q, want the bare URL", got)
+	}
+	ls.Explicit = true
+	if got := ls.ArticleHref(5); got != "/groups/a%22b%3Cc/articles/5?view=threads" {
+		t.Errorf("explicit default ArticleHref = %q, want ?view=threads", got)
+	}
+	if got := ls.WithSort(ListSortSubject).ArticleHref(5); got != "/groups/a%22b%3Cc/articles/5?sort=subject" {
+		t.Errorf("explicit non-default ArticleHref = %q, want only ?sort=subject", got)
+	}
+	f := tvState(t, "", ListViewFlat)
+	f.Explicit = true
+	if got := f.Href(); got != "/groups/a%22b%3Cc?view=flat" {
+		t.Errorf("explicit flat default Href = %q, want ?view=flat", got)
 	}
 }
 
