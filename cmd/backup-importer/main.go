@@ -60,8 +60,9 @@ func main() {
 	}
 }
 
-// chunkRows is how many backup article numbers one transaction copies (bounds its memory).
-const chunkRows = 5000
+// chunkRows is how many backup article numbers one transaction copies (bounds its memory); a
+// variable for the tests.
+var chunkRows int64 = 5000
 
 // run copies every selected group of the backup and reports an error if one failed.
 func run(backupDir, dataDir, groupsFlag string) (err error) {

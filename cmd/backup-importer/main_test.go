@@ -273,3 +273,37 @@ func TestCheckPatterns(t *testing.T) {
 		}
 	}
 }
+
+// TestChunkBoundary: with chunks of 2 backup article numbers, 5 backup articles of which 2 are
+// installed already are copied over three chunks: every article once, the new ones numbered
+// densely after the installed ones in the backup's order (the base read again per chunk), the
+// counters right; a rerun changes nothing.
+func TestChunkBoundary(t *testing.T) {
+	if os.Geteuid() < 1000 {
+		t.Skip("OpenDatabase refuses to run with euid < 1000")
+	}
+	database.NO_CACHE_BOOT = true
+	old := chunkRows
+	chunkRows = 2
+	t.Cleanup(func() { chunkRows = old })
+	root := t.TempDir()
+	part, full, data := filepath.Join(root, "part"), filepath.Join(root, "full"), filepath.Join(root, "data")
+	makeBackup(t, part, 2, 4)
+	makeBackup(t, full, 1, 2, 3, 4, 5)
+	install(t, data)
+	if err := run(part, data, ""); err != nil {
+		t.Fatal(err)
+	}
+	if got, want := state(t, data), "1=<a2@x>(body 2) 2=<a4@x>(body 4) count=2 last=2 high=2"; got != want {
+		t.Fatalf("installed: %s, want %s", got, want)
+	}
+	want := "1=<a2@x>(body 2) 2=<a4@x>(body 4) 3=<a1@x>(body 1) 4=<a3@x>(body 3) 5=<a5@x>(body 5) count=5 last=5 high=5"
+	for i := 1; i <= 2; i++ {
+		if err := run(full, data, ""); err != nil {
+			t.Fatal(err)
+		}
+		if got := state(t, data); got != want {
+			t.Errorf("run %d: %s, want %s", i, got, want)
+		}
+	}
+}
