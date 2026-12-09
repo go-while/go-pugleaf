@@ -429,6 +429,36 @@
     // The list state of the list pane as a query: the one of the URL it was loaded with.
     var shownList = listQuery(window.location.href);
 
+    // deepLinkPath returns the path of href when it is a bare article URL (a deep link: its list
+    // is the article's thread, or the flat list at it, not the group list), else ''.
+    function deepLinkPath(href) {
+        var u;
+        try {
+            u = new URL(href, window.location.href);
+        } catch (e) {
+            return '';
+        }
+        return isArticlePath(u.pathname) && listQuery(href) === '' ? u.pathname : '';
+    }
+
+    // The scope of the list pane: the path of the deep link it was loaded with, or '' (a list
+    // loaded with a list state, or from a list URL).
+    var shownDeep = deepLinkPath(window.location.href);
+
+    // deepListShows reports whether the list pane is a deep-link list that holds the article of
+    // the bare article path: the deep link of that path, or one whose rows include its article.
+    function deepListShows(path) {
+        if (!shownDeep) {
+            return false;
+        }
+        if (shownDeep === path) {
+            return true;
+        }
+        var m = /\/articles\/(\d+)$/.exec(path);
+        var list = document.getElementById('pl-list');
+        return !!(m && list && list.querySelector('#article-' + m[1]));
+    }
+
     var PANE_IDS = { list: 'pl-list', article: 'pl-article' };
 
     // History navigations (a row, an article button, a list navigation, back/forward) share
@@ -491,6 +521,7 @@
                 }
                 if (pane === 'list') {
                     shownList = listQuery(href);
+                    shownDeep = deepLinkPath(href);
                     initGrid();
                     var focus = opts.focusId ? document.getElementById(opts.focusId) : null;
                     if (focus) {
@@ -656,9 +687,12 @@
 
     if (document.getElementById('pl-list') && window.history && history.replaceState) {
         history.replaceState({ pl: 'list' }, '');
-        // Back/forward: the list pane reloads when the list state of the URL differs from the
-        // one it shows (or the URL is no article URL), the article pane whenever it is an
-        // article URL or an article is shown. A change of the hash alone is ignored.
+        // Back/forward: the list pane reloads when the list of the URL differs from the one it
+        // shows (or the URL is no article URL), the article pane whenever it is an article URL
+        // or an article is shown. A change of the hash alone is ignored. The list of a bare
+        // article URL is its deep link: kept only when the list pane is a deep-link list that
+        // holds that article (a click to an article of another thread keeps the list; restoring
+        // that URL from history must not).
         window.addEventListener('popstate', function () {
             var href = window.location.href;
             var now = window.location.pathname + window.location.search;
@@ -667,11 +701,12 @@
             }
             shownURL = now;
             if (isArticlePath(window.location.pathname)) {
-                // listQuery form on both sides: a deep link ("") differs from an explicit
-                // default state ("?view=threads").
-                var reloadList = listKey() !== listQuery(href);
+                // With a list state: compared in listQuery form on both sides (an explicit
+                // default state is "?view=threads"; a deep link's thread rows have none).
+                var target = listQuery(href);
+                var reloadList = target === '' ? !deepListShows(window.location.pathname) : listKey() !== target;
                 if (!reloadList) {
-                    shownList = listQuery(href);
+                    shownList = target;
                 }
                 navigate(href, { list: reloadList, article: true, push: false });
                 return;
