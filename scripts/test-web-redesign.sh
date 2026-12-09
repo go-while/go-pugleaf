@@ -566,15 +566,22 @@ w=$(gq "$GDB_T" "SELECT (SELECT count(*) FROM cached_trees) + (SELECT count(*) F
 [ "$w" = 0 ] && pass P04 pages "reader GETs wrote no tree cache rows" || fail P04 pages "reader GETs wrote no tree cache rows" "rows=$w"
 
 # ---------------------------------------------------------------- removed files (wave 4 cleanup)
-removed() { # id url
-  local c
-  c=$(code "$BASE$2")
-  [ "$c" = 404 ] && pass "$1" needs-slice-A "$2 is gone (404)" || fail "$1" needs-slice-A "$2 is gone (404)" "status=$c"
+# A path without a route may first answer the router's trailing-slash 301 (/demo/thread-tree ->
+# /demo/thread-tree/): redirects are followed (at most 3) and the final answer must be 404.
+removed() { # id url [url...]: every url ends in 404
+  local id=$1 u c got="" ok=1
+  shift
+  for u in "$@"; do
+    c=$(code -L --max-redirs 3 "$BASE$u")
+    got="$got $u=$c"
+    [ "$c" = 404 ] || ok=0
+  done
+  [ "$ok" = 1 ] && pass "$id" needs-slice-A "$* gone (final 404)" || fail "$id" needs-slice-A "$* gone (final 404)" "status:$got"
 }
 removed X01 /static/theme-rocksolid.css
 removed X02 /static/js/thread-tree.js
 removed X03 /static/icons.html
-removed X04 /demo/thread-tree
+removed X04 /demo/thread-tree /demo/thread-tree/
 
 # ---------------------------------------------------------------- summary
 stop_server
