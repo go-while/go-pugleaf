@@ -6,6 +6,7 @@ import (
 	"errors"
 	"log"
 	"net/http"
+	"net/url"
 	"strconv"
 
 	"github.com/go-while/go-pugleaf/internal/database"
@@ -106,189 +107,47 @@ func (s *WebServer) handleThreadTreeAPI(c *Context) {
 	c.JSON(http.StatusOK, response)
 }
 
-// threadTreePage displays a thread in tree view format
+// threadTreePage answers the legacy tree view /groups/{group}/tree/{threadRoot} with a
+// permanent redirect to the reader's thread view /groups/{group}/threads/{threadRoot}. The
+// group access check (404) and the number check (400) come first, as before; whether the
+// thread exists (or is hidden) is decided by the thread view, so the redirect itself tells
+// nothing about the root.
 func (s *WebServer) threadTreePage(c *Context) {
 	groupName := c.Param("group")
-	threadRootStr := c.Param("threadRoot")
 
 	// Check if user can access this group (active status + admin bypass)
 	if !s.checkGroupAccess(c, groupName) {
 		return // Error response already sent by checkGroupAccess
 	}
 
-	threadRoot, err := strconv.ParseInt(threadRootStr, 10, 64)
+	threadRoot, err := strconv.ParseInt(c.Param("threadRoot"), 10, 64)
 	if err != nil {
 		s.renderError(c, http.StatusBadRequest, "Invalid Thread", "Invalid thread root parameter")
 		return
 	}
-
-	// Get group database
-	groupDB, err := s.DB.GetGroupDB(groupName)
-	if err != nil {
-		s.renderError(c, http.StatusNotFound, "Group Not Found", "Group not found: "+groupName)
-		return
-	}
-	defer groupDB.Return()
-
-	// Get tree view
-	options := database.TreeViewOptions{
-		MaxDepth:        0,    // No limit
-		CollapseDepth:   3,    // Auto-collapse after depth 3
-		IncludeOverview: true, // Include full overview data
-		SortBy:          "date",
-	}
-
-	treeResponse, err := s.DB.GetThreadTreeView(groupDB, threadRoot, options)
-	if errors.Is(err, database.ErrArticleNotFound) {
-		// Expired, deleted or never stored (crawlers ask for old numbers): not a server error.
-		s.renderError(c, http.StatusNotFound, "Thread Not Found", "This thread does not exist (any more).")
-		return
-	}
-	if err != nil {
-		log.Printf("[WEB]: threadTreePage: GetThreadTreeView(%s/%d): %v", groupName, threadRoot, err)
-		s.renderError(c, http.StatusInternalServerError, "Tree Error", publicErrorDetail)
-		return
-	}
-	// Nodes whose overview did not load are filled from the group DB, so a hidden one renders
-	// as "[hidden article]" for non-admins (the built tree itself is not modified).
-	tree := treeForViewer(treeResponse.Tree, s.treeOverviewFiller(groupDB, true), false, false)
-
-	// Get root article for title
-	rootOverview, err := s.DB.GetOverviewByArticleNum(groupDB, threadRoot)
-	if err != nil {
-		s.renderError(c, http.StatusNotFound, "Article Not Found", "Root article not found")
-		return
-	}
-
-	// A hidden root (D2) shows neither subject nor author to non-admins.
-	showHidden := s.isAdminRequest(c)
-	rootHidden := !showHidden && rootOverview.Hide > 0
-	if rootHidden {
-		rootOverview = &models.Overview{ArticleNum: rootOverview.ArticleNum, Subject: "[hidden article]", Hide: rootOverview.Hide}
-	}
-
-	// Get base template data with authentication context
-	baseData := s.getBaseTemplateData(c, rootOverview.GetCleanSubject()+" - Thread Tree")
-
-	data := H{
-		"Title":               baseData.Title,
-		"CurrentTime":         baseData.CurrentTime,
-		"Port":                baseData.Port,
-		"NNTPtcpPort":         baseData.NNTPtcpPort,
-		"NNTPtlsPort":         baseData.NNTPtlsPort,
-		"GroupCount":          baseData.GroupCount,
-		"User":                baseData.User,
-		"IsAdmin":             baseData.IsAdmin,
-		"AppVersion":          baseData.AppVersion,
-		"RegistrationEnabled": baseData.RegistrationEnabled,
-		"SiteNews":            baseData.SiteNews,
-		"AvailableSections":   baseData.AvailableSections,
-		"AvailableAIModels":   baseData.AvailableAIModels,
-		"Shell":               baseData.Shell,
-		"GroupName":           groupName,
-		"ThreadRoot":          rootOverview,
-		"RootHidden":          rootHidden, // placeholder root: no Message-ID, author, date or article link
-		"TreeHTML":            tree.GetThreadTreeHTMLFor(groupName, showHidden),
-		"TreeStats":           tree.GetTreeStats(),
-		"BuildTime":           treeResponse.BuildTime,
-		"CacheHit":            treeResponse.CacheHit,
-	}
-
-	s.renderPage(c, http.StatusOK, data, "thread-tree.html")
+	c.Redirect(http.StatusMovedPermanently, "/groups/"+url.PathEscape(groupName)+"/threads/"+strconv.FormatInt(threadRoot, 10))
 }
 
-// sectionThreadTreePage displays a thread in tree view format within a section
+// sectionThreadTreePage answers the section tree view /{section}/{group}/tree/{threadRoot}
+// with a permanent redirect to /groups/{group}/threads/{threadRoot}, after the section
+// membership and group checks (404) and the number check (400), as before.
 func (s *WebServer) sectionThreadTreePage(c *Context) {
 	section := c.Param("section")
 	// The group parameter is the full group name, like in the other section routes
 	groupName := c.Param("group")
-	threadRootStr := c.Param("threadRoot")
 
 	// Unknown sections are rejected by sectionValidationMiddleware.
-	// Section + group membership check before opening any group DB
+	// Section + group membership check before anything else
 	if _, ok := s.sectionGroupAllowed(c, section, groupName); !ok {
 		return // Error response already sent by sectionGroupAllowed
 	}
 
-	threadRoot, err := strconv.ParseInt(threadRootStr, 10, 64)
+	threadRoot, err := strconv.ParseInt(c.Param("threadRoot"), 10, 64)
 	if err != nil {
 		s.renderError(c, http.StatusBadRequest, "Invalid Thread", "Invalid thread root parameter")
 		return
 	}
-
-	// Get group database
-	groupDB, err := s.DB.GetGroupDB(groupName)
-	if err != nil {
-		s.renderError(c, http.StatusNotFound, "Group Not Found", "Group not found: "+groupName)
-		return
-	}
-	defer groupDB.Return()
-
-	// Get tree view
-	options := database.TreeViewOptions{
-		MaxDepth:        0,    // No limit
-		CollapseDepth:   3,    // Auto-collapse after depth 3
-		IncludeOverview: true, // Include full overview data
-		SortBy:          "date",
-	}
-
-	treeResponse, err := s.DB.GetThreadTreeView(groupDB, threadRoot, options)
-	if errors.Is(err, database.ErrArticleNotFound) {
-		s.renderError(c, http.StatusNotFound, "Thread Not Found", "This thread does not exist (any more).")
-		return
-	}
-	if err != nil {
-		log.Printf("[WEB]: sectionThreadTreePage: GetThreadTreeView(%s/%s/%d): %v", section, groupName, threadRoot, err)
-		s.renderError(c, http.StatusInternalServerError, "Tree Error", publicErrorDetail)
-		return
-	}
-	// Nodes whose overview did not load are filled from the group DB (see threadTreePage).
-	tree := treeForViewer(treeResponse.Tree, s.treeOverviewFiller(groupDB, true), false, false)
-
-	// Get root article for title
-	rootOverview, err := s.DB.GetOverviewByArticleNum(groupDB, threadRoot)
-	if err != nil {
-		s.renderError(c, http.StatusNotFound, "Article Not Found", "Root article not found")
-		return
-	}
-
-	// A hidden root (D2) shows neither subject nor author to non-admins.
-	showHidden := s.isAdminRequest(c)
-	rootHidden := !showHidden && rootOverview.Hide > 0
-	if rootHidden {
-		rootOverview = &models.Overview{ArticleNum: rootOverview.ArticleNum, Subject: "[hidden article]", Hide: rootOverview.Hide}
-	}
-
-	// Get base template data with authentication context
-	baseData := s.getBaseTemplateData(c, rootOverview.GetCleanSubject()+" - Thread Tree")
-
-	data := H{
-		"Title":               baseData.Title,
-		"CurrentTime":         baseData.CurrentTime,
-		"Port":                baseData.Port,
-		"NNTPtcpPort":         baseData.NNTPtcpPort,
-		"NNTPtlsPort":         baseData.NNTPtlsPort,
-		"GroupCount":          baseData.GroupCount,
-		"User":                baseData.User,
-		"IsAdmin":             baseData.IsAdmin,
-		"AppVersion":          baseData.AppVersion,
-		"RegistrationEnabled": baseData.RegistrationEnabled,
-		"SiteNews":            baseData.SiteNews,
-		"AvailableSections":   baseData.AvailableSections,
-		"AvailableAIModels":   baseData.AvailableAIModels,
-		"Shell":               baseData.Shell,
-		"Section":             section,
-		"Group":               groupName,
-		"GroupName":           groupName,
-		"ThreadRoot":          rootOverview,
-		"RootHidden":          rootHidden, // placeholder root: no Message-ID, author, date or article link
-		"TreeHTML":            tree.GetThreadTreeHTMLFor(groupName, showHidden),
-		"TreeStats":           tree.GetTreeStats(),
-		"BuildTime":           treeResponse.BuildTime,
-		"CacheHit":            treeResponse.CacheHit,
-	}
-
-	s.renderPage(c, http.StatusOK, data, "thread-tree.html")
+	c.Redirect(http.StatusMovedPermanently, "/groups/"+url.PathEscape(groupName)+"/threads/"+strconv.FormatInt(threadRoot, 10))
 }
 
 // threadTreeDemoPage serves the tree view demo page verbatim from the embedded templates.

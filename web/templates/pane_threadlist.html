@@ -1,0 +1,99 @@
+{{/* The list pane of the reader (plan web-redesign). Data: *web.ReaderList (web_readerPage.go).
+     "pane_threadlist" is the whole pane (?pane=list), "pane_threadrows" only the <tbody> elements
+     (?pane=rows), "reader-pager" the pager. Every value is plain text escaped by html/template;
+     the hrefs are built in Go with url.PathEscape and url.Values. Rows keep id="article-N" and
+     each thread is one <tbody id="thread-R"> (the spam and hide handlers redirect to these ids). */}}
+{{define "pane_threadlist"}}
+<div class="pl-list" id="pl-list" data-pl-list>
+    <div class="pl-list-bar">
+        {{- if .Thread}}
+        <a class="pl-btn pl-btn-sm" href="{{.Thread.BackHref}}" data-pl-list-nav><i class="bi bi-arrow-left" aria-hidden="true"></i> Back to the list</a>
+        <h2 class="pl-list-title" title="{{.Thread.Subject}}">{{.Thread.Subject}}</h2>
+        <a class="pl-btn pl-btn-sm" href="{{.Thread.FlatHref}}"><i class="bi bi-file-text" aria-hidden="true"></i> Read whole thread</a>
+        {{- else}}
+        <nav class="pl-seg" aria-label="List view">
+            {{- range .Views}}
+            <a href="{{.Href}}" data-pl-list-nav{{if .Current}} class="active" aria-current="page"{{end}}><i class="bi bi-{{.Icon}}" aria-hidden="true"></i> {{.Label}}</a>
+            {{- end}}
+        </nav>
+        {{- if .ExpandHref}}
+        <a class="pl-btn pl-btn-sm" href="{{.ExpandHref}}" data-pl-list-nav rel="nofollow">{{.ExpandLabel}}</a>
+        {{- end}}
+        {{- with .SortNote}}
+        <span class="pl-list-note">{{.}}</span>
+        {{- end}}
+        {{- end}}
+    </div>
+    {{- with .Notice}}
+    <p class="pl-list-notice" role="note"><i class="bi bi-info-circle" aria-hidden="true"></i> {{.}}</p>
+    {{- end}}
+    <div class="pl-list-scroll">
+        <table class="pl-tree" role="treegrid" aria-label="{{.Label}}" data-pl-treegrid>
+            <thead>
+                <tr role="row">
+                    {{- range .Columns}}
+                    <th scope="col" role="columnheader" class="pl-col-{{.Key}}"{{with .AriaSort}} aria-sort="{{.}}"{{end}}>
+                        {{- if .Href}}<a href="{{.Href}}" data-pl-list-nav rel="nofollow"{{with .Title}} title="{{.}}"{{end}}>{{.Label}}{{if .AriaSort}}<i class="bi bi-caret-{{if eq .AriaSort "ascending"}}up{{else}}down{{end}}-fill" aria-hidden="true"></i>{{end}}</a>
+                        {{- else}}{{.Label}}{{end -}}
+                    </th>
+                    {{- end}}
+                </tr>
+            </thead>
+            {{- template "pane_threadrows" .}}
+        </table>
+        {{- with .Empty}}
+        <p class="pl-empty">{{.}}</p>
+        {{- end}}
+    </div>
+    {{- template "reader-pager" .Pager}}
+</div>
+{{end}}
+
+{{define "pane_threadrows"}}
+{{- $cols := .ColSpan}}
+{{- if .Flat}}
+<tbody id="pl-flat-rows">
+    {{- range .Rows}}{{template "reader-row" .}}{{end}}
+</tbody>
+{{- else}}
+{{- range .Blocks}}
+<tbody id="thread-{{.Root}}" class="pl-thread">
+    {{- range .Rows}}{{template "reader-row" .}}{{end}}
+    {{- if .Note}}
+    <tr class="pl-row-note" role="row" aria-level="2"><td role="gridcell" colspan="{{$cols}}"><i class="bi bi-info-circle" aria-hidden="true"></i> <a href="{{.NoteHref}}">{{.Note}}</a></td></tr>
+    {{- end}}
+</tbody>
+{{- end}}
+{{- end}}
+{{end}}
+
+{{define "reader-row"}}
+<tr id="article-{{.ArticleNum}}" role="row" class="pl-row{{if eq .Depth 0}} pl-row-root{{end}}{{if .Hidden}} pl-row-hidden{{end}}{{if .Selected}} is-selected{{end}}" aria-level="{{.Level}}" aria-posinset="{{.PosInSet}}" aria-setsize="{{.SetSize}}"{{if .HasChildren}} aria-expanded="{{if .Expanded}}true{{else}}false{{end}}"{{end}}{{if .Selected}} aria-selected="true"{{end}}>
+    <td role="gridcell" class="pl-col-subject"><span class="pl-subject-cell">
+        {{- range .Guides}}<span class="pl-guide pl-guide-{{.String}}" aria-hidden="true"></span>{{end}}
+        {{- if .TwistyHref}}<a class="pl-twisty{{if .TwistyOpen}} is-open{{end}}" href="{{.TwistyHref}}" rel="nofollow" data-pl-twisty aria-label="{{if .TwistyOpen}}Collapse thread{{else}}Expand thread{{end}}"><i class="bi bi-chevron-right" aria-hidden="true"></i></a>
+        {{- else if .HasChildren}}<span class="pl-twisty{{if .Expanded}} is-open{{end}}" data-pl-twisty-local aria-hidden="true"><i class="bi bi-chevron-right"></i></span>
+        {{- else}}<span class="pl-twisty pl-twisty-none" aria-hidden="true"></span>{{end}}
+        {{- if .Spam}}<i class="bi bi-flag-fill pl-spam" title="Flagged as spam ({{.Spam}})" aria-hidden="true"></i><span class="visually-hidden">Flagged as spam.</span>{{end}}
+        {{- if .Href}}<a class="pl-subject" href="{{.Href}}">{{.Subject}}</a>{{else}}<span class="pl-subject pl-subject-none">{{.Subject}}</span>{{end}}
+        {{- if and .Hidden .Href}}<span class="pl-badge pl-badge-hidden">hidden</span>{{end -}}
+    </span></td>
+    <td role="gridcell" class="pl-col-from" title="{{.From}}">{{.From}}</td>
+    <td role="gridcell" class="pl-col-date">{{if .DateISO}}<time datetime="{{.DateISO}}">{{.DateText}}</time>{{end}}</td>
+    <td role="gridcell" class="pl-col-lines num"{{if .Bytes}} title="{{.Bytes}} bytes"{{end}}>{{if .Href}}{{.Lines}}{{end}}</td>
+    {{- if .ShowReplies}}
+    <td role="gridcell" class="pl-col-replies num">{{if .Replies}}{{.Replies}}{{end}}</td>
+    {{- end}}
+</tr>
+{{- end}}
+
+{{define "reader-pager"}}
+{{- if .Show}}
+<nav class="pl-pager pl-list-pager" aria-label="List pages">
+    {{- if .FirstHref}}<a href="{{.FirstHref}}" data-pl-list-nav><i class="bi bi-chevron-double-left" aria-hidden="true"></i> First</a>{{else}}<span class="disabled"><i class="bi bi-chevron-double-left" aria-hidden="true"></i> First</span>{{end}}
+    {{- if .PrevHref}}<a href="{{.PrevHref}}" rel="prev" data-pl-list-nav><i class="bi bi-chevron-left" aria-hidden="true"></i> Previous</a>{{end}}
+    {{- with .Label}}<span aria-current="page">{{.}}</span>{{end}}
+    {{- if .NextHref}}<a href="{{.NextHref}}" rel="next" data-pl-list-nav>Next <i class="bi bi-chevron-right" aria-hidden="true"></i></a>{{else}}<span class="disabled">Next <i class="bi bi-chevron-right" aria-hidden="true"></i></span>{{end}}
+</nav>
+{{- end}}
+{{- end}}

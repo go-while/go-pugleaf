@@ -1039,6 +1039,9 @@ var httpxMainRoutes = []string{
 	"GET /demo/thread-tree",
 	"GET /demo/thread-tree/{$}",
 	"GET /api/thread-tree",
+	// setupReaderRoutes (web_readerRoutes.go)
+	"GET /groups/{group}/threads/{threadRoot}",
+	"GET /nav/tree",
 }
 
 // httpxFallbackRoutes are the six section routes, which conflict with the main table.
@@ -1054,9 +1057,10 @@ var httpxFallbackRoutes = []string{
 // TestHttpxProductionRouteTable registers the converted production table (no conflict panic)
 // and checks that representative requests reach the intended pattern.
 func TestHttpxProductionRouteTable(t *testing.T) {
-	// 149 live registrations (setupRoutes also has one commented-out api.GET).
-	if n := len(httpxMainRoutes) + len(httpxFallbackRoutes); n != 149 {
-		t.Errorf("route table has %d registrations, want 149", n)
+	// 151 registrations (setupRoutes also has one commented-out api.GET): 149 of setupRoutes
+	// itself plus the two of setupReaderRoutes.
+	if n := len(httpxMainRoutes) + len(httpxFallbackRoutes); n != 151 {
+		t.Errorf("route table has %d registrations, want 151", n)
 	}
 	r := NewRouter()
 	r.Use(SecureHeaders(SecureConfig{}))
@@ -1089,6 +1093,10 @@ func TestHttpxProductionRouteTable(t *testing.T) {
 		{http.MethodGet, "/hierarchy/a/b/c/d/", 200, "GET /hierarchy/{hierarchy}/{level1}/{level2}/{level3}/{$}"},
 		{http.MethodGet, "/sec/grp/articles/1", 200, "GET /{section}/{group}/articles/{articleNum}"},
 		{http.MethodGet, "/groups/grp/articles/1", 200, "GET /groups/{group}/articles/{articleNum}"},
+		{http.MethodGet, "/groups/grp/threads", 200, "GET /groups/{group}/threads"},
+		{http.MethodGet, "/groups/grp/threads/7", 200, "GET /groups/{group}/threads/{threadRoot}"},
+		{http.MethodGet, "/groups/grp/thread/7", 200, "GET /groups/{group}/thread/{threadRoot}"},
+		{http.MethodGet, "/nav/tree", 200, "GET /nav/tree"},
 		{http.MethodGet, "/static/js/x.js", 200, "GET /static/{filepath...}"},
 		{http.MethodPost, "/aichat/clear/all", 200, "POST /aichat/clear/all"},
 		{http.MethodPost, "/aichat/clear/m", 200, "POST /aichat/clear/{model}"},

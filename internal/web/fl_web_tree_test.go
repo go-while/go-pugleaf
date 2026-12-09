@@ -3,8 +3,8 @@ package web
 // Tests for slice fl-web of plan followup-leftovers, thread tree items:
 //   - /api/thread-tree returns the display From of visible nodes (models.DisplayFrom, the
 //     helper behind PrintSanitized("fromheader") that the HTML tree uses), never the address;
-//   - thread-tree.html shows no Message-ID row, author, date or "View Article" button for the
-//     placeholder of a hidden root;
+//   - the reader's thread view (where the old tree page now redirects) shows nothing of a hidden
+//     root to non-admins (404, like a missing root), and everything to admins;
 //   - a node whose overview does not load is filled from the article's flags: a hidden one
 //     stays hidden for non-admins, a visible one links to its article page and can be hidden
 //     by an admin from there (the hide endpoint works by number).
@@ -176,63 +176,92 @@ func TestFlWebTreeAPIDisplayFrom(t *testing.T) {
 	}
 }
 
-// TestFlWebTreeHiddenRootPlaceholder: the root card of a hidden root shows no Message-ID row,
-// author, date or "View Article" button to non-admins; admins still get all of them.
+// flWebRowTag returns the opening <tr> tag of article n in a reader page, or "".
+func flWebRowTag(body string, n int) string {
+	start := strings.Index(body, fmt.Sprintf(`<tr id="article-%d"`, n))
+	if start < 0 {
+		return ""
+	}
+	end := strings.Index(body[start:], ">")
+	if end < 0 {
+		return ""
+	}
+	return body[start : start+end+1]
+}
+
+// TestFlWebTreeHiddenRootPlaceholder: the old tree pages redirect to the reader's thread view,
+// which shows a hidden root to non-admins neither as a placeholder card nor otherwise: 404 like
+// a missing root, without subject, author, date or article link. Admins get the root row with
+// its subject, author, date and article link, marked hidden.
 func TestFlWebTreeHiddenRootPlaceholder(t *testing.T) {
 	f := adfHideSeed(t)
-	const viewButton = `</i>View Article`
+	thread := "/groups/" + f.group + "/threads/1"
 	articleLink := `href="/groups/` + f.group + `/articles/1"`
 	for _, path := range []string{"/groups/" + f.group + "/tree/1", "/" + f.section + "/" + f.group + "/tree/1"} {
 		rec := w0Do(t, w0Req{Path: path})
-		body := rec.Body.String()
-		if rec.Code != http.StatusOK || !strings.Contains(body, "[hidden article]") {
-			t.Fatalf("anonymous %s = %d, want 200 with the placeholder: %.500s", path, rec.Code, body)
+		if rec.Code != http.StatusMovedPermanently || rec.Header().Get("Location") != thread {
+			t.Fatalf("anonymous %s = %d Location %q, want 301 to %s", path, rec.Code, rec.Header().Get("Location"), thread)
 		}
-		for _, bad := range []string{"Message-ID:", viewButton, articleLink, "<strong>From:</strong>", "<strong>Date:</strong>"} {
-			if strings.Contains(body, bad) {
-				t.Errorf("anonymous %s shows %q for the hidden root placeholder", path, bad)
-			}
+	}
+	rec := w0Do(t, w0Req{Path: thread})
+	body := rec.Body.String()
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("anonymous %s = %d, want 404: %.500s", thread, rec.Code, body)
+	}
+	for _, bad := range []string{articleLink, `id="article-1"`, "Secret", adfHideSecretSubject, f.hiddenMID[1 : len(f.hiddenMID)-1]} {
+		if strings.Contains(body, bad) {
+			t.Errorf("anonymous %s shows %q of the hidden root", thread, bad)
 		}
 	}
 
 	_, adminCookie := w0NewUser(t, true)
-	rec := w0Do(t, w0Req{Path: "/groups/" + f.group + "/tree/1", Cookies: []*http.Cookie{adminCookie}})
-	body := rec.Body.String()
+	rec = w0Do(t, w0Req{Path: thread, Cookies: []*http.Cookie{adminCookie}})
+	body = rec.Body.String()
 	if rec.Code != http.StatusOK {
-		t.Fatalf("admin tree page = %d", rec.Code)
+		t.Fatalf("admin thread view = %d", rec.Code)
 	}
-	for _, want := range []string{"Message-ID:", f.hiddenMID[1 : len(f.hiddenMID)-1], viewButton, articleLink, "<strong>From:</strong>"} {
+	for _, want := range []string{adfHideSecretSubject, articleLink, `<td role="gridcell" class="pl-col-from" title="Secret">Secret</td>`, "<time datetime=", "pl-badge-hidden"} {
 		if !strings.Contains(body, want) {
-			t.Errorf("admin tree page lacks %q for the hidden root", want)
+			t.Errorf("admin thread view lacks %q for the hidden root", want)
 		}
 	}
+	if tag := flWebRowTag(body, 1); !strings.Contains(tag, "pl-row-hidden") {
+		t.Errorf("admin thread view: root row %q is not marked hidden", tag)
+	}
 
-	// A visible root keeps its card.
+	// A visible root is shown to everybody, linked.
 	group := flWebSeed(t, "flwebroot", []flWebArt{{num: 1, mid: flWebMID("root"), subject: "fl web visible root", from: "root <r@test.invalid>", body: "x"}})
-	rec = w0Do(t, w0Req{Path: "/groups/" + group + "/tree/1"})
+	rec = w0Do(t, w0Req{Path: "/groups/" + group + "/threads/1"})
 	body = rec.Body.String()
-	for _, want := range []string{"Message-ID:", viewButton, `href="/groups/` + group + `/articles/1"`} {
+	for _, want := range []string{"fl web visible root", `href="/groups/` + group + `/articles/1"`, `id="article-1"`} {
 		if !strings.Contains(body, want) {
-			t.Errorf("anonymous tree page of a visible root lacks %q", want)
+			t.Errorf("anonymous thread view of a visible root lacks %q", want)
 		}
 	}
 }
 
-// TestFlWebTreeOverviewUnavailable: the tree of articles 1-3 is built and cached, then the
-// overview rows of 2 (hidden) and 3 (visible) stop loading (a "downloaded" value that does not
-// scan; the article row and its flags stay readable). The cached tree still has both nodes.
-// Before the fix both rendered "Unknown Subject" with an article link for everybody, so the
-// hidden one was not hidden and marking one hidden changed nothing in the tree.
+// TestFlWebTreeOverviewUnavailable: the overview rows of 2 (hidden) and 3 (visible) of the
+// thread 1-3 stop loading (a "downloaded" value that does not scan; the article row and its
+// flags stay readable), after /api/thread-tree cached the tree with both nodes. The reader's
+// batched overview read then fails as a whole and falls back to one read per article: the
+// hidden one stays hidden for non-admins, the visible one shows a linked placeholder, and
+// marking it hidden takes effect. (Before the fix the tree rendered "Unknown Subject" with an
+// article link for everybody, so the hidden one was not hidden.)
 func TestFlWebTreeOverviewUnavailable(t *testing.T) {
 	group := flWebSeed(t, "flwebunavail", []flWebArt{
 		{num: 1, mid: flWebMID("root"), subject: "fl web unavail root", from: "root <r@test.invalid>", body: "root"},
 		{num: 2, mid: flWebMID("hidden"), subject: "fl web unavail hidden secret", from: "h <h@test.invalid>", body: "h", hide: 1},
 		{num: 3, mid: flWebMID("visible"), subject: "fl web unavail visible", from: "v <v@test.invalid>", body: "v"},
 	})
-	treePath := "/groups/" + group + "/tree/1"
-	if rec := w0Do(t, w0Req{Path: treePath}); rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "3 nodes") {
-		t.Fatalf("warm-up tree = %d, want 200 with 3 nodes", rec.Code)
+	treePath := "/groups/" + group + "/threads/1"
+	if rec := w0Do(t, w0Req{Path: treePath}); rec.Code != http.StatusOK || flWebRowTag(rec.Body.String(), 3) == "" ||
+		!strings.Contains(rec.Body.String(), "fl web unavail visible") {
+		t.Fatalf("warm-up thread view = %d, want 200 with the three rows", rec.Code)
 	}
+	// The API's tree is built and cached with all nodes before the rows break.
+	lo1CoreSetAPIEnabled(t, "true")
+	flWebTreeAPI(t, group, 1, nil)
+
 	groupDB, err := w0DB(t).GetGroupDB(group)
 	if err != nil {
 		t.Fatalf("GetGroupDB: %v", err)
@@ -242,31 +271,31 @@ func TestFlWebTreeOverviewUnavailable(t *testing.T) {
 		t.Fatalf("break overviews: %v", err)
 	}
 	_, ovErr := w0DB(t).GetOverviewByArticleNum(groupDB, 2)
+	_, batchErr := w0DB(t).GetOverviewsByArticleNums(groupDB, []int64{2, 3})
 	groupDB.Return()
-	if ovErr == nil {
-		t.Fatal("fixture: the overview of article 2 loads, the test would not cover the failure path")
+	if ovErr == nil || batchErr == nil {
+		t.Fatalf("fixture: the overviews of article 2 load (%v / %v), the test would not cover the failure path", ovErr, batchErr)
 	}
 
 	link := func(n int) string { return fmt.Sprintf(`href="/groups/%s/articles/%d"`, group, n) }
-	hiddenNode := func(n int) string { return fmt.Sprintf(`tree-node-hidden" data-article-num="%d"`, n) }
+	hiddenRow := func(body string, n int) bool { return strings.Contains(flWebRowTag(body, n), "pl-row-hidden") }
 
 	rec := w0Do(t, w0Req{Path: treePath})
 	body := rec.Body.String()
 	if rec.Code != http.StatusOK {
-		t.Fatalf("anonymous tree = %d", rec.Code)
+		t.Fatalf("anonymous thread view = %d", rec.Code)
 	}
-	if !strings.Contains(body, hiddenNode(2)) || strings.Contains(body, link(2)) {
+	if !hiddenRow(body, 2) || strings.Contains(body, link(2)) {
 		t.Errorf("anonymous: hidden article 2 without overview is not rendered hidden (or still linked)")
 	}
 	if strings.Contains(body, "fl web unavail hidden secret") || strings.Contains(body, "Unknown Subject") {
-		t.Errorf("anonymous tree shows the hidden subject or an Unknown Subject node")
+		t.Errorf("anonymous thread view shows the hidden subject or an Unknown Subject node")
 	}
-	if !strings.Contains(body, treeOverviewUnavailable) || !strings.Contains(body, link(3)) {
+	if !strings.Contains(body, treeOverviewUnavailable) || !strings.Contains(body, link(3)) || hiddenRow(body, 3) {
 		t.Errorf("anonymous: visible article 3 without overview lacks the placeholder or its link")
 	}
 
 	// The API: no overview for the hidden node, the placeholder for the visible one.
-	lo1CoreSetAPIEnabled(t, "true")
 	root, _ := flWebTreeAPI(t, group, 1, nil)
 	if n := flWebChild(t, root, 2); n.Overview != nil {
 		t.Errorf("anonymous API: hidden node 2 has an overview %+v", n.Overview)
@@ -282,7 +311,7 @@ func TestFlWebTreeOverviewUnavailable(t *testing.T) {
 	rec = w0Do(t, w0Req{Path: treePath, Cookies: admin})
 	body = rec.Body.String()
 	if strings.Contains(body, "[hidden article]") || !strings.Contains(body, link(2)) || !strings.Contains(body, link(3)) {
-		t.Errorf("admin tree: want both nodes as linked placeholders: %.3000s", body)
+		t.Errorf("admin thread view: want both nodes as linked placeholders: %.3000s", body)
 	}
 	if rec := w0Do(t, w0Req{Path: "/groups/" + group + "/articles/3", Cookies: admin}); rec.Code != http.StatusOK {
 		t.Fatalf("admin article page of node 3 = %d, want 200", rec.Code)
@@ -296,7 +325,7 @@ func TestFlWebTreeOverviewUnavailable(t *testing.T) {
 		}
 	}
 	body = w0Do(t, w0Req{Path: treePath}).Body.String()
-	if !strings.Contains(body, hiddenNode(3)) || strings.Contains(body, link(3)) {
+	if !hiddenRow(body, 3) || strings.Contains(body, link(3)) {
 		t.Errorf("anonymous: article 3 hidden by the admin is still shown as visible")
 	}
 }
