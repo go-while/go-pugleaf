@@ -307,7 +307,30 @@ func TestAdminBulkSettingsTemplate(t *testing.T) {
 			t.Errorf("settings block offers %q, which the bulk route rejects", unwanted)
 		}
 	}
-	if !strings.Contains(body, "settings.hidden = count === 0;") {
+	if !strings.Contains(body, "document.getElementById('bulkSettings')") || !strings.Contains(body, "settings.hidden =") {
 		t.Error("the script does not hide the settings block while nothing is selected")
+	}
+
+	// Enter in a settings field submits the form through its default button, the first submit
+	// button in tree order: that must be the settings action, not Enable Selected.
+	i := strings.Index(form, `type="submit"`)
+	if i < 0 {
+		t.Fatal("the bulk form has no submit button")
+	}
+	start := strings.LastIndex(form[:i], "<button")
+	end := strings.Index(form[i:], ">")
+	if start < 0 || end < 0 {
+		t.Fatalf("cannot isolate the first submit button: %.200q", form[i:])
+	}
+	first := form[start : i+end]
+	if !strings.Contains(first, `formaction="/admin/newsgroups/bulk-settings?tab=newsgroups"`) ||
+		!strings.Contains(first, `value="settings"`) {
+		t.Errorf("the default (first) submit button of the bulk form is not the settings action: %q", first)
+	}
+	// It must stay rendered (some browsers skip a non-rendered default button): visually
+	// hidden, never the hidden attribute or display:none.
+	rest := strings.NewReplacer(`class="visually-hidden"`, "", `aria-hidden="true"`, "").Replace(first)
+	if !strings.Contains(first, `class="visually-hidden"`) || strings.Contains(rest, "hidden") || strings.Contains(rest, "display") {
+		t.Errorf("the default button must be visually hidden but rendered: %q", first)
 	}
 }

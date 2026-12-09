@@ -52,6 +52,11 @@
       <!-- Bulk Actions -->
       <div class="pl-panel-body adm-bulk">
               <form method="POST" id="bulkActionsForm">
+              <!-- Default button: Enter in a settings field submits the settings, not the first visible
+                   button (Enable). It must stay rendered, so it is visually hidden, not display:none. -->
+              <button type="submit" name="action" value="settings" class="visually-hidden" tabindex="-1" aria-hidden="true"
+                      formaction="/admin/newsgroups/bulk-settings?tab=newsgroups"
+                      onclick="return confirmBulkAction('settings')">Apply settings to selected</button>
               {{if .NewsgroupSearch}}
               <input type="hidden" name="search" value="{{.NewsgroupSearch}}">
               {{end}}
