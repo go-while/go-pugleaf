@@ -1,0 +1,555 @@
+package database
+
+// Tests for thread_list.go (plan web-redesign, slice threadlist-core). Identifiers use the
+// tl/TestThreadList prefixes.
+
+import (
+	"database/sql"
+	"errors"
+	"fmt"
+	"reflect"
+	"sort"
+	"strings"
+	"testing"
+	"time"
+)
+
+// tlArt is one article row of a tl test group. date "" stores the default tlBaseDate.
+type tlArt struct {
+	num  int64
+	date string
+	refs string
+	hide int
+}
+
+const tlBaseDate = "2026-10-01 12:00:00"
+
+// tlGroup opens a fresh group database (returned on cleanup).
+func tlGroup(t *testing.T) (*Database, *GroupDB) {
+	t.Helper()
+	db := w0DB(t)
+	gdb, err := db.GetGroupDB(w0Name("tl.grp"))
+	if err != nil {
+		t.Fatalf("GetGroupDB: %v", err)
+	}
+	t.Cleanup(gdb.Return)
+	return db, gdb
+}
+
+func tlMID(num int64) string { return fmt.Sprintf("<tl%d@test>", num) }
+
+// tlInsertArts inserts arts in one transaction; message-id <tlN@test>, subject "tl N".
+func tlInsertArts(t *testing.T, gdb *GroupDB, arts []tlArt) {
+	t.Helper()
+	err := RetryableTransactionExec(gdb.DB, func(tx *sql.Tx) error {
+		stmt, err := tx.Prepare(`INSERT INTO articles (article_num, message_id, subject, from_header, date_sent,
+			date_string, "references", bytes, lines, reply_count, path, headers_json, body_text, downloaded, spam, hide)
+			VALUES (?, ?, ?, ?, ?, '', ?, 100, 3, 0, 'not-for-mail', '', '', 1, 0, ?)`)
+		if err != nil {
+			return err
+		}
+		defer stmt.Close()
+		for _, a := range arts {
+			date := a.date
+			if date == "" {
+				date = tlBaseDate
+			}
+			if _, err := stmt.Exec(a.num, tlMID(a.num), fmt.Sprintf("tl %d", a.num), fmt.Sprintf("Tl %d <tl%d@example.invalid>", a.num, a.num),
+				date, a.refs, a.hide); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("insert articles: %v", err)
+	}
+}
+
+// tlInsertThread writes the threads rows (root row child = root, every child a direct reply)
+// and the thread_cache row of one thread. list is child_articles verbatim.
+func tlInsertThread(t *testing.T, gdb *GroupDB, root int64, children []int64, list, lastActivity string, messageCount int) {
+	t.Helper()
+	if _, err := RetryableExec(gdb.DB, `INSERT INTO threads (root_article, parent_article, child_article, depth, thread_order) VALUES (?, NULL, ?, 0, 0)`, root, root); err != nil {
+		t.Fatalf("insert thread root %d: %v", root, err)
+	}
+	for _, c := range children {
+		if _, err := RetryableExec(gdb.DB, `INSERT INTO threads (root_article, parent_article, child_article, depth, thread_order) VALUES (?, ?, ?, 1, 0)`, root, root, c); err != nil {
+			t.Fatalf("insert thread child %d: %v", c, err)
+		}
+	}
+	if _, err := RetryableExec(gdb.DB, `INSERT INTO thread_cache (thread_root, root_date, message_count, child_articles, last_child_number, last_activity)
+		VALUES (?, ?, ?, ?, ?, ?)`, root, tlBaseDate, messageCount, list, root, lastActivity); err != nil {
+		t.Fatalf("insert thread_cache %d: %v", root, err)
+	}
+}
+
+// tlSeedThreads builds four threads; root 4 is hidden.
+//
+//	root 1: children 5,6     last 10-03  count 3
+//	root 2: child 7          last 10-05  count 2
+//	root 3: children 8,9,10  last 10-01  count 4
+//	root 4 (hidden): none    last 10-09  count 1
+func tlSeedThreads(t *testing.T, gdb *GroupDB) {
+	t.Helper()
+	var arts []tlArt
+	for n := int64(1); n <= 10; n++ {
+		a := tlArt{num: n}
+		switch n {
+		case 4:
+			a.hide = 1
+		case 5, 6:
+			a.refs = tlMID(1)
+		case 7:
+			a.refs = tlMID(2)
+		case 8, 9, 10:
+			a.refs = tlMID(3)
+		}
+		arts = append(arts, a)
+	}
+	tlInsertArts(t, gdb, arts)
+	tlInsertThread(t, gdb, 1, []int64{5, 6}, "5,6", "2026-10-03 00:00:00", 3)
+	tlInsertThread(t, gdb, 2, []int64{7}, "7", "2026-10-05 00:00:00", 2)
+	tlInsertThread(t, gdb, 3, []int64{8, 9, 10}, "8,9,10", "2026-10-01 00:00:00", 4)
+	tlInsertThread(t, gdb, 4, nil, "", "2026-10-09 00:00:00", 1)
+}
+
+func tlRoots(p *ThreadRootsPage) []int64 {
+	out := make([]int64, 0, len(p.Entries))
+	for _, e := range p.Entries {
+		out = append(out, e.Root.ArticleNum)
+	}
+	return out
+}
+
+func TestThreadListRootsPageSorts(t *testing.T) {
+	db, gdb := tlGroup(t)
+	tlSeedThreads(t, gdb)
+
+	for _, tc := range []struct {
+		sort string
+		desc bool
+		want []int64
+	}{
+		{ThreadSortActivity, true, []int64{2, 1, 3}},
+		{ThreadSortActivity, false, []int64{3, 1, 2}},
+		{ThreadSortReplies, true, []int64{3, 1, 2}},
+		{ThreadSortReplies, false, []int64{2, 1, 3}},
+	} {
+		p, err := db.GetThreadRootsPage(gdb, tc.sort, tc.desc, 0, 10)
+		if err != nil {
+			t.Fatalf("%s desc=%v: %v", tc.sort, tc.desc, err)
+		}
+		if got := tlRoots(p); !reflect.DeepEqual(got, tc.want) {
+			t.Errorf("%s desc=%v: roots %v, want %v", tc.sort, tc.desc, got, tc.want)
+		}
+		if p.FromMemory || p.Total != 4 || p.Offset != 0 || p.Limit != 10 {
+			t.Errorf("%s desc=%v: FromMemory %v Total %d Offset %d Limit %d, want false 4 0 10", tc.sort, tc.desc, p.FromMemory, p.Total, p.Offset, p.Limit)
+		}
+	}
+
+	p, err := db.GetThreadRootsPage(gdb, ThreadSortActivity, true, 0, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	byRoot := map[int64]*ThreadRootEntry{}
+	for _, e := range p.Entries {
+		byRoot[e.Root.ArticleNum] = e
+	}
+	if e := byRoot[3]; e == nil {
+		t.Errorf("root 3 missing")
+	} else if e.Replies != 3 || e.MessageCount != 4 || e.Root.Subject != "tl 3" || e.Root.MessageID != tlMID(3) ||
+		e.LastActivity.Format(dbDateFormat) != "2026-10-01 00:00:00" || e.Root.DateSent.Format(dbDateFormat) != tlBaseDate {
+		t.Errorf("entry of root 3 = %+v (root %+v)", e, e.Root)
+	}
+
+	// Window: offset/limit and their clamps.
+	if p, err = db.GetThreadRootsPage(gdb, ThreadSortActivity, true, 1, 1); err != nil || !reflect.DeepEqual(tlRoots(p), []int64{1}) {
+		t.Errorf("offset 1 limit 1: %v %v, want [1]", tlRoots(p), err)
+	}
+	if p, err = db.GetThreadRootsPage(gdb, ThreadSortActivity, true, -5, 0); err != nil || p.Offset != 0 || p.Limit != ThreadRootsDefaultLimit || len(p.Entries) != 3 {
+		t.Errorf("offset -5 limit 0: %+v %v", p, err)
+	}
+	if p, err = db.GetThreadRootsPage(gdb, ThreadSortReplies, true, 1<<40, 1<<20); err != nil || p.Offset != ThreadRootsMaxOffset || p.Limit != ThreadRootsMaxLimit || len(p.Entries) != 0 {
+		t.Errorf("huge offset and limit: %+v %v", p, err)
+	}
+	if _, err = db.GetThreadRootsPage(gdb, "subject", true, 0, 10); !errors.Is(err, ErrUnknownThreadSort) {
+		t.Errorf("unknown sort: err %v, want ErrUnknownThreadSort", err)
+	}
+}
+
+// tlSetMem installs a MemThreadCache window for the group and removes it on cleanup.
+func tlSetMem(t *testing.T, db *Database, group string, gc *MemGroupThreadCache) {
+	t.Helper()
+	db.MemThreadCache.mux.Lock()
+	db.MemThreadCache.Groups[group] = gc
+	db.MemThreadCache.mux.Unlock()
+	t.Cleanup(func() { db.MemThreadCache.InvalidateGroup(group) })
+}
+
+func TestThreadListRootsPageMemCache(t *testing.T) {
+	db, gdb := tlGroup(t)
+	if db.MemThreadCache == nil {
+		t.Skip("MemThreadCache disabled (NO_CACHE_BOOT)")
+	}
+	tlSeedThreads(t, gdb)
+	meta := map[int64]*ThreadCacheEntry{
+		1: {ThreadRoot: 1, MessageCount: 3, ChildArticles: "5,6"},
+		2: {ThreadRoot: 2, MessageCount: 2, ChildArticles: "7"},
+		3: {ThreadRoot: 3, MessageCount: 4, ChildArticles: "8,9,10"},
+		4: {ThreadRoot: 4, MessageCount: 1, ChildArticles: ""},
+	}
+	// An order the database would not produce, so a memory hit is visible; root 4 was hidden
+	// after the cache was filled and must be left out.
+	gc := &MemGroupThreadCache{Expiry: time.Now().Add(time.Hour), CountThreads: 4, ThreadRoots: []int64{3, 4, 1, 2}, ThreadMeta: meta}
+	tlSetMem(t, db, gdb.Newsgroup, gc)
+
+	p, err := db.GetThreadRootsPage(gdb, ThreadSortActivity, true, 0, 3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !p.FromMemory || !reflect.DeepEqual(tlRoots(p), []int64{3, 1}) || p.Total != 4 {
+		t.Fatalf("memory page: FromMemory %v roots %v total %d, want true [3 1] 4", p.FromMemory, tlRoots(p), p.Total)
+	}
+	if p.Entries[0].Replies != 3 || p.Entries[0].MessageCount != 4 {
+		t.Errorf("memory entry of root 3: %+v", p.Entries[0])
+	}
+
+	// Pages the memory cache must not serve fall back to the index.
+	for name, call := range map[string]func() (*ThreadRootsPage, error){
+		"beyond window": func() (*ThreadRootsPage, error) { return db.GetThreadRootsPage(gdb, ThreadSortActivity, true, 0, 10) },
+		"ascending":     func() (*ThreadRootsPage, error) { return db.GetThreadRootsPage(gdb, ThreadSortActivity, false, 0, 2) },
+		"replies":       func() (*ThreadRootsPage, error) { return db.GetThreadRootsPage(gdb, ThreadSortReplies, true, 0, 2) },
+	} {
+		p, err := call()
+		if err != nil || p.FromMemory {
+			t.Errorf("%s: FromMemory %v err %v, want an index page", name, p != nil && p.FromMemory, err)
+		}
+	}
+	db.MemThreadCache.mux.Lock()
+	gc.CacheWindowOffset = 50
+	db.MemThreadCache.mux.Unlock()
+	if p, err := db.GetThreadRootsPage(gdb, ThreadSortActivity, true, 0, 2); err != nil || p.FromMemory || !reflect.DeepEqual(tlRoots(p), []int64{2, 1}) {
+		t.Errorf("window not at offset 0: %+v %v, want index page [2 1]", p, err)
+	}
+	db.MemThreadCache.mux.Lock()
+	gc.CacheWindowOffset = 0
+	gc.Expiry = time.Now().Add(-time.Second)
+	db.MemThreadCache.mux.Unlock()
+	if p, err := db.GetThreadRootsPage(gdb, ThreadSortActivity, true, 0, 2); err != nil || p.FromMemory {
+		t.Errorf("expired cache: %+v %v, want index page", p, err)
+	}
+}
+
+// TestThreadListEmptyThreadTables: a -no-threading group has articles but no thread rows.
+func TestThreadListEmptyThreadTables(t *testing.T) {
+	db, gdb := tlGroup(t)
+	tlInsertArts(t, gdb, []tlArt{{num: 1}, {num: 2}, {num: 3}})
+
+	for _, s := range []string{ThreadSortActivity, ThreadSortReplies} {
+		p, err := db.GetThreadRootsPage(gdb, s, true, 0, 50)
+		if err != nil || p.Total != 0 || len(p.Entries) != 0 || p.Entries == nil {
+			t.Errorf("%s: %+v %v, want an empty page", s, p, err)
+		}
+	}
+	lists, err := db.GetThreadChildLists(gdb, []int64{1, 2, 3}, 0)
+	if err != nil || len(lists) != 0 {
+		t.Errorf("GetThreadChildLists: %v %v, want empty", lists, err)
+	}
+	if root, found, err := db.GetThreadRootOf(gdb, 2); err != nil || found || root != 0 {
+		t.Errorf("GetThreadRootOf: %d %v %v, want not found", root, found, err)
+	}
+	ovs, more, err := db.GetOverviewsByDatePage(gdb, time.Time{}, 0, 10, false)
+	if err != nil || more || len(ovs) != 3 {
+		t.Errorf("GetOverviewsByDatePage: %d rows more=%v %v, want 3 rows", len(ovs), more, err)
+	}
+}
+
+func TestThreadListChildLists(t *testing.T) {
+	db, gdb := tlGroup(t)
+	tlSeedThreads(t, gdb)
+	tlInsertArts(t, gdb, []tlArt{{num: 11}, {num: 12}, {num: 20}})
+	tlInsertThread(t, gdb, 20, nil, "11, 11,abc,,20,12", "2026-10-02 00:00:00", 3)
+
+	lists, err := db.GetThreadChildLists(gdb, []int64{1, 3, 4, 20, 99, 3, 0, -1}, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := map[int64]ThreadChildList{
+		1:  {Children: []int64{5, 6}, Count: 2},
+		3:  {Children: []int64{8, 9, 10}, Count: 3},
+		4:  {Children: []int64{}, Count: 0},
+		20: {Children: []int64{11, 12}, Count: 6}, // Count counts the stored entries
+	}
+	if len(lists) != len(want) {
+		t.Fatalf("got roots %v, want %d entries (no 99)", lists, len(want))
+	}
+	for root, w := range want {
+		got := lists[root]
+		if got == nil || !reflect.DeepEqual(*got, w) {
+			t.Errorf("root %d: %+v, want %+v", root, got, w)
+		}
+	}
+
+	// The length cut-off: "8,9,10" is 6 bytes.
+	if lists, err = db.GetThreadChildLists(gdb, []int64{1, 3}, 5); err != nil {
+		t.Fatal(err)
+	}
+	if got := lists[3]; got == nil || !got.TooLong || got.Children != nil || got.Count != 3 {
+		t.Errorf("root 3 over the cut-off: %+v, want TooLong, no children, Count 3", got)
+	}
+	if got := lists[1]; got == nil || got.TooLong || !reflect.DeepEqual(got.Children, []int64{5, 6}) {
+		t.Errorf("root 1 under the cut-off: %+v", got)
+	}
+	if lists, err = db.GetThreadChildLists(gdb, []int64{3}, 6); err != nil || lists[3] == nil || lists[3].TooLong {
+		t.Errorf("root 3 at exactly the cut-off: %+v %v, want loaded", lists[3], err)
+	}
+
+	many := make([]int64, ThreadRootsMaxLimit+1)
+	for i := range many {
+		many[i] = int64(i + 1)
+	}
+	if _, err := db.GetThreadChildLists(gdb, many, 0); !errors.Is(err, ErrTooManyArticleNums) {
+		t.Errorf("%d roots: err %v, want ErrTooManyArticleNums", len(many), err)
+	}
+}
+
+func TestThreadListOverviewsByNums(t *testing.T) {
+	db, gdb := tlGroup(t)
+	const n = 3*OverviewsByNumsChunk + 7 // four IN lists
+	arts := make([]tlArt, 0, n)
+	for i := int64(1); i <= n; i++ {
+		a := tlArt{num: i}
+		if i == 600 {
+			a.hide = 2
+		}
+		arts = append(arts, a)
+	}
+	tlInsertArts(t, gdb, arts)
+
+	req := []int64{0, -3, 5, 5}
+	for i := int64(1); i <= n+10; i++ {
+		req = append(req, i)
+	}
+	ovs, err := db.GetOverviewsByArticleNums(gdb, req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(ovs) != n {
+		t.Fatalf("got %d overviews, want %d", len(ovs), n)
+	}
+	for i := int64(1); i <= n; i++ {
+		o := ovs[i]
+		if o == nil || o.ArticleNum != i || o.MessageID != tlMID(i) || o.Subject != fmt.Sprintf("tl %d", i) || o.Lines != 3 || o.Bytes != 100 {
+			t.Fatalf("overview %d = %+v", i, o)
+		}
+	}
+	if ovs[600].Hide != 2 {
+		t.Errorf("hidden article 600: Hide %d, want 2 (hidden rows are returned)", ovs[600].Hide)
+	}
+	if empty, err := db.GetOverviewsByArticleNums(gdb, nil); err != nil || len(empty) != 0 {
+		t.Errorf("no numbers: %v %v", empty, err)
+	}
+	tooMany := make([]int64, OverviewsByNumsMax+1)
+	for i := range tooMany {
+		tooMany[i] = int64(i + 1)
+	}
+	if _, err := db.GetOverviewsByArticleNums(gdb, tooMany); !errors.Is(err, ErrTooManyArticleNums) {
+		t.Errorf("%d numbers: err %v, want ErrTooManyArticleNums", len(tooMany), err)
+	}
+}
+
+func TestThreadListDatePage(t *testing.T) {
+	db, gdb := tlGroup(t)
+	dates := map[int64]string{
+		1: "2026-10-01 00:00:00",
+		2: "2026-10-02 00:00:00",
+		3: "2026-10-02 00:00:00",
+		4: "2026-10-02 00:00:00",
+		5: "2026-10-03 00:00:00",
+		6: "2026-09-01 00:00:00",
+		7: "2026-10-04 00:00:00", // hidden
+		8: "2026-10-03 00:00:00",
+		9: "2026-10-02 00:00:00",
+	}
+	var arts []tlArt
+	for num, d := range dates {
+		a := tlArt{num: num, date: d}
+		if num == 7 {
+			a.hide = 1
+		}
+		arts = append(arts, a)
+	}
+	tlInsertArts(t, gdb, arts)
+
+	var visible []int64
+	for num := range dates {
+		if num != 7 {
+			visible = append(visible, num)
+		}
+	}
+	wantDesc := append([]int64(nil), visible...)
+	sort.Slice(wantDesc, func(i, j int) bool {
+		a, b := wantDesc[i], wantDesc[j]
+		if dates[a] != dates[b] {
+			return dates[a] > dates[b]
+		}
+		return a < b
+	})
+	wantAsc := make([]int64, len(wantDesc))
+	for i, num := range wantDesc {
+		wantAsc[len(wantDesc)-1-i] = num
+	}
+
+	for _, asc := range []bool{false, true} {
+		want := wantDesc
+		if asc {
+			want = wantAsc
+		}
+		for _, limit := range []int{1, 2, 3, 100} {
+			var got []int64
+			var cursorDate time.Time
+			var cursorNum int64
+			for pages := 0; ; pages++ {
+				if pages > len(want)+1 {
+					t.Fatalf("asc=%v limit %d: no end after %d pages (got %v)", asc, limit, pages, got)
+				}
+				ovs, more, err := db.GetOverviewsByDatePage(gdb, cursorDate, cursorNum, limit, asc)
+				if err != nil {
+					t.Fatalf("asc=%v limit %d: %v", asc, limit, err)
+				}
+				if len(ovs) > limit || (more && len(ovs) != limit) {
+					t.Fatalf("asc=%v limit %d: page of %d rows, more=%v", asc, limit, len(ovs), more)
+				}
+				for _, o := range ovs {
+					got = append(got, o.ArticleNum)
+					if o.DateSent.Format(dbDateFormat) != dates[o.ArticleNum] {
+						t.Fatalf("article %d: date %v, want %s", o.ArticleNum, o.DateSent, dates[o.ArticleNum])
+					}
+				}
+				if !more {
+					break
+				}
+				last := ovs[len(ovs)-1]
+				cursorDate, cursorNum = last.DateSent, last.ArticleNum
+			}
+			if !reflect.DeepEqual(got, want) {
+				t.Errorf("asc=%v limit %d: %v, want %v", asc, limit, got, want)
+			}
+		}
+	}
+
+	if ovs, _, err := db.GetOverviewsByDatePage(gdb, time.Time{}, 0, 0, false); err != nil || len(ovs) != len(visible) {
+		t.Errorf("limit 0 (default): %d rows %v", len(ovs), err)
+	}
+}
+
+func TestThreadListRootOfAndAdjacent(t *testing.T) {
+	db, gdb := tlGroup(t)
+	tlSeedThreads(t, gdb)
+
+	for _, tc := range []struct {
+		num   int64
+		root  int64
+		found bool
+	}{{7, 2, true}, {2, 2, true}, {10, 3, true}, {99, 0, false}, {0, 0, false}} {
+		root, found, err := db.GetThreadRootOf(gdb, tc.num)
+		if err != nil || root != tc.root || found != tc.found {
+			t.Errorf("GetThreadRootOf(%d) = %d %v %v, want %d %v", tc.num, root, found, err, tc.root, tc.found)
+		}
+	}
+
+	// Article 4 is hidden.
+	for _, tc := range []struct{ num, prev, next int64 }{
+		{5, 3, 6}, {4, 3, 5}, {3, 2, 5}, {1, 0, 2}, {10, 9, 0}, {50, 10, 0},
+	} {
+		prev, next, err := db.GetAdjacentArticleNums(gdb, tc.num)
+		if err != nil || prev != tc.prev || next != tc.next {
+			t.Errorf("GetAdjacentArticleNums(%d) = %d %d %v, want %d %d", tc.num, prev, next, err, tc.prev, tc.next)
+		}
+	}
+}
+
+// TestThreadListBuildTreeNoWrites builds a tree the way the reader does (child list, batched
+// overviews, BuildThreadTreeFromOverviews) and checks that nothing was cached on disk.
+func TestThreadListBuildTreeNoWrites(t *testing.T) {
+	db, gdb := tlGroup(t)
+	tlSeedThreads(t, gdb)
+	lists, err := db.GetThreadChildLists(gdb, []int64{3}, 0)
+	if err != nil || lists[3] == nil {
+		t.Fatalf("child lists: %v %v", lists, err)
+	}
+	ovs, err := db.GetOverviewsByArticleNums(gdb, append([]int64{3}, lists[3].Children...))
+	if err != nil {
+		t.Fatal(err)
+	}
+	tree, err := BuildThreadTreeFromOverviews(3, ovs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if tree.TotalNodes != 4 || len(tree.RootNode.Children) != 3 || tree.RootNode.Children[0].ArticleNum != 8 {
+		t.Errorf("tree: %d nodes, root children %d", tree.TotalNodes, len(tree.RootNode.Children))
+	}
+	for _, table := range []string{"cached_trees", "tree_stats"} {
+		var n int
+		if err := RetryableQueryRowScan(gdb.DB, "SELECT COUNT(*) FROM "+table, nil, &n); err != nil || n != 0 {
+			t.Errorf("%s: %d rows %v, want 0 (no writes during reads)", table, n, err)
+		}
+	}
+	delete(ovs, 3)
+	if _, err := BuildThreadTreeFromOverviews(3, ovs); !errors.Is(err, ErrArticleNotFound) {
+		t.Errorf("missing root: err %v, want ErrArticleNotFound", err)
+	}
+}
+
+// tlFullScan reports a plan step that scans a table without an index.
+func tlFullScan(plan string) bool {
+	for _, step := range strings.Split(plan, " | ") {
+		if strings.HasPrefix(step, "SCAN ") && !strings.Contains(step, " USING ") && step != "SCAN CONSTANT ROW" {
+			return true
+		}
+	}
+	return false
+}
+
+// TestThreadListQueryPlans: every thread list query runs on its index, without a sort step
+// (a temp B-tree would read the whole group before the LIMIT applies) and without full scans.
+// The queries are built by the same functions the code runs.
+func TestThreadListQueryPlans(t *testing.T) {
+	_, gdb := tlGroup(t)
+	tlSeedThreads(t, gdb)
+	d := "2026-10-01 00:00:00"
+	for _, tc := range []struct {
+		name  string
+		q     string
+		args  []interface{}
+		wants []string
+	}{
+		{"roots activity desc", threadRootsQuery(ThreadSortActivity, true), []interface{}{50, 0}, []string{"idx_thread_cache_last_activity", "INTEGER PRIMARY KEY"}},
+		{"roots activity asc", threadRootsQuery(ThreadSortActivity, false), []interface{}{50, 0}, []string{"idx_thread_cache_last_activity", "INTEGER PRIMARY KEY"}},
+		{"roots replies desc", threadRootsQuery(ThreadSortReplies, true), []interface{}{50, 0}, []string{"idx_thread_cache_message_count", "INTEGER PRIMARY KEY"}},
+		{"roots replies asc", threadRootsQuery(ThreadSortReplies, false), []interface{}{50, 0}, []string{"idx_thread_cache_message_count", "INTEGER PRIMARY KEY"}},
+		{"child lists", threadChildListsQuery(3), []interface{}{100, 100, 1, 2, 3}, []string{"INTEGER PRIMARY KEY"}},
+		{"overviews by nums", overviewsByNumsQuery(3), []interface{}{1, 2, 3}, []string{"INTEGER PRIMARY KEY"}},
+		{"date desc first", datePageQuery(false, false), []interface{}{101}, []string{"idx_articles_hide_date"}},
+		{"date asc first", datePageQuery(true, false), []interface{}{101}, []string{"idx_articles_hide_date"}},
+		{"date desc cursor", datePageQuery(false, true), []interface{}{d, d, 5, 101}, []string{"idx_articles_hide_date"}},
+		{"date asc cursor", datePageQuery(true, true), []interface{}{d, d, 5, 101}, []string{"idx_articles_hide_date"}},
+		{"thread root of", query_threadRootOf, []interface{}{7}, []string{"idx_threads_child"}},
+		{"adjacent", query_adjacentArticleNums, []interface{}{5, 5}, nil},
+	} {
+		plan := w2DBPerfPlan(t, gdb.DB, tc.q, tc.args...)
+		t.Logf("%s: %s", tc.name, plan)
+		for _, w := range tc.wants {
+			if !strings.Contains(plan, w) {
+				t.Errorf("%s: plan %q does not use %s", tc.name, plan, w)
+			}
+		}
+		if strings.Contains(plan, "TEMP B-TREE") {
+			t.Errorf("%s: plan %q sorts in a temp B-tree", tc.name, plan)
+		}
+		if tlFullScan(plan) {
+			t.Errorf("%s: plan %q has a full scan", tc.name, plan)
+		}
+	}
+}
