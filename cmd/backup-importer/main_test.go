@@ -233,7 +233,8 @@ func TestCopy(t *testing.T) {
 
 // TestWALBackup: the names in the backup's main database are read also when they are only in its
 // -wal; a group database with a pending -wal is refused (the run fails, the other groups are
-// copied, the refused group is not created); the backup files stay unchanged.
+// copied, the refused group is not created); a group database in WAL mode that is checkpointed,
+// with no -wal and then with an empty one, is copied; the backup files stay unchanged.
 func TestWALBackup(t *testing.T) {
 	if os.Geteuid() < 1000 {
 		t.Skip("OpenDatabase refuses to run with euid < 1000")
@@ -243,7 +244,14 @@ func TestWALBackup(t *testing.T) {
 	bak, data := filepath.Join(root, "bak"), filepath.Join(root, "data")
 	const pending = "t.backup.pending"
 	walCopy(t, filepath.Join(root, "cfg.sq3"), filepath.Join(bak, "cfg", "pugleaf.sq3"), cfgStmts(group, pending)...)
-	execAll(t, database.GroupDBFile(bak, group), groupStmts(1, 2)...)
+	gfile := database.GroupDBFile(bak, group)
+	execAll(t, gfile, append(append([]string{"PRAGMA journal_mode=WAL"}, groupStmts(1, 2)...), "PRAGMA wal_checkpoint(TRUNCATE)")...)
+	if b, err := os.ReadFile(gfile); err != nil || len(b) < 20 || b[18] != 2 || b[19] != 2 {
+		t.Fatalf("%s is not in WAL mode: %v", gfile, err)
+	}
+	if _, err := os.Stat(gfile + "-wal"); !os.IsNotExist(err) {
+		t.Fatalf("%s-wal: %v, want none", gfile, err)
+	}
 	walCopy(t, filepath.Join(root, "pending.db"), database.GroupDBFile(bak, pending), groupStmts(1)...)
 	install(t, data)
 	before := files(t, bak)
@@ -258,6 +266,15 @@ func TestWALBackup(t *testing.T) {
 	}
 	if after := files(t, bak); fmt.Sprint(after) != fmt.Sprint(before) {
 		t.Errorf("backup files changed:\n%v\n%v", before, after)
+	}
+	if err := os.WriteFile(gfile+"-wal", nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := run(bak, data, ""); err == nil || err.Error() != "1 groups failed" {
+		t.Errorf("run with an empty -wal: %v, want 1 groups failed", err)
+	}
+	if got, want := state(t, data), "1=<a1@x>(body 1) 2=<a2@x>(body 2) count=2 last=2 high=2"; got != want {
+		t.Errorf("%s with an empty -wal: %s, want %s", group, got, want)
 	}
 }
 
