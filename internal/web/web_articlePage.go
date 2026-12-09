@@ -18,27 +18,37 @@ package web
 //
 // Nothing here writes to a database. Bounds of one request: the list pane as in
 // web_readerPage.go, one child-list and one overview read for the thread navigation (at most
-// ListThreadRowBudget articles), one read for older/newer.
+// ListThreadRowBudget articles), one read for older/newer, and for a deep link's flat list one
+// date-key read (plus one row for article 1).
 
 import (
 	"database/sql"
 	"errors"
 	"log"
-	"math"
 	"net/http"
 	"net/url"
 	"strconv"
-	"time"
 
 	"github.com/go-while/go-pugleaf/internal/database"
 	"github.com/go-while/go-pugleaf/internal/models"
 )
 
-// query_articleDateKey reads the flat view's date key of one article: its date_sent in the
-// storage format, or database.DateCursorNull for a NULL date ("" when the stored value does
-// not parse).
+// query_articleDateKey reads the flat view's date key of one article: its date_sent as stored
+// (the text the keyset of GetOverviewsByDatePage compares), or database.DateCursorNull for a
+// NULL date.
 const query_articleDateKey = `SELECT CASE WHEN date_sent IS NULL THEN 'null'
-	ELSE COALESCE(strftime('%Y-%m-%d %H:%M:%S', date_sent), '') END FROM articles WHERE article_num = ?`
+	ELSE CAST(date_sent AS TEXT) END FROM articles WHERE article_num = ?`
+
+// query_articleFlatBeforeDated and query_articleFlatBeforeNull read the visible row just before
+// article 1 in the flat view's order (date_sent DESC as stored, article_num ASC; NULL dates
+// last): the last row of the earliest date later than ? (article 1 is dated), or the last
+// dated row (article 1 is NULL-dated). Both walk idx_articles_hide_date backwards, one row.
+const (
+	query_articleFlatBeforeDated = `SELECT CAST(date_sent AS TEXT), article_num FROM articles
+	WHERE hide = 0 AND date_sent > ? ORDER BY date_sent ASC, article_num DESC LIMIT 1`
+	query_articleFlatBeforeNull = `SELECT CAST(date_sent AS TEXT), article_num FROM articles
+	WHERE hide = 0 AND date_sent IS NOT NULL ORDER BY date_sent ASC, article_num DESC LIMIT 1`
+)
 
 // articleListPaneID is the id of the list pane: the mobile "Back to list" link of the article
 // pane jumps there (the list keeps its state; no request).
@@ -309,8 +319,14 @@ func (s *WebServer) articleList(groupDB *database.GroupDB, ls ListState, stateGi
 		if !errors.Is(err, sql.ErrNoRows) {
 			return nil, err
 		}
-	} else if cur, ok := articleFlatCursor(num, key.String); ok {
-		flat = flat.WithCursor(cur)
+	} else {
+		cur, ok, err := articleFlatCursor(groupDB, num, key.String)
+		if err != nil {
+			return nil, err
+		}
+		if ok {
+			flat = flat.WithCursor(cur)
+		}
 	}
 	return s.readerFlatList(groupDB, flat, showHidden, hasIndex)
 }
@@ -337,29 +353,37 @@ func (s *WebServer) articleThreadList(groupDB *database.GroupDB, ls ListState, r
 }
 
 // articleFlatCursor returns the flat view's cursor that starts a page (newest first) with
-// article num, whose date key is key: the position just before num in that order (same date,
-// number num-1). Article 1 has no smaller number: a dated one starts after the key one second
-// later (every row of that second follows, num 1 first), a NULL-dated one after the last dated
-// row (the zero date with the largest number). ok is false when key is not a date key.
-func articleFlatCursor(num int64, key string) (database.DateCursor, bool) {
+// article num, whose date key (stored date_sent text, or "null") is key: the keyset position
+// just before num. For num > 1 that is (key, num-1): the rows of num's date with a number
+// below num precede it, the others follow, num first. Article 1 has no smaller number: its
+// cursor is the visible row just before it in that order, read from the group DB; with none,
+// article 1 heads the list and ok is false (no cursor). ok is also false when key, or the
+// preceding row's date, is no date key (the list then starts at the newest page).
+func articleFlatCursor(groupDB *database.GroupDB, num int64, key string) (database.DateCursor, bool, error) {
 	if num > 1 {
-		return database.ParseDateCursor(num-1, key)
+		cur, ok := database.ParseDateCursor(num-1, key)
+		return cur, ok, nil
 	}
 	if num != 1 {
-		return database.DateCursor{}, false
+		return database.DateCursor{}, false, nil
 	}
-	if key == database.DateCursorNull {
-		return database.DateCursor{Num: math.MaxInt64}, true
+	query, args := query_articleFlatBeforeNull, []interface{}(nil)
+	if key != database.DateCursorNull {
+		if _, ok := database.ParseDateCursor(1, key); !ok {
+			return database.DateCursor{}, false, nil
+		}
+		query, args = query_articleFlatBeforeDated, []interface{}{key}
 	}
-	cur, ok := database.ParseDateCursor(math.MaxInt64, key)
-	if !ok {
-		return database.DateCursor{}, false
+	var before string
+	var beforeNum int64
+	if err := database.RetryableQueryRowScan(groupDB.DB, query, args, &before, &beforeNum); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return database.DateCursor{}, false, nil
+		}
+		return database.DateCursor{}, false, err
 	}
-	cur.Date = cur.Date.Add(time.Second)
-	if _, ok := database.ParseDateCursor(cur.Num, cur.DateKey()); !ok {
-		return database.DateCursor{}, false
-	}
-	return cur, true
+	cur, ok := database.ParseDateCursor(beforeNum, before)
+	return cur, ok, nil
 }
 
 // articlePane builds the article pane of article num.

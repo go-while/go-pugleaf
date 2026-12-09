@@ -187,6 +187,94 @@ func TestReaderArticleDeepLinkFlat(t *testing.T) {
 	}
 }
 
+// raRows reports whether body lists exactly the rows want, in that order, with want[0]
+// selected; it returns a description of the rows found otherwise.
+func raRows(body string, want ...int64) (bool, string) {
+	got := regexp.MustCompile(`<tr id="article-(\d+)"`).FindAllStringSubmatch(body, -1)
+	nums := make([]string, len(got))
+	for i, m := range got {
+		nums[i] = m[1]
+	}
+	desc := fmt.Sprint(nums)
+	if len(got) != len(want) || !raSelected(body, want[0]) {
+		return false, desc
+	}
+	for i, n := range want {
+		if got[i][1] != fmt.Sprint(n) {
+			return false, desc
+		}
+	}
+	return true, desc
+}
+
+// TestReaderArticleDeepLinkStoredDates: the flat list of a deep link starts at the article
+// whatever its date_sent text: same-second rows of article 1 (no shifted date), rows stored in
+// the driver's offset and fraction forms (the key is the stored text, compared as the keyset
+// compares it), NULL-dated article 1 with and without dated rows.
+func TestReaderArticleDeepLinkStoredDates(t *testing.T) {
+	// Articles 1 and 2 share a second; 3 is later.
+	same := rlGroup(t, "radeepsame", []rlArt{{num: 1, minute: 5}, {num: 2, minute: 5}, {num: 3, minute: 6}}, false)
+	for path, want := range map[string][]int64{
+		"/groups/" + same + "/articles/1": {1, 2},
+		"/groups/" + same + "/articles/2": {2},
+		"/groups/" + same + "/articles/3": {3, 1, 2},
+	} {
+		if ok, got := raRows(raGetOK(t, path), want...); !ok {
+			t.Errorf("%s: rows %s, want %v with %d selected", path, got, want, want[0])
+		}
+	}
+
+	// Stored texts in several forms; the flat order is the order of the text:
+	// 4 "…12:02:00+00:00", 3 "…12:01:00.5+00:00", 2 "…12:00:00+00:00", 1 "…12:00:00".
+	offset := rlGroup(t, "radeepoffset", nil, false)
+	groupDB, err := w0DB(t).GetGroupDB(offset)
+	if err != nil {
+		t.Fatalf("GetGroupDB: %v", err)
+	}
+	for num, date := range map[int64]string{1: "2026-10-02 12:00:00", 2: "2026-10-02 12:00:00+00:00", 3: "2026-10-02 12:01:00.5+00:00", 4: "2026-10-02 12:02:00+00:00"} {
+		if _, err = database.RetryableExec(groupDB.DB, `INSERT INTO articles (article_num, message_id, subject, from_header, date_sent, date_string,
+				"references", bytes, lines, reply_count, path, headers_json, body_text, downloaded, spam, hide)
+			 VALUES (?, ?, 'ra offset', 'Poster <p@test.invalid>', ?, 'Fri, 2 Oct 2026 12:00:00 +0000', '', 100, 1, 0, 'x', '', 'ra body', 1, 0, 0)`,
+			num, rlMID(offset, num), date); err != nil {
+			break
+		}
+	}
+	groupDB.Return()
+	if err != nil {
+		t.Fatalf("insert offset-form article: %v", err)
+	}
+	g := "/groups/" + offset
+	// The row links carry the cursor with the stored text verbatim (attribute form).
+	for _, tc := range []struct {
+		path, cursor string
+		want         []int64
+	}{
+		{g + "/articles/1?pane=list", "cdate=2026-10-02&#43;12%3A00%3A00%2B00%3A00&amp;cursor=2", []int64{1}},
+		{g + "/articles/2?pane=list", "cdate=2026-10-02&#43;12%3A00%3A00%2B00%3A00&amp;cursor=1", []int64{2, 1}},
+		{g + "/articles/3?pane=list", "cdate=2026-10-02&#43;12%3A01%3A00.5%2B00%3A00&amp;cursor=2", []int64{3, 2, 1}},
+		{g + "/articles/4?pane=list", "cdate=2026-10-02&#43;12%3A02%3A00%2B00%3A00&amp;cursor=3", []int64{4, 3, 2, 1}},
+	} {
+		body := raGetOK(t, tc.path)
+		if ok, got := raRows(body, tc.want...); !ok {
+			t.Errorf("%s: rows %s, want %v with %d selected", tc.path, got, tc.want, tc.want[0])
+		}
+		if !strings.Contains(body, fmt.Sprintf(`href="%s/articles/%d?%s"`, g, tc.want[0], tc.cursor)) {
+			t.Errorf("%s: the row of %d does not carry the cursor %s", tc.path, tc.want[0], tc.cursor)
+		}
+	}
+
+	// NULL-dated article 1 without any dated row: the NULL block from 1.
+	nulls := rlGroup(t, "radeepnullonly", []rlArt{{num: 1, nullDate: true}, {num: 2, nullDate: true}}, false)
+	if ok, got := raRows(raGetOK(t, "/groups/"+nulls+"/articles/1?pane=list"), 1, 2); !ok {
+		t.Errorf("NULL-only group, deep link 1: rows %s, want [1 2]", got)
+	}
+	// NULL-dated article 1 after dated rows, the last dated one hidden: still the NULL block.
+	mixed := rlGroup(t, "radeepnullmix", []rlArt{{num: 1, nullDate: true}, {num: 2, nullDate: true}, {num: 3, minute: 9}, {num: 4, minute: 1, hide: 1}}, false)
+	if ok, got := raRows(raGetOK(t, "/groups/"+mixed+"/articles/1?pane=list"), 1, 2); !ok {
+		t.Errorf("NULL-dated 1 after dated rows: rows %s, want [1 2]", got)
+	}
+}
+
 // TestReaderArticleMessageID: the message-id URL is the article view of its article with
 // rel=canonical to the article number URL; its fragments work the same.
 func TestReaderArticleMessageID(t *testing.T) {
