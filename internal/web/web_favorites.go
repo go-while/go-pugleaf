@@ -351,8 +351,9 @@ func (s *WebServer) favoritesMove(c *Context) {
 }
 
 // favSplitNames returns the group names of the form fields key: every value, split at commas
-// and whitespace (names contain neither), empty parts dropped. It stops after limit+1 names, so
-// the caller can tell "too many" without splitting a huge body completely.
+// and whitespace (names contain neither), empty parts dropped. It returns at most limit+1 names,
+// so the caller can tell "too many"; each value is still split completely before that check
+// (strings.FieldsFunc), which the router's 1 MiB body cap bounds.
 func favSplitNames(values []string, limit int) []string {
 	var names []string
 	for _, v := range values {

@@ -57,6 +57,29 @@
         return false;
     }
 
+    // The import marker: set when this tab submits the import banner, so the cleanup on
+    // ?fav_imported=1 runs only after an import this browser started, never because a link,
+    // bookmark or shared URL carries the parameter.
+    var PENDING_KEY = 'pugleaf.favorites.importPending';
+    var PENDING_TTL = 5 * 60 * 1000; // ms
+    function markImportPending() {
+        try { sessionStorage.setItem(PENDING_KEY, String(Date.now())); } catch (e) { /* storage blocked */ }
+    }
+    // takeImportPending reports whether a fresh marker exists, and deletes it.
+    function takeImportPending() {
+        var raw = null;
+        try {
+            raw = sessionStorage.getItem(PENDING_KEY);
+            sessionStorage.removeItem(PENDING_KEY);
+        } catch (e) { return false; }
+        var at = Number(raw);
+        if (!raw || !isFinite(at)) {
+            return false;
+        }
+        var age = Date.now() - at;
+        return age >= 0 && age <= PENDING_TTL;
+    }
+
     function groupHref(name) {
         return '/groups/' + encodeURIComponent(name);
     }
@@ -239,7 +262,8 @@
         return names;
     }
 
-    // afterImport runs on the page an import redirected to (?fav_imported=1). It drops from the
+    // afterImport runs on the page an import redirected to (?fav_imported=1 and a fresh import
+    // marker, see takeImportPending). It drops from the
     // browser's list only the names that are now in the user's server list and keeps the rest,
     // so names the import could not take (list full, unknown or inactive groups) are not lost.
     // It returns the names kept.
@@ -270,6 +294,7 @@
         form.method = 'post';
         form.action = '/favorites/import';
         form.className = 'pl-panel-body pl-toolbar';
+        form.addEventListener('submit', markImportPending);
         list.forEach(function (name) {
             var h = document.createElement('input');
             h.type = 'hidden';
@@ -379,7 +404,9 @@
     var params = new URLSearchParams(location.search);
     if (loggedIn) {
         var full = params.get('fav') === 'full';
-        if (params.get('fav_imported') === '1') {
+        // Clean up only after an import this tab submitted (fresh marker); a ?fav_imported=1
+        // without one is treated like any other page and removes nothing.
+        if (params.get('fav_imported') === '1' && takeImportPending()) {
             var rest = afterImport();
             if (full) {
                 importBanner(rest, true);
