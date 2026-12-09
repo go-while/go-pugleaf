@@ -83,6 +83,47 @@
                       </button>
                   </div>
               </div>
+              <!-- Settings for the selected newsgroups: hidden by the script while nothing is selected -->
+              <fieldset id="bulkSettings" class="pl-form adm-form-wide mt-3" aria-describedby="bulkSettingsHelp">
+                  <legend class="form-label fs-6 mb-0"><i class="bi bi-sliders" aria-hidden="true"></i>Settings for selected</legend>
+                  <div id="bulkSettingsHelp" class="form-text">Applies to the selected newsgroups only. A blank field keeps each group's current value.</div>
+                  <div class="adm-form-grid adm-form-grid-3">
+                      <div>
+                          <label for="bulk_expiry_days" class="form-label">Expiry Days</label>
+                          <input type="number" class="form-control form-control-sm" id="bulk_expiry_days" name="expiry_days"
+                                 min="0" max="2147483647" step="1" placeholder="unchanged">
+                          <div class="form-text">0 = no per-group expiry (keep forever).</div>
+                      </div>
+                      <div>
+                          <label for="bulk_max_articles" class="form-label">Max Articles</label>
+                          <input type="number" class="form-control form-control-sm" id="bulk_max_articles" name="max_articles"
+                                 min="0" max="2147483647" step="1" placeholder="unchanged">
+                          <div class="form-text">0 = no limit.</div>
+                      </div>
+                      <div>
+                          <label for="bulk_status" class="form-label">Posting Status</label>
+                          <select class="form-select form-select-sm" id="bulk_status" name="status">
+                              <option value="" selected>(unchanged)</option>
+                              <option value="y">y - Local postings and articles from peers are allowed</option>
+                              <option value="m">m - Moderated (all postings must be approved)</option>
+                              <option value="n">n - No local postings, only articles from peers</option>
+                          </select>
+                      </div>
+                      <div>
+                          <label for="bulk_max_art_size" class="form-label">Max Art Size (bytes)</label>
+                          <input type="number" class="form-control form-control-sm" id="bulk_max_art_size" name="max_art_size"
+                                 min="0" max="2147483647" step="1" placeholder="unchanged">
+                          <div class="form-text">0 = no per-group limit (server default).</div>
+                      </div>
+                  </div>
+                  <div class="adm-form-foot">
+                      <button type="submit" name="action" value="settings" class="pl-btn pl-btn-sm pl-btn-primary"
+                              formaction="/admin/newsgroups/bulk-settings?tab=newsgroups"
+                              onclick="return confirmBulkAction('settings')">
+                          <i class="bi bi-check2-square" aria-hidden="true"></i>Apply to selected
+                      </button>
+                  </div>
+              </fieldset>
           </form>
       </div>
 
@@ -533,13 +574,32 @@ function updateSelectedCount() {
     const checkboxes = document.querySelectorAll('.newsgroup-checkbox:checked');
     const count = checkboxes.length;
     document.getElementById('selectedCount').textContent = count + ' selected';
+    // The settings block is only offered once at least one newsgroup is selected.
+    const settings = document.getElementById('bulkSettings');
+    if (settings) {
+        settings.hidden = count === 0;
+    }
 }
+
+// Hide the settings block on load unless the browser restored a selection.
+document.addEventListener('DOMContentLoaded', function() {
+    if (document.getElementById('bulkActionsForm')) {
+        updateSelectedCount();
+    }
+});
 
 function confirmBulkAction(action) {
     const checkboxes = document.querySelectorAll('.newsgroup-checkbox:checked');
     if (checkboxes.length === 0) {
         alert('Please select at least one newsgroup.');
         return false;
+    }
+    if (action === 'settings') {
+        const fields = ['bulk_expiry_days', 'bulk_max_articles', 'bulk_status', 'bulk_max_art_size'];
+        if (fields.every(id => document.getElementById(id).value.trim() === '')) {
+            alert('Fill in at least one setting to change.');
+            return false;
+        }
     }
 
     // Set the form action based on the button clicked
@@ -556,6 +616,9 @@ function confirmBulkAction(action) {
             break;
         case 'delete':
             message = `Are you sure you want to delete ${checkboxes.length} newsgroups? This cannot be undone! Only inactive newsgroups will be deleted.`;
+            break;
+        case 'settings':
+            message = `Apply the given settings to ${checkboxes.length} newsgroups? Blank fields stay unchanged.`;
             break;
     }
 

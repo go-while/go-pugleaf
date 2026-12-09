@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"math"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -556,6 +557,125 @@ func (s *WebServer) handleBulkNewsgroupAction(c *Context, activeStatus bool, act
 	}
 	session.SetSuccess(fmt.Sprintf("Successfully %s %d newsgroups", actionPastTense, rowsAffected))
 	c.Redirect(http.StatusSeeOther, buildNewsgroupAdminRedirectURL(c))
+}
+
+// adminBulkSettingsMaxNames bounds the selection of one bulk settings POST. A page of the
+// newsgroups tab lists 50 groups, so the admin form never comes near it.
+const adminBulkSettingsMaxNames = 1000
+
+// adminBulkSelectedNames trims the selected newsgroup names and drops empty ones and
+// duplicates, keeping the order of their first appearance.
+func adminBulkSelectedNames(raw []string) []string {
+	seen := make(map[string]struct{}, len(raw))
+	names := make([]string, 0, len(raw))
+	for _, name := range raw {
+		name = strings.TrimSpace(name)
+		if name == "" {
+			continue
+		}
+		if _, dup := seen[name]; dup {
+			continue
+		}
+		seen[name] = struct{}{}
+		names = append(names, name)
+	}
+	return names
+}
+
+// adminBulkParseCount parses one optional number of the bulk settings form. Blank means
+// "leave unchanged" (set false); otherwise it must be a whole number from 0 to MaxInt32.
+func adminBulkParseCount(raw string) (value int, set bool, err error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return 0, false, nil
+	}
+	n, err := strconv.ParseInt(raw, 10, 32)
+	if err != nil {
+		return 0, false, err
+	}
+	if n < 0 {
+		return 0, false, fmt.Errorf("negative value %d", n)
+	}
+	return int(n), true, nil
+}
+
+// adminBulkNewsgroupSettings sets expiry days, max articles, posting status and max article
+// size of the selected newsgroups in one transaction. A blank field stays unchanged; only
+// the selected groups and the given columns are written.
+func (s *WebServer) adminBulkNewsgroupSettings(c *Context) {
+	if !s.requireAdminAuth(c) {
+		return
+	}
+
+	session := s.getWebSession(c)
+	redirectURL := buildNewsgroupAdminRedirectURL(c)
+	fail := func(msg string) {
+		session.SetError(msg)
+		c.Redirect(http.StatusSeeOther, redirectURL)
+	}
+
+	names := adminBulkSelectedNames(c.PostFormArray("newsgroups"))
+	if len(names) == 0 {
+		fail("No newsgroups selected for the settings change")
+		return
+	}
+	if len(names) > adminBulkSettingsMaxNames {
+		fail(fmt.Sprintf("Too many newsgroups selected: %d, at most %d at once", len(names), adminBulkSettingsMaxNames))
+		return
+	}
+
+	var settings database.NewsgroupBulkSettings
+	var changed []string
+	parseCount := func(field, label string, dst **int) bool {
+		v, set, err := adminBulkParseCount(c.PostForm(field))
+		if err != nil {
+			fail(fmt.Sprintf("Invalid %s: use a whole number from 0 to %d, or leave it blank to keep the current values", label, math.MaxInt32))
+			return false
+		}
+		if set {
+			*dst = &v
+			changed = append(changed, fmt.Sprintf("%s = %d", label, v))
+		}
+		return true
+	}
+	if !parseCount("expiry_days", "expiry days", &settings.ExpiryDays) ||
+		!parseCount("max_articles", "max articles", &settings.MaxArticles) {
+		return
+	}
+	switch status := strings.TrimSpace(c.PostForm("status")); status {
+	case "":
+	case "y", "m", "n":
+		settings.Status = &status
+		changed = append(changed, "posting status = "+status)
+	default:
+		fail("Invalid posting status: use y, m or n, or leave it unchanged")
+		return
+	}
+	if !parseCount("max_art_size", "max article size", &settings.MaxArtSize) {
+		return
+	}
+	if len(changed) == 0 {
+		fail("Nothing to change: fill in at least one setting")
+		return
+	}
+
+	n, err := s.DB.BulkUpdateNewsgroupSettings(names, settings)
+	if err != nil {
+		log.Printf("[WEB]: adminBulkNewsgroupSettings: BulkUpdateNewsgroupSettings(%d newsgroups): %v", len(names), err)
+		fail("Failed to update the settings of the selected newsgroups")
+		return
+	}
+	if n == 0 {
+		fail("No newsgroups were updated: none of the selected newsgroups exist")
+		return
+	}
+	log.Printf("[WEB]: admin bulk settings: %s for %d of %d selected newsgroups", strings.Join(changed, ", "), n, len(names))
+	msg := fmt.Sprintf("Set %s for %d newsgroups", strings.Join(changed, ", "), n)
+	if missing := len(names) - n; missing > 0 {
+		msg += fmt.Sprintf(" (%d of the selected newsgroups do not exist)", missing)
+	}
+	session.SetSuccess(msg)
+	c.Redirect(http.StatusSeeOther, redirectURL)
 }
 
 // adminMigrateNewsgroupActivity handles migrating activity timestamp for a specific newsgroup

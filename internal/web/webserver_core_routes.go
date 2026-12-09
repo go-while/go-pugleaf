@@ -428,6 +428,7 @@ func (s *WebServer) setupRoutes() {
 	s.Router.POST("/admin/newsgroups/bulk-enable", s.adminBulkEnableNewsgroups)
 	s.Router.POST("/admin/newsgroups/bulk-disable", s.adminBulkDisableNewsgroups)
 	s.Router.POST("/admin/newsgroups/bulk-delete", s.adminBulkDeleteNewsgroups)
+	s.Router.POST("/admin/newsgroups/bulk-settings", s.adminBulkNewsgroupSettings)
 	s.Router.POST("/admin/providers", s.adminCreateProvider)
 	s.Router.POST("/admin/providers/update", s.adminUpdateProvider)
 	s.Router.POST("/admin/providers/delete", s.adminDeleteProvider)

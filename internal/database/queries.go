@@ -494,6 +494,75 @@ func (db *Database) BulkUpdateNewsgroupActive(names []string, active bool) (int,
 	return int(rowsAffected), nil
 }
 
+// NewsgroupBulkSettings are the columns BulkUpdateNewsgroupSettings writes. A nil field is
+// left unchanged; the caller validates the values.
+type NewsgroupBulkSettings struct {
+	ExpiryDays  *int
+	MaxArticles *int
+	Status      *string
+	MaxArtSize  *int
+}
+
+// BulkUpdateNewsgroupSettings sets the given columns of the named newsgroups in one
+// transaction and returns how many newsgroups matched. Names without a row are not counted.
+// The column list comes from fixed strings only; names and values are bound as parameters.
+func (db *Database) BulkUpdateNewsgroupSettings(names []string, s NewsgroupBulkSettings) (int, error) {
+	if len(names) == 0 {
+		return 0, nil
+	}
+
+	var sets []string
+	var args []interface{}
+	if s.ExpiryDays != nil {
+		sets = append(sets, "expiry_days = ?")
+		args = append(args, *s.ExpiryDays)
+	}
+	if s.MaxArticles != nil {
+		sets = append(sets, "max_articles = ?")
+		args = append(args, *s.MaxArticles)
+	}
+	if s.Status != nil {
+		sets = append(sets, "status = ?")
+		args = append(args, *s.Status)
+	}
+	if s.MaxArtSize != nil {
+		sets = append(sets, "max_art_size = ?")
+		args = append(args, *s.MaxArtSize)
+	}
+	if len(sets) == 0 {
+		return 0, fmt.Errorf("BulkUpdateNewsgroupSettings: no settings given")
+	}
+
+	placeholders := make([]string, len(names))
+	for i, name := range names {
+		placeholders[i] = "?"
+		args = append(args, name)
+	}
+	query := fmt.Sprintf(`UPDATE newsgroups SET %s WHERE name IN (%s)`,
+		strings.Join(sets, ", "), strings.Join(placeholders, ","))
+
+	var rowsAffected int64
+	err := RetryableTransactionExec(db.mainDB, func(tx *sql.Tx) error {
+		// RetryableTransactionExec re-runs this body after a retryable error, including one
+		// from the commit, so the count of an earlier attempt must not leak out.
+		rowsAffected = 0
+		result, err := tx.Exec(query, args...)
+		if err != nil {
+			return fmt.Errorf("failed to update settings of %d newsgroups: %w", len(names), err)
+		}
+		n, err := result.RowsAffected()
+		if err != nil {
+			return fmt.Errorf("failed to get rows affected for %d newsgroups: %w", len(names), err)
+		}
+		rowsAffected = n
+		return nil
+	})
+	if err != nil {
+		return 0, err
+	}
+	return int(rowsAffected), nil
+}
+
 // The bulk forms of the two dependent deletes of DeleteNewsgroup (E9). Each %s takes the
 // same `?,?,...` placeholder list as query_BulkDeleteNewsgroupsRows, and each repeats its
 // `active = 0` guard through a subselect on newsgroups, so all three statements cover
