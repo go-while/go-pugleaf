@@ -274,6 +274,58 @@ func TestAdminPagesNoEmoji(t *testing.T) {
 	}
 }
 
+// adminPagesNoJS is the guard of the no-JS :target rules in admin.css: theme-init.js always sets
+// data-pl-theme on <html>, so the guard matches only when no script ran.
+const adminPagesNoJS = "html:not([data-pl-theme]) "
+
+// adminPagesCSSComment matches a CSS comment.
+var adminPagesCSSComment = regexp.MustCompile(`(?s)/\*.*?\*/`)
+
+// TestAdminPagesTargetRulesNoJSOnly: every admin.css selector with :target (the no-JS fallback
+// that shows an edit row or a modal named by the URL fragment) carries the no-JS guard, so with
+// JavaScript a fragment never shows a row or modal that Bootstrap did not open. The guard only
+// works while theme-init.js sets data-pl-theme, which is checked as well.
+func TestAdminPagesTargetRulesNoJSOnly(t *testing.T) {
+	css, err := EmbeddedStaticFS.ReadFile("static/css/admin.css")
+	if err != nil {
+		t.Fatalf("read admin.css: %v", err)
+	}
+	text := adminPagesCSSComment.ReplaceAllString(string(css), "")
+	targets := 0
+	for _, block := range strings.Split(text, "}") {
+		// The selector is the text before the block's last "{"; inside an @media block it
+		// starts after the at-rule's "{".
+		i := strings.LastIndex(block, "{")
+		if i < 0 {
+			continue
+		}
+		sel := block[:i]
+		if j := strings.LastIndex(sel, "{"); j >= 0 {
+			sel = sel[j+1:]
+		}
+		for _, part := range strings.Split(sel, ",") {
+			part = strings.TrimSpace(part)
+			if !strings.Contains(part, ":target") {
+				continue
+			}
+			targets++
+			if !strings.HasPrefix(part, adminPagesNoJS) {
+				t.Errorf("admin.css :target selector without the no-JS guard %q: %s", adminPagesNoJS, part)
+			}
+		}
+	}
+	if targets == 0 {
+		t.Error("admin.css has no :target rules: the no-JS edit rows and modals are gone")
+	}
+	js, err := EmbeddedStaticFS.ReadFile("static/js/theme-init.js")
+	if err != nil {
+		t.Fatalf("read theme-init.js: %v", err)
+	}
+	if !strings.Contains(string(js), "setAttribute('data-pl-theme'") {
+		t.Error("theme-init.js no longer sets data-pl-theme: the no-JS guard of admin.css would match with JS too")
+	}
+}
+
 // TestAdminPagesAccess: a logged-in user without the admin permission is sent to /profile and a
 // guest to /login, on every admin page.
 func TestAdminPagesAccess(t *testing.T) {
