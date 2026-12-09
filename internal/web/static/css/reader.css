@@ -1,6 +1,7 @@
-/* Reader panes: thread list and article (plan web-redesign; reader-list slice, the article pane
- * follows in the reader-article slice). Thunderbird density: one 26px line per row, connector
- * guides drawn with borders, sticky column headers. Below 768px the panes stack. */
+/* Reader panes: thread list and article (plan web-redesign; reader-list and reader-article
+ * slices), and the articles of the whole-thread page. Thunderbird density: one 26px line per
+ * row, connector guides drawn with borders, sticky column headers. Below 768px the panes stack
+ * (the article first on an article URL). */
 
 .pl-reader {
     --pl-row-h: 26px;
@@ -225,7 +226,7 @@ a.pl-twisty:hover, [data-pl-twisty-local]:hover { background: var(--pl-hover); c
 }
 .pl-splitter:hover, .pl-splitter:focus-visible { background: var(--pl-accent); outline: none; }
 
-/* Article pane (wave 2: group summary) */
+/* Article pane: the group summary, or the article (pane_article.html) */
 .pl-pane-article { overflow: auto; }
 .pl-article-empty {
     display: flex;
@@ -242,6 +243,105 @@ a.pl-twisty:hover, [data-pl-twisty-local]:hover { background: var(--pl-hover); c
 .pl-article-empty p { margin: 0; }
 .pl-article-empty-icon { font-size: 2rem; opacity: .6; }
 .pl-article-empty-desc { max-width: 60ch; }
+
+/* Article navigation bar (sticky at the top of the pane) */
+.pl-art-nav {
+    position: sticky;
+    top: 0;
+    z-index: 1;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px 12px;
+    padding: 5px 12px;
+    border-bottom: 1px solid var(--pl-border);
+    background: var(--pl-surface-2);
+}
+.pl-art-navgroup { display: inline-flex; flex-wrap: wrap; gap: 4px; }
+.pl-art-nav .pl-btn-sm { height: 26px; font-size: .8rem; }
+.pl-art-off { opacity: .45; pointer-events: none; }
+.pl-art-thread { margin-left: auto; }
+.pl-art-back { display: none; font-size: .85rem; }
+
+/* One article: header, actions, details, body (also on the whole-thread page) */
+.pl-art { padding: 10px 16px 16px; }
+.pl-art-head { margin-bottom: 8px; }
+.pl-art-subject {
+    margin: 0 0 6px;
+    font-size: 1.05rem !important;
+    font-weight: 600;
+    overflow-wrap: anywhere;
+}
+.pl-art-meta, .pl-art-headers {
+    display: grid;
+    grid-template-columns: max-content minmax(0, 1fr);
+    gap: 2px 12px;
+    margin: 0;
+    font-size: .82rem;
+}
+.pl-art-meta > div, .pl-art-headers > div { display: contents; }
+.pl-art-meta dt, .pl-art-headers dt { color: var(--pl-muted); font-weight: 600; }
+.pl-art-meta dd, .pl-art-headers dd { margin: 0; min-width: 0; overflow-wrap: anywhere; }
+.pl-art-headers code { color: inherit; font-size: .78rem; white-space: pre-wrap; overflow-wrap: anywhere; }
+.pl-art-spam-badge { margin-left: 6px; color: #b4262c; }
+[data-bs-theme="dark"] .pl-art-spam-badge { color: #f08a8e; }
+
+.pl-art-actions { display: flex; flex-wrap: wrap; gap: 6px; margin: 8px 0; }
+.pl-art-form { display: inline-flex; margin: 0; }
+.pl-art-count { font-variant-numeric: tabular-nums; font-weight: 600; }
+
+.pl-art-details {
+    margin: 8px 0;
+    border: 1px solid var(--pl-border);
+    border-radius: var(--pl-radius);
+    background: var(--pl-surface-2);
+    font-size: .82rem;
+}
+.pl-art-details > summary { padding: 4px 10px; color: var(--pl-muted); cursor: pointer; user-select: none; }
+.pl-art-details[open] > summary { border-bottom: 1px solid var(--pl-border); }
+.pl-art-details > dl { padding: 6px 10px; }
+.pl-art-fullheaders { margin: 0 10px 10px; background: var(--pl-surface); }
+.pl-art-pre {
+    max-height: 24rem;
+    margin: 0;
+    padding: 6px 10px;
+    overflow: auto;
+    font-size: .75rem;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+}
+.pl-art-none { margin: 8px 0; color: var(--pl-muted); }
+
+/* Body: plain text, quote depths q1-q4, signature */
+.pl-art-body {
+    margin: 12px 0 0;
+    padding: 0;
+    color: var(--pl-text);
+    font-size: .85rem;
+    line-height: 1.45;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+}
+.pl-art-body .q1 { color: #2f6f3e; }
+.pl-art-body .q2 { color: #7a4f00; }
+.pl-art-body .q3 { color: #2b5c8a; }
+.pl-art-body .q4 { color: #7a3577; }
+[data-bs-theme="dark"] .pl-art-body .q1 { color: #8fd19e; }
+[data-bs-theme="dark"] .pl-art-body .q2 { color: #e5c07b; }
+[data-bs-theme="dark"] .pl-art-body .q3 { color: #8ab4f8; }
+[data-bs-theme="dark"] .pl-art-body .q4 { color: #d7a6e8; }
+.pl-art-body .pl-sig { color: var(--pl-muted); }
+.pl-art-hidden .pl-art-subject { color: var(--pl-muted); }
+
+/* Whole-thread page: one article after the other */
+.pl-tp-list { display: flex; flex-direction: column; gap: 12px; }
+.pl-tp-list .pl-art {
+    border: 1px solid var(--pl-border);
+    border-radius: var(--pl-radius);
+    background: var(--pl-surface);
+}
+.pl-tp-list .pl-art-root { border-color: var(--pl-accent); }
+.pl-tp-list .pl-art:target { box-shadow: 0 0 0 2px var(--pl-focus); }
 
 /* Sidebar tree (reader.js adds the toggles; /nav/tree fills the levels) */
 [data-pl-navtree] li[data-pl-nav-ready] { display: flex; flex-wrap: wrap; align-items: center; }
@@ -279,4 +379,13 @@ a.pl-twisty:hover, [data-pl-twisty-local]:hover { background: var(--pl-hover); c
     .pl-tree th.pl-col-date, .pl-tree th.pl-col-activity { width: 7.5rem; }
     .pl-pane-article { border-top: 1px solid var(--pl-border); }
     .pl-article-empty { min-height: 0; padding: 16px 8px; }
+    /* An article URL: the article first, then the list ("Back to list" jumps there) */
+    .pl-reader-article { display: flex; flex-direction: column; }
+    .pl-reader-article > .pl-reader-head { order: 0; }
+    .pl-reader-article > .pl-pane-article { order: 1; border-top: 0; border-bottom: 1px solid var(--pl-border); }
+    .pl-reader-article > .pl-pane-list { order: 2; }
+    .pl-art-nav { position: static; padding: 5px 4px; }
+    .pl-art-back { display: inline-flex; align-items: center; gap: 4px; margin-right: auto; }
+    .pl-art-thread { margin-left: 0; }
+    .pl-art { padding: 8px 4px 12px; }
 }

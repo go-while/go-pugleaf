@@ -1,8 +1,10 @@
-// go-pugleaf reader (plan web-redesign, reader-list slice): keyboard navigation of the thread
-// list (a treegrid with a roving tabindex: arrows, Home/End, Enter, n/p), list navigation
-// without a page reload for twisties, sorts, views and pages (?pane=list with
-// pushState/popstate) and the sidebar's newsgroup tree (/nav/tree). Every page works without it:
-// twisties, column headers, view switch and pager are plain links.
+// go-pugleaf reader (plan web-redesign, reader-list and reader-article slices): keyboard
+// navigation of the thread list (a treegrid with a roving tabindex: arrows, Home/End, Enter,
+// n/p), the article pane (selecting a row, or a navigation button of the pane, loads
+// ?pane=article and pushes the article URL), list navigation without a page reload for
+// twisties, sorts, views and pages (?pane=list), popstate restoring both panes, and the
+// sidebar's newsgroup tree (/nav/tree). Every page works without it: rows, twisties, column
+// headers, view switch, pager and the article navigation are plain links.
 //
 // HTML from the server is inserted only by swapFragment(), and only fragments fetched from this
 // origin, which html/template has escaped. Everything else uses textContent and DOM calls.
@@ -10,6 +12,9 @@
     'use strict';
 
     var GRID = '[data-pl-treegrid]';
+    // List-state parameters of a reader URL (ListState in threadview.go).
+    var STATE_KEYS = ['view', 'sort', 'order', 'page', 'cursor', 'cdate', 'open', 'expand'];
+    var NARROW = '(max-width: 767.98px)';
 
     // swapFragment replaces target with the element of html whose id is id (the first element
     // when id is empty) and returns it, or null when there is none.
@@ -181,12 +186,47 @@
         return row ? row.querySelector('a.pl-subject') : null;
     }
 
-    // openRow opens the article of row (the article pane follows in the reader-article slice),
-    // or follows the link of a note row ("open the thread view").
+    // openRow shows the article of row in the article pane, or follows the link of a note row
+    // ("open the thread view").
     function openRow(row) {
-        var a = subjectLink(row) || (row ? row.querySelector('td a:not([data-pl-twisty])') : null);
+        var art = subjectLink(row);
+        if (art) {
+            loadArticle(art.href, true);
+            return;
+        }
+        var a = row ? row.querySelector('td a:not([data-pl-twisty])') : null;
         if (a) {
             window.location.assign(a.href);
+        }
+    }
+
+    // markSelected marks the row of article num (id="article-N") as the selected one and makes
+    // it the grid's tab stop, without moving the focus.
+    function markSelected(num) {
+        var g = grid();
+        if (!g) {
+            return;
+        }
+        var row = num ? document.getElementById('article-' + num) : null;
+        if (row && !g.contains(row)) {
+            row = null;
+        }
+        g.querySelectorAll('tbody tr.is-selected').forEach(function (r) {
+            if (r !== row) {
+                r.classList.remove('is-selected');
+                r.removeAttribute('aria-selected');
+            }
+        });
+        if (!row) {
+            return;
+        }
+        row.classList.add('is-selected');
+        row.setAttribute('aria-selected', 'true');
+        if (row.getAttribute('tabindex') !== '0' && !g.contains(document.activeElement)) {
+            g.querySelectorAll('tbody tr[tabindex="0"]').forEach(function (r) {
+                r.setAttribute('tabindex', '-1');
+            });
+            row.setAttribute('tabindex', '0');
         }
     }
 
@@ -215,7 +255,7 @@
     function toggleThread(link) {
         var row = link.closest('tr');
         var hadFocus = !!row && (document.activeElement === row || row.contains(document.activeElement));
-        loadList(link.href, true, hadFocus && row.id ? row.id : '');
+        loadList(listNavTarget(link.href), true, hadFocus && row.id ? row.id : '');
     }
 
     function expand(row) {
@@ -323,6 +363,154 @@
         }
     });
 
+    // Article pane ------------------------------------------------------------------------
+
+    // The address bar's path and query as the panes show them (a change of the hash alone,
+    // e.g. the mobile "Back to list" link, is no navigation of the panes).
+    var shownURL = window.location.pathname + window.location.search;
+
+    function readerEl() {
+        return document.querySelector('[data-pl-reader]');
+    }
+
+    // shownArticle returns the article element of the article pane, or null (group summary).
+    function shownArticle() {
+        var el = document.getElementById('pl-article');
+        return el && el.classList.contains('pl-article-view') ? el : null;
+    }
+
+    // isArticlePath reports whether path is an article URL of the reader.
+    function isArticlePath(path) {
+        return /^\/groups\/[^/]+\/(articles\/\d+|message\/[^/]+)$/.test(path);
+    }
+
+    // afterArticleSwap brings the page in line with the article pane el: the reader's layout
+    // class (narrow screens put the article first), the document title, the selected row.
+    function afterArticleSwap(el) {
+        var reader = readerEl();
+        var isArticle = el.classList.contains('pl-article-view');
+        if (reader) {
+            reader.classList.toggle('pl-reader-article', isArticle);
+        }
+        var title = el.getAttribute('data-pl-title');
+        if (!title) {
+            var h = reader ? reader.querySelector('.pl-reader-title h1') : null;
+            title = h ? h.textContent : '';
+        }
+        if (title) {
+            document.title = title + ' · go-pugleaf';
+        }
+        markSelected(isArticle ? el.getAttribute('data-pl-num') : '');
+        var pane = document.getElementById('pl-article-pane');
+        if (pane) {
+            pane.scrollTop = 0;
+        }
+    }
+
+    // Article loads are numbered like list loads: only the latest one may change the pane, the
+    // address bar or fall back to a full page load. Starting one aborts the one before it.
+    var articleGen = 0;
+    var articleAbort = null;
+
+    // loadArticle replaces the article pane with the one of href (?pane=article) and pushes href
+    // when push is set. When it fails it loads href as a page, unless a newer load has started
+    // meanwhile (then the result, success or failure, is dropped).
+    function loadArticle(href, push) {
+        var el = document.getElementById('pl-article');
+        var u = fragmentURL(href, 'article');
+        if (!el || !u) {
+            window.location.assign(href);
+            return;
+        }
+        var gen = ++articleGen;
+        if (articleAbort) {
+            articleAbort.abort();
+        }
+        var ctrl = window.AbortController ? new window.AbortController() : null;
+        articleAbort = ctrl;
+        el.setAttribute('aria-busy', 'true');
+        fetchFragment(u, ctrl ? ctrl.signal : undefined).then(function (html) {
+            if (gen !== articleGen) {
+                return;
+            }
+            var next = swapFragment(document.getElementById('pl-article'), html, 'pl-article');
+            if (!next) {
+                throw new Error('article pane not in the response');
+            }
+            afterArticleSwap(next);
+            if (push) {
+                shownURL = pageURL(href);
+                history.pushState({ pl: 'article' }, '', shownURL);
+            }
+            if (next.classList.contains('pl-article-view') && window.matchMedia && window.matchMedia(NARROW).matches) {
+                next.scrollIntoView();
+            }
+        }).catch(function () {
+            if (gen !== articleGen) {
+                return; // stale or aborted: a newer load owns the pane
+            }
+            window.location.assign(href);
+        }).then(function () {
+            if (gen === articleGen) {
+                articleAbort = null;
+            }
+        });
+    }
+
+    // hasListState reports whether the query q carries a list state.
+    function hasListState(q) {
+        return STATE_KEYS.some(function (k) {
+            return !!q.get(k);
+        });
+    }
+
+    // listNavTarget returns the URL a list navigation (sort, view, pager, twisty, back to the
+    // list) loads. While the article pane shows an article, a link to the group's list becomes
+    // the article URL with that list state, so the article stays and the address bar names
+    // both panes; a bare list link names the group's default view explicitly (a bare article
+    // URL is a deep link with a list of its own).
+    function listNavTarget(href) {
+        var art = shownArticle();
+        var artHref = art ? art.getAttribute('data-pl-href') : '';
+        if (!artHref) {
+            return href;
+        }
+        var u, a;
+        try {
+            u = new URL(href, window.location.href);
+            a = new URL(artHref, window.location.href);
+        } catch (e) {
+            return href;
+        }
+        var groupPath = a.pathname.replace(/\/articles\/\d+$/, '');
+        if (u.origin !== window.location.origin || a.origin !== window.location.origin || groupPath === a.pathname || u.pathname !== groupPath) {
+            return href;
+        }
+        var q = new URLSearchParams(u.search);
+        q.delete('pane');
+        if (!hasListState(q)) {
+            var reader = readerEl();
+            var dv = reader ? reader.getAttribute('data-pl-default-view') : '';
+            if (dv) {
+                q.set('view', dv);
+            }
+        }
+        a.search = q.toString();
+        a.hash = u.hash;
+        return a.toString();
+    }
+
+    // listKey is the list state the list pane shows, as its rows link it (ListState.Query,
+    // normalized by the server), or null when it has no article row.
+    function listKey() {
+        var g = grid();
+        var a = g ? g.querySelector('tbody a.pl-subject') : null;
+        if (!a) {
+            return null;
+        }
+        return new URL(a.href, window.location.href).search;
+    }
+
     // List navigation: sort, view, pager, expand all, back to the list --------------------
 
     // List navigations are numbered: only the latest one may change the list, the address bar
@@ -361,7 +549,8 @@
                 focusRow(focus);
             }
             if (push) {
-                history.pushState({ pl: 'list' }, '', pageURL(href));
+                shownURL = pageURL(href);
+                history.pushState({ pl: 'list' }, '', shownURL);
             }
         }).catch(function () {
             if (gen !== listGen) {
@@ -397,19 +586,55 @@
         var nav = t.closest('a[data-pl-list-nav]');
         if (nav) {
             ev.preventDefault();
-            loadList(nav.href, true);
+            loadList(listNavTarget(nav.href), true);
+            return;
+        }
+        var artNav = t.closest('a[data-pl-article-nav]');
+        if (artNav && document.getElementById('pl-article')) {
+            ev.preventDefault();
+            loadArticle(artNav.href, true);
             return;
         }
         var row = t.closest(GRID + ' tbody tr[role="row"]');
-        if (row && !t.closest('a')) {
+        if (!row) {
+            return;
+        }
+        var link = t.closest('a');
+        if (link && !link.classList.contains('pl-subject')) {
+            return; // a note row's link: a page of its own
+        }
+        if (subjectLink(row) && document.getElementById('pl-article')) {
+            ev.preventDefault();
+            focusRow(row);
+            openRow(row);
+        } else if (!link) {
             focusRow(row);
         }
     });
 
     if (document.getElementById('pl-list') && window.history && history.replaceState) {
         history.replaceState({ pl: 'list' }, '');
+        // Back/forward: the list pane reloads when the list state of the URL differs from the
+        // one it shows (or the URL is no article URL), the article pane whenever it is an
+        // article URL or an article is shown. A change of the hash alone is ignored.
         window.addEventListener('popstate', function () {
-            loadList(window.location.href, false);
+            var href = window.location.href;
+            var now = window.location.pathname + window.location.search;
+            if (now === shownURL) {
+                return;
+            }
+            shownURL = now;
+            if (isArticlePath(window.location.pathname)) {
+                if (listKey() !== window.location.search) {
+                    loadList(href, false);
+                }
+                loadArticle(href, false);
+                return;
+            }
+            loadList(href, false);
+            if (shownArticle()) {
+                loadArticle(href, false);
+            }
         });
     }
 

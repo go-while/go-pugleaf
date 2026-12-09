@@ -132,11 +132,17 @@ func readerReturnValueOK(key, v string) bool {
 
 // readerReturnURL returns the reader URL of group that a spam or hide action on articleNum
 // goes back to. When the Referer is a page of the same group on this site (/groups/{group}[/...]),
-// its list state (readerReturnKeys with plain values, nothing else) is kept, and so is the thread view
-// /groups/{group}/threads/{root}; the legacy /groups/{group}/threads becomes ?view=threads. Any
-// other Referer (another site or group, unparsable, empty) returns to /groups/{group}. With
-// anchor, a Referer that parses adds the row anchor as the handlers always did: #thread-N when
-// it contains "/threads", else #article-N.
+// it returns to that page with only what the page reads, as plain values:
+//   - the group's list, an article page /groups/{group}/articles/{n} or the message-id page of
+//     the acted article (back to its article page /groups/{group}/articles/{articleNum}), and
+//     the thread view /groups/{group}/threads/{root}: their list state (readerReturnKeys);
+//     the legacy /groups/{group}/threads becomes ?view=threads;
+//   - the whole-thread page /groups/{group}/thread/{root}: its page number (?page=, above 1).
+//
+// Any other page of the group returns to the group's list with the list state; any other
+// Referer (another site or group, unparsable, empty) to /groups/{group}. With anchor, a
+// Referer that parses adds #article-N: the list rows, and the articles of the whole-thread
+// page, carry id="article-N" (the article pane uses id="pl-article", so no id is doubled).
 func readerReturnURL(c *Context, referer, group string, articleNum int64, anchor bool) string {
 	base := "/groups/" + url.PathEscape(group)
 	if referer == "" {
@@ -150,8 +156,8 @@ func readerReturnURL(c *Context, referer, group string, articleNum int64, anchor
 	target := base
 	sameSite := u.Host == "" || strings.EqualFold(u.Host, c.Request.Host)
 	if rest, ok := strings.CutPrefix(u.Path, "/groups/"+group); sameSite && ok && (rest == "" || strings.HasPrefix(rest, "/")) {
-		q := url.Values{}
 		src := u.Query()
+		q := url.Values{}
 		for _, k := range readerReturnKeys {
 			if v := src.Get(k); readerReturnValueOK(k, v) {
 				q.Set(k, v)
@@ -161,8 +167,22 @@ func readerReturnURL(c *Context, referer, group string, articleNum int64, anchor
 		case rest == "/threads" || rest == "/threads/":
 			q.Set("view", ListViewThreads)
 		case strings.HasPrefix(rest, "/threads/"):
-			if n, err := strconv.ParseInt(rest[len("/threads/"):], 10, 64); err == nil && n > 0 {
+			if n := readerReturnNum(rest[len("/threads/"):]); n > 0 {
 				target = base + "/threads/" + strconv.FormatInt(n, 10)
+			}
+		case strings.HasPrefix(rest, "/articles/"):
+			if n := readerReturnNum(rest[len("/articles/"):]); n > 0 {
+				target = base + "/articles/" + strconv.FormatInt(n, 10)
+			}
+		case strings.HasPrefix(rest, "/message/") && articleNum > 0:
+			target = base + "/articles/" + strconv.FormatInt(articleNum, 10)
+		case strings.HasPrefix(rest, "/thread/"):
+			q = url.Values{} // the whole-thread page reads only its page number
+			if n := readerReturnNum(rest[len("/thread/"):]); n > 0 {
+				target = base + "/thread/" + strconv.FormatInt(n, 10)
+				if p := readerReturnNum(src.Get("page")); p > 1 {
+					q.Set("page", strconv.FormatInt(p, 10))
+				}
 			}
 		}
 		if len(q) > 0 {
@@ -173,13 +193,27 @@ func readerReturnURL(c *Context, referer, group string, articleNum int64, anchor
 		}
 	}
 	if anchor {
-		if strings.Contains(referer, "/threads") {
-			target += "#thread-" + strconv.FormatInt(articleNum, 10)
-		} else {
-			target += "#article-" + strconv.FormatInt(articleNum, 10)
-		}
+		target += "#article-" + strconv.FormatInt(articleNum, 10)
 	}
 	return target
+}
+
+// readerReturnNum returns the positive decimal number s (digits only, at most 18 of them, so
+// it cannot overflow), or 0.
+func readerReturnNum(s string) int64 {
+	if s == "" || len(s) > 18 {
+		return 0
+	}
+	for _, r := range s {
+		if r < '0' || r > '9' {
+			return 0
+		}
+	}
+	n, err := strconv.ParseInt(s, 10, 64)
+	if err != nil || n <= 0 {
+		return 0
+	}
+	return n
 }
 
 // spamHideReturnURL is the redirect of the spam and hide handlers after the action: the admin

@@ -2,24 +2,62 @@
 package web
 
 import (
+	"database/sql"
+	"errors"
 	"log"
 	"net/http"
+	"net/url"
 	"strconv"
 
+	"github.com/go-while/go-pugleaf/internal/database"
 	"github.com/go-while/go-pugleaf/internal/models"
 )
 
-// This file should contain the thread-related page functions from server.go:
-//
-// Functions to be moved from server.go:
-//   - func (s *WebServer) singleThreadPage(c *Context) (line ~1394)
-//     Handles "/groups/:group/thread/:threadRoot" route to display a single thread flat view
-//
-// This file will handle thread-specific page functionality for single thread flat views.
-// Note: Tree-related functions are in threadTreePage.go
+// The "read whole thread" page /groups/{group}/thread/{threadRoot}: every article of the
+// thread with its full body, ThreadMessages_perPage replies per page (the root comes first on
+// page 1). The articles look like the article pane (template "article-block" of
+// pane_article.html). The tree of the thread is the reader's thread view
+// /groups/{group}/threads/{root}.
+
 const ThreadMessages_perPage int = 50 // Static page size for optimal caching
 
-// singleThreadPage displays all messages in a single thread as a flat list with pagination
+// ThreadPageData is the data of thread.html.
+type ThreadPageData struct {
+	TemplateData
+	Group        string
+	Root         int64
+	Subject      string // plain-text subject of the root
+	RootHidden   bool   // the root is hidden (only admins get here): badge
+	Messages     []*ArticleView
+	MessageCount int // root + replies (display only)
+	Page         int
+	TotalPages   int
+	Pager        ThreadPager
+	GroupHref    string // the group's reader
+	TreeHref     string // the reader's thread view of the root
+}
+
+// ThreadPager is the pager of the whole-thread page; "" where there is no such page.
+type ThreadPager struct {
+	FirstHref string
+	PrevHref  string
+	NextHref  string
+	LastHref  string
+}
+
+// threadPageHref is page p of the whole-thread page of root.
+func threadPageHref(group string, root int64, p int) string {
+	href := readerFlatThreadHref(group, root)
+	if p > 1 {
+		href += "?page=" + strconv.Itoa(p)
+	}
+	return href
+}
+
+// singleThreadPage displays all messages in a single thread as a flat list with pagination.
+// A missing root, and a hidden one for non-admins, answers 404 (the same page for both);
+// hidden replies are left out by GetCachedThreadReplies. A root without a thread_cache row
+// (a -no-threading group, a partial thread index) is shown alone.
 func (s *WebServer) singleThreadPage(c *Context) {
 	groupName := c.Param("group")
 	threadRootStr := c.Param("threadRoot")
@@ -31,55 +69,45 @@ func (s *WebServer) singleThreadPage(c *Context) {
 
 	threadRoot, err := strconv.ParseInt(threadRootStr, 10, 64)
 	if err != nil {
-		c.String(http.StatusBadRequest, "Invalid thread root: %v", err)
+		s.renderError(c, http.StatusBadRequest, "Invalid Thread", "Invalid thread root parameter")
 		return
 	}
 
 	// Get pagination parameters
-	pageStr := c.DefaultQuery("page", "1")
-	page, err := strconv.Atoi(pageStr)
+	page, err := strconv.Atoi(c.DefaultQuery("page", "1"))
 	if err != nil || page < 1 {
 		page = 1
 	}
 
 	groupDB, err := s.DB.GetGroupDB(groupName)
 	if err != nil {
-		c.String(http.StatusNotFound, "Group not found: %v", err)
+		log.Printf("[WEB]: singleThreadPage: GetGroupDB(%s): %v", groupName, err)
+		s.renderError(c, http.StatusNotFound, "Group not found", publicErrorDetail)
 		return
 	}
 	defer groupDB.Return()
 
-	// Get the thread root overview first
+	notFound := func() {
+		s.renderError(c, http.StatusNotFound, "Thread Not Found", "This thread does not exist (any more).")
+	}
+	// Get the thread root overview first; hidden = not found for non-admins (D2).
 	rootOverview, err := s.DB.GetOverviewByArticleNum(groupDB, threadRoot)
-	if err != nil {
-		c.String(http.StatusNotFound, "Thread root article %d not found: %v", threadRoot, err)
+	if err != nil || rootOverview == nil {
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			log.Printf("[WEB]: singleThreadPage: root %d of %s: %v", threadRoot, groupName, err)
+		}
+		notFound()
 		return
 	}
-
-	// Check if thread root is hidden
-	if rootOverview.Hide != 0 {
-		c.String(http.StatusNotFound, "Thread root article %d is hidden", threadRoot)
+	if s.articleHiddenFor(c, rootOverview.Hide) {
+		notFound()
 		return
 	}
-
-	// Load the full ThreadRoot article to get ArticleNums populated
-	threadRootArticle, err := s.DB.GetArticleByNum(groupDB, threadRoot)
-	if err != nil {
-		c.String(http.StatusNotFound, "Thread root article %d not found: %v", threadRoot, err)
-		return
-	}
-
-	// Initialize ArticleNums map if nil and set the article number for this group
-	if threadRootArticle.ArticleNums == nil {
-		threadRootArticle.ArticleNums = make(map[*string]int64)
-	}
-	threadRootArticle.ArticleNums[groupDB.NewsgroupPtr] = threadRoot
 
 	// Use cached thread replies with pagination
 	fetchedPage := page
-	threadReplies, totalReplies, err := s.DB.GetCachedThreadReplies(groupDB, threadRoot, fetchedPage, ThreadMessages_perPage)
+	threadReplies, totalReplies, err := s.threadPageReplies(groupDB, threadRoot, fetchedPage)
 	if err != nil {
-		log.Printf("[WEB]: singleThreadPage: GetCachedThreadReplies(%s/%d page=%d): %v", groupName, threadRoot, page, err)
 		s.renderError(c, http.StatusInternalServerError, "Failed to load thread replies", publicErrorDetail)
 		return
 	}
@@ -103,9 +131,8 @@ func (s *WebServer) singleThreadPage(c *Context) {
 	// know totalReplies before the first fetch, so fetch the clamped page once more (FU:E14).
 	// Its count is ignored: totalPages and totalMessages stay built from the first one.
 	if page != fetchedPage {
-		threadReplies, _, err = s.DB.GetCachedThreadReplies(groupDB, threadRoot, page, ThreadMessages_perPage)
+		threadReplies, _, err = s.threadPageReplies(groupDB, threadRoot, page)
 		if err != nil {
-			log.Printf("[WEB]: singleThreadPage: GetCachedThreadReplies(%s/%d page=%d): %v", groupName, threadRoot, page, err)
 			s.renderError(c, http.StatusInternalServerError, "Failed to load thread replies", publicErrorDetail)
 			return
 		}
@@ -113,76 +140,84 @@ func (s *WebServer) singleThreadPage(c *Context) {
 
 	// Prepare overviews for this page (root + current page of replies)
 	var pageOverviews []*models.Overview
-
-	// On page 1, include the root article first
 	if page == 1 {
 		pageOverviews = append(pageOverviews, rootOverview)
 	}
-
-	// Add the replies for this page
 	pageOverviews = append(pageOverviews, threadReplies...)
 
-	// Load full articles for the current page only
-	var threadMessages []*models.Article
-	for _, overview := range pageOverviews {
-		// Skip hidden articles as an extra safety check
-		if overview.Hide != 0 {
-			log.Printf("Warning: Skipping hidden article %d in thread %d", overview.ArticleNum, threadRoot)
-			continue
-		}
+	session := s.getWebSession(c)
+	canPost := session != nil && session.User != nil
+	isAdmin := s.isAdminRequest(c)
 
+	// Load full articles for the current page only (at most ThreadMessages_perPage+1). The
+	// counters come from the overview rows just read, never from a cached article.
+	var articles []*models.Article
+	var views []*ArticleView
+	for _, overview := range pageOverviews {
+		if overview == nil || (overview.Hide != 0 && (overview.ArticleNum != threadRoot || !isAdmin)) {
+			continue // hidden replies are never listed; a hidden root reaches admins only
+		}
 		article, err := s.DB.GetArticleByNum(groupDB, overview.ArticleNum)
-		if err != nil {
-			log.Printf("Warning: Could not load article %d: %v", overview.ArticleNum, err)
-			// If we can't load the full article, we could fall back to overview data
-			// but for now let's skip missing articles
+		if err != nil || article == nil {
+			log.Printf("[WEB]: singleThreadPage: article %d of %s: %v", overview.ArticleNum, groupName, err)
 			continue
 		}
-		article.Mux.Lock()
-		// Initialize ArticleNums map if nil and set the article number for this group
-		if article.ArticleNums == nil {
-			article.ArticleNums = make(map[*string]int64)
-		}
-		article.ArticleNums[groupDB.NewsgroupPtr] = overview.ArticleNum
-		article.Mux.Unlock()
-		threadMessages = append(threadMessages, article)
+		articles = append(articles, article)
+		views = append(views, &ArticleView{
+			Group:   groupName,
+			Num:     overview.ArticleNum,
+			Article: article,
+			Spam:    overview.Spam,
+			Hide:    overview.Hide,
+			ID:      "article-" + strconv.FormatInt(overview.ArticleNum, 10),
+			IsRoot:  overview.ArticleNum == threadRoot,
+			CanPost: canPost,
+			IsAdmin: isAdmin,
+		})
 	}
 
 	// Batch sanitize all thread articles for better performance
-	models.BatchSanitizeArticles(threadMessages, groupName)
-
-	// Get base template data with authentication context
-	baseData := s.getBaseTemplateData(c, threadRootArticle.GetCleanSubject()+" - Thread")
-
-	data := H{
-		"Title":               baseData.Title,
-		"CurrentTime":         baseData.CurrentTime,
-		"Port":                baseData.Port,
-		"NNTPtcpPort":         baseData.NNTPtcpPort,
-		"NNTPtlsPort":         baseData.NNTPtlsPort,
-		"GroupCount":          baseData.GroupCount,
-		"User":                baseData.User,
-		"IsAdmin":             baseData.IsAdmin,
-		"AppVersion":          baseData.AppVersion,
-		"RegistrationEnabled": baseData.RegistrationEnabled,
-		"SiteNews":            baseData.SiteNews,
-		"AvailableSections":   baseData.AvailableSections,
-		"AvailableAIModels":   baseData.AvailableAIModels,
-		"Shell":               baseData.Shell,
-		"GroupName":           groupName,
-		"GroupPtr":            groupDB.NewsgroupPtr,
-		"ThreadRoot":          threadRootArticle,
-		"ThreadMessages":      threadMessages,
-		"MessageCount":        totalMessages,
-		"CurrentPage":         page,
-		"TotalPages":          totalPages,
-		"PerPage":             ThreadMessages_perPage,
-		"HasPrevPage":         page > 1,
-		"HasNextPage":         page < totalPages,
-		"PrevPage":            page - 1,
-		"NextPage":            page + 1,
-		"ThreadRootNum":       threadRoot, // For pagination URLs
+	models.BatchSanitizeArticles(articles, groupName)
+	for _, v := range views {
+		v.Body = articleBodyLines(v.Article, groupName)
 	}
 
-	s.renderPage(c, http.StatusOK, data, "thread.html")
+	subject := rootOverview.GetCleanSubject()
+	data := ThreadPageData{
+		TemplateData: s.getBaseTemplateData(c, subject+" - Thread"),
+		Group:        groupName,
+		Root:         threadRoot,
+		Subject:      subject,
+		RootHidden:   rootOverview.Hide > 0,
+		Messages:     views,
+		MessageCount: totalMessages,
+		Page:         page,
+		TotalPages:   totalPages,
+		GroupHref:    "/groups/" + url.PathEscape(groupName),
+		TreeHref:     "/groups/" + url.PathEscape(groupName) + "/threads/" + strconv.FormatInt(threadRoot, 10),
+	}
+	if page > 1 {
+		data.Pager.FirstHref = threadPageHref(groupName, threadRoot, 1)
+		data.Pager.PrevHref = threadPageHref(groupName, threadRoot, page-1)
+	}
+	if page < totalPages {
+		data.Pager.NextHref = threadPageHref(groupName, threadRoot, page+1)
+		data.Pager.LastHref = threadPageHref(groupName, threadRoot, totalPages)
+	}
+
+	s.renderPage(c, http.StatusOK, data, "thread.html", "pane_article.html")
+}
+
+// threadPageReplies returns one page of the visible replies of root and the number of
+// replies. A root without a thread_cache row has none.
+func (s *WebServer) threadPageReplies(groupDB *database.GroupDB, root int64, page int) ([]*models.Overview, int, error) {
+	replies, total, err := s.DB.GetCachedThreadReplies(groupDB, root, page, ThreadMessages_perPage)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, 0, nil
+	}
+	if err != nil {
+		log.Printf("[WEB]: singleThreadPage: GetCachedThreadReplies(%s/%d page=%d): %v", groupDB.Newsgroup, root, page, err)
+		return nil, 0, err
+	}
+	return replies, total, nil
 }
