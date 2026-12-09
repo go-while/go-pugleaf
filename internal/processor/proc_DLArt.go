@@ -692,6 +692,15 @@ func resetLateMsgID(messageID *string) {
 
 // DownloadArticles fetches full articles and stores them in the articles DB.
 func (proc *Processor) DownloadArticles(newsgroup string, DLParChan chan struct{}, progressDB *database.ProgressDB, start int64, end int64, shutdownChan <-chan struct{}) error {
+	return proc.DownloadListed(newsgroup, DLParChan, progressDB, start, end, shutdownChan, func(listIn chan<- nntp.HeaderLine, listing *nntp.XHdrRangeStats) error {
+		return proc.Pool.XHdrFetchRangeStats(newsgroup, start, end, listIn, shutdownChan, listing)
+	})
+}
+
+// DownloadListed is DownloadArticles with the XHDR listing of start-end from list: it streams
+// the listing into listIn, closes listIn and returns the XHDR result, like
+// Pool.XHdrFetchRangeStats (cmd/nntp-fetcher replays ranges it listed ahead).
+func (proc *Processor) DownloadListed(newsgroup string, DLParChan chan struct{}, progressDB *database.ProgressDB, start int64, end int64, shutdownChan <-chan struct{}, list func(listIn chan<- nntp.HeaderLine, listing *nntp.XHdrRangeStats) error) error {
 	if common.WantShutdown() {
 		return fmt.Errorf("DownloadArticles: common.WantShutdown() group '%s'", newsgroup)
 	}
@@ -807,7 +816,7 @@ func (proc *Processor) DownloadArticles(newsgroup string, DLParChan chan struct{
 	var listing nntp.XHdrRangeStats
 	go func() {
 		// returns once the stream ended: a cut-off stream is an error, not a complete range
-		errChan <- proc.Pool.XHdrFetchRangeStats(newsgroup, start, end, listIn, shutdownChan, &listing)
+		errChan <- list(listIn, &listing)
 	}()
 
 	//log.Printf("DownloadArticles: XHDR is fetching %d msgIds ng: '%s' (%d to %d)", len(messageIDs), newsgroup, start, end)
