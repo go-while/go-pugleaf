@@ -253,7 +253,7 @@ func (s *WebServer) aichatPage(c *Context) {
 		MaxInputLength:  maxChatInputLineLength,
 	}
 
-	s.renderTemplateSet(c, http.StatusOK, "chat", nil, "base_chat.html", data, "base_chat.html", "aichat.html")
+	s.renderPage(c, http.StatusOK, data, "aichat.html")
 }
 
 // aichatSend handles chat message POSTs and proxies to Ollama
@@ -556,82 +556,8 @@ func (s *WebServer) aichatGetCounts(c *Context) {
 	})
 }
 
-// renderChatError renders an error within the chat interface instead of using the main site error page
+// renderChatError answers a chat page that cannot be built (no models, DB error) with the
+// site's error page in the shell: message is shown, title goes to the log.
 func (s *WebServer) renderChatError(c *Context, title, message string) {
-	// Create a minimal error template that matches the chat interface style
-	errorHTML := `<!DOCTYPE html>
-<html lang="en">
-<head>
-    <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>AI Chat Error</title>
-    <link href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.0/dist/css/bootstrap.min.css" rel="stylesheet">
-    <style>
-        html, body {
-            margin: 0 !important;
-            padding: 0 !important;
-            height: 100% !important;
-            overflow: hidden !important;
-            font-family: 'Courier New', 'Monaco', monospace;
-        }
-        .error-container {
-            height: 100vh;
-            display: flex;
-            flex-direction: column;
-            justify-content: center;
-            align-items: center;
-            background-color: #1a1a1a;
-            color: #fff;
-            text-align: center;
-            padding: 20px;
-        }
-        .error-header {
-            color: #dc3545;
-            font-size: 3rem;
-            margin-bottom: 1rem;
-        }
-        .error-title {
-            color: #ffc107;
-            font-size: 1.5rem;
-            margin-bottom: 1rem;
-        }
-        .error-message {
-            color: #aaa;
-            margin-bottom: 2rem;
-            max-width: 600px;
-        }
-        .error-actions {
-            margin-top: 2rem;
-        }
-        .btn-retro {
-            background-color: #333;
-            border: 1px solid #555;
-            color: #fff;
-            padding: 10px 20px;
-            text-decoration: none;
-            margin: 0 10px;
-            font-family: 'Courier New', monospace;
-        }
-        .btn-retro:hover {
-            background-color: #555;
-            color: #fff;
-            text-decoration: none;
-        }
-    </style>
-</head>
-<body>
-    <div class="error-container">
-        <div class="error-header">⚠️</div>
-        <div class="error-title">` + title + `</div>
-        <div class="error-message">` + message + `</div>
-        <div class="error-actions">
-            <a href="/aichat" class="btn-retro">🔄 Retry Chat</a>
-            <a href="/" class="btn-retro">🏠 Home</a>
-        </div>
-    </div>
-</body>
-</html>`
-
-	c.Header("Content-Type", "text/html")
-	c.String(http.StatusInternalServerError, "%s", errorHTML)
+	s.renderError(c, http.StatusInternalServerError, message, "aichat: "+title)
 }
