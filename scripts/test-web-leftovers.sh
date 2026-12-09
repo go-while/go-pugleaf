@@ -166,11 +166,12 @@ else
 fi
 
 # ---------------------------------------------------------------- L06 / L07 (lo-web-core)
-js=$(curl -s "$BASE/static/js/thread-tree.js")
-if printf %s "$js" | grep -q '/articles/${articleNum}/preview' && ! printf %s "$js" | grep -q '/api/v1/groups/'; then
-  pass L06 lo-web-core "tree view uses the web preview route"
+# the old tree view script was removed by the web redesign (wave 4 cleanup): it must be gone
+c=$(code "$BASE/static/js/thread-tree.js")
+if [ "$c" = 404 ]; then
+  pass L06 lo-web-core "old tree view script thread-tree.js is gone (404)"
 else
-  fail L06 lo-web-core "tree view uses the web preview route" "len=${#js}"
+  fail L06 lo-web-core "old tree view script thread-tree.js is gone (404)" "status=$c"
 fi
 ct=$(curl -sI "$BASE/favicon.ico" | tr -d '\r' | grep -i '^content-type:' | head -1)
 printf %s "$ct" | grep -qi 'image/' && pass L07 lo-web-core "favicon content type" || fail L07 lo-web-core "favicon content type" "$ct"

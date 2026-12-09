@@ -509,7 +509,8 @@ func (s *WebServer) getArticlePreview(c *Context) {
 	}
 
 	// Create preview response with limited content
-	// Plain text: the browser inserts it with textContent (thread-tree.js renderArticlePreview), never as HTML.
+	// Plain text, not HTML-escaped: a client must insert it as text, never as HTML. No served
+	// script fetches it (TestAdfXSSStaticJSNoHTMLSinks keeps HTML sinks out of /static/js).
 	// Decoded like the article page body (Content-Transfer-Encoding and charset of the stored
 	// headers); encoded words and HTML entities in a body are text and stay as they are.
 	// The article may be shared through the article cache: read it under its lock.

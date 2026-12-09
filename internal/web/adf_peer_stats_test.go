@@ -81,8 +81,8 @@ func adfPeerStatsBody(t *testing.T, cookie *http.Cookie, query string) string {
 // adfPeerStatsHalves splits the rendered page into its incoming and its outgoing part.
 func adfPeerStatsHalves(t *testing.T, body string) (in, out string) {
 	t.Helper()
-	i := strings.Index(body, `<h6 class="mb-0">Incoming</h6>`)
-	o := strings.Index(body, `<h6 class="mb-0">Outgoing</h6>`)
+	i := strings.Index(body, `<h2 class="ps-dir">Incoming</h2>`)
+	o := strings.Index(body, `<h2 class="ps-dir">Outgoing</h2>`)
 	if i < 0 || o <= i {
 		t.Fatalf("page has no Incoming/Outgoing sections (in=%d out=%d)", i, o)
 	}
@@ -155,7 +155,7 @@ func TestAdfPeerStatsNoStore(t *testing.T) {
 	if !strings.Contains(body, "No statistics yet:") {
 		t.Error("page without an opener does not say that there are no statistics yet")
 	}
-	if strings.Contains(body, `<h6 class="mb-0">Incoming</h6>`) {
+	if strings.Contains(body, `<h2 class="ps-dir">Incoming</h2>`) {
 		t.Error("page without an opener shows the direction tables")
 	}
 	// The peers tile and the queue tile do not come from the statistics store, so the empty
@@ -385,7 +385,7 @@ func TestAdfPeerStatsRanges(t *testing.T) {
 			t.Errorf("%q: page does not say %q", tc.query, want)
 		}
 		// The active range button is the one the handler chose.
-		if want := fmt.Sprintf(`class="btn btn-sm btn-primary">%s</a>`, tc.label); !strings.Contains(body, want) {
+		if want := fmt.Sprintf(`class="pl-btn pl-btn-sm pl-btn-primary" aria-current="page">%s</a>`, tc.label); !strings.Contains(body, want) {
 			t.Errorf("%q: %s is not the active range button", tc.query, tc.label)
 		}
 	}

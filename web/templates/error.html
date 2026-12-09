@@ -1,47 +1,24 @@
 {{template "base.html" .}}
 
 {{define "content"}}
-<div class="row justify-content-center">
-    <div class="col-lg-8">
-        <!-- Error Alert -->
-        <div class="alert alert-danger" role="alert">
-            <h4 class="alert-heading">
-                <i class="bi bi-exclamation-triangle me-2"></i>System Error
-            </h4>
-            <p class="mb-3">An error occurred while processing your request:</p>
-
-            <hr>
-
-            <p class="mb-3">
-                <strong class="text-danger">{{.Error}}</strong>
+<div class="mx-auto" style="max-width: 40rem;">
+    <section class="pl-panel mt-4" aria-labelledby="error-title">
+        <div class="pl-panel-body text-center py-4">
+            <i class="bi bi-exclamation-triangle d-block fs-1 pl-muted mb-2" aria-hidden="true"></i>
+            <h1 id="error-title" class="mb-1">{{.Error}}</h1>
+            {{- if .StatusCode}}
+            <p class="pl-muted small mb-3">HTTP status {{.StatusCode}}</p>
+            {{- end}}
+            <p class="mb-4">
+                The request could not be completed. Check the address, try again later, or contact
+                the administrator of this node if the problem persists.
             </p>
-
-            <p class="mb-0">
-                Please try again or contact the system administrator if the problem persists.
-            </p>
-        </div>
-
-        <!-- Navigation Options -->
-        <div class="card">
-            <div class="card-header bg-light">
-                <h6 class="card-title mb-0">
-                    <i class="bi bi-arrow-left-right me-2"></i>Navigation Options
-                </h6>
-            </div>
-            <div class="card-body">
-                <div class="d-grid gap-2 d-md-flex justify-content-md-center">
-                    <a href="/" class="btn btn-primary">
-                        <i class="bi bi-house me-2"></i><strong>[H]</strong> Return to Home
-                    </a>
-                    <a href="/groups" class="btn btn-secondary">
-                        <i class="bi bi-collection me-2"></i><strong>[G]</strong> Browse Groups
-                    </a>
-                    <a href="javascript:history.back()" class="btn btn-outline-secondary">
-                        <i class="bi bi-arrow-left me-2"></i>Go Back
-                    </a>
-                </div>
+            <div class="pl-toolbar justify-content-center">
+                <a href="/" class="pl-btn pl-btn-primary"><i class="bi bi-house me-1" aria-hidden="true"></i>Home</a>
+                <a href="/groups" class="pl-btn"><i class="bi bi-collection me-1" aria-hidden="true"></i>Newsgroups</a>
+                <a href="/search" class="pl-btn"><i class="bi bi-search me-1" aria-hidden="true"></i>Search</a>
             </div>
         </div>
-    </div>
+    </section>
 </div>
 {{end}}

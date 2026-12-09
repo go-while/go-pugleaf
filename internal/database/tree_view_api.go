@@ -230,7 +230,7 @@ func (tree *ThreadTree) getNodeHTML(node *TreeNode, groupName string, showHidden
 	if !showHidden && node.Overview != nil && node.Overview.Hide > 0 {
 		// Hidden article for a non-admin viewer: number and depth (the structure is public) and
 		// the literal "[hidden article]"; no subject, author, date, link or preview button.
-		// Not a .node-link, so thread-tree.js does not try to preview it.
+		// No .node-link anchor: the node does not link to the article.
 		expandClass := ""
 		toggle := `<span class="node-toggle"></span>`
 		if len(node.Children) > 0 {

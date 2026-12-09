@@ -1,15 +1,18 @@
 package web
 
 import (
-	"log"
 	"net/http"
+	"net/url"
 	"strconv"
-
-	"github.com/go-while/go-pugleaf/internal/models"
 )
 
-const Threads_perPage int64 = 50 // Static page size for optimal caching
+// Threads_perPage was the page size of the old /groups/{g}/threads page (GetCachedThreads).
+const Threads_perPage int64 = 50
 
+// groupThreadsPage answers the legacy thread list /groups/{group}/threads with a permanent
+// redirect to the reader's threads view, /groups/{group}?view=threads&page=N (page only when it
+// is a valid page above 1, clamped like the reader clamps it). The group access check runs
+// first, so unknown and (for non-admins) inactive groups stay 404 as before.
 func (s *WebServer) groupThreadsPage(c *Context) {
 	groupName := c.Param("group")
 
@@ -18,87 +21,12 @@ func (s *WebServer) groupThreadsPage(c *Context) {
 		return // Error response already sent by checkGroupAccess
 	}
 
-	// Get pagination parameters
-	pageStr := c.DefaultQuery("page", "1")
-	page, err := strconv.ParseInt(pageStr, 10, 64)
-	if err != nil || page < 1 {
-		page = 1
-	}
-
-	// Get group database connections
-	groupDB, err := s.DB.GetGroupDB(groupName)
-	if err != nil {
-		log.Printf("[WEB]: groupThreadsPage: GetGroupDB(%s): %v", groupName, err)
-		s.renderError(c, http.StatusInternalServerError, "Database error", publicErrorDetail)
-		return
-	}
-	defer groupDB.Return()
-
-	// Use cached thread data for fast performance
-	forumThreads, totalThreads, err := s.DB.GetCachedThreads(groupDB, page, Threads_perPage)
-	if err != nil {
-		log.Printf("[WEB]: groupThreadsPage: GetCachedThreads(%s page=%d): %v", groupName, page, err)
-		s.renderError(c, http.StatusInternalServerError, "Failed to load threads", publicErrorDetail)
-		return
-	}
-
-	// Batch sanitize all root articles for better performance
-	var rootOverviews []*models.Overview
-	for _, ft := range forumThreads {
-		if ft.RootArticle != nil {
-			// Initialize ArticleNums map if nil
-			if ft.RootArticle.ArticleNums == nil {
-				ft.RootArticle.ArticleNums = make(map[*string]int64)
-			}
-			// Store the article number for this newsgroup
-			ft.RootArticle.ArticleNums[groupDB.NewsgroupPtr] = ft.RootArticle.ArticleNum
-			rootOverviews = append(rootOverviews, ft.RootArticle)
+	target := "/groups/" + url.PathEscape(groupName) + "?view=" + ListViewThreads
+	if p := parsePositive(c.Query("page")); p > 1 {
+		if p > int64(listMaxPage()) {
+			p = int64(listMaxPage())
 		}
+		target += "&page=" + strconv.FormatInt(p, 10)
 	}
-	models.BatchSanitizeOverviews(rootOverviews, groupName)
-
-	// Calculate pagination info
-	totalPages := (totalThreads + Threads_perPage - 1) / Threads_perPage
-	if page > totalPages && totalPages > 0 {
-		page = totalPages
-	}
-
-	// Calculate total messages across all threads
-	totalMessages := 0
-	for _, ft := range forumThreads {
-		totalMessages += ft.MessageCount
-	}
-
-	// Get base template data with authentication context
-	baseData := s.getBaseTemplateData(c, groupName+" - Threads")
-
-	data := H{
-		"Title":               baseData.Title,
-		"CurrentTime":         baseData.CurrentTime,
-		"Port":                baseData.Port,
-		"NNTPtcpPort":         baseData.NNTPtcpPort,
-		"NNTPtlsPort":         baseData.NNTPtlsPort,
-		"GroupCount":          baseData.GroupCount,
-		"User":                baseData.User,
-		"IsAdmin":             baseData.IsAdmin,
-		"AppVersion":          baseData.AppVersion,
-		"RegistrationEnabled": baseData.RegistrationEnabled,
-		"SiteNews":            baseData.SiteNews,
-		"AvailableSections":   baseData.AvailableSections,
-		"AvailableAIModels":   baseData.AvailableAIModels,
-		"GroupName":           groupName,
-		"GroupPtr":            groupDB.NewsgroupPtr,
-		"ForumThreads":        forumThreads,
-		"TotalThreads":        totalThreads,
-		"TotalMessages":       totalMessages,
-		"CurrentPage":         page,
-		"TotalPages":          totalPages,
-		"PerPage":             Threads_perPage,
-		"HasPrevPage":         page > 1,
-		"HasNextPage":         page < totalPages,
-		"PrevPage":            page - 1,
-		"NextPage":            page + 1,
-	}
-
-	s.renderPage(c, http.StatusOK, data, "threads.html")
+	c.Redirect(http.StatusMovedPermanently, target)
 }

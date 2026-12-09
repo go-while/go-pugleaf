@@ -81,17 +81,20 @@ func TestLo2PagesSectionRouteNeedsGroup(t *testing.T) {
 	}
 	w1APINoGroupFile(t, inactive)
 
+	// Past the checks the section group page redirects to the group's reader (decision 1).
 	_, admin := w0NewUser(t, true)
-	if rec := w0Do(t, w0Req{Path: path, Cookies: []*http.Cookie{admin}}); rec.Code != http.StatusOK {
-		t.Errorf("admin GET %s = %d, want 200 (admins keep access to inactive groups)", path, rec.Code)
+	if rec := w0Do(t, w0Req{Path: path, Cookies: []*http.Cookie{admin}}); rec.Code != http.StatusMovedPermanently ||
+		rec.Header().Get("Location") != "/groups/"+inactive {
+		t.Errorf("admin GET %s = %d Location %q, want 301 to the reader (admins keep access to inactive groups)",
+			path, rec.Code, rec.Header().Get("Location"))
 	}
 
 	// An active member still works for everyone.
 	active := w0NewGroup(t, true)
 	lo2PagesAssign(t, section.ID, active)
 	activePath := "/" + section.Name + "/" + active + "/"
-	if rec := w0Do(t, w0Req{Path: activePath}); rec.Code != http.StatusOK {
-		t.Errorf("anonymous GET %s = %d, want 200", activePath, rec.Code)
+	if rec := w0Do(t, w0Req{Path: activePath}); rec.Code != http.StatusMovedPermanently || rec.Header().Get("Location") != "/groups/"+active {
+		t.Errorf("anonymous GET %s = %d Location %q, want 301 to /groups/%s", activePath, rec.Code, rec.Header().Get("Location"), active)
 	}
 }
 

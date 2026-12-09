@@ -2,7 +2,6 @@
 package web
 
 import (
-	"database/sql"
 	"errors"
 	"log"
 	"net/http"
@@ -11,131 +10,38 @@ import (
 	"strings"
 
 	"github.com/go-while/go-pugleaf/internal/database"
-	"github.com/go-while/go-pugleaf/internal/models"
 )
 
+// LIMIT_groupPage was the page size of the old page-numbered article list of /groups/{g}; the
+// reader's flat view pages by keyset (ListFlatPerPage). Kept for the tests that size their
+// fixtures with it.
 var LIMIT_groupPage = 128
 
-// This file should contain the individual group page related functions from server.go:
-//
-// Functions to be moved from server.go:
-//   - func (s *WebServer) groupPage(c *Context) (line ~598)
-//     Handles "/groups/:group" route to display articles in a specific newsgroup
-//
-// This file will handle the individual group view functionality, showing articles in a specific newsgroup.
+// groupPage serves /groups/{group}: the reader of the group (web_readerPage.go), or only its
+// list pane with ?pane=list. The list pane shows the threads view (the default when the
+// group has a thread index) or the flat date list (the default for groups imported with
+// -no-threading).
 func (s *WebServer) groupPage(c *Context) {
 	groupName := c.Param("group")
+	pane := readerPane(c)
+	if pane != "" {
+		setReaderFragmentHeaders(c)
+	}
 
 	// Check if user can access this group (active status + admin bypass)
 	if !s.checkGroupAccess(c, groupName) {
 		return // Error response already sent by checkGroupAccess
 	}
 
-	// Get pagination parameters
-	page := 1
-	var lastArticleNum int64
-
-	if p := c.Query("page"); p != "" && p != "1" {
-		if parsed, err := strconv.Atoi(p); err == nil && parsed > 1 {
-			page = clampOffsetPage(parsed, LIMIT_groupPage, maxOffsetArticles)
-		}
-	}
-	// Check for cursor parameter (more efficient than page-based)
-	if cursor := c.Query("cursor"); cursor != "" {
-		if parsed, err := strconv.ParseInt(cursor, 10, 64); err == nil && parsed > 0 {
-			lastArticleNum = parsed
-			page = 0 // Indicate cursor-based pagination
-		}
-	}
-
-	// Try to get group overview with pagination
 	groupDB, err := s.DB.GetGroupDB(groupName)
 	if err != nil {
-		// Handle error case - groupDB is nil, so don't try to return it
-		data := GroupPageData{
-			TemplateData: s.getBaseTemplateData(c, groupName),
-			GroupName:    groupName,
-			GroupPtr:     nil, // No group pointer available in error case
-			Articles:     nil,
-			Pagination:   nil,
-		}
-		s.renderPage(c, http.StatusOK, data, "group.html", "pagination.html")
+		log.Printf("[WEB]: groupPage: GetGroupDB(%s): %v", groupName, err)
+		s.renderError(c, http.StatusInternalServerError, "Database error", publicErrorDetail)
 		return
 	}
-	defer groupDB.Return() // Only defer if groupDB is not nil
+	defer groupDB.Return()
 
-	var articles []*models.Overview
-	var totalCount int
-	var pagination *models.PaginationInfo
-
-	// Use cursor-based pagination for better performance
-	if page > 1 && lastArticleNum == 0 {
-		// For page-based requests beyond page 1, we need to calculate the cursor
-		// This is less efficient but maintains URL compatibility
-		// For optimal performance, clients should use cursor parameter
-		skipCount := (page - 1) * LIMIT_groupPage
-		if skipCount > 1000 { // Warn for very large offsets
-			log.Printf("Warning: Large page offset (%d) requested for group %s, consider using cursor parameter", skipCount, groupName)
-		}
-
-		// Get the article_num at the skip position by querying with OFFSET once
-		var cursorArticleNum int64
-		err = database.RetryableQueryRowScan(groupDB.DB, `
-			SELECT article_num FROM articles
-			WHERE hide = 0
-			ORDER BY article_num DESC
-			LIMIT 1 OFFSET ?`, []interface{}{skipCount - 1}, &cursorArticleNum)
-		if err != nil {
-			// No row at that offset (a page past the real end) or a failed read: serve
-			// the newest page and label it page 1: PaginationInfo is built from page below,
-			// and keeping the requested number would label page 1 as "Page 50" (FU:E17).
-			if !errors.Is(err, sql.ErrNoRows) {
-				log.Printf("[WEB]: groupPage: page %d cursor lookup in %s: %v", page, groupName, err)
-			}
-			lastArticleNum = 0 // Fall back to first page
-			page = 1
-		} else {
-			lastArticleNum = cursorArticleNum
-		}
-	}
-
-	articles, totalCount, _, err = s.DB.GetOverviewsPaginated(groupDB, lastArticleNum, LIMIT_groupPage)
-	if err == nil {
-		// Initialize ArticleNums for all articles
-		for _, article := range articles {
-			if article.ArticleNums == nil {
-				article.ArticleNums = make(map[*string]int64)
-			}
-			article.ArticleNums[groupDB.NewsgroupPtr] = article.ArticleNum
-		}
-
-		if page > 0 {
-			// Page-based pagination info. maxOffsetArticles is the same bound the clamp
-			// above applies, so the template links no page the clamp would rewrite (D1).
-			pagination = models.NewPaginationInfo(page, LIMIT_groupPage, totalCount, maxOffsetArticles)
-		} else {
-			// Cursor-based pagination - create a simple pagination info
-			pagination = &models.PaginationInfo{
-				CurrentPage:   1,
-				PageSize:      LIMIT_groupPage,
-				TotalCount:    totalCount,
-				TotalPages:    (totalCount + LIMIT_groupPage - 1) / LIMIT_groupPage,
-				LinkablePages: maxOffsetArticles/LIMIT_groupPage + 1,
-				// cursor mode has no linkable neighbours (FU:E12, D15)
-				HasNext: false,
-				HasPrev: false,
-			}
-		}
-	}
-	data := GroupPageData{
-		TemplateData: s.getBaseTemplateData(c, groupName),
-		GroupName:    groupName,
-		GroupPtr:     groupDB.NewsgroupPtr,
-		Articles:     articles,
-		Pagination:   pagination,
-	}
-
-	s.renderPage(c, http.StatusOK, data, "group.html", "pagination.html")
+	s.serveReaderList(c, groupDB, groupName, pane)
 }
 
 func (s *WebServer) incrementSpam(c *Context) {
@@ -183,50 +89,143 @@ func (s *WebServer) incrementSpam(c *Context) {
 		}
 	} else if !flagged {
 		log.Printf("[WEB]: User %d already flagged article %d in group %s", user.ID, articleNum, group)
-		// Redirect without incrementing
+		// Redirect without incrementing (and, as before, without a row anchor)
 		referer := c.GetHeader("Referer")
 		if strings.Contains(referer, "/admin") {
 			c.Redirect(http.StatusSeeOther, "/admin?tab=spam")
-		} else if strings.Contains(referer, "/threads") {
-			c.Redirect(http.StatusSeeOther, "/groups/"+group+"/threads")
 		} else {
-			c.Redirect(http.StatusSeeOther, "/groups/"+group)
+			c.Redirect(http.StatusSeeOther, readerReturnURL(c, referer, group, articleNum, false))
 		}
 		return
 	}
 
-	// Check referer to determine redirect location and preserve pagination
-	referer := c.GetHeader("Referer")
-	redirectURL := "/groups/" + group // Default fallback
+	// Back to where the action came from: the admin spam tab, or the reader page of the
+	// Referer with its list state and the row anchor (readerReturnURL).
+	c.Redirect(http.StatusSeeOther, spamHideReturnURL(c, group, articleNum))
+}
 
-	if referer != "" {
-		// Parse referer to preserve query parameters (like page number)
-		if parsedURL, err := url.Parse(referer); err == nil {
-			if strings.Contains(referer, "/admin") {
-				redirectURL = "/admin?tab=spam"
-			} else if strings.Contains(referer, "/threads") {
-				// Preserve pagination for threads view
-				redirectURL = "/groups/" + group + "/threads"
-				if parsedURL.RawQuery != "" {
-					redirectURL += "?" + parsedURL.RawQuery
-				}
-				// Add anchor for the specific thread (threads use thread- prefix)
-				redirectURL += "#thread-" + strconv.FormatInt(articleNum, 10)
-			} else {
-				// Preserve pagination for group view
-				redirectURL = "/groups/" + group
-				if parsedURL.RawQuery != "" {
-					redirectURL += "?" + parsedURL.RawQuery
-				}
-				// Add anchor for the specific article (group view uses article- prefix)
-				redirectURL += "#article-" + strconv.FormatInt(articleNum, 10)
-			}
-		} else {
-			log.Printf("Error parsing referer URL: %v", err)
+// readerReturnKeys are the list-state parameters of the reader that a spam or hide action
+// keeps from the Referer (the reader validates their values again).
+var readerReturnKeys = [...]string{"view", "sort", "order", "page", "cursor", readerCursorKeyParam, "open", "expand"}
+
+// readerReturnMaxValue bounds one kept parameter value.
+const readerReturnMaxValue = 64
+
+// readerReturnValueOK reports whether v is a value of list-state parameter key worth keeping:
+// the flat view's cursor key when it parses (database.ParseDateCursor), else non-empty, short,
+// letters, digits, '-' and '_' only (every valid value is: views, sorts, orders, numbers, "all").
+func readerReturnValueOK(key, v string) bool {
+	if key == readerCursorKeyParam {
+		_, ok := database.ParseDateCursor(1, v)
+		return ok
+	}
+	if v == "" || len(v) > readerReturnMaxValue {
+		return false
+	}
+	for _, r := range v {
+		if !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '-' || r == '_') {
+			return false
 		}
 	}
+	return true
+}
 
-	c.Redirect(http.StatusSeeOther, redirectURL)
+// readerReturnURL returns the reader URL of group that a spam or hide action on articleNum
+// goes back to. When the Referer is a page of the same group on this site (/groups/{group}[/...]),
+// it returns to that page with only what the page reads, as plain values:
+//   - the group's list, an article page /groups/{group}/articles/{n} or the message-id page of
+//     the acted article (back to its article page /groups/{group}/articles/{articleNum}), and
+//     the thread view /groups/{group}/threads/{root}: their list state (readerReturnKeys);
+//     the legacy /groups/{group}/threads becomes ?view=threads;
+//   - the whole-thread page /groups/{group}/thread/{root}: its page number (?page=, above 1).
+//
+// Any other page of the group returns to the group's list with the list state; any other
+// Referer (another site or group, unparsable, empty) to /groups/{group}. With anchor, a
+// Referer that parses adds #article-N: the list rows, and the articles of the whole-thread
+// page, carry id="article-N" (the article pane uses id="pl-article", so no id is doubled).
+func readerReturnURL(c *Context, referer, group string, articleNum int64, anchor bool) string {
+	base := "/groups/" + url.PathEscape(group)
+	if referer == "" {
+		return base
+	}
+	u, err := url.Parse(referer)
+	if err != nil {
+		log.Printf("[WEB]: Error parsing referer URL: %v", err)
+		return base
+	}
+	target := base
+	sameSite := u.Host == "" || strings.EqualFold(u.Host, c.Request.Host)
+	if rest, ok := strings.CutPrefix(u.Path, "/groups/"+group); sameSite && ok && (rest == "" || strings.HasPrefix(rest, "/")) {
+		src := u.Query()
+		q := url.Values{}
+		for _, k := range readerReturnKeys {
+			if v := src.Get(k); readerReturnValueOK(k, v) {
+				q.Set(k, v)
+			}
+		}
+		switch {
+		case rest == "/threads" || rest == "/threads/":
+			q.Set("view", ListViewThreads)
+		case strings.HasPrefix(rest, "/threads/"):
+			if n := readerReturnNum(rest[len("/threads/"):]); n > 0 {
+				target = base + "/threads/" + strconv.FormatInt(n, 10)
+			}
+		case strings.HasPrefix(rest, "/articles/"):
+			if n := readerReturnNum(rest[len("/articles/"):]); n > 0 {
+				target = base + "/articles/" + strconv.FormatInt(n, 10)
+			}
+		case strings.HasPrefix(rest, "/message/") && articleNum > 0:
+			target = base + "/articles/" + strconv.FormatInt(articleNum, 10)
+		case strings.HasPrefix(rest, "/thread/"):
+			q = url.Values{} // the whole-thread page reads only its page number
+			if n := readerReturnNum(rest[len("/thread/"):]); n > 0 {
+				target = base + "/thread/" + strconv.FormatInt(n, 10)
+				if p := readerReturnNum(src.Get("page")); p > 1 {
+					q.Set("page", strconv.FormatInt(p, 10))
+				}
+			}
+		}
+		if len(q) > 0 {
+			target += "?" + q.Encode()
+		}
+		if safeRedirect(target) != target {
+			target = base
+		}
+	}
+	if anchor {
+		target += "#article-" + strconv.FormatInt(articleNum, 10)
+	}
+	return target
+}
+
+// readerReturnNum returns the positive decimal number s (digits only, at most 18 of them, so
+// it cannot overflow), or 0.
+func readerReturnNum(s string) int64 {
+	if s == "" || len(s) > 18 {
+		return 0
+	}
+	for _, r := range s {
+		if r < '0' || r > '9' {
+			return 0
+		}
+	}
+	n, err := strconv.ParseInt(s, 10, 64)
+	if err != nil || n <= 0 {
+		return 0
+	}
+	return n
+}
+
+// spamHideReturnURL is the redirect of the spam and hide handlers after the action: the admin
+// spam tab for a Referer on the admin pages, else readerReturnURL with the row anchor.
+func spamHideReturnURL(c *Context, group string, articleNum int64) string {
+	referer := c.GetHeader("Referer")
+	if referer != "" && strings.Contains(referer, "/admin") {
+		if _, err := url.Parse(referer); err == nil {
+			return "/admin?tab=spam"
+		}
+	}
+	return readerReturnURL(c, referer, group, articleNum, true)
 }
 
 func (s *WebServer) incrementHide(c *Context) {
@@ -259,36 +258,6 @@ func (s *WebServer) incrementHide(c *Context) {
 		log.Printf("Error incrementing hide count: %v", err)
 	}
 
-	// Check referer to determine redirect location and preserve pagination
-	referer := c.GetHeader("Referer")
-	redirectURL := "/groups/" + group // Default fallback
-
-	if referer != "" {
-		// Parse referer to preserve query parameters (like page number)
-		if parsedURL, err := url.Parse(referer); err == nil {
-			if strings.Contains(referer, "/admin") {
-				redirectURL = "/admin?tab=spam"
-			} else if strings.Contains(referer, "/threads") {
-				// Preserve pagination for threads view
-				redirectURL = "/groups/" + group + "/threads"
-				if parsedURL.RawQuery != "" {
-					redirectURL += "?" + parsedURL.RawQuery
-				}
-				// Add anchor for the specific thread (threads use thread- prefix)
-				redirectURL += "#thread-" + strconv.FormatInt(articleNum, 10)
-			} else {
-				// Preserve pagination for group view
-				redirectURL = "/groups/" + group
-				if parsedURL.RawQuery != "" {
-					redirectURL += "?" + parsedURL.RawQuery
-				}
-				// Add anchor for the specific article (group view uses article- prefix)
-				redirectURL += "#article-" + strconv.FormatInt(articleNum, 10)
-			}
-		} else {
-			log.Printf("Error parsing referer URL: %v", err)
-		}
-	}
-
-	c.Redirect(http.StatusSeeOther, redirectURL)
+	// Back to the admin spam tab or the reader page of the Referer (spamHideReturnURL).
+	c.Redirect(http.StatusSeeOther, spamHideReturnURL(c, group, articleNum))
 }

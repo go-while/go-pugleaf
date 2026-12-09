@@ -9,61 +9,60 @@
 
 {{define "content"}}
 <div class="row justify-content-center">
-    <div class="col-md-6 col-lg-5">
-        <div class="card">
-            <div class="card-header">
-                <h4 class="card-title mb-0">📝 User Registration</h4>
+    <div class="col-sm-10 col-md-8 col-lg-6 col-xl-5">
+        <section class="pl-panel" aria-labelledby="register-title">
+            <div class="pl-panel-head">
+                <h1 id="register-title" class="h3 mb-0"><i class="bi bi-person-plus me-2" aria-hidden="true"></i>Create account</h1>
             </div>
-            <div class="card-body">
+            <div class="pl-panel-body">
                 {{if .Error}}
-                <div class="alert alert-danger" role="alert">
-                    <i class="bi bi-exclamation-triangle-fill"></i> {{.Error}}
+                <div class="alert alert-danger py-2" role="alert">
+                    <i class="bi bi-exclamation-triangle-fill me-1" aria-hidden="true"></i>{{.Error}}
                 </div>
                 {{end}}
 
-                <form method="POST" action="/register">
-                    <div class="mb-3">
+                <form class="pl-form mw-100" method="POST" action="/register">
+                    <div>
                         <label for="username" class="form-label">Username</label>
-                        <input type="text" class="form-control" id="username" name="username" required value="{{.Username}}" placeholder="Choose a username">
-                        <span class="badge">3-20 characters, letters, numbers, and underscores only</span>
+                        <input type="text" class="form-control" id="username" name="username" required value="{{.Username}}"
+                               autocomplete="username" placeholder="Choose a username" aria-describedby="username-help">
+                        <div id="username-help" class="form-text">3-20 characters: letters, numbers and underscores only.</div>
                     </div>
 
-                    <div class="mb-3">
-                        <label for="email" class="form-label">Email Address</label>
-                        <input type="email" class="form-control" id="email" name="email" required
-                               value="{{.Email}}" placeholder="Enter your email address">
-                        <span class="badge">Valid email address required for password recovery *</span>
-                        <span class="badge">* password recovery is still work in progress!</span>
+                    <div>
+                        <label for="email" class="form-label">Email address</label>
+                        <input type="email" class="form-control" id="email" name="email" required value="{{.Email}}"
+                               autocomplete="email" placeholder="Enter your email address" aria-describedby="email-help">
+                        <div id="email-help" class="form-text">A valid address is required for password recovery (password recovery is still work in progress).</div>
                     </div>
 
-                    <div class="mb-3">
+                    <div>
                         <label for="password1" class="form-label">Password</label>
-                        <input type="password" class="form-control" id="password1" name="password1" required placeholder="Enter your password">
-                        <span class="badge">At least 12 characters</span>
+                        <input type="password" class="form-control" id="password1" name="password1" required
+                               autocomplete="new-password" placeholder="Enter your password" aria-describedby="password1-help">
+                        <div id="password1-help" class="form-text">At least 12 characters.</div>
                     </div>
 
-                    <div class="mb-3">
-                        <label for="password2" class="form-label">Confirm Password</label>
-                        <input type="password" class="form-control" id="password2" name="password2" required placeholder="Confirm your password">
+                    <div>
+                        <label for="password2" class="form-label">Confirm password</label>
+                        <input type="password" class="form-control" id="password2" name="password2" required
+                               autocomplete="new-password" placeholder="Confirm your password">
                     </div>
 
-                    <div class="d-grid">
-                        <button type="submit" class="btn btn-outline-secondary">
-                            <span class="text-light">🚀 Sign Up</span>
+                    <div>
+                        <button type="submit" class="pl-btn pl-btn-primary w-100 justify-content-center">
+                            <i class="bi bi-person-check me-2" aria-hidden="true"></i>Create account
                         </button>
                     </div>
                 </form>
-
-                <hr>
-
-                <div class="text-center">
-                    <p class="mb-0">Already have an account?</p>
-                    <a href="/login" class="btn btn-outline-secondary btn-sm">
-                        🔑 Sign In
-                    </a>
-                </div>
             </div>
-        </div>
+            <div class="pl-panel-body border-top text-center">
+                <span class="pl-muted me-2">Already have an account?</span>
+                <a href="/login" class="pl-btn pl-btn-sm">
+                    <i class="bi bi-box-arrow-in-right me-1" aria-hidden="true"></i>Log in
+                </a>
+            </div>
+        </section>
     </div>
 </div>
 {{end}}

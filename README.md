@@ -79,7 +79,7 @@ The webserver has no embedded NNTP server: its `-nntptcpport`, `-nntptlsport`, `
 
 - Open browser: http://localhost:11980
 - Register the first user account: user ID 1 is the admin (`usermgr -create ... -admin` works too)
-- Login → 🛠️ Admin → ⚙️ CFG → User Registration → disable (secure your instance)
+- Log in → account menu → Admin → Settings → User Registration → disable (secure your instance)
 
 ### Command Line Tool (usermgr)
 The `usermgr` tool manages web users from the command line. It is not part of `build_ALL.sh`:
@@ -110,7 +110,7 @@ NNTP users (for `pugleaf-nntp-server`) are managed with `pugleaf-nntpmgr` (`./bu
 **Step 4: Add newsgroups**
 
 Choose one method:
-- **Web interface**: Admin → 📰 Groups → add groups manually
+- **Web interface**: Admin → Newsgroups → Add Newsgroup
 - **Command line**: import an active file or a descriptions file; sample files are in
   `preload/` and `active_files/`. They may contain a large number of binary groups; modify as needed.
 - **From a provider**: `./pugleaf-fetcher -fetch-newsgroups-from-remote 'comp.*' -fetch-newsgroups-force`
@@ -141,14 +141,14 @@ Choose one method:
 
 **Step 5: Configure a provider and start fetching**
 
-- Admin → 📡 Server: the default providers are created disabled. Enable one (or add your own)
+- Admin → Providers: the default providers are created disabled. Enable one (or add your own)
   and set its credentials. Keep the connection limits your provider allows.
 - The cron jobs run inside the webserver (`-no-cronjobs` turns them off). All default jobs are
   disabled; enabling one is refused unless the webserver was started with `-edit-cronjobs`:
 ```bash
 ./webserver -edit-cronjobs      # temporarily; restart without the flag afterwards
 ```
-- Admin → 🕒 Crons → click the play button ▶ next to `pugleaf-fetcher` (runs every 5 minutes:
+- Admin → Cron jobs → click the play button next to `pugleaf-fetcher` (runs every 5 minutes:
   `./pugleaf-fetcher -group "" -max-batch 1000 ...`). Enable `post-queue` too if users may post.
 - News should arrive within 5 minutes
 
@@ -229,6 +229,38 @@ commands, intake and the outgoing feed); POST and the ids this server generates 
 - `nntp-transfer` and `mbox-importer` have no `-laxmid`: they stay strict and skip these ids.
 
 ⚠️ **Important**: Stop the fetcher before adding new groups, or it will download all from scratch.
+
+### Web interface
+
+The webserver shows Usenet like a desktop news reader, with three panes:
+
+- **Sidebar**: your favorite groups, the current group with its hierarchy, a newsgroup tree and the
+  sections. Browse all groups, hierarchies and sections from the header; the search finds newsgroups
+  by name.
+- **Message list**: a group's threads as a tree with Subject, From, Date, Lines and Replies columns,
+  sorted by latest activity or replies, or a flat list by date (the default for groups imported
+  without a thread index). Threads expand in place.
+- **Article**: headers, the body with quote levels, and buttons for the previous, next and parent
+  article of the thread, older and newer articles of the group, and "Read whole thread".
+
+Every pane state has its own URL, so links and the back button work, and everything works without
+JavaScript. With JavaScript, articles and list pages load without a page reload, and the keyboard
+moves through the list (arrow keys, Enter, `n`/`p`; `/` jumps to the search). On small screens the
+panes stack and the sidebar slides in. The theme follows the system or is set to light or dark with
+the header button.
+
+- **Favorites**: the star next to a group's name. Guests keep favorites in their browser, logged-in
+  users on the server, and after logging in the browser's favorites can be imported; `/favorites`
+  sorts and removes them.
+- **Logged-in users** start threads and reply (the posts go out through the `post-queue` job, see
+  Step 5), flag spam, edit their profile and, when AI models are set up, use the AI chat.
+- **Admins** see hidden articles, hide and unhide articles and lower spam counters, and manage the
+  instance under Admin (account menu): Settings, Providers, Newsgroups, Sections, Site news, Users,
+  Spam, API tokens, NNTP users, Peers, Peer stats, AI models, Statistics, Cron jobs and Post queue.
+
+Links of the previous web interface (thread list, tree view, section group pages) redirect to the
+new URLs. Notes for operators (reverse proxy, caching, robots, the favorites migration) are in
+[docs/web-deployment.md](docs/web-deployment.md).
 
 ### NNTP server (`pugleaf-nntp-server`, cmd/nntp-server)
 

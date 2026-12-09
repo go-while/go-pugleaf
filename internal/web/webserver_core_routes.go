@@ -55,6 +55,8 @@ type WebServer struct {
 		last   map[int64]time.Time
 	}
 	tokenUsageDone chan struct{} // closed by runTokenUsageFlusher after its final flush
+
+	shellHier atomic.Pointer[shellHierEntry] // sidebar hierarchies, refreshed after shellHierTTL (web_shell.go)
 }
 
 // TemplateData represents common template data
@@ -72,6 +74,7 @@ type TemplateData struct {
 	SiteNews            []*models.SiteNews // For home page news display
 	AvailableSections   []*models.Section  // For global sections navigation
 	AvailableAIModels   []*models.AIModel  // For conditional AI chat navigation
+	Shell               *ShellData         // header, sidebar and footer of base.html (web_shell.go)
 }
 
 // GroupPageData represents data for group page
@@ -81,20 +84,6 @@ type GroupPageData struct {
 	GroupPtr   *string
 	Articles   []*models.Overview
 	Pagination *models.PaginationInfo
-}
-
-// ArticlePageData represents data for article page
-type ArticlePageData struct {
-	TemplateData
-	GroupName   string
-	GroupPtr    *string
-	ArticleNum  int64
-	Article     *models.Article
-	Thread      []*models.Overview
-	PrevArticle int64
-	NextArticle int64
-	ArticleSpam int // spam counter, read from the group DB (not from the cached Article)
-	ArticleHide int // hide counter, read from the group DB (not from the cached Article)
 }
 
 // StatsPageData represents data for stats page
@@ -182,34 +171,11 @@ type HierarchyNode struct {
 // SectionPageData represents data for section page (shows groups in section)
 type SectionPageData struct {
 	TemplateData
-	Section           *models.Section
-	Groups            []*models.SectionGroup
-	Pagination        *models.PaginationInfo
-	TotalGroups       int
-	AvailableSections []*models.Section
-	SortBy            string
-}
-
-// SectionGroupPageData represents data for group page within a section
-type SectionGroupPageData struct {
-	TemplateData
 	Section     *models.Section
-	GroupName   string
-	Articles    []*models.Overview
+	Groups      []*models.SectionGroup
 	Pagination  *models.PaginationInfo
-	GroupExists bool
-}
-
-// SectionArticlePageData represents data for article page within a section
-type SectionArticlePageData struct {
-	TemplateData
-	Section     *models.Section
-	GroupName   string
-	ArticleNum  int64
-	Article     *models.Article
-	Thread      []*models.Overview
-	PrevArticle int64
-	NextArticle int64
+	TotalGroups int
+	SortBy      string
 }
 
 // SearchPageData represents data for search page
@@ -228,13 +194,14 @@ type SearchPageData struct {
 var DefaultReverseProxy = []string{"127.0.0.0/8", "::1", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "fc00::/7"}
 
 // contentSecurityPolicy is sent on every response (SecureHeaders in NewWebServer). Scripts and
-// styles keep 'unsafe-inline' because templates still use inline <script> blocks and on*= handlers;
-// the external hosts are the stylesheet/font CDNs the base templates load. No external script, no
-// fetch/XHR to other origins, no plugins, no framing, forms post only to this site.
+// styles keep 'unsafe-inline' because templates still use inline <script> blocks and on*= handlers.
+// Stylesheets and fonts (Bootstrap, Bootstrap Icons) are served from /static: no external host.
+// No external script, no fetch/XHR to other origins, no plugins, no framing, forms post only to
+// this site.
 const contentSecurityPolicy = "default-src 'self'; " +
 	"script-src 'self' 'unsafe-inline'; " +
-	"style-src 'self' 'unsafe-inline' https://cdn.jsdelivr.net https://fonts.googleapis.com; " +
-	"font-src 'self' data: https://cdn.jsdelivr.net https://fonts.gstatic.com; " +
+	"style-src 'self' 'unsafe-inline'; " +
+	"font-src 'self' data:; " +
 	"img-src 'self' data:; " +
 	"connect-src 'self'; " +
 	"object-src 'none'; " +
@@ -555,14 +522,13 @@ func (s *WebServer) setupRoutes() {
 	s.Router.GET("/sections", s.sectionsPage)
 	s.Router.GET("/sections/{$}", s.sectionsPage)
 
-	// Demo and testing routes
-	s.Router.GET("/demo/thread-tree", s.threadTreeDemoPage)
-	s.Router.GET("/demo/thread-tree/{$}", s.threadTreeDemoPage)
-
 	// Tree view API routes
 	s.Router.GET("/api/thread-tree", s.requireAPIEnabled(), s.handleThreadTreeAPI)
 
-	// Tree view for specific threads
+	// Reader and favorites routes (plan web-redesign); before the fallback mux like every
+	// literal route
+	s.setupReaderRoutes()
+	s.setupFavoritesRoutes()
 
 	// Dynamic section routes behind the section validation middleware. Their patterns conflict
 	// with the literal-first ones above (/hierarchy/{hierarchy}/..., /static/{filepath...}), so
@@ -798,6 +764,11 @@ func (s *WebServer) loadSectionsCache() {
 	m := make(map[string]bool, len(sections))
 	for _, section := range sections {
 		m[section.Name] = true
+		if knownNonSectionPaths[section.Name] {
+			// A section created before its name became a built-in path (e.g. "favorites", "nav")
+			// is shadowed by that path; renaming it is allowed in the admin sections tab.
+			log.Printf("[WEB]: Warning: section '%s' is shadowed by the built-in path /%s and cannot be opened: rename it in Admin > Sections", section.Name, section.Name)
+		}
 	}
 	s.sectionsCache.Store(&m)
 
@@ -839,6 +810,8 @@ var knownNonSectionPaths = map[string]bool{
 	"ping":             true,
 	"aichat":           true,
 	"hierarchy-groups": true,
+	"favorites":        true,
+	"nav":              true,
 }
 
 // sectionValidationMiddleware validates section names against the cache before routing
