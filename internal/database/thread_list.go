@@ -154,9 +154,11 @@ func clampThreadRootsWindow(offset, limit int) (int, int) {
 // (ThreadSortActivity or ThreadSortReplies), newest/largest first with desc. offset and limit
 // are clamped (see ThreadRootsPage.Offset/Limit). Hidden roots and roots whose article row is
 // gone are not listed and do not count for the offset. An empty thread_cache (a -no-threading
-// group) returns an empty page without error. Every page comes from the thread_cache index
-// (MemThreadCache is not consulted: only GetCachedThreads fills it, and the reader does not use
-// that).
+// group) returns an empty page without error. Every page comes from the thread_cache index.
+// MemThreadCache is not consulted: UpdateThreadMetadata (batch writes) does store entries there,
+// but a cached window is only readable with the Expiry that RefreshThreadCache sets, and that
+// runs only from GetCachedThreads, which has no production caller since the reader replaced
+// the old thread list.
 func (db *Database) GetThreadRootsPage(groupDB *GroupDB, sort string, desc bool, offset, limit int) (*ThreadRootsPage, error) {
 	if groupDB == nil || groupDB.DB == nil {
 		return nil, fmt.Errorf("GetThreadRootsPage: no group database")
