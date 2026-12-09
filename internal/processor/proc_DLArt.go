@@ -561,7 +561,7 @@ func collectListing(xhdrChan <-chan nntp.HeaderLine, runDone <-chan struct{}, ma
 				return lines, true, true
 			}
 			if common.WantShutdown() {
-				log.Printf("DownloadArticlesFromDate: xhdrChan common.WantShutdown(): stopping")
+				log.Printf("[FETCHER] DownloadArticles: shutdown while collecting the listing: stopping")
 				return nil, false, false
 			}
 			lines = append(lines, hdr)
@@ -594,7 +594,7 @@ func checkAndQueue(lines []nntp.HeaderLine, runDone <-chan struct{}, returnQ, ge
 	}
 	for _, hdr := range lines {
 		if common.WantShutdown() {
-			log.Printf("DownloadArticlesFromDate: xhdrChan common.WantShutdown(): stopping")
+			log.Printf("[FETCHER] DownloadArticles: shutdown while queueing the listing: stopping")
 			return queued, false, nil
 		}
 		select {

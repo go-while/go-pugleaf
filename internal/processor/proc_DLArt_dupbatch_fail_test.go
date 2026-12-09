@@ -14,6 +14,7 @@ package processor
 // No wall-clock assertion: testWait (PUGLEAF_TEST_DEADLINE) is only a hang guard.
 
 import (
+	"strings"
 	"testing"
 	"time"
 
@@ -40,9 +41,12 @@ func TestDLArtDupBatchLookupFailsRange(t *testing.T) {
 
 	dupBatchRenameMsgIdColumn(t, e, "message_id", "message_id_gone")
 	err := e.run(1, high)
-	if err == nil {
+	switch {
+	case err == nil:
 		t.Errorf("DownloadArticles with a failing message-id lookup returned nil, want an error for the range")
-	} else {
+	case !strings.Contains(err.Error(), "dupe check") || !strings.Contains(err.Error(), "LookupMsgIdsInArticlesDB"):
+		t.Errorf("DownloadArticles returned %q, want the error of the failed dupe check (LookupMsgIdsInArticlesDB)", err)
+	default:
 		t.Logf("DownloadArticles: %v", err)
 	}
 	if n := e.srv.Count("ARTICLE"); n != 0 {
