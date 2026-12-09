@@ -89,50 +89,104 @@ func (s *WebServer) incrementSpam(c *Context) {
 		}
 	} else if !flagged {
 		log.Printf("[WEB]: User %d already flagged article %d in group %s", user.ID, articleNum, group)
-		// Redirect without incrementing
+		// Redirect without incrementing (and, as before, without a row anchor)
 		referer := c.GetHeader("Referer")
 		if strings.Contains(referer, "/admin") {
 			c.Redirect(http.StatusSeeOther, "/admin?tab=spam")
-		} else if strings.Contains(referer, "/threads") {
-			c.Redirect(http.StatusSeeOther, "/groups/"+group+"/threads")
 		} else {
-			c.Redirect(http.StatusSeeOther, "/groups/"+group)
+			c.Redirect(http.StatusSeeOther, readerReturnURL(c, referer, group, articleNum, false))
 		}
 		return
 	}
 
-	// Check referer to determine redirect location and preserve pagination
-	referer := c.GetHeader("Referer")
-	redirectURL := "/groups/" + group // Default fallback
+	// Back to where the action came from: the admin spam tab, or the reader page of the
+	// Referer with its list state and the row anchor (readerReturnURL).
+	c.Redirect(http.StatusSeeOther, spamHideReturnURL(c, group, articleNum))
+}
 
-	if referer != "" {
-		// Parse referer to preserve query parameters (like page number)
-		if parsedURL, err := url.Parse(referer); err == nil {
-			if strings.Contains(referer, "/admin") {
-				redirectURL = "/admin?tab=spam"
-			} else if strings.Contains(referer, "/threads") {
-				// Preserve pagination for threads view
-				redirectURL = "/groups/" + group + "/threads"
-				if parsedURL.RawQuery != "" {
-					redirectURL += "?" + parsedURL.RawQuery
-				}
-				// Add anchor for the specific thread (threads use thread- prefix)
-				redirectURL += "#thread-" + strconv.FormatInt(articleNum, 10)
-			} else {
-				// Preserve pagination for group view
-				redirectURL = "/groups/" + group
-				if parsedURL.RawQuery != "" {
-					redirectURL += "?" + parsedURL.RawQuery
-				}
-				// Add anchor for the specific article (group view uses article- prefix)
-				redirectURL += "#article-" + strconv.FormatInt(articleNum, 10)
-			}
-		} else {
-			log.Printf("Error parsing referer URL: %v", err)
+// readerReturnKeys are the list-state parameters of the reader that a spam or hide action
+// keeps from the Referer (the reader validates their values again).
+var readerReturnKeys = [...]string{"view", "sort", "order", "page", "cursor", "open", "expand"}
+
+// readerReturnMaxValue bounds one kept parameter value.
+const readerReturnMaxValue = 64
+
+// readerReturnValueOK reports whether v is a list-state value worth keeping: non-empty, short,
+// letters, digits, '-' and '_' only (every valid value is: views, sorts, orders, numbers, "all").
+func readerReturnValueOK(v string) bool {
+	if v == "" || len(v) > readerReturnMaxValue {
+		return false
+	}
+	for _, r := range v {
+		if !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '-' || r == '_') {
+			return false
 		}
 	}
+	return true
+}
 
-	c.Redirect(http.StatusSeeOther, redirectURL)
+// readerReturnURL returns the reader URL of group that a spam or hide action on articleNum
+// goes back to. When the Referer is a page of the same group on this site (/groups/{group}[/...]),
+// its list state (readerReturnKeys with plain values, nothing else) is kept, and so is the thread view
+// /groups/{group}/threads/{root}; the legacy /groups/{group}/threads becomes ?view=threads. Any
+// other Referer (another site or group, unparsable, empty) returns to /groups/{group}. With
+// anchor, a Referer that parses adds the row anchor as the handlers always did: #thread-N when
+// it contains "/threads", else #article-N.
+func readerReturnURL(c *Context, referer, group string, articleNum int64, anchor bool) string {
+	base := "/groups/" + url.PathEscape(group)
+	if referer == "" {
+		return base
+	}
+	u, err := url.Parse(referer)
+	if err != nil {
+		log.Printf("[WEB]: Error parsing referer URL: %v", err)
+		return base
+	}
+	target := base
+	sameSite := u.Host == "" || strings.EqualFold(u.Host, c.Request.Host)
+	if rest, ok := strings.CutPrefix(u.Path, "/groups/"+group); sameSite && ok && (rest == "" || strings.HasPrefix(rest, "/")) {
+		q := url.Values{}
+		src := u.Query()
+		for _, k := range readerReturnKeys {
+			if v := src.Get(k); readerReturnValueOK(v) {
+				q.Set(k, v)
+			}
+		}
+		switch {
+		case rest == "/threads" || rest == "/threads/":
+			q.Set("view", ListViewThreads)
+		case strings.HasPrefix(rest, "/threads/"):
+			if n, err := strconv.ParseInt(rest[len("/threads/"):], 10, 64); err == nil && n > 0 {
+				target = base + "/threads/" + strconv.FormatInt(n, 10)
+			}
+		}
+		if len(q) > 0 {
+			target += "?" + q.Encode()
+		}
+		if safeRedirect(target) != target {
+			target = base
+		}
+	}
+	if anchor {
+		if strings.Contains(referer, "/threads") {
+			target += "#thread-" + strconv.FormatInt(articleNum, 10)
+		} else {
+			target += "#article-" + strconv.FormatInt(articleNum, 10)
+		}
+	}
+	return target
+}
+
+// spamHideReturnURL is the redirect of the spam and hide handlers after the action: the admin
+// spam tab for a Referer on the admin pages, else readerReturnURL with the row anchor.
+func spamHideReturnURL(c *Context, group string, articleNum int64) string {
+	referer := c.GetHeader("Referer")
+	if referer != "" && strings.Contains(referer, "/admin") {
+		if _, err := url.Parse(referer); err == nil {
+			return "/admin?tab=spam"
+		}
+	}
+	return readerReturnURL(c, referer, group, articleNum, true)
 }
 
 func (s *WebServer) incrementHide(c *Context) {
@@ -165,36 +219,6 @@ func (s *WebServer) incrementHide(c *Context) {
 		log.Printf("Error incrementing hide count: %v", err)
 	}
 
-	// Check referer to determine redirect location and preserve pagination
-	referer := c.GetHeader("Referer")
-	redirectURL := "/groups/" + group // Default fallback
-
-	if referer != "" {
-		// Parse referer to preserve query parameters (like page number)
-		if parsedURL, err := url.Parse(referer); err == nil {
-			if strings.Contains(referer, "/admin") {
-				redirectURL = "/admin?tab=spam"
-			} else if strings.Contains(referer, "/threads") {
-				// Preserve pagination for threads view
-				redirectURL = "/groups/" + group + "/threads"
-				if parsedURL.RawQuery != "" {
-					redirectURL += "?" + parsedURL.RawQuery
-				}
-				// Add anchor for the specific thread (threads use thread- prefix)
-				redirectURL += "#thread-" + strconv.FormatInt(articleNum, 10)
-			} else {
-				// Preserve pagination for group view
-				redirectURL = "/groups/" + group
-				if parsedURL.RawQuery != "" {
-					redirectURL += "?" + parsedURL.RawQuery
-				}
-				// Add anchor for the specific article (group view uses article- prefix)
-				redirectURL += "#article-" + strconv.FormatInt(articleNum, 10)
-			}
-		} else {
-			log.Printf("Error parsing referer URL: %v", err)
-		}
-	}
-
-	c.Redirect(http.StatusSeeOther, redirectURL)
+	// Back to the admin spam tab or the reader page of the Referer (spamHideReturnURL).
+	c.Redirect(http.StatusSeeOther, spamHideReturnURL(c, group, articleNum))
 }

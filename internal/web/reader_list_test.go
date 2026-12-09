@@ -738,3 +738,68 @@ func TestReaderListWrapRows(t *testing.T) {
 		}
 	}
 }
+
+// TestReaderListSpamHideReturn: the spam, hide, decrement-spam and unhide actions go back to
+// the reader URL of the Referer with its list state (plain values of view/sort/order/page/
+// cursor/open/expand only) and the row anchor; the legacy threads URL becomes ?view=threads; a
+// Referer of another site or group, or with hostile values, returns to the group's reader URL;
+// the admin spam tab keeps its own rules.
+func TestReaderListSpamHideReturn(t *testing.T) {
+	group := rlGroup(t, "rlreturn", []rlArt{{num: 1}, {num: 2, parent: 1}, {num: 3, parent: 1}}, true)
+	g := "/groups/" + group
+	post := func(action string, num int, referer string, cookie *http.Cookie) string {
+		t.Helper()
+		hdr := map[string]string{}
+		if referer != "" {
+			hdr["Referer"] = referer
+		}
+		rec := w0Do(t, w0Req{Method: http.MethodPost, Path: fmt.Sprintf("%s/articles/%d/%s", g, num, action), Header: hdr, Cookies: []*http.Cookie{cookie}})
+		if rec.Code != http.StatusSeeOther {
+			t.Fatalf("POST %s of %d (Referer %q) = %d, want 303", action, num, referer, rec.Code)
+		}
+		return rec.Header().Get("Location")
+	}
+	newUser := func() *http.Cookie {
+		_, c := w0NewUser(t, false)
+		return c
+	}
+
+	for _, tc := range []struct{ referer, want string }{
+		{"http://example.com" + g + "?sort=subject&open=1&pane=rows&x=1", g + "?open=1&sort=subject#article-2"},
+		{g + "?view=flat&cursor=3&order=asc", g + "?cursor=3&order=asc&view=flat#article-2"},
+		{g + "/threads/1?sort=lines", g + "/threads/1?sort=lines#thread-2"},
+		{g + "/threads?page=2", g + "?page=2&view=threads#thread-2"},
+		{g + "/articles/3?expand=all&page=4", g + "?expand=all&page=4#article-2"},
+		{"https://evil.example" + g + "?open=1", g + "#article-2"},
+		{"//evil.example" + g + "?open=1", g + "#article-2"},
+		{"/groups/" + group + "x?open=1", g + "#article-2"},
+		{g + "?open=1%0d%0aSet-Cookie:%20x&sort=%3Cscript%3E", g + "#article-2"},
+		{"", g},
+	} {
+		if got := post("spam", 2, tc.referer, newUser()); got != tc.want {
+			t.Errorf("spam with Referer %q: Location %q, want %q", tc.referer, got, tc.want)
+		}
+	}
+	// A second flag by the same user: back without a row anchor, as before.
+	user := newUser()
+	post("spam", 3, g, user)
+	if got := post("spam", 3, g+"/threads/1?sort=lines&open=1", user); got != g+"/threads/1?open=1&sort=lines" {
+		t.Errorf("repeated flag: Location %q, want the thread view with its state and no anchor", got)
+	}
+
+	_, adminCookie := w0NewUser(t, true)
+	for _, action := range []string{"hide", "decrement-spam", "unhide"} {
+		if got := post(action, 2, g+"?expand=all&open=1", adminCookie); got != g+"?expand=all&open=1#article-2" {
+			t.Errorf("admin %s: Location %q, want the reader URL with its state", action, got)
+		}
+		if got := post(action, 2, "https://evil.example/x", adminCookie); got != g+"#article-2" {
+			t.Errorf("admin %s with a foreign Referer: Location %q, want the group's reader URL", action, got)
+		}
+	}
+	if got := post("hide", 2, "/admin?tab=spam&page=2", adminCookie); got != "/admin?tab=spam" {
+		t.Errorf("admin hide from the spam tab: Location %q, want /admin?tab=spam", got)
+	}
+	if got := post("unhide", 2, "/admin?tab=spam&page=2", adminCookie); got != "/admin?tab=spam&page=2" {
+		t.Errorf("admin unhide from the spam tab: Location %q, want /admin?tab=spam&page=2", got)
+	}
+}
