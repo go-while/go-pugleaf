@@ -121,21 +121,25 @@ on every request while editing templates.
   (nginx's default `proxy_cache_key`, `$scheme$proxy_host$request_uri`, does).
 - **No external CDN.** Every stylesheet, font, script and image a page uses comes from `/static/` on
   this server; browsers need no access to other hosts.
+- **Removed files.** The old themes and the old tree view are gone from the binary:
+  `/static/theme-rocksolid.css`, `/static/theme-switcher.js`, `/static/theme-bootstrap.css`,
+  `/static/js/thread-tree.js`, `/static/css/thread-tree.css`, `/static/icons.html`, everything under
+  `/static/fonts/`, and the `/demo/thread-tree` page. They answer 404; a custom page or proxy rule
+  that links to them must be changed.
 - **CSP.** The webserver sends `Content-Security-Policy` on every response
   (`contentSecurityPolicy` in `internal/web/webserver_core_routes.go`), together with
   `X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff` and
-  `Referrer-Policy: strict-origin-when-cross-origin`. At this version the policy is:
+  `Referrer-Policy: strict-origin-when-cross-origin`. The policy is:
 
   ```
-  default-src 'self'; script-src 'self' 'unsafe-inline';
-  style-src 'self' 'unsafe-inline' https://cdn.jsdelivr.net https://fonts.googleapis.com;
-  font-src 'self' data: https://cdn.jsdelivr.net https://fonts.gstatic.com; img-src 'self' data:;
-  connect-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'none'; form-action 'self'
+  default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline';
+  font-src 'self' data:; img-src 'self' data:; connect-src 'self'; object-src 'none';
+  base-uri 'self'; frame-ancestors 'none'; form-action 'self'
   ```
 
-  The CDN hosts in `style-src`/`font-src` are left over: no page loads from them. Do not add a second
-  CSP in the proxy: a browser enforces every policy it receives, so the stricter one wins and can
-  break pages.
+  It names no other host: a page (or a custom template) that tried to load a stylesheet, font or
+  script from a CDN would be blocked by the browser. Do not add a second CSP in the proxy: a browser
+  enforces every policy it receives, so the stricter one wins and can break pages.
 
 ## Search engines and robots
 

@@ -16,9 +16,8 @@ old links) live in [`docs/web-deployment.md`](../../docs/web-deployment.md).
 
 ## Page layout
 
-Every HTML page except the standalone `/demo/thread-tree` page is `web/templates/base.html` plus the
-page's own templates (`renderPage` in `web_templates.go`); the admin pages, the error page and the AI
-chat use the same shell. `base.html`
+Every HTML page is `web/templates/base.html` plus the page's own templates (`renderPage` in
+`web_templates.go`); the admin pages, the error page and the AI chat use the same shell. `base.html`
 draws the header (pug logo, newsgroup search, main navigation, theme button, account menu or
 Log in / Register), the sidebar, the main area and the footer (Help, IRC, Stats, News and a quiet
 "In memoriam" link to `/SiteMemory`). Page templates fill the blocks `head`, `layout` (`page`, or
@@ -170,8 +169,8 @@ Every response carries the headers of `SecureHeaders` (`httprouter.go`): `X-Fram
 `X-Content-Type-Options: nosniff`, `Referrer-Policy: strict-origin-when-cross-origin` and the CSP
 (`contentSecurityPolicy`). The CSP allows scripts, styles, fonts, images and connections from this site
 only (plus `'unsafe-inline'` for scripts and styles, `data:` for images and fonts), no plugins, no
-framing, and forms that post only to this site. At this version `style-src` and `font-src` still also
-list `cdn.jsdelivr.net`, `fonts.googleapis.com` and `fonts.gstatic.com`, although no page loads from them.
+framing, and forms that post only to this site: `style-src 'self' 'unsafe-inline'`, `font-src 'self' data:`,
+no other host.
 
 Routes with a literal first segment (`/groups`, `/favorites`, `/nav`, `/admin`, ...) win over the section
 routes (`/{section}/...`), which live in the router's fallback mux. A section named like one of these
@@ -200,7 +199,7 @@ the cookie. The login lockout uses `users.login_attempt_at`, not `updated_at`.
 | `threadview.go` | `ListState`, thread rows (connector guides, hidden-article placeholder), sorts within a page, article body lines (quote depth, signature) |
 | `web_articlePage.go` | article view by number or message-id, `articleHiddenFor` (hidden articles are 404 for non-admins) |
 | `web_threadPage.go` | the whole-thread page `/groups/{g}/thread/{root}` |
-| `web_groupThreadsPage.go`, `web_threadTreePage.go` | the 301s of the old thread list and tree views; `web_threadTreePage.go` also serves the JSON `/api/thread-tree` and the `/demo/thread-tree` page |
+| `web_groupThreadsPage.go`, `web_threadTreePage.go` | the 301s of the old thread list and tree views; `web_threadTreePage.go` also serves the JSON `/api/thread-tree` |
 | `web_favorites.go` | favorites page, forms and star data |
 | `web_searchPage.go` | search (newsgroup names) |
 | `web_sitePostPage.go` | web posting: validation, the RFC 5536 header block (`buildWebPostHeaders`), reservation and the post queue |
@@ -227,4 +226,16 @@ the detail with a `[WEB]` prefix.
 `t.Parallel` while mutating a global, and restore anything they change with `t.Cleanup`.
 The redesigned UI is covered by `shell_test.go` (the shell), `reader_list_test.go`,
 `reader_article_test.go`, `threadview_test.go` and `fav_handlers_test.go`.
-End-to-end coverage lives in `scripts/test-web-hardening.sh` and `scripts/test-web-leftovers.sh`.
+End-to-end coverage lives in `scripts/test-web-hardening.sh`, `scripts/test-web-leftovers.sh` and
+`scripts/test-web-redesign.sh`. The last one checks the redesigned UI against a real webserver: it builds
+`cmd/web`, `cmd/usermgr` and `cmd/mbox-importer` into `$DATA/bin`, creates an admin and a normal user,
+imports a threaded and a `-no-threading` group from generated mbox files, starts the webserver and checks
+the reader URLs, fragments, legacy redirects, hidden articles, favorites (including a cross-site POST),
+the admin tabs, the shell and the removed files over HTTP with curl. Run it on a test host only, never on
+the workstation, from the checkout: `bash scripts/test-web-redesign.sh`. `DATA` (default
+`./data-test-webui`; it must be `./data-test-<name>`, one level below the checkout) is the scratch root,
+removed on exit unless `KEEP=1`; `PORT` (default 18970; 11980 is refused, and so is a port where
+something already answers) is the web port; `NNTPHOST` overrides the resolvable host name it looks for.
+It needs `go`, `curl`, `timeout`, `getent` and `script` (util-linux) or `python3` (`sqlite3` is
+optional), prints PASS/FAIL per check and a summary, and exits with the number of failures (at most
+125; 2 when the setup fails).
