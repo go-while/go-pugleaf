@@ -29,7 +29,7 @@ import (
 	4. **`groupsPage.go`** - Groups listing page handler
 	5. **`groupPage.go`** - Individual group page handler
 	6. **`articlePage.go`** - Article page handlers (by number and message ID)
-	7. **`searchPage.go`** - Search functionality page handler
+	7. **`searchPage.go`** - 301 of the old /search to /groups?q= (group search: group_search_index.go)
 	8. **`statsPage.go`** - Statistics page handler
 	9. **`helpPage.go`** - Help page handler
 	10. **`sectionsPage.go`** - All section-related page handlers

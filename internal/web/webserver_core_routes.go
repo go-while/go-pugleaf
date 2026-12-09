@@ -57,6 +57,8 @@ type WebServer struct {
 	tokenUsageDone chan struct{} // closed by runTokenUsageFlusher after its final flush
 
 	shellHier atomic.Pointer[shellHierEntry] // sidebar hierarchies, refreshed after shellHierTTL (web_shell.go)
+
+	groupSearch *groupSearchIndex // group name search of /groups?q= (group_search_index.go)
 }
 
 // TemplateData represents common template data
@@ -100,6 +102,7 @@ type GroupsPageData struct {
 	Groups     []*models.Newsgroup
 	Pagination *models.PaginationInfo
 	GroupCount int
+	Query      string // group name search term of /groups?q= ("": all groups)
 }
 
 // GroupThreadsPageData represents data for group threads page
@@ -178,17 +181,6 @@ type SectionPageData struct {
 	SortBy      string
 }
 
-// SearchPageData represents data for search page
-type SearchPageData struct {
-	TemplateData
-	Query       string
-	SearchType  string
-	Results     interface{}
-	ResultCount int
-	HasResults  bool
-	Pagination  *models.PaginationInfo
-}
-
 // DefaultReverseProxy is the trusted-proxy list used when ReverseProxyAddr is empty or has no
 // usable entry: loopback and the private ranges a proxy on the same host or in a container runs in.
 var DefaultReverseProxy = []string{"127.0.0.0/8", "::1", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "fc00::/7"}
@@ -260,6 +252,7 @@ func NewWebServer(db *database.Database, webconfig *config.WebConfig, nntpconfig
 		baseCtx:          baseCtx,
 		cancelBase:       cancelBase,
 		tokenUsageDone:   make(chan struct{}),
+		groupSearch:      newGroupSearchIndex(func() ([]groupSearchItem, error) { return loadGroupSearchItems(db.GetMainDB()) }),
 	}
 	server.tokenUsageBuffer.counts = make(map[int64]int64)
 	server.tokenUsageBuffer.last = make(map[int64]time.Time)
@@ -504,8 +497,8 @@ func (s *WebServer) setupRoutes() {
 	s.Router.GET("/groups/{group}/articles/{articleNum}/preview", s.getArticlePreview)         // Article preview (tree view hover)
 	s.Router.GET("/groups/{group}/message/{messageId}", s.articleByMessageIdPage)              // Article by message ID
 	s.Router.GET("/groups/{group}/tree/{threadRoot}", s.threadTreePage)                        // View thread as tree
-	s.Router.GET("/search", s.searchPage)
-	s.Router.GET("/search/{$}", s.searchPage)
+	s.Router.GET("/search", s.searchRedirect)
+	s.Router.GET("/search/{$}", s.searchRedirect)
 	s.Router.GET("/stats", s.statsPage)
 	s.Router.GET("/stats/{$}", s.statsPage)
 	s.Router.GET("/SiteHelp", s.helpPage)

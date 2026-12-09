@@ -184,8 +184,8 @@ timeout 30 bash -c "exec 3<>/dev/tcp/127.0.0.1/$PORT; printf 'GET / HTTP/1.1\r\n
 el=$((SECONDS-start))
 [ "$rc" -ne 124 ] && [ "$el" -le 20 ] && pass E20 w1-server "partial headers dropped (${el}s)" || fail E20 w1-server "partial headers dropped" "rc=$rc elapsed=${el}s"
 
-# E21 LIKE wildcards escaped
-curl -s "$BASE/search?q=%25&searchType=groups" | grep -q 'smoke.test' && fail E21 w2-dbperf "search % is literal" || pass E21 w2-dbperf "search % is literal"
+# E21 group name search: '_' is literal (smoke_test must not find smoke.test)
+curl -s "$BASE/groups?q=smoke_test" | grep -qF 'smoke.test' && fail E21 w2-dbperf "group search _ is literal" || pass E21 w2-dbperf "group search _ is literal"
 
 # E24 throughput (informational)
 if command -v ab >/dev/null; then info E24 w2-templates "$(ab -q -n 300 -c 10 "$BASE/groups" 2>/dev/null | grep 'Requests per second')"; fi

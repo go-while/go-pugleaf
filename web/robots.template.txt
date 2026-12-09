@@ -102,6 +102,7 @@ Disallow: /
 # article. The webserver serves no sitemap (/sitemap.xml always answers 404).
 # The * wildcard is RFC 9309 syntax, honoured by Google, Bing and Yandex. A key can come
 # first (?key=) or later (&key=) in a query.
+# The group name search (/groups?q=..., its page links keep q first) is skipped as well.
 User-agent: *
 Disallow: /*?pane=
 Disallow: /*&pane=
@@ -118,3 +119,7 @@ Disallow: /*&cdate=
 Disallow: /*?cursor=
 Disallow: /*&cursor=
 Disallow: /nav/
+Disallow: /groups?q=
+Disallow: /groups/?q=
+Disallow: /groups?*&q=
+Disallow: /groups/?*&q=

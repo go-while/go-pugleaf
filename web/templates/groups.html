@@ -4,7 +4,12 @@
 <nav aria-label="Breadcrumb">
     <ol class="breadcrumb">
         <li class="breadcrumb-item"><a href="/">Home</a></li>
+        {{- if .Query}}
+        <li class="breadcrumb-item"><a href="/groups">Newsgroups</a></li>
+        <li class="breadcrumb-item active" aria-current="page">Search</li>
+        {{- else}}
         <li class="breadcrumb-item active" aria-current="page">Newsgroups</li>
+        {{- end}}
     </ol>
 </nav>
 {{end}}
@@ -12,18 +17,27 @@
 {{define "content"}}
 <div class="pl-page-head">
     <div>
+        {{- if .Query}}
+        <h1>Groups matching &ldquo;{{.Query}}&rdquo;</h1>
+        <p class="pl-page-sub"><span class="pl-badge">{{.Pagination.TotalCount}}</span> {{if eq .Pagination.TotalCount 1}}group{{else}}groups{{end}} found &middot; <a href="/groups">all groups</a></p>
+        {{- else}}
         <h1>Newsgroups</h1>
         {{- if .Pagination}}
         <p class="pl-page-sub"><span class="pl-badge">{{.Pagination.TotalCount}}</span> active groups</p>
         {{- end}}
+        {{- end}}
     </div>
     <div class="pl-toolbar">
         <a href="/hierarchies" class="pl-btn pl-btn-sm"><i class="bi bi-diagram-3 me-1" aria-hidden="true"></i>By hierarchy</a>
-        <a href="/search" class="pl-btn pl-btn-sm"><i class="bi bi-search me-1" aria-hidden="true"></i>Search</a>
+        <form method="get" action="/groups" role="search" class="d-flex gap-1">
+            <input type="search" name="q" value="{{.Query}}" maxlength="200" class="form-control form-control-sm"
+                placeholder="Filter group names" aria-label="Filter group names" title="A plain term matches anywhere in the name; * is a wildcard (comp.lang.*, *.test)">
+            <button class="pl-btn pl-btn-sm" type="submit"><i class="bi bi-search me-1" aria-hidden="true"></i>Filter</button>
+        </form>
     </div>
 </div>
 
-{{template "pagination" .}}
+{{template "groups_pager" .}}
 
 <section class="pl-panel" aria-label="Newsgroups">
     {{- if .Groups}}
@@ -50,6 +64,17 @@
             </tbody>
         </table>
     </div>
+    {{- else if and .Query (gt .Pagination.TotalCount 0)}}
+    <div class="pl-empty">
+        <i class="bi bi-search d-block fs-3 mb-2" aria-hidden="true"></i>
+        This page is past the last one. <a href="?q={{.Query}}&page=1">Go to the first page</a>.
+    </div>
+    {{- else if .Query}}
+    <div class="pl-empty">
+        <i class="bi bi-search d-block fs-3 mb-2" aria-hidden="true"></i>
+        No group name contains &ldquo;{{.Query}}&rdquo;. Try a shorter term, or use <code>*</code> as a wildcard
+        (<code>comp.lang.*</code>). <a href="/groups">Show all groups</a>.
+    </div>
     {{- else}}
     <div class="pl-empty">
         <i class="bi bi-inbox d-block fs-3 mb-2" aria-hidden="true"></i>
@@ -58,5 +83,35 @@
     {{- end}}
 </section>
 
-{{template "pagination" .}}
+{{template "groups_pager" .}}
+{{end}}
+
+{{/* The search results keep q in their page links; the plain listing uses the shared pager. */}}
+{{define "groups_pager"}}
+{{- if not .Query}}{{template "pagination" .}}
+{{- else if .Pagination}}{{if gt .Pagination.TotalPages 1}}
+<div class="d-flex flex-wrap align-items-center justify-content-between gap-2 my-2">
+    <p class="pl-muted small mb-0">
+        Page <strong>{{.Pagination.CurrentPage}}</strong> of <strong>{{.Pagination.TotalPages}}</strong>
+        &middot; <strong>{{.Pagination.TotalCount}}</strong> groups, up to <strong>{{.Pagination.PageSize}}</strong> per page
+    </p>
+    <nav class="pl-pager m-0" aria-label="Pages">
+        {{- if .Pagination.HasPrev}}
+        <a href="?q={{.Query}}&page=1" aria-label="First" title="First page"><i class="bi bi-chevron-double-left" aria-hidden="true"></i></a>
+        <a href="?q={{.Query}}&page={{.Pagination.PrevPage}}" aria-label="Previous" title="Previous page"><i class="bi bi-chevron-left me-1" aria-hidden="true"></i>Previous</a>
+        {{- else}}
+        <span class="disabled" aria-hidden="true"><i class="bi bi-chevron-double-left"></i></span>
+        <span class="disabled" aria-hidden="true"><i class="bi bi-chevron-left me-1"></i>Previous</span>
+        {{- end}}
+        <span aria-current="page">{{.Pagination.CurrentPage}}</span>
+        {{- if .Pagination.HasNext}}
+        <a href="?q={{.Query}}&page={{.Pagination.NextPage}}" aria-label="Next" title="Next page">Next<i class="bi bi-chevron-right ms-1" aria-hidden="true"></i></a>
+        <a href="?q={{.Query}}&page={{.Pagination.TotalPages}}" aria-label="Last" title="Last page"><i class="bi bi-chevron-double-right" aria-hidden="true"></i></a>
+        {{- else}}
+        <span class="disabled" aria-hidden="true">Next<i class="bi bi-chevron-right ms-1"></i></span>
+        <span class="disabled" aria-hidden="true"><i class="bi bi-chevron-double-right"></i></span>
+        {{- end}}
+    </nav>
+</div>
+{{- end}}{{end}}
 {{end}}

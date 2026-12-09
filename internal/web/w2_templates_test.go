@@ -99,7 +99,7 @@ func TestW2TmplMissingTemplate(t *testing.T) {
 }
 
 func TestW2TmplPagesRender(t *testing.T) {
-	for _, path := range []string{"/login", "/register", "/groups", "/search?q=a"} {
+	for _, path := range []string{"/login", "/register", "/groups", "/groups?q=a"} {
 		rec := w0Do(t, w0Req{Path: path})
 		if rec.Code != http.StatusOK {
 			t.Errorf("GET %s: status %d, want 200", path, rec.Code)
@@ -128,8 +128,8 @@ func TestW2TmplLoginErrorStatus(t *testing.T) {
 }
 
 func TestW2TmplSearchTitleEscaped(t *testing.T) {
-	q := url.Values{"q": {"<script>alert(1)</script>"}, "searchType": {"groups"}}
-	rec := w0Do(t, w0Req{Path: "/search?" + q.Encode()})
+	q := url.Values{"q": {"<script>alert(1)</script>"}}
+	rec := w0Do(t, w0Req{Path: "/groups?" + q.Encode()})
 	if rec.Code != http.StatusOK {
 		t.Fatalf("status %d, want 200", rec.Code)
 	}
