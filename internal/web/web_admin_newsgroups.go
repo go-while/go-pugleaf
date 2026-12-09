@@ -49,6 +49,16 @@ func (s *WebServer) adminNewsgroupExists(name string) (*models.Newsgroup, bool, 
 	return ng, true, nil
 }
 
+// validAdminNewsgroupStatus reports whether status is one the admin forms accept:
+// y, m, n, j, x or a redirect "=group" (the rules of adminUpdateNewsgroup).
+func validAdminNewsgroupStatus(status string) bool {
+	switch status {
+	case "y", "m", "n", "j", "x":
+		return true
+	}
+	return strings.HasPrefix(status, "=")
+}
+
 // adminCreateNewsgroup handles newsgroup creation
 func (s *WebServer) adminCreateNewsgroup(c *Context) {
 	if !s.requireAdminAuth(c) {
@@ -64,6 +74,7 @@ func (s *WebServer) adminCreateNewsgroup(c *Context) {
 	maxArticlesStr := strings.TrimSpace(c.PostForm("max_articles"))
 	maxArtSizeStr := strings.TrimSpace(c.PostForm("max_art_size"))
 	activeStr := c.PostForm("active")
+	status := strings.TrimSpace(c.PostForm("status"))
 
 	// Validate input
 	if name == "" {
@@ -73,6 +84,17 @@ func (s *WebServer) adminCreateNewsgroup(c *Context) {
 	}
 	if !common.ValidGroupNameSyntax(name) {
 		session.SetError("Invalid newsgroup name: use dot-separated components of letters, digits, '+', '-' and '_'")
+		c.Redirect(http.StatusSeeOther, "/admin?tab=newsgroups")
+		return
+	}
+
+	// Validate status like adminUpdateNewsgroup. A blank status is "y" (posting allowed):
+	// NNTP intake drops every article for a group with an empty status.
+	if status == "" {
+		status = "y"
+	}
+	if !validAdminNewsgroupStatus(status) {
+		session.SetError("Invalid status value. Must be y, m, n, j, x, or =group.name")
 		c.Redirect(http.StatusSeeOther, "/admin?tab=newsgroups")
 		return
 	}
@@ -136,6 +158,7 @@ func (s *WebServer) adminCreateNewsgroup(c *Context) {
 		ExpiryDays:   expiryDays,
 		MaxArticles:  maxArticles,
 		MaxArtSize:   maxArtSize,
+		Status:       status,
 		LastArticle:  0,
 		MessageCount: 0,
 		CreatedAt:    time.Now(),
