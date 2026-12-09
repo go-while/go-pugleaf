@@ -121,11 +121,13 @@ if printf %s "$csp" | grep -q "default-src 'self'" && printf %s "$csp" | grep -q
 else
   fail E04 adf-web-xss "Content-Security-Policy header" "header='$csp'"
 fi
-js=$(curl -s "$BASE/static/js/thread-tree.js")
-if printf %s "$js" | grep -q 'textContent' && ! printf %s "$js" | grep -qF '${cleanPreview}'; then
-  pass E05 adf-web-xss "thread-tree.js renders the preview as text"
+# the old tree view script (and its preview sink) was removed by the web redesign; the served
+# scripts' HTML sinks are checked by TestAdfXSSStaticJSNoHTMLSinks
+c=$(code "$BASE/static/js/thread-tree.js")
+if [ "$c" = 404 ]; then
+  pass E05 adf-web-xss "old tree view script thread-tree.js is gone (404)"
 else
-  fail E05 adf-web-xss "thread-tree.js renders the preview as text" "len=${#js} textContent=$(printf %s "$js" | grep -c textContent) cleanPreview=$(printf %s "$js" | grep -cF '${cleanPreview}')"
+  fail E05 adf-web-xss "old tree view script thread-tree.js is gone (404)" "status=$c"
 fi
 
 # ---------------------------------------------------------------- E08 (adf-web-post): adfuser posts to adf.e2e.b
