@@ -383,7 +383,8 @@ func TestReaderArticleCursorKey(t *testing.T) {
 	key := url.QueryEscape(rlDateKey(t, group, 4))
 	q := "?cdate=" + key + "&cursor=4"
 	body := raGetOK(t, g+"/articles/2"+q)
-	esc := strings.ReplaceAll(q, "&", "&amp;")
+	// The attribute form html/template writes: '&' as &amp;, '+' (the escaped space) as &#43;.
+	esc := strings.NewReplacer("&", "&amp;", "+", "&#43;").Replace(q)
 	if rlHas(body, 4) || !rlHas(body, 3) || !raSelected(body, 2) {
 		t.Errorf("article 2 with the cursor at 4: want the page after 4 with row 2 selected")
 	}
