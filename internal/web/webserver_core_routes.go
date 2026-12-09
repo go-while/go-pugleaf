@@ -185,12 +185,11 @@ type HierarchyNode struct {
 // SectionPageData represents data for section page (shows groups in section)
 type SectionPageData struct {
 	TemplateData
-	Section           *models.Section
-	Groups            []*models.SectionGroup
-	Pagination        *models.PaginationInfo
-	TotalGroups       int
-	AvailableSections []*models.Section
-	SortBy            string
+	Section     *models.Section
+	Groups      []*models.SectionGroup
+	Pagination  *models.PaginationInfo
+	TotalGroups int
+	SortBy      string
 }
 
 // SectionGroupPageData represents data for group page within a section

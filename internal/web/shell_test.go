@@ -242,8 +242,31 @@ func TestShellShadowedSectionNotLinked(t *testing.T) {
 			}
 		}
 	})
-	body := w0Do(t, w0Req{Path: "/"}).Body.String()
-	if strings.Contains(body, `href="/nav"`) || strings.Contains(body, "Shadowed nav") {
-		t.Errorf("navigation links the shadowed section nav")
+	plain := strings.ReplaceAll(w0Name("shellsec"), ".", "")
+	if err := db.InsertSection(&models.Section{Name: plain, DisplayName: "Plain section", ShowInHeader: true}); err != nil {
+		t.Fatalf("InsertSection %s: %v", plain, err)
+	}
+	t.Cleanup(func() {
+		if sec, err := db.GetSectionByName(plain); err == nil && sec != nil {
+			if err := db.DeleteSection(sec.ID); err != nil {
+				t.Errorf("DeleteSection %s: %v", plain, err)
+			}
+		}
+		w0Srv.refreshSectionsCache()
+	})
+	w0Srv.refreshSectionsCache()
+	// the home page and a section page (which used to pass its own section list)
+	for _, path := range []string{"/", "/" + plain} {
+		rec := w0Do(t, w0Req{Path: path})
+		body := rec.Body.String()
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET %s: status %d", path, rec.Code)
+		}
+		if strings.Contains(body, `href="/nav"`) || strings.Contains(body, "Shadowed nav") {
+			t.Errorf("GET %s: navigation links the shadowed section nav", path)
+		}
+		if !strings.Contains(body, `href="/`+plain+`"`) {
+			t.Errorf("GET %s: navigation lacks the plain section %s", path, plain)
+		}
 	}
 }

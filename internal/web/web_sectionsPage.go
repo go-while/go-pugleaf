@@ -138,20 +138,13 @@ func (s *WebServer) sectionPage(c *Context) {
 	groups := allGroups[start:end]
 	pagination := models.NewPaginationInfo(page, size, totalCount)
 
-	// Get all sections for navigation
-	sections, err := s.DB.GetHeaderSections()
-	if err != nil {
-		sections = []*models.Section{} // Fallback to empty if error
-	}
-
 	data := SectionPageData{
-		TemplateData:      s.getBaseTemplateData(c, section.DisplayName+" Groups"),
-		Section:           section,
-		Groups:            groups,
-		Pagination:        pagination,
-		TotalGroups:       totalCount,
-		AvailableSections: sections,
-		SortBy:            sortBy,
+		TemplateData: s.getBaseTemplateData(c, section.DisplayName+" Groups"),
+		Section:      section,
+		Groups:       groups,
+		Pagination:   pagination,
+		TotalGroups:  totalCount,
+		SortBy:       sortBy,
 	}
 
 	s.renderPage(c, http.StatusOK, data, "section.html", "pagination.html")
