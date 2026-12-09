@@ -50,20 +50,26 @@ type backupScan struct {
 	Unmapped []string      // group database files whose newsgroup name could not be found
 }
 
-// readOnlyDSN builds the read-only URI of a database file (the path goes through net/url,
-// so a directory name with "?" or "#" still addresses the file it names).
-func readOnlyDSN(path string, immutable bool) (string, error) {
+// fileDSN builds the SQLite URI of a database file with the parameters q (the absolute path
+// goes through net/url, so a directory name with "?", "#" or "%" still addresses the file it
+// names).
+func fileDSN(path string, q url.Values) (string, error) {
 	abs, err := filepath.Abs(path)
 	if err != nil {
 		return "", err
 	}
+	u := url.URL{Scheme: "file", Path: abs, RawQuery: q.Encode()}
+	return u.String(), nil
+}
+
+// readOnlyDSN builds the read-only URI of a database file (fileDSN).
+func readOnlyDSN(path string, immutable bool) (string, error) {
 	q := url.Values{}
 	q.Set("mode", "ro")
 	if immutable {
 		q.Set("immutable", "1")
 	}
-	u := url.URL{Scheme: "file", Path: abs, RawQuery: q.Encode()}
-	return u.String(), nil
+	return fileDSN(path, q)
 }
 
 // nonEmptyFile reports whether path exists and holds at least one byte.
@@ -130,8 +136,13 @@ func openBackupDB(path, tmpDir string) (*sql.DB, func() error, error) {
 		}
 	}
 	log.Printf("[BACKUP-IMPORT] %s has a pending %s: reading a temporary copy in %s", path, strings.Join(sidecars, "/"), dir)
-	// the copy is ours: a plain open lets SQLite recover the log into it
-	db, err := openSQLite("file:" + copyPath + "?_busy_timeout=30000")
+	// the copy is ours: a read-write open lets SQLite recover the log into it (mode=rw: an
+	// existing file only, never a new empty database)
+	dsn, err := fileDSN(copyPath, url.Values{"mode": {"rw"}, "_busy_timeout": {"30000"}})
+	if err != nil {
+		return nil, nil, errors.Join(err, removeDir())
+	}
+	db, err := openSQLite(dsn)
 	if err != nil {
 		return nil, nil, errors.Join(err, removeDir())
 	}

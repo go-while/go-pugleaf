@@ -33,6 +33,7 @@ type groupResult struct {
 	Group     string
 	InMain    bool // the installed main database has the group (after -create-missing-groups: created)
 	Created   bool // created by -create-missing-groups
+	Creatable bool // check: not in the installed main database, with articles -create-missing-groups would store
 	HasDB     bool // check: the installed group database exists
 	Skipped   bool // not in the installed main database and not created
 	Rows      int  // rows read from the backup's articles table
@@ -53,6 +54,7 @@ type runSummary struct {
 	Done      int // groups finished
 	Skipped   int // groups not in the installed main database (not created)
 	Created   int
+	Creatable int // check: groups -create-missing-groups would create
 	Failed    int // groups that ended with an error
 	Unmapped  int // backup group databases without a known name
 	Rows      int
@@ -88,6 +90,9 @@ func (s *runSummary) add(r groupResult) {
 	if r.Created {
 		s.Created++
 	}
+	if r.Creatable {
+		s.Creatable++
+	}
 	if r.Stopped {
 		s.Stopped = true
 	}
@@ -109,8 +114,8 @@ func (s *runSummary) exitCode() int {
 // logTotals logs the totals of the run.
 func logTotals(s *runSummary, check bool) {
 	if check {
-		log.Printf("[BACKUP-IMPORT] check totals: groups=%d not-in-main-db=%d failed=%d unmapped-files=%d rows=%d overview-only=%d present=%d missing=%d (refused=%d importable=%d) stopped=%t",
-			s.Groups, s.Skipped, s.Failed, s.Unmapped, s.Rows, s.NoArticle, s.Present, s.Missing, s.Rejected, s.Missing-s.Rejected, s.Stopped)
+		log.Printf("[BACKUP-IMPORT] check totals: groups=%d not-in-main-db=%d (would-create=%d) failed=%d unmapped-files=%d rows=%d overview-only=%d present=%d missing=%d (refused=%d importable=%d) stopped=%t",
+			s.Groups, s.Skipped, s.Creatable, s.Failed, s.Unmapped, s.Rows, s.NoArticle, s.Present, s.Missing, s.Rejected, s.Missing-s.Rejected, s.Stopped)
 		return
 	}
 	log.Printf("[BACKUP-IMPORT] import totals: groups=%d done=%d skipped-not-in-main-db=%d created=%d failed=%d unmapped-files=%d rows=%d overview-only=%d present=%d missing=%d stored=%d rejected=%d not-stored=%d stopped=%t",
@@ -252,7 +257,8 @@ func installedGroups(dataDir string) (map[string]bool, error) {
 }
 
 // runCheck reports, per group, the articles of the backup the installed data directory is
-// missing. Everything is opened read-only; nothing is written.
+// missing. Every database is opened read-only and no data is written (SQLite may create the
+// -shm file of an installed group database with a -wal next to it, openInstalledRO).
 func runCheck(groups []backupGroup, opts *options, stop <-chan struct{}) *runSummary {
 	sum := &runSummary{}
 	inMain, err := installedGroups(opts.dataDir)
@@ -274,8 +280,15 @@ func runCheck(groups []backupGroup, opts *options, stop <-chan struct{}) *runSum
 			log.Printf("[BACKUP-IMPORT] check '%s' failed: %v", g.Name, r.Err)
 		}
 		r.Skipped = r.Err == nil && !r.InMain
-		log.Printf("[BACKUP-IMPORT] check '%s': rows=%d overview-only=%d present=%d missing=%d (refused=%d importable=%d) main-db=%s group-db=%s%s",
-			g.Name, r.Rows, r.NoArticle, r.Present, r.Missing, r.Rejected, r.Missing-r.Rejected, yesNo(r.InMain), yesNo(r.HasDB), stoppedNote(r.Stopped))
+		// the import creates a missing group only for its first article that passes the
+		// checks (-create-missing-groups), so a group with nothing importable is never created
+		r.Creatable = r.Skipped && r.Missing > r.Rejected
+		created := ""
+		if r.Skipped {
+			created = " would-create=" + yesNo(r.Creatable)
+		}
+		log.Printf("[BACKUP-IMPORT] check '%s': rows=%d overview-only=%d present=%d missing=%d (refused=%d importable=%d) main-db=%s%s group-db=%s%s",
+			g.Name, r.Rows, r.NoArticle, r.Present, r.Missing, r.Rejected, r.Missing-r.Rejected, yesNo(r.InMain), created, yesNo(r.HasDB), stoppedNote(r.Stopped))
 		return r
 	})
 	return sum
@@ -406,27 +419,32 @@ func runImport(groups []backupGroup, opts *options, im *importer) *runSummary {
 	return sum
 }
 
-// ensureGroup makes sure the installed main database has g: it reports false (skip) when it
-// has not and -create-missing-groups is off.
-func (im *importer) ensureGroup(g backupGroup, r *groupResult) (bool, error) {
-	_, err := im.db.MainDBGetNewsgroup(g.Name)
+// inMainDB reports whether the installed main database has the group.
+func (im *importer) inMainDB(group string) (bool, error) {
+	_, err := im.db.MainDBGetNewsgroup(group)
 	switch {
 	case err == nil:
-		r.InMain = true
 		return true, nil
-	case !errors.Is(err, sql.ErrNoRows):
-		return false, fmt.Errorf("installed main database: %w", err)
-	case !im.opts.createMissing:
+	case errors.Is(err, sql.ErrNoRows):
 		return false, nil
 	}
+	return false, fmt.Errorf("installed main database: %w", err)
+}
+
+// createGroup creates g in the installed main database (-create-missing-groups): active,
+// posting allowed, the backup's description (processor.EnsureNewsgroup, as mbox-importer and
+// rslight-importer do). It is called for the first article of g that passed the checks, never
+// before, so a group without an importable article is not created (plan importer-empty-groups,
+// processor.CheckBulkArticle).
+func (im *importer) createGroup(g backupGroup, r *groupResult) error {
 	im.mu.Lock()
 	defer im.mu.Unlock()
 	if err := processor.EnsureNewsgroup(im.db, g.Name, g.Description); err != nil {
-		return false, fmt.Errorf("create newsgroup: %w", err)
+		return fmt.Errorf("create newsgroup: %w", err)
 	}
 	log.Printf("[BACKUP-IMPORT] created newsgroup '%s'", g.Name)
 	r.InMain, r.Created = true, true
-	return true, nil
+	return nil
 }
 
 // lookup returns the set of ids the installed group stores (one query per chunk,
@@ -460,16 +478,22 @@ func (im *importer) lookup(group string, ids []string) (map[string]bool, error) 
 }
 
 // importGroup imports the articles of g the installed group does not store, one page of
-// -max-batch backup rows at a time: one batched lookup, the missing articles to the processor,
-// then the wait for their commit and a batched lookup that counts what was stored. The page
-// order is the backup's article number order; a re-run skips what is stored (the lookup is the
-// resume).
+// -max-batch backup rows at a time: the page's message-ids, one batched lookup, the data of the
+// missing rows only, those articles to the processor, then the wait for their commit and a
+// batched lookup that counts what was stored. The page order is the backup's article number
+// order; a re-run skips what is stored (the lookup is the resume). A group the installed main
+// database does not have is skipped, or with -create-missing-groups created at its first article
+// that passes the checks (importPage).
 func (im *importer) importGroup(g backupGroup) (r groupResult) {
 	r = groupResult{Group: g.Name}
-	ok, err := im.ensureGroup(g, &r)
-	if err != nil || !ok {
+	inMain, err := im.inMainDB(g.Name)
+	if err != nil {
 		r.Err = err
-		r.Skipped = err == nil
+		return r
+	}
+	r.InMain = inMain
+	if !inMain && !im.opts.createMissing {
+		r.Skipped = true
 		return r
 	}
 	bdb, closeBackup, err := openBackupDB(g.File, im.opts.tmpDir)
@@ -482,13 +506,31 @@ func (im *importer) importGroup(g backupGroup) (r groupResult) {
 			r.Err = fmt.Errorf("close backup database: %w", cerr)
 		}
 	}()
+	gi := &groupImport{g: g, bdb: bdb, r: &r}
+	if !inMain {
+		// a group database left behind (the group was removed from the main database): its
+		// articles are present; read it read-only until the group is created
+		if file := database.GroupDBFile(im.opts.dataDir, g.Name); fileExists(file) {
+			idb, err := openInstalledRO(file)
+			if err != nil {
+				r.Err = fmt.Errorf("installed group database %s: %w", file, err)
+				return r
+			}
+			gi.leftover = &database.GroupDB{Newsgroup: g.Name, DB: idb}
+		}
+	}
+	defer func() {
+		if cerr := gi.closeLeftover(); cerr != nil && r.Err == nil {
+			r.Err = cerr
+		}
+	}()
 	var after int64
 	for pages := 1; ; pages++ {
 		if stopped(im.stop) {
 			r.Stopped = true
 			return r
 		}
-		page, err := readBackupPage(bdb, after, im.opts.maxBatch, true)
+		page, err := readBackupPage(bdb, after, im.opts.maxBatch, false)
 		if err != nil {
 			r.Err = fmt.Errorf("read backup articles after %d: %w", after, err)
 			return r
@@ -497,7 +539,7 @@ func (im *importer) importGroup(g backupGroup) (r groupResult) {
 			return r
 		}
 		after = page[len(page)-1].Num
-		if err := im.importPage(g.Name, page, &r); err != nil {
+		if err := im.importPage(gi, page); err != nil {
 			if errors.Is(err, errStopped) {
 				r.Stopped = true
 			} else {
@@ -514,9 +556,36 @@ func (im *importer) importGroup(g backupGroup) (r groupResult) {
 	}
 }
 
-// importPage handles one page of backup rows (see importGroup). A stop signal ends the page
-// after the current article; the articles handed over until then are still waited for.
-func (im *importer) importPage(group string, page []backupRow, r *groupResult) error {
+// groupImport is the state of one group's import.
+type groupImport struct {
+	g        backupGroup
+	bdb      *sql.DB           // the backup's group database
+	leftover *database.GroupDB // read-only: the installed group database of a group not in the installed main database, until the group is created
+	r        *groupResult
+}
+
+// closeLeftover closes the read-only leftover group database (before the group is created and
+// the batch writer opens it, and at the end).
+func (gi *groupImport) closeLeftover() error {
+	if gi.leftover == nil {
+		return nil
+	}
+	err := gi.leftover.DB.Close()
+	gi.leftover = nil
+	if err != nil {
+		return fmt.Errorf("close installed group database: %w", err)
+	}
+	return nil
+}
+
+// importPage handles one page of backup rows without their data (see importGroup): only the
+// rows the installed group is missing are read with header block and body, so the memory of a
+// page is bounded by its missing articles. Every article is built and run through the
+// processor's article-only checks (CheckBulkArticle) first; a group not yet in the installed
+// main database is created only for the first article that passes them. A stop signal ends the
+// page after the current article; the articles handed over until then are still waited for.
+func (im *importer) importPage(gi *groupImport, page []backupRow) error {
+	g, r, group := gi.g, gi.r, gi.g.Name
 	ids := make([]string, 0, len(page))
 	for _, row := range page {
 		r.Rows++
@@ -529,19 +598,35 @@ func (im *importer) importPage(group string, page []backupRow, r *groupResult) e
 	if len(ids) == 0 {
 		return nil
 	}
-	present, err := im.lookup(group, ids)
+	// a group not in the installed main database is looked up only in a group database left
+	// behind, read-only (GetGroupDB would create the file of a group not yet created)
+	present := map[string]bool{}
+	var err error
+	switch {
+	case r.InMain:
+		present, err = im.lookup(group, ids)
+	case gi.leftover != nil:
+		present, err = gi.leftover.LookupMsgIdsInArticlesDB(ids)
+	}
 	if err != nil {
 		return err
 	}
 	r.Present += len(present)
+	var missing []int64
+	for _, row := range page {
+		if row.Article && !present[row.MsgID] {
+			missing = append(missing, row.Num)
+		}
+	}
+	rows, err := readBackupRows(gi.bdb, missing)
+	if err != nil {
+		return fmt.Errorf("read backup articles: %w", err)
+	}
 
 	mark := im.db.Batch.CommitMark(group)
 	var handed []string
 	var procErr error
-	for _, row := range page {
-		if !row.Article || present[row.MsgID] {
-			continue
-		}
+	for _, row := range rows {
 		if stopped(im.stop) {
 			r.Stopped = true
 			break
@@ -552,6 +637,25 @@ func (im *importer) importPage(group string, page []backupRow, r *groupResult) e
 			r.Rejected++
 			log.Printf("[BACKUP-IMPORT] rejected '%s' in '%s' (article %d of the backup): %v", row.MsgID, group, row.Num, err)
 			continue
+		}
+		if err := im.proc.CheckBulkArticle(art); err != nil {
+			// ProcessImportedArticle refuses it the same way and remembers the id as rejected
+			im.proc.RememberReject(art.MessageID)
+			r.Rejected++
+			log.Printf("[BACKUP-IMPORT] rejected '%s' in '%s' (article %d of the backup): %v", row.MsgID, group, row.Num, err)
+			continue
+		}
+		if !r.InMain {
+			if err := gi.closeLeftover(); err != nil {
+				r.Missing--
+				procErr = err
+				break
+			}
+			if err := im.createGroup(g, r); err != nil {
+				r.Missing--
+				procErr = err
+				break
+			}
 		}
 		slot, err := im.proc.History.ReserveArticle(im.stop)
 		if errors.Is(err, context.Canceled) {
@@ -589,15 +693,15 @@ func (im *importer) importPage(group string, page []backupRow, r *groupResult) e
 		return errors.Join(procErr, waitErr, fmt.Errorf("count the stored articles: %w", err))
 	}
 	r.Stored += len(stored)
-	if missing := len(handed) - len(stored); missing > 0 {
-		r.NotStored += missing
+	if notStored := len(handed) - len(stored); notStored > 0 {
+		r.NotStored += notStored
 		var names []string
 		for _, id := range handed {
 			if !stored[id] && len(names) < maxLoggedIDs {
 				names = append(names, id)
 			}
 		}
-		log.Printf("[BACKUP-IMPORT] %d of %d articles handed over in '%s' are not stored (e.g. %v)", missing, len(handed), group, names)
+		log.Printf("[BACKUP-IMPORT] %d of %d articles handed over in '%s' are not stored (e.g. %v)", notStored, len(handed), group, names)
 	}
 	if waitErr != nil {
 		return errors.Join(procErr, fmt.Errorf("commit: %w", waitErr))

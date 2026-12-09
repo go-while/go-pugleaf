@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/hex"
 	"io/fs"
+	"net/url"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -545,6 +546,18 @@ func TestImportThreadingAndHistory(t *testing.T) {
 // TestBackupPendingWAL: a backup database with a pending -wal is read from a copy: its rows in
 // the log are seen, and the backup files stay as they were (no -shm, the -wal unchanged).
 func TestBackupPendingWAL(t *testing.T) {
+	testPendingWAL(t, "tmp")
+}
+
+// TestBackupPendingWALOddTmpdir: the temporary copy is opened through an escaped URI, so a
+// -tmpdir whose name holds "?", "%" and "#" still works (and no database appears elsewhere).
+func TestBackupPendingWALOddTmpdir(t *testing.T) {
+	testPendingWAL(t, "t?m%25p#x%")
+}
+
+// testPendingWAL is TestBackupPendingWAL with -tmpdir <root>/<tmpName>.
+func testPendingWAL(t *testing.T, tmpName string) {
+	t.Helper()
 	setup(t)
 	root := t.TempDir()
 	bak := filepath.Join(root, "bak")
@@ -571,7 +584,7 @@ func TestBackupPendingWAL(t *testing.T) {
 		t.Fatal("fixture: no pending -wal")
 	}
 	before := snapshot(t, bak)
-	tmp := filepath.Join(root, "tmp")
+	tmp := filepath.Join(root, tmpName)
 	if err := os.Mkdir(tmp, 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -587,6 +600,155 @@ func TestBackupPendingWAL(t *testing.T) {
 	sameSnapshot(t, "backup with a pending -wal", before, snapshot(t, bak))
 	if left, _ := os.ReadDir(tmp); len(left) != 0 {
 		t.Errorf("temporary copies left in -tmpdir: %v", left)
+	}
+	// nothing but the directories of the test was created beside -tmpdir
+	entries, err := os.ReadDir(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range entries {
+		if n := e.Name(); n != "bak" && n != "data" && n != "src" && n != tmpName {
+			t.Errorf("unexpected %s created in %s", n, root)
+		}
+	}
+}
+
+func TestFileDSN(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "a?b%c#d")
+	path := filepath.Join(dir, "g.db")
+	dsn, err := fileDSN(path, url.Values{"mode": {"rw"}, "_busy_timeout": {"30000"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	u, err := url.Parse(dsn)
+	if err != nil {
+		t.Fatalf("%s: %v", dsn, err)
+	}
+	if u.Scheme != "file" || u.Path != path || u.Fragment != "" || u.Query().Get("mode") != "rw" || u.Query().Get("_busy_timeout") != "30000" {
+		t.Errorf("dsn %s parses to path %q fragment %q query %v", dsn, u.Path, u.Fragment, u.Query())
+	}
+	if strings.Count(dsn, "?") != 1 {
+		t.Errorf("dsn %s: the path is not escaped", dsn)
+	}
+}
+
+// TestCreateMissingOnlyWithImportable: -create-missing-groups creates a group only for an
+// article that passes the checks. A group with only refused articles, one with only overview
+// rows and one whose backup database cannot be read are not created; a group whose first article
+// is refused and whose second is good is created and gets the good one. -check says the same.
+func TestCreateMissingOnlyWithImportable(t *testing.T) {
+	setup(t)
+	const (
+		gRefused  = "t.backup.refused"
+		gOverview = "t.backup.overview"
+		gBroken   = "t.backup.broken"
+		gMixed    = "t.backup.mixed"
+	)
+	root := t.TempDir()
+	bak := filepath.Join(root, "bak")
+	data := filepath.Join(root, "data")
+	makeBackup(t, bak, map[string]string{gRefused: "", gOverview: "", gBroken: "", gMixed: ""}, map[string][]fixArticle{
+		gRefused: {
+			{msgid: "<r1@backup.test.invalid>", head: fixHead("<r1@backup.test.invalid>", gRefused, ""), body: "x"},
+			{msgid: "<r2@backup.test.invalid>", head: "\n", body: "x"},
+		},
+		gOverview: {{msgid: "<o1@backup.test.invalid>"}, {msgid: "<o2@backup.test.invalid>"}},
+		gMixed: {
+			{msgid: "<m1@backup.test.invalid>", head: fixHead("<m1@backup.test.invalid>", gMixed, ""), body: "x"},
+			fixOK("<m2@backup.test.invalid>", gMixed),
+		},
+	})
+	broken := database.GroupDBFile(bak, gBroken)
+	if err := os.MkdirAll(filepath.Dir(broken), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(broken, []byte(strings.Repeat("not a database ", 400)), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	installData(t, data, gA)
+
+	code, sum := run(t, nil, "-backup", bak, "-data", data, "-check")
+	if code != 1 || sum.Failed != 1 || sum.Creatable != 1 {
+		t.Errorf("check: code %d, failed %d, would-create %d; want 1, 1, 1", code, sum.Failed, sum.Creatable)
+	}
+	if r := result(t, sum, gRefused); !r.Skipped || r.Creatable || r.Missing != 2 || r.Rejected != 2 {
+		t.Errorf("check refused: %+v", r)
+	}
+	if r := result(t, sum, gOverview); !r.Skipped || r.Creatable || r.Missing != 0 || r.NoArticle != 2 {
+		t.Errorf("check overview: %+v", r)
+	}
+	if r := result(t, sum, gMixed); !r.Skipped || !r.Creatable || r.Missing != 2 || r.Rejected != 1 {
+		t.Errorf("check mixed: %+v", r)
+	}
+	if r := result(t, sum, gBroken); r.Err == nil || r.Creatable {
+		t.Errorf("check broken: %+v", r)
+	}
+
+	code, sum = run(t, nil, "-backup", bak, "-data", data, "-no-threading", "-create-missing-groups")
+	if code != 1 || sum.Failed != 1 || sum.Created != 1 || sum.Stored != 1 {
+		t.Errorf("import: code %d, %+v; want code 1, one failed, one created, one stored", code, sum)
+	}
+	if r := result(t, sum, gRefused); r.Created || r.Rejected != 2 || r.Stored != 0 || r.Missing != 2 {
+		t.Errorf("import refused: %+v", r)
+	}
+	if r := result(t, sum, gOverview); r.Created || r.NoArticle != 2 || r.Missing != 0 {
+		t.Errorf("import overview: %+v", r)
+	}
+	if r := result(t, sum, gBroken); r.Created || r.Err == nil {
+		t.Errorf("import broken: %+v", r)
+	}
+	if r := result(t, sum, gMixed); !r.Created || r.Rejected != 1 || r.Stored != 1 {
+		t.Errorf("import mixed: %+v", r)
+	}
+	names, err := installedGroups(data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, g := range []string{gRefused, gOverview, gBroken} {
+		if names[g] {
+			t.Errorf("group %s was created", g)
+		}
+		if fileExists(database.GroupDBFile(data, g)) {
+			t.Errorf("group database of %s was created", g)
+		}
+	}
+	if !names[gMixed] || queryInt(t, data, gMixed, "SELECT COUNT(*) FROM articles") != 1 {
+		t.Errorf("group %s: created %t", gMixed, names[gMixed])
+	}
+
+	// the group removed from the main database again, its database left behind: m2 is found
+	// there (read-only, before any group is created), m1 is refused, so the group is not
+	// created again; -check says the same
+	execMain(t, data, "DELETE FROM newsgroups WHERE name = ?", gMixed)
+	code, sum = run(t, nil, "-backup", bak, "-data", data, "-check", "-groups", gMixed)
+	if r := result(t, sum, gMixed); code != 0 || !r.Skipped || r.Creatable || !r.HasDB || r.Present != 1 || r.Missing != 1 || r.Rejected != 1 {
+		t.Errorf("check left-behind database: code %d, %+v", code, r)
+	}
+	code, sum = run(t, nil, "-backup", bak, "-data", data, "-no-threading", "-create-missing-groups", "-groups", gMixed)
+	if r := result(t, sum, gMixed); code != 0 || r.Created || r.InMain || r.Present != 1 || r.Missing != 1 || r.Rejected != 1 || r.Stored != 0 {
+		t.Errorf("import left-behind database: code %d, %+v", code, r)
+	}
+	if names, err = installedGroups(data); err != nil {
+		t.Fatal(err)
+	}
+	if names[gMixed] {
+		t.Errorf("group %s was created again with nothing to store", gMixed)
+	}
+}
+
+// execMain runs one statement on the installed main database of the data directory dir.
+func execMain(t *testing.T, dir, query string, args ...any) {
+	t.Helper()
+	db, err := sql.Open("sqlite3", filepath.Join(dir, "cfg", "pugleaf.sq3"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = db.Exec(query, args...)
+	if cerr := db.Close(); cerr != nil {
+		t.Error(cerr)
+	}
+	if err != nil {
+		t.Fatalf("%s: %v", query, err)
 	}
 }
 

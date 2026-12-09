@@ -22,12 +22,17 @@ Every backup file is opened with SQLite's `mode=ro&immutable=1`: nothing is writ
 copied with its log into a temporary directory (`-tmpdir`, default the system temp dir) and read
 there; the copy is removed afterwards.
 
+The backup must not change while the tool runs: an immutable read assumes the file stays as it
+is, and a copy is taken file by file. Start it only after the copy of the backup (e.g. an rsync)
+has finished.
+
 ## What is imported
 
 Per group, in the backup's article number order, one page of `-max-batch` rows at a time:
 
-1. one batched presence lookup in the installed group (`GroupDB.LookupMsgIdsInArticlesDB`, one
-   query per page, never one per article);
+1. the message-ids of the page and one batched presence lookup in the installed group
+   (`GroupDB.LookupMsgIdsInArticlesDB`, one query per page, never one per article); only the
+   missing rows are then read with header block and body;
 2. every missing article goes through the processor's bulk path (`ProcessImportedArticle`, the
    store path of the fetcher and mbox-importer): the stored header lines and body are parsed like
    a fetched article and run through the same checks (control messages, more groups than the
@@ -60,7 +65,9 @@ threaded as they are stored; `-history` writes the history index (`<data>/histor
 
 Groups the installed main database does not have are skipped and listed; with
 `-create-missing-groups` they are created (active, posting allowed, the backup's description,
-as mbox-importer and rslight-importer do) and imported. `-groups 'comp.lang.*,sci.misc'`
+as mbox-importer and rslight-importer do) and imported. A group is created only for its first
+article that passes the checks: one with only overview rows or only refused articles, or whose
+backup database cannot be opened, is not created. `-groups 'comp.lang.*,sci.misc'`
 limits the run; `-parallel N` runs N groups at once (keep 1 on a disk-bound host).
 
 ## Check first
@@ -69,12 +76,16 @@ limits the run; `-parallel N` runs N groups at once (keep 1 on a disk-bound host
 ./build/backup-importer -backup /path/to/backup -data ./data-test-bak -check
 ```
 
-`-check` opens everything read-only (the installed databases plainly `mode=ro` when a `-wal`
-shows they are in use, else immutable) and writes nothing. Per group it prints the rows of the
+`-check` opens every database read-only (the installed databases plainly `mode=ro` when a
+`-wal` shows they are in use, else immutable) and writes no data; for an installed database with
+a `-wal` next to it SQLite may create or update its `-shm` file (the wal-index the running
+services use anyway). Per group it prints the rows of the
 backup, the articles present and missing in the installed group, and of the missing ones how
 many the import would refuse (`refused`, the processor's article checks with the default
 crosspost limit 9; a note says when the installed MaxCrossPosts setting differs) and how many it
-would store (`importable`), and whether the installed main database has the group.
+would store (`importable`), and whether the installed main database has the group; for a group
+it lacks, `would-create` says whether `-create-missing-groups` would create it (only with an
+importable article).
 
 ## Import
 
