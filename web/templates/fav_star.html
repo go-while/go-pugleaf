@@ -1,1 +1,20 @@
-{{define "fav_star"}}{{end}}
+{{/* The star of one group (plan web-redesign). Data: web.FavStarData (favStarData in web_favorites.go).
+     Logged in: a POST form that adds or removes the group, without JavaScript.
+     Guest: a toggle button that favorites.js shows and keeps in localStorage; without JavaScript
+     the guest sees a link to the login page instead. */}}
+{{define "fav_star"}}
+{{- if .LoggedIn}}
+<form method="post" action="/favorites/{{if .IsFavorite}}remove{{else}}add{{end}}" class="pl-fav-star-form d-inline-block">
+    <input type="hidden" name="group" value="{{.Group}}">
+    <input type="hidden" name="return" value="{{.ReturnTo}}">
+    {{- if .IsFavorite}}
+    <button type="submit" class="pl-btn pl-btn-sm pl-fav-star" title="Remove from favorites"><i class="bi bi-star-fill" aria-hidden="true"></i><span class="visually-hidden">Remove {{.Group}} from favorites</span></button>
+    {{- else}}
+    <button type="submit" class="pl-btn pl-btn-sm pl-fav-star" title="Add to favorites"><i class="bi bi-star" aria-hidden="true"></i><span class="visually-hidden">Add {{.Group}} to favorites</span></button>
+    {{- end}}
+</form>
+{{- else}}
+<button type="button" class="pl-btn pl-btn-sm pl-fav-star" data-pl-fav-toggle data-pl-fav-group="{{.Group}}" aria-pressed="false" title="Add to favorites" hidden><i class="bi bi-star" aria-hidden="true"></i><span class="visually-hidden">Favorite {{.Group}}</span></button>
+<a class="pl-btn pl-btn-sm pl-fav-star" data-pl-fav-login href="/login?redirect={{.ReturnTo}}" title="Log in to keep favorites"><i class="bi bi-star" aria-hidden="true"></i><span class="visually-hidden">Log in to favorite {{.Group}}</span></a>
+{{- end}}
+{{- end}}
