@@ -331,15 +331,11 @@ func (s *WebServer) readerThreadsList(groupDB *database.GroupDB, ls ListState, s
 		return nil, err
 	}
 	entries := page.Entries
-	// One root more than a page tells whether a next page exists. Total counts hidden roots
-	// (an upper bound) and is only trusted for the memory cache path, which may drop a root
-	// hidden since the cache was filled: then at most one page past the end is linked, and that
-	// page answers the empty state, never an error.
+	// One root more than a page tells whether a next page exists (Total counts hidden roots, an
+	// upper bound, so it is not used for that).
 	more := len(entries) > ListThreadsPerPage
 	if more {
 		entries = entries[:ListThreadsPerPage]
-	} else if page.FromMemory && int64(page.Offset+page.Limit) < page.Total {
-		more = true
 	}
 
 	wanted := make(map[int64]bool)

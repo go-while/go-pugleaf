@@ -220,7 +220,7 @@ func TestFlWebTreeHiddenRootPlaceholder(t *testing.T) {
 	if rec.Code != http.StatusOK {
 		t.Fatalf("admin thread view = %d", rec.Code)
 	}
-	for _, want := range []string{adfHideSecretSubject, articleLink, `<td role="gridcell" class="pl-col-from" title="Secret">Secret</td>`, "<time datetime=", "pl-badge-hidden"} {
+	for _, want := range []string{adfHideSecretSubject, articleLink, `<td role="gridcell" class="pl-col-from" title="Secret">Secret</td>`, "<time datetime=", "pl-hidden-badge"} {
 		if !strings.Contains(body, want) {
 			t.Errorf("admin thread view lacks %q for the hidden root", want)
 		}

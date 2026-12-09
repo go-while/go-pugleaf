@@ -52,11 +52,13 @@
         return u.pathname + u.search;
     }
 
-    function fetchFragment(u) {
+    // fetchFragment fetches the same-origin fragment u (signal: an optional AbortSignal).
+    function fetchFragment(u, signal) {
         return window.fetch(u.toString(), {
             credentials: 'same-origin',
             redirect: 'follow',
-            headers: { 'Accept': 'text/html' }
+            headers: { 'Accept': 'text/html' },
+            signal: signal
         }).then(function (res) {
             if (!res.ok) {
                 throw new Error('HTTP ' + res.status);
@@ -323,8 +325,15 @@
 
     // List navigation: sort, view, pager, expand all, back to the list --------------------
 
+    // List navigations are numbered: only the latest one may change the list, the address bar
+    // or fall back to a full page load. Starting a navigation aborts the one before it.
+    var listGen = 0;
+    var listAbort = null;
+
     // loadList replaces the list pane with the one of href (?pane=list), pushes href when push
-    // is set and focuses the row with id focusId when it is given and still there.
+    // is set and focuses the row with id focusId when it is given and still there. When it
+    // fails it loads href as a page, unless a newer navigation has started meanwhile (then the
+    // result, success or failure, is dropped).
     function loadList(href, push, focusId) {
         var list = document.getElementById('pl-list');
         var u = fragmentURL(href, 'list');
@@ -332,9 +341,18 @@
             window.location.assign(href);
             return;
         }
+        var gen = ++listGen;
+        if (listAbort) {
+            listAbort.abort();
+        }
+        var ctrl = window.AbortController ? new window.AbortController() : null;
+        listAbort = ctrl;
         list.setAttribute('aria-busy', 'true');
-        fetchFragment(u).then(function (html) {
-            if (!swapFragment(list, html, 'pl-list')) {
+        fetchFragment(u, ctrl ? ctrl.signal : undefined).then(function (html) {
+            if (gen !== listGen) {
+                return;
+            }
+            if (!swapFragment(document.getElementById('pl-list'), html, 'pl-list')) {
                 throw new Error('list not in the response');
             }
             initGrid();
@@ -346,7 +364,14 @@
                 history.pushState({ pl: 'list' }, '', pageURL(href));
             }
         }).catch(function () {
+            if (gen !== listGen) {
+                return; // stale or aborted: a newer navigation owns the list
+            }
             window.location.assign(href);
+        }).then(function () {
+            if (gen === listGen) {
+                listAbort = null;
+            }
         });
     }
 

@@ -933,3 +933,60 @@ func TestReaderListSpamHideReturn(t *testing.T) {
 		t.Errorf("admin unhide from the spam tab: Location %q, want /admin?tab=spam&page=2", got)
 	}
 }
+
+// TestReaderListCSSScoped: reader.css is loaded on every non-admin page, so none of its rules
+// may restyle the shared components of pugleaf.css (.pl-list on the home page, .pl-panel, ...):
+// no selector starts with a pugleaf.css class, and every selector names a class of its own (or
+// a data-pl- hook), so it matches reader markup only.
+func TestReaderListCSSScoped(t *testing.T) {
+	get := func(path string) string {
+		t.Helper()
+		rec := w0Do(t, w0Req{Path: path})
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET %s = %d", path, rec.Code)
+		}
+		return regexp.MustCompile(`(?s)/\*.*?\*/`).ReplaceAllString(rec.Body.String(), "")
+	}
+	classRe := regexp.MustCompile(`\.([A-Za-z0-9_-]+)`)
+	shared := map[string]bool{}
+	for _, m := range classRe.FindAllStringSubmatch(get("/static/css/pugleaf.css"), -1) {
+		if strings.HasPrefix(m[1], "pl-") {
+			shared[m[1]] = true
+		}
+	}
+	for _, c := range []string{"pl-list", "pl-panel", "pl-table", "pl-page-head"} {
+		if !shared[c] {
+			t.Fatalf("pugleaf.css does not define .%s any more: update this test", c)
+		}
+	}
+	reader := get("/static/css/reader.css")
+	n := 0
+	for _, m := range regexp.MustCompile(`([^{}]+)\{`).FindAllStringSubmatch(reader, -1) {
+		prelude := strings.TrimSpace(m[1])
+		if strings.HasPrefix(prelude, "@") {
+			continue
+		}
+		for _, sel := range strings.Split(prelude, ",") {
+			sel = strings.TrimSpace(sel)
+			n++
+			first := regexp.MustCompile(`[\s>+~]`).Split(sel, 2)[0]
+			for _, c := range classRe.FindAllStringSubmatch(first, -1) {
+				if shared[c[1]] {
+					t.Errorf("reader.css selector %q starts with the shared class .%s", sel, c[1])
+				}
+			}
+			own := strings.Contains(sel, "[data-pl-")
+			for _, c := range classRe.FindAllStringSubmatch(sel, -1) {
+				if !shared[c[1]] {
+					own = true
+				}
+			}
+			if !own {
+				t.Errorf("reader.css selector %q names no reader class", sel)
+			}
+		}
+	}
+	if n < 50 {
+		t.Fatalf("parsed only %d selectors from reader.css", n)
+	}
+}

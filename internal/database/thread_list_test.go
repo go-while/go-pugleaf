@@ -150,8 +150,8 @@ func TestThreadListRootsPageSorts(t *testing.T) {
 		if got := tlRoots(p); !reflect.DeepEqual(got, tc.want) {
 			t.Errorf("%s desc=%v: roots %v, want %v", tc.sort, tc.desc, got, tc.want)
 		}
-		if p.FromMemory || p.Total != 4 || p.Offset != 0 || p.Limit != 10 {
-			t.Errorf("%s desc=%v: FromMemory %v Total %d Offset %d Limit %d, want false 4 0 10", tc.sort, tc.desc, p.FromMemory, p.Total, p.Offset, p.Limit)
+		if p.Total != 4 || p.Offset != 0 || p.Limit != 10 {
+			t.Errorf("%s desc=%v: Total %d Offset %d Limit %d, want 4 0 10", tc.sort, tc.desc, p.Total, p.Offset, p.Limit)
 		}
 	}
 
@@ -182,69 +182,6 @@ func TestThreadListRootsPageSorts(t *testing.T) {
 	}
 	if _, err = db.GetThreadRootsPage(gdb, "subject", true, 0, 10); !errors.Is(err, ErrUnknownThreadSort) {
 		t.Errorf("unknown sort: err %v, want ErrUnknownThreadSort", err)
-	}
-}
-
-// tlSetMem installs a MemThreadCache window for the group and removes it on cleanup.
-func tlSetMem(t *testing.T, db *Database, group string, gc *MemGroupThreadCache) {
-	t.Helper()
-	db.MemThreadCache.mux.Lock()
-	db.MemThreadCache.Groups[group] = gc
-	db.MemThreadCache.mux.Unlock()
-	t.Cleanup(func() { db.MemThreadCache.InvalidateGroup(group) })
-}
-
-func TestThreadListRootsPageMemCache(t *testing.T) {
-	db, gdb := tlGroup(t)
-	if db.MemThreadCache == nil {
-		t.Skip("MemThreadCache disabled (NO_CACHE_BOOT)")
-	}
-	tlSeedThreads(t, gdb)
-	meta := map[int64]*ThreadCacheEntry{
-		1: {ThreadRoot: 1, MessageCount: 3, ChildArticles: "5,6"},
-		2: {ThreadRoot: 2, MessageCount: 2, ChildArticles: "7"},
-		3: {ThreadRoot: 3, MessageCount: 4, ChildArticles: "8,9,10"},
-		4: {ThreadRoot: 4, MessageCount: 1, ChildArticles: ""},
-	}
-	// An order the database would not produce, so a memory hit is visible; root 4 was hidden
-	// after the cache was filled and must be left out.
-	gc := &MemGroupThreadCache{Expiry: time.Now().Add(time.Hour), CountThreads: 4, ThreadRoots: []int64{3, 4, 1, 2}, ThreadMeta: meta}
-	tlSetMem(t, db, gdb.Newsgroup, gc)
-
-	p, err := db.GetThreadRootsPage(gdb, ThreadSortActivity, true, 0, 3)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !p.FromMemory || !reflect.DeepEqual(tlRoots(p), []int64{3, 1}) || p.Total != 4 {
-		t.Fatalf("memory page: FromMemory %v roots %v total %d, want true [3 1] 4", p.FromMemory, tlRoots(p), p.Total)
-	}
-	if p.Entries[0].Replies != 3 || p.Entries[0].MessageCount != 4 {
-		t.Errorf("memory entry of root 3: %+v", p.Entries[0])
-	}
-
-	// Pages the memory cache must not serve fall back to the index.
-	for name, call := range map[string]func() (*ThreadRootsPage, error){
-		"beyond window": func() (*ThreadRootsPage, error) { return db.GetThreadRootsPage(gdb, ThreadSortActivity, true, 0, 10) },
-		"ascending":     func() (*ThreadRootsPage, error) { return db.GetThreadRootsPage(gdb, ThreadSortActivity, false, 0, 2) },
-		"replies":       func() (*ThreadRootsPage, error) { return db.GetThreadRootsPage(gdb, ThreadSortReplies, true, 0, 2) },
-	} {
-		p, err := call()
-		if err != nil || p.FromMemory {
-			t.Errorf("%s: FromMemory %v err %v, want an index page", name, p != nil && p.FromMemory, err)
-		}
-	}
-	db.MemThreadCache.mux.Lock()
-	gc.CacheWindowOffset = 50
-	db.MemThreadCache.mux.Unlock()
-	if p, err := db.GetThreadRootsPage(gdb, ThreadSortActivity, true, 0, 2); err != nil || p.FromMemory || !reflect.DeepEqual(tlRoots(p), []int64{2, 1}) {
-		t.Errorf("window not at offset 0: %+v %v, want index page [2 1]", p, err)
-	}
-	db.MemThreadCache.mux.Lock()
-	gc.CacheWindowOffset = 0
-	gc.Expiry = time.Now().Add(-time.Second)
-	db.MemThreadCache.mux.Unlock()
-	if p, err := db.GetThreadRootsPage(gdb, ThreadSortActivity, true, 0, 2); err != nil || p.FromMemory {
-		t.Errorf("expired cache: %+v %v, want index page", p, err)
 	}
 }
 

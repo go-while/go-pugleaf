@@ -4,11 +4,11 @@
      the hrefs are built in Go with url.PathEscape and url.Values. Rows keep id="article-N" and
      each thread is one <tbody id="thread-R"> (the spam and hide handlers redirect to these ids). */}}
 {{define "pane_threadlist"}}
-<div class="pl-list" id="pl-list" data-pl-list>
-    <div class="pl-list-bar">
+<div class="pl-rlist" id="pl-list" data-pl-list>
+    <div class="pl-rlist-bar">
         {{- if .Thread}}
         <a class="pl-btn pl-btn-sm" href="{{.Thread.BackHref}}" data-pl-list-nav><i class="bi bi-arrow-left" aria-hidden="true"></i> Back to the list</a>
-        <h2 class="pl-list-title" title="{{.Thread.Subject}}">{{.Thread.Subject}}</h2>
+        <h2 class="pl-rlist-title" title="{{.Thread.Subject}}">{{.Thread.Subject}}</h2>
         <a class="pl-btn pl-btn-sm" href="{{.Thread.FlatHref}}"><i class="bi bi-file-text" aria-hidden="true"></i> Read whole thread</a>
         {{- else}}
         <nav class="pl-seg" aria-label="List view">
@@ -20,14 +20,14 @@
         <a class="pl-btn pl-btn-sm" href="{{.ExpandHref}}" data-pl-list-nav rel="nofollow">{{.ExpandLabel}}</a>
         {{- end}}
         {{- with .SortNote}}
-        <span class="pl-list-note">{{.}}</span>
+        <span class="pl-rlist-note">{{.}}</span>
         {{- end}}
         {{- end}}
     </div>
     {{- with .Notice}}
-    <p class="pl-list-notice" role="note"><i class="bi bi-info-circle" aria-hidden="true"></i> {{.}}</p>
+    <p class="pl-rlist-notice" role="note"><i class="bi bi-info-circle" aria-hidden="true"></i> {{.}}</p>
     {{- end}}
-    <div class="pl-list-scroll">
+    <div class="pl-rlist-scroll">
         <table class="pl-tree" role="treegrid" aria-label="{{.Label}}" data-pl-treegrid>
             <thead>
                 <tr role="row">
@@ -76,7 +76,7 @@
         {{- else}}<span class="pl-twisty pl-twisty-none" aria-hidden="true"></span>{{end}}
         {{- if .Spam}}<i class="bi bi-flag-fill pl-spam" title="Flagged as spam ({{.Spam}})" aria-hidden="true"></i><span class="visually-hidden">Flagged as spam.</span>{{end}}
         {{- if .Href}}<a class="pl-subject" href="{{.Href}}">{{.Subject}}</a>{{else}}<span class="pl-subject pl-subject-none">{{.Subject}}</span>{{end}}
-        {{- if and .Hidden .Href}}<span class="pl-badge pl-badge-hidden">hidden</span>{{end -}}
+        {{- if and .Hidden .Href}}<span class="pl-badge pl-hidden-badge">hidden</span>{{end -}}
     </span></td>
     <td role="gridcell" class="pl-col-from" title="{{.From}}">{{.From}}</td>
     <td role="gridcell" class="pl-col-date">{{if .DateISO}}<time datetime="{{.DateISO}}">{{.DateText}}</time>{{end}}</td>
@@ -89,7 +89,7 @@
 
 {{define "reader-pager"}}
 {{- if .Show}}
-<nav class="pl-pager pl-list-pager" aria-label="List pages">
+<nav class="pl-pager pl-rlist-pager" aria-label="List pages">
     {{- if .FirstHref}}<a href="{{.FirstHref}}" data-pl-list-nav><i class="bi bi-chevron-double-left" aria-hidden="true"></i> First</a>{{else}}<span class="disabled"><i class="bi bi-chevron-double-left" aria-hidden="true"></i> First</span>{{end}}
     {{- if .PrevHref}}<a href="{{.PrevHref}}" rel="prev" data-pl-list-nav><i class="bi bi-chevron-left" aria-hidden="true"></i> Previous</a>{{end}}
     {{- with .Label}}<span aria-current="page">{{.}}</span>{{end}}

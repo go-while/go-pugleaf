@@ -71,11 +71,10 @@ type ThreadRootEntry struct {
 
 // ThreadRootsPage is one page of thread roots.
 type ThreadRootsPage struct {
-	Entries    []*ThreadRootEntry
-	Total      int64 // thread_cache rows of the group; hidden roots included, so an upper bound
-	Offset     int   // the offset actually used (clamped to 0..ThreadRootsMaxOffset)
-	Limit      int   // the limit actually used (clamped to 1..ThreadRootsMaxLimit)
-	FromMemory bool  // served from MemThreadCache
+	Entries []*ThreadRootEntry
+	Total   int64 // thread_cache rows of the group; hidden roots included, so an upper bound
+	Offset  int   // the offset actually used (clamped to 0..ThreadRootsMaxOffset)
+	Limit   int   // the limit actually used (clamped to 1..ThreadRootsMaxLimit)
 }
 
 // ThreadChildList is the child list of one thread from thread_cache.child_articles.
@@ -155,12 +154,9 @@ func clampThreadRootsWindow(offset, limit int) (int, int) {
 // (ThreadSortActivity or ThreadSortReplies), newest/largest first with desc. offset and limit
 // are clamped (see ThreadRootsPage.Offset/Limit). Hidden roots and roots whose article row is
 // gone are not listed and do not count for the offset. An empty thread_cache (a -no-threading
-// group) returns an empty page without error.
-//
-// Activity DESC (the default list) is served from MemThreadCache when that cache holds a
-// fresh window starting at offset 0 that covers the whole page; this call never refreshes the
-// cache (RefreshThreadCache runs one query per root), so otherwise the thread_cache index
-// serves the page.
+// group) returns an empty page without error. Every page comes from the thread_cache index
+// (MemThreadCache is not consulted: only GetCachedThreads fills it, and the reader does not use
+// that).
 func (db *Database) GetThreadRootsPage(groupDB *GroupDB, sort string, desc bool, offset, limit int) (*ThreadRootsPage, error) {
 	if groupDB == nil || groupDB.DB == nil {
 		return nil, fmt.Errorf("GetThreadRootsPage: no group database")
@@ -170,17 +166,6 @@ func (db *Database) GetThreadRootsPage(groupDB *GroupDB, sort string, desc bool,
 	}
 	offset, limit = clampThreadRootsWindow(offset, limit)
 	page := &ThreadRootsPage{Offset: offset, Limit: limit}
-
-	if sort == ThreadSortActivity && desc && db.MemThreadCache != nil {
-		if metas, total, ok := db.MemThreadCache.threadListWindow(groupDB.Newsgroup, offset, limit); ok {
-			entries, err := db.threadRootEntriesFromMeta(groupDB, metas)
-			if err != nil {
-				return nil, err
-			}
-			page.Entries, page.Total, page.FromMemory = entries, total, true
-			return page, nil
-		}
-	}
 
 	if err := RetryableQueryRowScan(groupDB.DB, query_threadRootsCount, nil, &page.Total); err != nil {
 		return nil, fmt.Errorf("GetThreadRootsPage(%s): count: %w", groupDB.Newsgroup, err)
@@ -213,62 +198,6 @@ func (db *Database) GetThreadRootsPage(groupDB *GroupDB, sort string, desc bool,
 		return nil, fmt.Errorf("GetThreadRootsPage(%s): rows: %w", groupDB.Newsgroup, err)
 	}
 	return page, nil
-}
-
-// threadListWindow returns copies of the cached metadata of the roots offset..offset+limit-1
-// of group, in cache order, and the cached thread count. ok is false unless the group's
-// cache is fresh, its window starts at offset 0 (RefreshThreadCache skips hidden roots, so
-// only a window from the start numbers the visible roots like the thread_cache query does),
-// the page lies inside the window and every root on it has metadata.
-func (mem *MemCachedThreads) threadListWindow(group string, offset, limit int) ([]ThreadCacheEntry, int64, bool) {
-	mem.mux.RLock()
-	defer mem.mux.RUnlock()
-	gc, exists := mem.Groups[group]
-	if !exists || gc == nil || gc.CacheWindowOffset != 0 || !time.Now().Before(gc.Expiry) {
-		return nil, 0, false
-	}
-	if offset < 0 || limit < 1 || offset+limit > len(gc.ThreadRoots) {
-		return nil, 0, false
-	}
-	out := make([]ThreadCacheEntry, 0, limit)
-	for _, root := range gc.ThreadRoots[offset : offset+limit] {
-		meta, ok := gc.ThreadMeta[root]
-		if !ok || meta == nil {
-			return nil, 0, false
-		}
-		e := *meta
-		e.ThreadRoot = root
-		out = append(out, e)
-	}
-	return out, gc.CountThreads, true
-}
-
-// threadRootEntriesFromMeta loads the root overviews of metas (one batched query) and returns
-// the entries in metas order. A root that is gone or hidden since the cache was filled is
-// left out.
-func (db *Database) threadRootEntriesFromMeta(groupDB *GroupDB, metas []ThreadCacheEntry) ([]*ThreadRootEntry, error) {
-	nums := make([]int64, len(metas))
-	for i := range metas {
-		nums[i] = metas[i].ThreadRoot
-	}
-	ovs, err := db.GetOverviewsByArticleNums(groupDB, nums)
-	if err != nil {
-		return nil, err
-	}
-	out := make([]*ThreadRootEntry, 0, len(metas))
-	for i := range metas {
-		ov := ovs[metas[i].ThreadRoot]
-		if ov == nil || ov.Hide != 0 {
-			continue
-		}
-		out = append(out, &ThreadRootEntry{
-			Root:         ov,
-			MessageCount: metas[i].MessageCount,
-			Replies:      threadCacheReplyCount(metas[i].ChildArticles),
-			LastActivity: metas[i].LastActivity,
-		})
-	}
-	return out, nil
 }
 
 // placeholders returns "?,?,...,?" with n marks (n >= 1).
