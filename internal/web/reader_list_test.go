@@ -10,7 +10,10 @@ package web
 import (
 	"bytes"
 	"fmt"
+	"html"
 	"net/http"
+	"net/url"
+	"regexp"
 	"sort"
 	"strings"
 	"testing"
@@ -29,6 +32,31 @@ type rlArt struct {
 	hide     int
 	spam     int
 	noThread bool // no threads/thread_cache rows for it (like a -no-threading import)
+	nullDate bool // date_sent NULL (legacy rows)
+}
+
+// rlDateKey returns the flat view's cursor key (?cdate=) of article num of group: its stored
+// date, or "null".
+func rlDateKey(t *testing.T, group string, num int64) string {
+	t.Helper()
+	groupDB, err := w0DB(t).GetGroupDB(group)
+	if err != nil {
+		t.Fatalf("GetGroupDB: %v", err)
+	}
+	defer groupDB.Return()
+	var key string
+	if err := database.RetryableQueryRowScan(groupDB.DB,
+		"SELECT COALESCE(strftime('%Y-%m-%d %H:%M:%S', date_sent), 'null') FROM articles WHERE article_num = ?", []interface{}{num}, &key); err != nil {
+		t.Fatalf("date of %d: %v", num, err)
+	}
+	return key
+}
+
+// rlCursor returns the query of a flat-view cursor at article num of group (as a Next link
+// carries it).
+func rlCursor(t *testing.T, group string, num int64) string {
+	t.Helper()
+	return fmt.Sprintf("cursor=%d&cdate=%s", num, url.QueryEscape(rlDateKey(t, group, num)))
 }
 
 // rlMID is the message-id of article num of group.
@@ -115,7 +143,11 @@ func rlGroup(t *testing.T, prefix string, arts []rlArt, threaded bool) string {
 			for _, p := range chain(a) {
 				refs = append(refs, rlMID(group, p))
 			}
-			return []any{a.num, rlMID(group, a.num), subject, from, date(a).Format(dbDate), strings.Join(refs, " "), int(a.num%50) + 1, a.spam, a.hide}
+			var sent any = date(a).Format(dbDate)
+			if a.nullDate {
+				sent = nil
+			}
+			return []any{a.num, rlMID(group, a.num), subject, from, sent, strings.Join(refs, " "), int(a.num%50) + 1, a.spam, a.hide}
 		})
 	if !threaded {
 		return group
@@ -209,7 +241,7 @@ func TestReaderListViews(t *testing.T) {
 	if i, j := strings.Index(body, `id="article-3"`), strings.Index(body, `id="article-1"`); i < 0 || j < 0 || i > j {
 		t.Errorf("flat view is not newest first")
 	}
-	if code, body, _ = rlGet(t, "/groups/"+threaded+"?cursor=3"); code != http.StatusOK || !strings.Contains(body, `<tbody id="pl-flat-rows"`) ||
+	if code, body, _ = rlGet(t, "/groups/"+threaded+"?"+rlCursor(t, threaded, 3)); code != http.StatusOK || !strings.Contains(body, `<tbody id="pl-flat-rows"`) ||
 		rlHas(body, 3) || !rlHas(body, 2) {
 		t.Errorf("?cursor=3 = %d, want the flat view after article 3", code)
 	}
@@ -241,8 +273,8 @@ func TestReaderListViews(t *testing.T) {
 // shows it alone.
 func TestReaderListNoThreading(t *testing.T) {
 	none := rlGroup(t, "rlnothread", []rlArt{{num: 1}, {num: 2, parent: 1}, {num: 3, parent: 1}}, false)
-	for _, path := range []string{"", "?view=threads", "?view=threads&expand=all", "?view=threads&open=1", "?pane=list", "?pane=rows",
-		"?view=threads&pane=rows", "?sort=lines"} {
+	for _, path := range []string{"", "?view=threads", "?view=threads&expand=all", "?view=threads&open=1", "?pane=list",
+		"?view=threads&pane=list&open=1", "?sort=lines", "/threads/1?pane=list"} {
 		code, body, _ := rlGet(t, "/groups/"+none+path)
 		if code != http.StatusOK {
 			t.Errorf("no thread index %s = %d, want 200: %.500s", path, code, body)
@@ -250,9 +282,6 @@ func TestReaderListNoThreading(t *testing.T) {
 	}
 	if code, body, _ := rlGet(t, "/groups/"+none+"/threads/2"); code != http.StatusOK || !rlHas(body, 2) || rlRows(body) != 1 {
 		t.Errorf("thread view of an unthreaded article = %d, want 200 with it alone", code)
-	}
-	if code, _, _ := rlGet(t, "/groups/"+none+"?view=threads&pane=rows&open=1"); code != http.StatusNotFound {
-		t.Errorf("rows of a thread without thread_cache row = %d, want 404", code)
 	}
 
 	// Partial: one thread indexed, articles 3 and 4 not.
@@ -296,9 +325,9 @@ func TestReaderListLegacyRedirects(t *testing.T) {
 			}
 		}
 	}
-	// The thread view of a reply moves to its thread.
-	if rec := w0Do(t, w0Req{Path: g + "/threads/2"}); rec.Code != http.StatusMovedPermanently || rec.Header().Get("Location") != g+"/threads/1" {
-		t.Errorf("thread view of reply 2 = %d %q, want 301 to the thread of 1", rec.Code, rec.Header().Get("Location"))
+	// The thread view of a reply moves to its thread: 302, as the answer depends on the viewer.
+	if rec := w0Do(t, w0Req{Path: g + "/threads/2"}); rec.Code != http.StatusFound || rec.Header().Get("Location") != g+"/threads/1" {
+		t.Errorf("thread view of reply 2 = %d %q, want 302 to the thread of 1", rec.Code, rec.Header().Get("Location"))
 	}
 
 	unknown := w0Name("rlredir.unknown")
@@ -326,9 +355,9 @@ func TestReaderListLegacyRedirects(t *testing.T) {
 	w1APINoGroupFile(t, inactive)
 }
 
-// TestReaderListFragments: ?pane=list and ?pane=rows answer only the pane, never indexed or
-// stored; ?pane=rows&open=R answers the rows of thread R alone, 404 when R is not a thread the
-// viewer may see (hidden roots for non-admins, replies, missing numbers).
+// TestReaderListFragments: ?pane=list answers only the list pane of the same state as the
+// page (a twisty's ?open=R included), never indexed or stored; the thread view's fragment of a
+// hidden root is 404 for non-admins. There is no rows fragment: ?pane=rows is the whole page.
 func TestReaderListFragments(t *testing.T) {
 	group := rlGroup(t, "rlfrag", []rlArt{
 		{num: 1}, {num: 2, parent: 1}, {num: 3, parent: 2},
@@ -358,37 +387,39 @@ func TestReaderListFragments(t *testing.T) {
 		!strings.Contains(body, `role="treegrid"`) || !rlHas(body, 1) || !rlHas(body, 4) || rlHas(body, 6) {
 		t.Errorf("?pane=list is not the bare list pane: %.1500s", body)
 	}
-	body = checkFragment(g+"?pane=rows", http.StatusOK)
-	if strings.Contains(body, "<table") || !strings.Contains(body, `<tbody id="thread-1"`) || !strings.Contains(body, `<tbody id="thread-4"`) {
-		t.Errorf("?pane=rows is not the bare rows: %.1500s", body)
+	// A twisty: the list pane with thread 1 expanded, the others collapsed, and its links in
+	// that state (the collapse link back to the bare list).
+	body = checkFragment(g+"?pane=list&open=1", http.StatusOK)
+	if !rlHas(body, 2) || !rlHas(body, 3) || rlHas(body, 5) || !strings.Contains(body, `aria-expanded="true"`) ||
+		!strings.Contains(body, `href="`+g+`#thread-1" rel="nofollow" data-pl-twisty aria-label="Collapse thread"`) ||
+		!strings.Contains(body, `href="`+g+`?open=4#thread-4"`) {
+		t.Errorf("?pane=list&open=1 is not the list with thread 1 expanded: %.2000s", body)
 	}
-	body = checkFragment(g+"?pane=rows&open=1", http.StatusOK)
-	if !strings.Contains(body, `<tbody id="thread-1"`) || strings.Contains(body, `<tbody id="thread-4"`) || !rlHas(body, 2) || !rlHas(body, 3) {
-		t.Errorf("?pane=rows&open=1 is not thread 1 expanded alone: %.1500s", body)
+	// The state is the page's: expand=all expands every thread here too.
+	if body = checkFragment(g+"?pane=list&expand=all", http.StatusOK); !rlHas(body, 3) || !rlHas(body, 5) {
+		t.Errorf("?pane=list&expand=all does not expand every thread")
 	}
-	if !strings.Contains(body, `aria-expanded="true"`) {
-		t.Errorf("?pane=rows&open=1: root not marked expanded")
+	// A hidden root is not listed, also when asked to open it.
+	if body = checkFragment(g+"?pane=list&open=6", http.StatusOK); rlHas(body, 6) || rlHas(body, 7) {
+		t.Errorf("?pane=list&open=6 shows the hidden thread")
 	}
-	for _, open := range []string{"6", "2", "999999"} {
-		checkFragment(g+"?pane=rows&open="+open, http.StatusNotFound)
+	if body = checkFragment(g+"/threads/1?pane=list", http.StatusOK); !rlHas(body, 3) || strings.Contains(body, "<!DOCTYPE") {
+		t.Errorf("thread view ?pane=list: want the bare pane with thread 1")
 	}
-	checkFragment(g+"/threads/1?pane=list", http.StatusOK)
-	if body = checkFragment(g+"/threads/1?pane=rows", http.StatusOK); !rlHas(body, 3) || strings.Contains(body, "<table") {
-		t.Errorf("thread view ?pane=rows: want the rows of thread 1 only")
-	}
-	checkFragment(g+"/threads/6?pane=rows", http.StatusNotFound)
 	checkFragment(g+"/threads/6?pane=list", http.StatusNotFound)
 
 	// An admin sees the hidden thread.
 	_, adminCookie := w0NewUser(t, true)
-	rec := w0Do(t, w0Req{Path: g + "?pane=rows&open=6", Cookies: []*http.Cookie{adminCookie}})
+	rec := w0Do(t, w0Req{Path: g + "/threads/6?pane=list", Cookies: []*http.Cookie{adminCookie}})
 	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "rl frag hidden root secret") || !rlHas(rec.Body.String(), 7) {
-		t.Errorf("admin rows of the hidden thread = %d, want 200 with root and reply", rec.Code)
+		t.Errorf("admin fragment of the hidden thread = %d, want 200 with root and reply", rec.Code)
 	}
 
-	// The whole page is not a fragment.
-	if rec := w0Do(t, w0Req{Path: g}); rec.Header().Get("X-Robots-Tag") != "" || !strings.Contains(rec.Body.String(), "<!DOCTYPE") {
-		t.Errorf("the reader page is answered like a fragment")
+	// The whole page is not a fragment, and neither is ?pane=rows (no such fragment).
+	for _, path := range []string{g, g + "?pane=rows&open=1"} {
+		if rec := w0Do(t, w0Req{Path: path}); rec.Header().Get("X-Robots-Tag") != "" || !strings.Contains(rec.Body.String(), "<!DOCTYPE") {
+			t.Errorf("%s is answered like a fragment", path)
+		}
 	}
 	// ?open= pages are not indexed and name their canonical URL.
 	_, body, _ = rlGet(t, g+"?open=1")
@@ -406,7 +437,7 @@ func TestReaderListHiddenReply(t *testing.T) {
 	}, true)
 	g := "/groups/" + group
 	_, userCookie := w0NewUser(t, false)
-	for _, path := range []string{g + "?open=1", g + "?expand=all", g + "/threads/1", g + "?pane=rows&open=1"} {
+	for _, path := range []string{g + "?open=1", g + "?expand=all", g + "/threads/1", g + "?pane=list&open=1"} {
 		for _, cookies := range [][]*http.Cookie{nil, {userCookie}} {
 			code, body, _ := rlGet(t, path, cookies...)
 			if code != http.StatusOK {
@@ -440,7 +471,7 @@ func TestReaderListEscaping(t *testing.T) {
 	const from = `"<img src=x onerror=alert(2)>" <x@test.invalid>`
 	group := rlGroup(t, "rlxss.a&b+c", []rlArt{{num: 1, subject: subj, from: from}, {num: 2, parent: 1, subject: `Re: "><svg onload=alert(3)>`}}, true)
 	g := "/groups/" + group
-	for _, path := range []string{g, g + "?open=1", g + "?view=flat", g + "/threads/1", g + "?pane=list", g + "?pane=rows&open=1"} {
+	for _, path := range []string{g, g + "?open=1", g + "?view=flat", g + "/threads/1", g + "?pane=list", g + "?pane=list&open=1"} {
 		code, body, _ := rlGet(t, path)
 		if code != http.StatusOK {
 			t.Fatalf("%s = %d", path, code)
@@ -575,7 +606,7 @@ func TestReaderListTooLargeThread(t *testing.T) {
 	g := "/groups/" + group
 	for _, root := range []int64{1, 2} {
 		flat := fmt.Sprintf(`href="%s/thread/%d"`, g, root)
-		for _, path := range []string{fmt.Sprintf("%s/threads/%d", g, root), fmt.Sprintf("%s?open=%d", g, root), fmt.Sprintf("%s?pane=rows&open=%d", g, root)} {
+		for _, path := range []string{fmt.Sprintf("%s/threads/%d", g, root), fmt.Sprintf("%s?open=%d", g, root), fmt.Sprintf("%s?pane=list&open=%d", g, root)} {
 			code, body, _ := rlGet(t, path)
 			if code != http.StatusOK {
 				t.Fatalf("%s = %d, want 200: %.500s", path, code, body)
@@ -590,28 +621,124 @@ func TestReaderListTooLargeThread(t *testing.T) {
 	}
 }
 
-// TestReaderListHiddenCursor: the flat view never uses a hidden (for non-admins) or missing
-// article as its keyset cursor: such a cursor starts the list from the beginning and is not
-// carried into links. A visible cursor continues after it; admins may use a hidden one.
+// TestReaderListHiddenCursor: the flat view's cursor is the key its links carry
+// (?cursor=<num>&cdate=<date>); it is never looked up. A cursor without a valid key starts at
+// the newest page and is not carried on. A key continues after itself whether its row is
+// visible, hidden or gone, with the same result for hidden and expired rows (no leak), for
+// anonymous viewers and admins alike.
 func TestReaderListHiddenCursor(t *testing.T) {
 	group := rlGroup(t, "rlcursor", []rlArt{{num: 1, minute: 10}, {num: 2, minute: 20, hide: 1}, {num: 3, minute: 30}}, false)
 	g := "/groups/" + group
-	for _, cursor := range []string{"2", "999", "0", "x"} {
-		code, body, _ := rlGet(t, g+"?cursor="+cursor)
+	key2 := url.QueryEscape(rlDateKey(t, group, 2))
+	for _, q := range []string{"cursor=2", "cursor=3", "cursor=999", "cursor=0", "cursor=x", "cursor=2&cdate=x",
+		"cursor=3&cdate=2026-13-01+00%3A00%3A00", "cursor=3&cdate=NULL", "cdate=" + key2} {
+		code, body, _ := rlGet(t, g+"?"+q)
 		if code != http.StatusOK || !rlHas(body, 3) || !rlHas(body, 1) || rlHas(body, 2) {
-			t.Errorf("anonymous ?cursor=%s = %d, want the list from the start (3, 1) without 2", cursor, code)
+			t.Errorf("anonymous ?%s = %d, want the list from the start (3, 1) without 2", q, code)
 		}
-		if strings.Contains(body, "cursor="+cursor+`"`) || strings.Contains(body, "cursor="+cursor+"&") {
-			t.Errorf("anonymous ?cursor=%s: the invalid cursor is carried into a link", cursor)
+		if regexp.MustCompile(`href="[^"]*(cursor|cdate)=`).MatchString(body) {
+			t.Errorf("anonymous ?%s: an invalid cursor is carried into a link", q)
 		}
 	}
-	if _, body, _ := rlGet(t, g+"?cursor=3"); rlHas(body, 3) || !rlHas(body, 1) || !strings.Contains(body, `href="`+g+`" data-pl-list-nav>`) {
-		t.Errorf("?cursor=3: want only article 1 and a link to the first page")
+	_, body, _ := rlGet(t, g+"?"+rlCursor(t, group, 3))
+	if rlHas(body, 3) || !rlHas(body, 1) || !strings.Contains(body, `href="`+g+`" data-pl-list-nav>`) {
+		t.Errorf("cursor at 3: want only article 1 and a link to the first page")
 	}
+	// The hidden row's own key (as an old link of an admin could carry it) and the same key
+	// on a number that does not exist give the same page: after the key, without row 2.
 	_, adminCookie := w0NewUser(t, true)
-	if _, body, _ := rlGet(t, g+"?cursor=2", adminCookie); rlHas(body, 3) || !rlHas(body, 1) {
-		t.Errorf("admin ?cursor=2: want only the article older than the hidden one")
+	var pages []string
+	for _, q := range []string{"cursor=2&cdate=" + key2, "cursor=999&cdate=" + key2} {
+		for _, cookies := range [][]*http.Cookie{nil, {adminCookie}} {
+			_, body, _ := rlGet(t, g+"?"+q, cookies...)
+			if rlHas(body, 3) || !rlHas(body, 1) || rlHas(body, 2) {
+				t.Errorf("?%s: want only article 1", q)
+			}
+			pages = append(pages, strings.Join(regexp.MustCompile(`<tr id="article-\d+"`).FindAllString(body, -1), " "))
+		}
 	}
+	for _, p := range pages[1:] {
+		if p != pages[0] {
+			t.Errorf("hidden and expired cursor rows give different pages: %v", pages)
+		}
+	}
+}
+
+// TestReaderListFlatPaging: the Next link carries the cursor key of the last row shown; it
+// keeps working after that row expired or was hidden; NULL-dated (legacy) rows are listed
+// once, after the dated ones, also across a page boundary inside the NULL block; and the links
+// of a later page (rows, sorts within the page) keep the key.
+func TestReaderListFlatPaging(t *testing.T) {
+	per := ListFlatPerPage
+	var arts []rlArt
+	for i := 1; i <= per-1; i++ { // dated: newest first are per-1 ... 1
+		arts = append(arts, rlArt{num: int64(i)})
+	}
+	for i := 0; i < 3; i++ { // NULL-dated: after the dated rows, by number
+		arts = append(arts, rlArt{num: int64(5000 + i), nullDate: true})
+	}
+	group := rlGroup(t, "rlflatpage", arts, false)
+	g := "/groups/" + group
+	nextRe := regexp.MustCompile(`<a href="([^"]*)" rel="next"`)
+
+	_, body, _ := rlGet(t, g)
+	if rlRows(body) != per || !rlHas(body, 1) || !rlHas(body, 5000) || rlHas(body, 5001) {
+		t.Fatalf("page 1: %d rows, want the %d dated rows and the first NULL row", rlRows(body), per-1)
+	}
+	m := nextRe.FindStringSubmatch(body)
+	if m == nil {
+		t.Fatalf("page 1 has no next link")
+	}
+	next := html.UnescapeString(m[1])
+	if want := g + "?cdate=null&cursor=5000"; next != want {
+		t.Fatalf("page 1 next link %q, want %q", next, want)
+	}
+	check2 := func(label string) {
+		t.Helper()
+		_, body := rlGetBody(t, next)
+		if rlRows(body) != 2 || !rlHas(body, 5001) || !rlHas(body, 5002) || nextRe.MatchString(body) {
+			t.Errorf("%s: page 2 has %d rows, want the NULL rows 5001 and 5002 and no next link", label, rlRows(body))
+		}
+		for _, want := range []string{g + "/articles/5001?cdate=null&amp;cursor=5000", g + "?cdate=null&amp;cursor=5000&amp;sort=subject"} {
+			if !strings.Contains(body, `href="`+want+`"`) {
+				t.Errorf("%s: page 2 lacks the link %s", label, want)
+			}
+		}
+	}
+	check2("present")
+
+	// The cursor row expires, then (another group) is hidden: the page is the same.
+	groupDB, err := w0DB(t).GetGroupDB(group)
+	if err != nil {
+		t.Fatalf("GetGroupDB: %v", err)
+	}
+	if _, err := database.RetryableExec(groupDB.DB, "UPDATE articles SET hide = 1 WHERE article_num = 5000"); err != nil {
+		groupDB.Return()
+		t.Fatalf("hide: %v", err)
+	}
+	check2("hidden")
+	if _, err := database.RetryableExec(groupDB.DB, "DELETE FROM articles WHERE article_num = 5000"); err != nil {
+		groupDB.Return()
+		t.Fatalf("delete: %v", err)
+	}
+	groupDB.Return()
+	check2("expired")
+
+	// A dated cursor whose row is gone continues after its key.
+	_, body = rlGetBody(t, g+"?cursor=99999&cdate="+url.QueryEscape(rlDateKey(t, group, 3)))
+	if rlHas(body, 3) || !rlHas(body, 2) || !rlHas(body, 1) || !rlHas(body, 5001) {
+		t.Errorf("dated key of a missing row: want the rows after it (2, 1, NULL rows)")
+	}
+}
+
+// rlGetBody serves path anonymously and fails unless it answers 200.
+func rlGetBody(t *testing.T, path string) (int, string) {
+	t.Helper()
+	code, body, _ := rlGet(t, path)
+	if code != http.StatusOK {
+		t.Fatalf("GET %s = %d", path, code)
+	}
+	return code, body
 }
 
 // TestReaderListPagerEnd: the threads pager links a next page only when one exists (hidden
@@ -705,9 +832,9 @@ func TestReaderListNoWritesDuringGET(t *testing.T) {
 	trees0, stats0 := counts()
 	_, adminCookie := w0NewUser(t, true)
 	for _, path := range []string{g, g + "?open=1", g + "?expand=all", g + "?view=flat", g + "?cursor=2", g + "/threads/1", g + "/threads/3",
-		g + "?pane=list", g + "?pane=rows&open=1", g + "/threads/1?pane=rows", g + "/threads", g + "/tree/1"} {
+		g + "?pane=list", g + "?pane=list&open=1", g + "/threads/1?pane=list", g + "/threads", g + "/tree/1"} {
 		for _, cookies := range [][]*http.Cookie{nil, {adminCookie}} {
-			if code, _, _ := rlGet(t, path, cookies...); code != http.StatusOK && code != http.StatusMovedPermanently {
+			if code, _, _ := rlGet(t, path, cookies...); code != http.StatusOK && code != http.StatusMovedPermanently && code != http.StatusFound {
 				t.Fatalf("%s = %d", path, code)
 			}
 		}
@@ -741,7 +868,7 @@ func TestReaderListWrapRows(t *testing.T) {
 
 // TestReaderListSpamHideReturn: the spam, hide, decrement-spam and unhide actions go back to
 // the reader URL of the Referer with its list state (plain values of view/sort/order/page/
-// cursor/open/expand only) and the row anchor; the legacy threads URL becomes ?view=threads; a
+// cursor/open/expand and a valid cursor key cdate only) and the row anchor; the legacy threads URL becomes ?view=threads; a
 // Referer of another site or group, or with hostile values, returns to the group's reader URL;
 // the admin spam tab keeps its own rules.
 func TestReaderListSpamHideReturn(t *testing.T) {
@@ -767,6 +894,9 @@ func TestReaderListSpamHideReturn(t *testing.T) {
 	for _, tc := range []struct{ referer, want string }{
 		{"http://example.com" + g + "?sort=subject&open=1&pane=rows&x=1", g + "?open=1&sort=subject#article-2"},
 		{g + "?view=flat&cursor=3&order=asc", g + "?cursor=3&order=asc&view=flat#article-2"},
+		{g + "?view=flat&cursor=3&cdate=2026-10-02+00%3A00%3A00", g + "?cdate=2026-10-02+00%3A00%3A00&cursor=3&view=flat#article-2"},
+		{g + "?view=flat&cursor=3&cdate=null", g + "?cdate=null&cursor=3&view=flat#article-2"},
+		{g + "?view=flat&cursor=3&cdate=2026-10-02%0d%0a", g + "?cursor=3&view=flat#article-2"},
 		{g + "/threads/1?sort=lines", g + "/threads/1?sort=lines#thread-2"},
 		{g + "/threads?page=2", g + "?page=2&view=threads#thread-2"},
 		{g + "/articles/3?expand=all&page=4", g + "?expand=all&page=4#article-2"},

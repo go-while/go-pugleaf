@@ -17,8 +17,8 @@ import (
 // fixtures with it.
 var LIMIT_groupPage = 128
 
-// groupPage serves /groups/{group}: the reader of the group (web_readerPage.go), or one of
-// its panes with ?pane=list|rows. The list pane shows the threads view (the default when the
+// groupPage serves /groups/{group}: the reader of the group (web_readerPage.go), or only its
+// list pane with ?pane=list. The list pane shows the threads view (the default when the
 // group has a thread index) or the flat date list (the default for groups imported with
 // -no-threading).
 func (s *WebServer) groupPage(c *Context) {
@@ -106,14 +106,19 @@ func (s *WebServer) incrementSpam(c *Context) {
 
 // readerReturnKeys are the list-state parameters of the reader that a spam or hide action
 // keeps from the Referer (the reader validates their values again).
-var readerReturnKeys = [...]string{"view", "sort", "order", "page", "cursor", "open", "expand"}
+var readerReturnKeys = [...]string{"view", "sort", "order", "page", "cursor", readerCursorKeyParam, "open", "expand"}
 
 // readerReturnMaxValue bounds one kept parameter value.
 const readerReturnMaxValue = 64
 
-// readerReturnValueOK reports whether v is a list-state value worth keeping: non-empty, short,
+// readerReturnValueOK reports whether v is a value of list-state parameter key worth keeping:
+// the flat view's cursor key when it parses (database.ParseDateCursor), else non-empty, short,
 // letters, digits, '-' and '_' only (every valid value is: views, sorts, orders, numbers, "all").
-func readerReturnValueOK(v string) bool {
+func readerReturnValueOK(key, v string) bool {
+	if key == readerCursorKeyParam {
+		_, ok := database.ParseDateCursor(1, v)
+		return ok
+	}
 	if v == "" || len(v) > readerReturnMaxValue {
 		return false
 	}
@@ -148,7 +153,7 @@ func readerReturnURL(c *Context, referer, group string, articleNum int64, anchor
 		q := url.Values{}
 		src := u.Query()
 		for _, k := range readerReturnKeys {
-			if v := src.Get(k); readerReturnValueOK(v) {
+			if v := src.Get(k); readerReturnValueOK(k, v) {
 				q.Set(k, v)
 			}
 		}

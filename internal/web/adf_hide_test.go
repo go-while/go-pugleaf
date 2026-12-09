@@ -186,18 +186,18 @@ func TestAdfHideTreePage(t *testing.T) {
 			}
 			adfHideNoSecret(t, who.label+" "+thread, rec.Body.String())
 		}
-		for _, path := range []string{thread + "?pane=list", thread + "?pane=rows", "/groups/" + f.group + "?pane=rows&open=1"} {
-			rec := w0Do(t, w0Req{Path: path, Cookies: who.cookies})
-			if rec.Code != http.StatusNotFound {
-				t.Errorf("%s %s = %d, want 404", who.label, path, rec.Code)
-			}
-			if rec.Header().Get("X-Robots-Tag") != "noindex" {
-				t.Errorf("%s %s: X-Robots-Tag %q, want noindex", who.label, path, rec.Header().Get("X-Robots-Tag"))
-			}
-			adfHideNoSecret(t, who.label+" "+path, rec.Body.String())
+		rec := w0Do(t, w0Req{Path: thread + "?pane=list", Cookies: who.cookies})
+		if rec.Code != http.StatusNotFound {
+			t.Errorf("%s %s?pane=list = %d, want 404", who.label, thread, rec.Code)
 		}
-		// The group's lists: the hidden root is not listed, the visible reply is.
-		for _, path := range []string{"/groups/" + f.group, "/groups/" + f.group + "?view=flat", "/groups/" + f.group + "?expand=all"} {
+		if rec.Header().Get("X-Robots-Tag") != "noindex" {
+			t.Errorf("%s %s?pane=list: X-Robots-Tag %q, want noindex", who.label, thread, rec.Header().Get("X-Robots-Tag"))
+		}
+		adfHideNoSecret(t, who.label+" "+thread+"?pane=list", rec.Body.String())
+		// The group's lists (pages and list fragments, also asked to open the hidden root): the
+		// hidden root is not listed, the visible reply is.
+		for _, path := range []string{"/groups/" + f.group, "/groups/" + f.group + "?view=flat", "/groups/" + f.group + "?expand=all",
+			"/groups/" + f.group + "?open=1", "/groups/" + f.group + "?pane=list&open=1"} {
 			rec := w0Do(t, w0Req{Path: path, Cookies: who.cookies})
 			if rec.Code != http.StatusOK {
 				t.Fatalf("%s %s = %d, want 200", who.label, path, rec.Code)
@@ -222,9 +222,9 @@ func TestAdfHideTreePage(t *testing.T) {
 	if !strings.Contains(body, "adf hide visible reply") || !strings.Contains(body, `id="article-2"`) {
 		t.Fatalf("admin thread view lacks the visible reply: %.3000s", body)
 	}
-	if rec := w0Do(t, w0Req{Path: "/groups/" + f.group + "?pane=rows&open=1", Cookies: admin}); rec.Code != http.StatusOK ||
-		!strings.Contains(rec.Body.String(), `<tbody id="thread-1"`) {
-		t.Fatalf("admin rows of the hidden thread = %d, want 200 with its tbody", rec.Code)
+	if rec := w0Do(t, w0Req{Path: thread + "?pane=list", Cookies: admin}); rec.Code != http.StatusOK ||
+		!strings.Contains(rec.Body.String(), `<tbody id="thread-1"`) || !strings.Contains(rec.Body.String(), adfHideSecretSubject) {
+		t.Fatalf("admin list fragment of the hidden thread = %d, want 200 with its tbody", rec.Code)
 	}
 }
 

@@ -14,7 +14,8 @@ import (
 	"time"
 )
 
-// tlArt is one article row of a tl test group. date "" stores the default tlBaseDate.
+// tlArt is one article row of a tl test group. date "" stores the default tlBaseDate,
+// tlNullDate stores NULL.
 type tlArt struct {
 	num  int64
 	date string
@@ -22,7 +23,10 @@ type tlArt struct {
 	hide int
 }
 
-const tlBaseDate = "2026-10-01 12:00:00"
+const (
+	tlBaseDate = "2026-10-01 12:00:00"
+	tlNullDate = "NULL" // tlArt.date of a row whose date_sent is NULL
+)
 
 // tlGroup opens a fresh group database (returned on cleanup).
 func tlGroup(t *testing.T) (*Database, *GroupDB) {
@@ -50,9 +54,12 @@ func tlInsertArts(t *testing.T, gdb *GroupDB, arts []tlArt) {
 		}
 		defer stmt.Close()
 		for _, a := range arts {
-			date := a.date
-			if date == "" {
+			var date interface{} = a.date
+			switch a.date {
+			case "":
 				date = tlBaseDate
+			case tlNullDate:
+				date = nil
 			}
 			if _, err := stmt.Exec(a.num, tlMID(a.num), fmt.Sprintf("tl %d", a.num), fmt.Sprintf("Tl %d <tl%d@example.invalid>", a.num, a.num),
 				date, a.refs, a.hide); err != nil {
@@ -259,7 +266,7 @@ func TestThreadListEmptyThreadTables(t *testing.T) {
 	if root, found, err := db.GetThreadRootOf(gdb, 2); err != nil || found || root != 0 {
 		t.Errorf("GetThreadRootOf: %d %v %v, want not found", root, found, err)
 	}
-	ovs, more, err := db.GetOverviewsByDatePage(gdb, time.Time{}, 0, 10, false)
+	ovs, _, more, err := db.GetOverviewsByDatePage(gdb, DateCursor{}, 10, false)
 	if err != nil || more || len(ovs) != 3 {
 		t.Errorf("GetOverviewsByDatePage: %d rows more=%v %v, want 3 rows", len(ovs), more, err)
 	}
@@ -359,88 +366,206 @@ func TestThreadListOverviewsByNums(t *testing.T) {
 	}
 }
 
-func TestThreadListDatePage(t *testing.T) {
-	db, gdb := tlGroup(t)
-	dates := map[int64]string{
-		1: "2026-10-01 00:00:00",
-		2: "2026-10-02 00:00:00",
-		3: "2026-10-02 00:00:00",
-		4: "2026-10-02 00:00:00",
-		5: "2026-10-03 00:00:00",
-		6: "2026-09-01 00:00:00",
-		7: "2026-10-04 00:00:00", // hidden
-		8: "2026-10-03 00:00:00",
-		9: "2026-10-02 00:00:00",
-	}
+// tlDatePageDates are the dates of TestThreadListDatePage: equal dates, a zero date, NULL
+// dates and hidden rows (7 dated, 13 NULL).
+var tlDatePageDates = map[int64]string{
+	1:  "2026-10-01 00:00:00",
+	2:  "2026-10-02 00:00:00",
+	3:  "2026-10-02 00:00:00",
+	4:  "2026-10-02 00:00:00",
+	5:  "2026-10-03 00:00:00",
+	6:  "2026-09-01 00:00:00",
+	7:  "2026-10-04 00:00:00", // hidden
+	8:  "2026-10-03 00:00:00",
+	9:  "2026-10-02 00:00:00",
+	10: "0001-01-01 00:00:00", // the zero date: a dated row, the oldest
+	11: tlNullDate,
+	12: tlNullDate,
+	13: tlNullDate, // hidden
+	14: tlNullDate,
+}
+
+// tlDatePageSeed inserts tlDatePageDates and returns the visible rows newest first: dated rows
+// by date DESC then number, then the NULL rows by number.
+func tlDatePageSeed(t *testing.T, gdb *GroupDB) []int64 {
+	t.Helper()
 	var arts []tlArt
-	for num, d := range dates {
+	var visible []int64
+	for num, d := range tlDatePageDates {
 		a := tlArt{num: num, date: d}
-		if num == 7 {
+		if num == 7 || num == 13 {
 			a.hide = 1
+		} else {
+			visible = append(visible, num)
 		}
 		arts = append(arts, a)
 	}
 	tlInsertArts(t, gdb, arts)
+	sort.Slice(visible, func(i, j int) bool {
+		a, b := tlDatePageDates[visible[i]], tlDatePageDates[visible[j]]
+		if (a == tlNullDate) != (b == tlNullDate) {
+			return b == tlNullDate
+		}
+		if a != b && a != tlNullDate {
+			return a > b
+		}
+		return visible[i] < visible[j]
+	})
+	return visible
+}
 
-	var visible []int64
-	for num := range dates {
-		if num != 7 {
-			visible = append(visible, num)
+// tlDatePageAll pages through the whole list with limit, carrying the cursor as a link does
+// (DateKey, then ParseDateCursor), and returns the article numbers in page order.
+func tlDatePageAll(t *testing.T, db *Database, gdb *GroupDB, limit int, asc bool, max int) []int64 {
+	t.Helper()
+	var got []int64
+	var cur DateCursor
+	for pages := 0; ; pages++ {
+		if pages > max+1 {
+			t.Fatalf("asc=%v limit %d: no end after %d pages (got %v)", asc, limit, pages, got)
+		}
+		ovs, next, more, err := db.GetOverviewsByDatePage(gdb, cur, limit, asc)
+		if err != nil {
+			t.Fatalf("asc=%v limit %d: %v", asc, limit, err)
+		}
+		if len(ovs) > limit || (more && len(ovs) != limit) {
+			t.Fatalf("asc=%v limit %d: page of %d rows, more=%v", asc, limit, len(ovs), more)
+		}
+		for _, o := range ovs {
+			got = append(got, o.ArticleNum)
+			want := tlDatePageDates[o.ArticleNum]
+			if want == tlNullDate {
+				want = "0001-01-01 00:00:00"
+			}
+			if o.DateSent.Format(dbDateFormat) != want {
+				t.Fatalf("article %d: date %v, want %s", o.ArticleNum, o.DateSent, want)
+			}
+		}
+		if !more {
+			return got
+		}
+		var ok bool
+		if cur, ok = ParseDateCursor(next.Num, next.DateKey()); !ok || cur.Num != next.Num || cur.Null != next.Null || !cur.Date.Equal(next.Date) {
+			t.Fatalf("cursor %+v does not survive its link form %d/%q (%+v, %v)", next, next.Num, next.DateKey(), cur, ok)
 		}
 	}
-	wantDesc := append([]int64(nil), visible...)
-	sort.Slice(wantDesc, func(i, j int) bool {
-		a, b := wantDesc[i], wantDesc[j]
-		if dates[a] != dates[b] {
-			return dates[a] > dates[b]
-		}
-		return a < b
-	})
+}
+
+// TestThreadListDatePage: every visible row is listed exactly once in date order, for every
+// page size and both directions: the zero date sorts as the oldest date, NULL-dated rows come
+// after all dated rows (before them ascending) and stay reachable across pages.
+func TestThreadListDatePage(t *testing.T) {
+	db, gdb := tlGroup(t)
+	wantDesc := tlDatePageSeed(t, gdb)
 	wantAsc := make([]int64, len(wantDesc))
 	for i, num := range wantDesc {
 		wantAsc[len(wantDesc)-1-i] = num
 	}
-
 	for _, asc := range []bool{false, true} {
 		want := wantDesc
 		if asc {
 			want = wantAsc
 		}
-		for _, limit := range []int{1, 2, 3, 100} {
-			var got []int64
-			var cursorDate time.Time
-			var cursorNum int64
-			for pages := 0; ; pages++ {
-				if pages > len(want)+1 {
-					t.Fatalf("asc=%v limit %d: no end after %d pages (got %v)", asc, limit, pages, got)
-				}
-				ovs, more, err := db.GetOverviewsByDatePage(gdb, cursorDate, cursorNum, limit, asc)
-				if err != nil {
-					t.Fatalf("asc=%v limit %d: %v", asc, limit, err)
-				}
-				if len(ovs) > limit || (more && len(ovs) != limit) {
-					t.Fatalf("asc=%v limit %d: page of %d rows, more=%v", asc, limit, len(ovs), more)
-				}
-				for _, o := range ovs {
-					got = append(got, o.ArticleNum)
-					if o.DateSent.Format(dbDateFormat) != dates[o.ArticleNum] {
-						t.Fatalf("article %d: date %v, want %s", o.ArticleNum, o.DateSent, dates[o.ArticleNum])
-					}
-				}
-				if !more {
-					break
-				}
-				last := ovs[len(ovs)-1]
-				cursorDate, cursorNum = last.DateSent, last.ArticleNum
-			}
-			if !reflect.DeepEqual(got, want) {
+		for _, limit := range []int{1, 2, 3, 4, 100} {
+			if got := tlDatePageAll(t, db, gdb, limit, asc, len(want)); !reflect.DeepEqual(got, want) {
 				t.Errorf("asc=%v limit %d: %v, want %v", asc, limit, got, want)
 			}
 		}
 	}
-
-	if ovs, _, err := db.GetOverviewsByDatePage(gdb, time.Time{}, 0, 0, false); err != nil || len(ovs) != len(visible) {
+	if ovs, _, _, err := db.GetOverviewsByDatePage(gdb, DateCursor{}, 0, false); err != nil || len(ovs) != len(wantDesc) {
 		t.Errorf("limit 0 (default): %d rows %v", len(ovs), err)
+	}
+	// A cursor in the NULL block: descending only NULL rows follow, ascending the dated ones.
+	ovs, _, _, err := db.GetOverviewsByDatePage(gdb, DateCursor{Num: 11, Null: true}, 100, false)
+	if err != nil || len(ovs) != 2 || ovs[0].ArticleNum != 12 || ovs[1].ArticleNum != 14 {
+		t.Errorf("after NULL row 11 (desc): %d rows %v, want 12, 14", len(ovs), err)
+	}
+	ovs, _, _, err = db.GetOverviewsByDatePage(gdb, DateCursor{Num: 12, Null: true}, 100, true)
+	if err != nil || len(ovs) != 1+len(wantDesc)-3 || ovs[0].ArticleNum != 11 || ovs[1].ArticleNum != 10 {
+		t.Errorf("after NULL row 12 (asc): %d rows %v, want 11 then the dated rows from the zero date", len(ovs), err)
+	}
+}
+
+// TestThreadListDatePageCursorGone: the cursor is a key, so a page continues the same whether
+// its row still exists, has expired (deleted) or was hidden since: no difference tells a hidden
+// row from an expired one. Also for a cursor in the NULL block and on the zero date.
+func TestThreadListDatePageCursorGone(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		cur  DateCursor
+		asc  bool
+	}{
+		{"dated desc", DateCursor{Num: 3, Date: time.Date(2026, 10, 2, 0, 0, 0, 0, time.UTC)}, false},
+		{"dated asc", DateCursor{Num: 3, Date: time.Date(2026, 10, 2, 0, 0, 0, 0, time.UTC)}, true},
+		{"zero date desc", DateCursor{Num: 10}, false},
+		{"null desc", DateCursor{Num: 12, Null: true}, false},
+		{"null asc", DateCursor{Num: 12, Null: true}, true},
+	} {
+		page := func(gdb *GroupDB, db *Database) []int64 {
+			ovs, _, _, err := db.GetOverviewsByDatePage(gdb, tc.cur, 100, tc.asc)
+			if err != nil {
+				t.Fatalf("%s: %v", tc.name, err)
+			}
+			var nums []int64
+			for _, o := range ovs {
+				nums = append(nums, o.ArticleNum)
+			}
+			return nums
+		}
+		var results [][]int64
+		for _, change := range []string{"", "DELETE FROM articles WHERE article_num = ?", "UPDATE articles SET hide = 1 WHERE article_num = ?"} {
+			db, gdb := tlGroup(t)
+			tlDatePageSeed(t, gdb)
+			if change != "" {
+				if _, err := RetryableExec(gdb.DB, change, tc.cur.Num); err != nil {
+					t.Fatalf("%s: %s: %v", tc.name, change, err)
+				}
+			}
+			results = append(results, page(gdb, db))
+		}
+		if len(results[0]) == 0 || !reflect.DeepEqual(results[0], results[1]) || !reflect.DeepEqual(results[0], results[2]) {
+			t.Errorf("%s: present %v, expired %v, hidden %v: want the same page", tc.name, results[0], results[1], results[2])
+		}
+		for _, n := range results[0] {
+			if n == tc.cur.Num {
+				t.Errorf("%s: the cursor row %d is listed again", tc.name, n)
+			}
+		}
+	}
+}
+
+// TestThreadListParseDateCursor: links carry only a positive number with "null" or an exact
+// storage-format date; anything else is no cursor.
+func TestThreadListParseDateCursor(t *testing.T) {
+	for _, tc := range []struct {
+		num int64
+		key string
+		ok  bool
+	}{
+		{5, "2026-10-02 00:00:00", true},
+		{5, "0001-01-01 00:00:00", true},
+		{5, "9999-12-31 23:59:59", true},
+		{5, "null", true},
+		{0, "2026-10-02 00:00:00", false},
+		{-1, "null", false},
+		{5, "", false},
+		{5, "NULL", false},
+		{5, "2026-10-02", false},
+		{5, "2026-10-02T00:00:00", false},
+		{5, "2026-13-02 00:00:00", false},
+		{5, "2026-02-30 00:00:00", false},
+		{5, "2026-10-02 00:00:00 ", false},
+		{5, " 2026-10-02 00:00:0", false},
+		{5, "+026-10-02 00:00:00", false},
+	} {
+		cur, ok := ParseDateCursor(tc.num, tc.key)
+		if ok != tc.ok {
+			t.Errorf("ParseDateCursor(%d, %q) ok = %v, want %v", tc.num, tc.key, ok, tc.ok)
+			continue
+		}
+		if ok && (cur.Num != tc.num || cur.DateKey() != tc.key) {
+			t.Errorf("ParseDateCursor(%d, %q) = %+v (key %q): does not round-trip", tc.num, tc.key, cur, cur.DateKey())
+		}
 	}
 }
 
@@ -531,10 +656,14 @@ func TestThreadListQueryPlans(t *testing.T) {
 		{"roots replies asc", threadRootsQuery(ThreadSortReplies, false), []interface{}{50, 0}, []string{"idx_thread_cache_message_count", "INTEGER PRIMARY KEY"}},
 		{"child lists", threadChildListsQuery(3), []interface{}{100, 100, 1, 2, 3}, []string{"INTEGER PRIMARY KEY"}},
 		{"overviews by nums", overviewsByNumsQuery(3), []interface{}{1, 2, 3}, []string{"INTEGER PRIMARY KEY"}},
-		{"date desc first", datePageQuery(false, false), []interface{}{101}, []string{"idx_articles_hide_date"}},
-		{"date asc first", datePageQuery(true, false), []interface{}{101}, []string{"idx_articles_hide_date"}},
-		{"date desc cursor", datePageQuery(false, true), []interface{}{d, d, 5, 101}, []string{"idx_articles_hide_date"}},
-		{"date asc cursor", datePageQuery(true, true), []interface{}{d, d, 5, 101}, []string{"idx_articles_hide_date"}},
+		{"date desc first", datePageQuery(false, false, false), []interface{}{101}, []string{"idx_articles_hide_date"}},
+		{"date asc first", datePageQuery(true, false, false), []interface{}{101}, []string{"idx_articles_hide_date"}},
+		{"date desc cursor", datePageQuery(false, false, true), []interface{}{d, d, 5, 101}, []string{"idx_articles_hide_date"}},
+		{"date asc cursor", datePageQuery(true, false, true), []interface{}{d, d, 5, 101}, []string{"idx_articles_hide_date"}},
+		{"date null desc first", datePageQuery(false, true, false), []interface{}{101}, []string{"idx_articles_hide_date"}},
+		{"date null asc first", datePageQuery(true, true, false), []interface{}{101}, []string{"idx_articles_hide_date"}},
+		{"date null desc cursor", datePageQuery(false, true, true), []interface{}{5, 101}, []string{"idx_articles_hide_date"}},
+		{"date null asc cursor", datePageQuery(true, true, true), []interface{}{5, 101}, []string{"idx_articles_hide_date"}},
 		{"thread root of", query_threadRootOf, []interface{}{7}, []string{"idx_threads_child"}},
 		{"adjacent", query_adjacentArticleNums, []interface{}{5, 5}, nil},
 	} {

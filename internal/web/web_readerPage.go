@@ -18,9 +18,10 @@ package web
 //   - flat view: one keyset page of ListFlatPerPage articles.
 //
 // Hidden articles (decision D2): hidden roots are never listed (GetThreadRootsPage), a hidden
-// root is 404 for non-admins on the thread view and on every fragment, a hidden reply shows only
-// the "[hidden article]" placeholder (threadRow), and a hidden or missing article is never used
-// as the flat view's keyset cursor (its date would leak).
+// root is 404 for non-admins on the thread view and its fragment, a hidden reply shows only the
+// "[hidden article]" placeholder (threadRow). The flat view's keyset cursor is carried in its
+// links (?cursor=<num>&cdate=<date>, built from the last row the viewer saw) and never looked
+// up, so it neither depends on that row still being there nor tells hidden from expired rows.
 
 import (
 	"errors"
@@ -36,11 +37,12 @@ import (
 	"github.com/go-while/go-pugleaf/internal/models"
 )
 
-// Pane fragments (?pane=): the same URL answers only the list pane or only its rows.
-const (
-	readerPaneList = "list"
-	readerPaneRows = "rows"
-)
+// readerPaneList (?pane=list): the same URL answers only the list pane (reader.js).
+const readerPaneList = "list"
+
+// readerCursorKeyParam is the query parameter of the flat view's cursor date key
+// (database.DateCursor.DateKey), next to ListState's ?cursor=.
+const readerCursorKeyParam = "cdate"
 
 // Limits of the sidebar tree fragment (/nav/tree).
 const (
@@ -88,6 +90,8 @@ type ReaderList struct {
 	Empty       string // text when there is no row
 	Label       string // accessible name of the table
 	Pager       ReaderPager
+
+	cursorKey string // flat view after the first page: the cursor's date key its links carry
 }
 
 // ReaderThreadHead is the header of the single thread view.
@@ -163,10 +167,9 @@ type NavTreeItem struct {
 	Count int
 }
 
-// readerPane returns the requested fragment (?pane=list|rows) or "" for the whole page.
+// readerPane returns the requested fragment (?pane=list) or "" for the whole page.
 func readerPane(c *Context) string {
-	switch p := c.Query("pane"); p {
-	case readerPaneList, readerPaneRows:
+	if p := c.Query("pane"); p == readerPaneList {
 		return p
 	}
 	return ""
@@ -208,27 +211,11 @@ func (s *WebServer) serveReaderList(c *Context, groupDB *database.GroupDB, group
 	}
 	ls := parseListState(groupName, c.Request.URL.Query(), readerDefaultView(hasIndex))
 
-	// ?pane=rows&open=R: only the rows of thread R, for the twisty of reader.js.
-	if pane == readerPaneRows && ls.View == ListViewThreads && ls.Open > 0 {
-		list, found, err := s.readerOpenThreadRows(groupDB, ls, showHidden)
-		if err != nil {
-			log.Printf("[WEB]: reader: rows of thread %d in %s: %v", ls.Open, groupName, err)
-			s.renderError(c, http.StatusInternalServerError, "Database error", publicErrorDetail)
-			return
-		}
-		if !found {
-			s.renderError(c, http.StatusNotFound, "Thread Not Found", "This thread does not exist (any more).")
-			return
-		}
-		s.renderReaderFragment(c, "pane_threadrows", list)
-		return
-	}
-
 	var list *ReaderList
 	if ls.View == ListViewThreads {
 		list, err = s.readerThreadsList(groupDB, ls, showHidden, hasIndex)
 	} else {
-		list, err = s.readerFlatList(groupDB, ls, showHidden, hasIndex)
+		list, err = s.readerFlatList(groupDB, ls, showHidden, hasIndex, c.Query(readerCursorKeyParam))
 	}
 	if err != nil {
 		log.Printf("[WEB]: reader: list of %s (%s): %v", groupName, ls.View, err)
@@ -237,7 +224,7 @@ func (s *WebServer) serveReaderList(c *Context, groupDB *database.GroupDB, group
 	}
 	canon := list.State
 	canon.Open, canon.ExpandAll = 0, false
-	s.renderReader(c, groupName, pane, groupName, list, canon.Href(), ls.Open > 0 || ls.ExpandAll)
+	s.renderReader(c, groupName, pane, groupName, list, withCursorKey(canon.Href(), list.cursorKey), ls.Open > 0 || ls.ExpandAll)
 }
 
 // readerThreadPage serves /groups/{group}/threads/{threadRoot}: the thread expanded in the
@@ -292,7 +279,9 @@ func (s *WebServer) readerThreadPage(c *Context) {
 		if len(q) > 0 {
 			target += "?" + q.Encode()
 		}
-		c.Redirect(http.StatusMovedPermanently, target)
+		// 302, not 301: whether a reply moves to its thread depends on the viewer (the root
+		// must be visible to them), so no cache may keep the answer.
+		c.Redirect(http.StatusFound, target)
 		return
 	}
 	s.renderReader(c, groupName, pane, list.Thread.Subject, list, ls.ThreadHref(root), false)
@@ -300,12 +289,8 @@ func (s *WebServer) readerThreadPage(c *Context) {
 
 // renderReader writes the reader page, or only the requested pane.
 func (s *WebServer) renderReader(c *Context, groupName, pane, title string, list *ReaderList, canonical string, noIndex bool) {
-	switch pane {
-	case readerPaneList:
+	if pane == readerPaneList {
 		s.renderReaderFragment(c, "pane_threadlist", list)
-		return
-	case readerPaneRows:
-		s.renderReaderFragment(c, "pane_threadrows", list)
 		return
 	}
 	data := ReaderPageData{
@@ -394,33 +379,6 @@ func (s *WebServer) readerThreadsList(groupDB *database.GroupDB, ls ListState, s
 	return list, nil
 }
 
-// readerOpenThreadRows builds the rows of thread ls.Open alone (?pane=rows&open=R). found is
-// false when R is not a thread root the viewer may see: missing, hidden (non-admins) or without
-// a thread_cache row.
-func (s *WebServer) readerOpenThreadRows(groupDB *database.GroupDB, ls ListState, showHidden bool) (*ReaderList, bool, error) {
-	root := ls.Open
-	rootOv, err := s.readerVisibleArticle(groupDB, root, showHidden)
-	if err != nil || rootOv == nil {
-		return nil, false, err
-	}
-	cls, err := s.DB.GetThreadChildLists(groupDB, []int64{root}, 0)
-	if err != nil {
-		return nil, false, err
-	}
-	cl := cls[root]
-	if cl == nil {
-		return nil, false, nil
-	}
-	entries := []*database.ThreadRootEntry{{Root: rootOv, Replies: cl.Count}}
-	blocks, notes, err := s.readerBlocks(groupDB, entries, map[int64]bool{root: true}, cls, ls, showHidden, nextThreadBudget)
-	if err != nil {
-		return nil, false, err
-	}
-	list := s.readerNewList(ls, true)
-	list.Blocks = readerWrapBlocks(blocks, notes, ls, true)
-	return list, true, nil
-}
-
 // readerThreadList builds the single thread view of root. redirect is the root of the thread
 // root belongs to, when root is a reply whose (visible) thread has a thread_cache row; found
 // is false when root does not exist or is hidden from the viewer.
@@ -492,27 +450,22 @@ func (s *WebServer) readerThreadList(groupDB *database.GroupDB, ls ListState, ro
 	return list, 0, true, nil
 }
 
-// readerFlatList builds one page of the flat date list.
-func (s *WebServer) readerFlatList(groupDB *database.GroupDB, ls ListState, showHidden, hasIndex bool) (*ReaderList, error) {
-	var cursorDate time.Time
-	var cursorNum int64
+// readerFlatList builds one page of the flat date list. A page after the first is reached with
+// ?cursor=<num>&cdate=<key>: the key of the last row of the previous page as its Next link
+// carried it (database.DateCursor). The key is used as given, never looked up, so the page
+// continues the same when that row has expired or was hidden since; a cursor without a valid
+// key (old links, edited URLs) starts at the newest page and is not carried on.
+func (s *WebServer) readerFlatList(groupDB *database.GroupDB, ls ListState, showHidden, hasIndex bool, cursorKey string) (*ReaderList, error) {
+	var cur database.DateCursor
 	if ls.Cursor > 0 {
-		// The cursor's date bounds the keyset. A missing, undated or (for non-admins) hidden
-		// cursor article is treated as no cursor: using a hidden article's date would tell
-		// where in time that article lies.
-		ov, err := s.readerVisibleArticle(groupDB, ls.Cursor, showHidden)
-		if err != nil {
-			return nil, err
-		}
-		if ov == nil || ov.DateSent.IsZero() {
+		var ok bool
+		if cur, ok = database.ParseDateCursor(ls.Cursor, cursorKey); !ok {
 			ls = ls.WithCursor(0)
-		} else {
-			cursorDate, cursorNum = ov.DateSent, ov.ArticleNum
 		}
 	}
 	list := s.readerNewList(ls, hasIndex)
 	_, desc := ls.GroupSort()
-	ovs, more, err := s.DB.GetOverviewsByDatePage(groupDB, cursorDate, cursorNum, ListFlatPerPage, !desc)
+	ovs, next, more, err := s.DB.GetOverviewsByDatePage(groupDB, cur, ListFlatPerPage, !desc)
 	if err != nil {
 		return nil, err
 	}
@@ -522,12 +475,21 @@ func (s *WebServer) readerFlatList(groupDB *database.GroupDB, ls ListState, show
 	list.Rows = readerWrapRows(rows, false)
 
 	if ls.Cursor > 0 {
+		// The links of this page that keep the cursor (rows, sorts within the page, the
+		// canonical URL) carry its key as well.
+		list.cursorKey = cur.DateKey()
+		for i := range list.Rows {
+			list.Rows[i].Href = withCursorKey(list.Rows[i].Href, list.cursorKey)
+		}
+		for i := range list.Columns {
+			list.Columns[i].Href = withCursorKey(list.Columns[i].Href, list.cursorKey)
+		}
 		list.Pager.FirstHref = ls.WithCursor(0).Href()
 	}
-	if more && len(ovs) > 0 {
-		// The keyset continues after the last row in date order, not after the last row of a
-		// sort within the page.
-		list.Pager.NextHref = ls.WithCursor(ovs[len(ovs)-1].ArticleNum).Href()
+	if more && next.Num > 0 {
+		// The keyset continues after the last row in date order (not after the last row of a
+		// sort within the page), a row this viewer was shown.
+		list.Pager.NextHref = withCursorKey(ls.WithCursor(next.Num).Href(), next.DateKey())
 	}
 	list.Pager.Show = list.Pager.FirstHref != "" || list.Pager.NextHref != ""
 	if len(list.Rows) == 0 {
@@ -538,6 +500,25 @@ func (s *WebServer) readerFlatList(groupDB *database.GroupDB, ls ListState, show
 		}
 	}
 	return list, nil
+}
+
+// withCursorKey returns href with the flat view's cursor key (?cdate=) when href carries a
+// cursor and key is set; otherwise href unchanged.
+func withCursorKey(href, key string) string {
+	if key == "" {
+		return href
+	}
+	u, err := url.Parse(href)
+	if err != nil {
+		return href
+	}
+	q := u.Query()
+	if q.Get("cursor") == "" {
+		return href
+	}
+	q.Set(readerCursorKeyParam, key)
+	u.RawQuery = q.Encode()
+	return u.String()
 }
 
 // readerNewList returns a list with the parts every view shares: columns, view switch and

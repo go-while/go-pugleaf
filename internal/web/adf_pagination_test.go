@@ -85,7 +85,7 @@ func TestAdfPageGroupPastEnd(t *testing.T) {
 // TestAdfPageCursorNoNeighbourLinks: a cursor view has no page number, so it must not link
 // pages as ?page=0 or ?page=1 (both serve page 1) - D15 suppresses them (FU:E12). The section
 // group page keeps that rule; the reader's flat view links no page numbers at all and, for a
-// cursor that names no article, starts at the newest page without echoing the cursor.
+// cursor without its date key (an old link), starts at the newest page without echoing it.
 func TestAdfPageCursorNoNeighbourLinks(t *testing.T) {
 	group := fuPaginationBigGroup(t, 3*LIMIT_groupPage)
 	section := lo2PagesSection(t)

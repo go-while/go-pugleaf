@@ -1,6 +1,6 @@
 // go-pugleaf reader (plan web-redesign, reader-list slice): keyboard navigation of the thread
-// list (a treegrid with a roving tabindex: arrows, Home/End, Enter, n/p), twisties that load a
-// thread's rows (?pane=rows&open=R), list navigation without a page reload (?pane=list with
+// list (a treegrid with a roving tabindex: arrows, Home/End, Enter, n/p), list navigation
+// without a page reload for twisties, sorts, views and pages (?pane=list with
 // pushState/popstate) and the sidebar's newsgroup tree (/nav/tree). Every page works without it:
 // twisties, column headers, view switch and pager are plain links.
 //
@@ -207,45 +207,13 @@
         });
     }
 
-    // toggleThread loads the rows behind a root row's twisty link (expand or collapse) and
-    // replaces the thread's <tbody>; on failure it follows the link.
+    // toggleThread follows a root row's twisty link (expand or collapse) as list navigation:
+    // the whole list pane is loaded for the twisty's URL, so the list, its links and the address
+    // bar always show the same state, with the same row budget as a reload.
     function toggleThread(link) {
         var row = link.closest('tr');
-        var body = link.closest('tbody');
-        var u = fragmentURL(link.href, 'rows');
-        // A twisty that leads to another page (the thread view of a thread too large for the
-        // list) is followed.
-        if (!row || !body || !body.id || !u || u.pathname !== window.location.pathname) {
-            window.location.assign(link.href);
-            return;
-        }
-        var pos = row.getAttribute('aria-posinset');
-        var size = row.getAttribute('aria-setsize');
-        var href = link.href;
-        var hadFocus = document.activeElement === row || row.contains(document.activeElement);
-        row.setAttribute('aria-busy', 'true');
-        fetchFragment(u).then(function (html) {
-            var next = swapFragment(body, html, body.id);
-            if (!next) {
-                throw new Error('thread not in the response');
-            }
-            var root = next.querySelector('tr[role="row"]');
-            if (root) {
-                if (pos) {
-                    root.setAttribute('aria-posinset', pos);
-                }
-                if (size) {
-                    root.setAttribute('aria-setsize', size);
-                }
-            }
-            initGrid();
-            if (root && hadFocus) {
-                focusRow(root);
-            }
-            history.pushState({ pl: 'list' }, '', pageURL(href));
-        }).catch(function () {
-            window.location.assign(href);
-        });
+        var hadFocus = !!row && (document.activeElement === row || row.contains(document.activeElement));
+        loadList(link.href, true, hadFocus && row.id ? row.id : '');
     }
 
     function expand(row) {
@@ -355,7 +323,9 @@
 
     // List navigation: sort, view, pager, expand all, back to the list --------------------
 
-    function loadList(href, push) {
+    // loadList replaces the list pane with the one of href (?pane=list), pushes href when push
+    // is set and focuses the row with id focusId when it is given and still there.
+    function loadList(href, push, focusId) {
         var list = document.getElementById('pl-list');
         var u = fragmentURL(href, 'list');
         if (!list || !u) {
@@ -368,6 +338,10 @@
                 throw new Error('list not in the response');
             }
             initGrid();
+            var focus = focusId ? document.getElementById(focusId) : null;
+            if (focus) {
+                focusRow(focus);
+            }
             if (push) {
                 history.pushState({ pl: 'list' }, '', pageURL(href));
             }

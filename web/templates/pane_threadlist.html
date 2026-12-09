@@ -1,6 +1,6 @@
 {{/* The list pane of the reader (plan web-redesign). Data: *web.ReaderList (web_readerPage.go).
-     "pane_threadlist" is the whole pane (?pane=list), "pane_threadrows" only the <tbody> elements
-     (?pane=rows), "reader-pager" the pager. Every value is plain text escaped by html/template;
+     "pane_threadlist" is the whole pane (also answered alone for ?pane=list), "pane_threadrows" its
+     <tbody> elements, "reader-pager" the pager. Every value is plain text escaped by html/template;
      the hrefs are built in Go with url.PathEscape and url.Values. Rows keep id="article-N" and
      each thread is one <tbody id="thread-R"> (the spam and hide handlers redirect to these ids). */}}
 {{define "pane_threadlist"}}
