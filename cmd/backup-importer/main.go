@@ -36,15 +36,20 @@ func main() {
 	flag.Usage = func() {
 		fmt.Fprint(os.Stderr, `Usage: backup-importer -backup DIR -data DIR [-groups LIST]
   Copies the articles of the backup's groups (its newsgroups table) that the installed data directory
-  does not have (by message-id) and creates missing groups. Running it again copies nothing twice; the
-  backup must not change meanwhile. No threads and no history are written: run recover-db -group G
-  -rebuild-threads for each group afterwards, and history-rebuild if the history index is used.
+  does not have (by message-id); a group it does not have is created (active, posting allowed). Running
+  it again copies nothing twice, but brings back articles expired or deleted in the installed group
+  since. The backup must not change meanwhile. No threads and no history are written: run recover-db
+  -group G -rebuild-threads for each group afterwards, and history-rebuild if the history index is used.
 `)
 		flag.PrintDefaults()
 	}
 	flag.Parse()
 	if *backup == "" || *data == "" || flag.NArg() > 0 {
 		flag.Usage()
+		os.Exit(2)
+	}
+	if err := checkPatterns(*groups); err != nil {
+		fmt.Fprintln(os.Stderr, err)
 		os.Exit(2)
 	}
 	database.NO_CACHE_BOOT = true
@@ -55,11 +60,8 @@ func main() {
 	}
 }
 
-// readOnlyURI is the URI of a backup database file (an absolute path): read-only and immutable,
-// so SQLite writes nothing next to it.
-func readOnlyURI(file string) string {
-	return (&url.URL{Scheme: "file", Path: file, RawQuery: "mode=ro&immutable=1"}).String()
-}
+// chunkRows is how many backup article numbers one transaction copies (bounds its memory).
+const chunkRows = 5000
 
 // run copies every selected group of the backup and reports an error if one failed.
 func run(backupDir, dataDir, groupsFlag string) (err error) {
@@ -107,9 +109,33 @@ func run(backupDir, dataDir, groupsFlag string) (err error) {
 	return nil
 }
 
-// backupNewsgroups reads name and description of every row of the backup's newsgroups table.
-func backupNewsgroups(backupDir string) ([][2]string, error) {
-	bdb, err := sql.Open("sqlite3", readOnlyURI(filepath.Join(backupDir, "cfg", "pugleaf.sq3")))
+// backupNewsgroups reads name and description of every row of the backup's newsgroups table,
+// from a temporary copy of the backup's main database, where SQLite applies a pending -wal or
+// -journal (the backup's main database often has one).
+func backupNewsgroups(backupDir string) (groups [][2]string, err error) {
+	tmp, err := os.MkdirTemp("", "backup-importer-")
+	if err != nil {
+		return nil, err
+	}
+	defer func() {
+		if rerr := os.RemoveAll(tmp); err == nil {
+			err = rerr
+		}
+	}()
+	src, dst := filepath.Join(backupDir, "cfg", "pugleaf.sq3"), filepath.Join(tmp, "pugleaf.sq3")
+	for _, suffix := range []string{"", "-wal", "-journal"} {
+		b, err := os.ReadFile(src + suffix)
+		if suffix != "" && errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err == nil {
+			err = os.WriteFile(dst+suffix, b, 0o600)
+		}
+		if err != nil {
+			return nil, err
+		}
+	}
+	bdb, err := sql.Open("sqlite3", (&url.URL{Scheme: "file", Path: dst}).String())
 	if err != nil {
 		return nil, err
 	}
@@ -119,7 +145,6 @@ func backupNewsgroups(backupDir string) ([][2]string, error) {
 		return nil, err
 	}
 	defer rows.Close()
-	var groups [][2]string
 	for rows.Next() {
 		var g [2]string
 		if err := rows.Scan(&g[0], &g[1]); err != nil {
@@ -128,6 +153,16 @@ func backupNewsgroups(backupDir string) ([][2]string, error) {
 		groups = append(groups, g)
 	}
 	return groups, rows.Err()
+}
+
+// checkPatterns reports a malformed -groups pattern.
+func checkPatterns(groupsFlag string) error {
+	for _, p := range strings.Split(groupsFlag, ",") {
+		if _, err := path.Match(strings.TrimSpace(p), ""); err != nil {
+			return fmt.Errorf("-groups pattern %q: %w", p, err)
+		}
+	}
+	return nil
 }
 
 // selected reports whether -groups selects name ("" selects every group).
@@ -152,17 +187,23 @@ func copyGroup(db *database.Database, backupDir, name, desc string) (n int64, er
 		log.Printf("[BACKUP-IMPORT] '%s' skipped: no group database in the backup", name)
 		return 0, nil
 	}
-	uri := readOnlyURI(file)
+	for _, suffix := range []string{"-wal", "-journal"} {
+		if st, err := os.Stat(file + suffix); err == nil && st.Size() > 0 {
+			return 0, fmt.Errorf("not copied: %s has a pending %s that would not be read (apply it in a copy of the backup first)", file, suffix)
+		}
+	}
+	// read-only and immutable: SQLite writes nothing next to the backup file (an absolute path)
+	uri := (&url.URL{Scheme: "file", Path: file, RawQuery: "mode=ro&immutable=1"}).String()
 	bdb, err := sql.Open("sqlite3", uri)
 	if err != nil {
 		return 0, err
 	}
-	var hasRows bool
-	err = bdb.QueryRow("SELECT EXISTS (SELECT 1 FROM articles)").Scan(&hasRows)
+	var lo, hi sql.NullInt64
+	err = bdb.QueryRow("SELECT MIN(article_num), MAX(article_num) FROM articles").Scan(&lo, &hi)
 	if cerr := bdb.Close(); err == nil {
 		err = cerr
 	}
-	if err != nil || !hasRows {
+	if err != nil || !lo.Valid {
 		return 0, err
 	}
 	if err := processor.EnsureNewsgroup(db, name, desc); err != nil {
@@ -187,25 +228,37 @@ func copyGroup(db *database.Database, backupDir, name, desc string) (n int64, er
 			err = derr
 		}
 	}()
-	if _, err := conn.ExecContext(ctx, "BEGIN IMMEDIATE"); err != nil {
-		return 0, err
-	}
-	// numbered after the highest number the group ever handed out (article_num_seq, as the batch
-	// writer does; its trigger follows), in the backup's order. The SELECT reads main.articles,
-	// so SQLite runs it to its end before it inserts the first row.
-	res, err := conn.ExecContext(ctx, `INSERT OR IGNORE INTO main.articles (article_num, `+articleColumns+`)
-		SELECT (SELECT MAX(last_num, COALESCE((SELECT MAX(article_num) FROM main.articles), 0)) FROM main.article_num_seq WHERE id = 1)
-			+ ROW_NUMBER() OVER (ORDER BY article_num), `+articleColumns+` FROM bak.articles
-		WHERE message_id NOT IN (SELECT message_id FROM main.articles) ORDER BY article_num`)
-	if err == nil {
-		n, err = res.RowsAffected()
-	}
-	if err == nil {
-		_, err = conn.ExecContext(ctx, "COMMIT")
-	}
-	if err != nil {
-		_, rerr := conn.ExecContext(ctx, "ROLLBACK")
-		return 0, errors.Join(err, rerr)
+	// chunkRows backup article numbers (so at most as many rows) at a time, each chunk in its own
+	// transaction, numbered after the highest number the group ever handed out (article_num_seq,
+	// as the batch writer does; its trigger follows)
+	for start := lo.Int64; ; start += chunkRows {
+		end := hi.Int64 // no overflow near either end of the number range
+		if hi.Int64-start >= chunkRows {
+			end = start + chunkRows - 1
+		}
+		if _, err := conn.ExecContext(ctx, "BEGIN IMMEDIATE"); err != nil {
+			return n, err
+		}
+		var c int64
+		res, err := conn.ExecContext(ctx, `INSERT OR IGNORE INTO main.articles (article_num, `+articleColumns+`)
+			SELECT (SELECT MAX(last_num, COALESCE((SELECT MAX(article_num) FROM main.articles), 0)) FROM main.article_num_seq WHERE id = 1)
+				+ ROW_NUMBER() OVER (ORDER BY article_num), `+articleColumns+` FROM bak.articles b
+			WHERE b.article_num BETWEEN ? AND ?
+				AND NOT EXISTS (SELECT 1 FROM main.articles m WHERE m.message_id = b.message_id)
+			ORDER BY article_num`, start, end)
+		if err == nil {
+			c, err = res.RowsAffected()
+		}
+		if err == nil {
+			_, err = conn.ExecContext(ctx, "COMMIT")
+		}
+		if err != nil {
+			_, rerr := conn.ExecContext(ctx, "ROLLBACK")
+			return n, errors.Join(err, rerr)
+		}
+		if n += c; end == hi.Int64 {
+			break
+		}
 	}
 	// the counters of the main database from the group database as it is now (also right after
 	// a run that stopped between the copy and this update)
