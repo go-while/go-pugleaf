@@ -91,3 +91,20 @@ User-agent: YandexAdditional
 User-agent: YandexAdditionalBot
 User-agent: YouBot
 Disallow: /
+
+# Every other crawler: group pages, thread views, article and message-id pages stay crawlable;
+# the reader's list-state variants (?open=, ?expand=, flat-list cursor pages ?cdate=&cursor=)
+# and its fragments (?pane=, /nav/) are skipped. The * wildcard is RFC 9309 syntax, honoured
+# by Google, Bing and Yandex. A key can come first (?key=) or later (&key=) in a query.
+User-agent: *
+Disallow: /*?pane=
+Disallow: /*&pane=
+Disallow: /*?open=
+Disallow: /*&open=
+Disallow: /*?expand=
+Disallow: /*&expand=
+Disallow: /*?cdate=
+Disallow: /*&cdate=
+Disallow: /*?cursor=
+Disallow: /*&cursor=
+Disallow: /nav/

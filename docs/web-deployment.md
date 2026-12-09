@@ -1,7 +1,9 @@
 # Deploying the go-pugleaf web server
 
-Operational notes for `cmd/web`. Everything here reflects the `web-sqlite-hardening` and
-`web-sqlite-leftovers` plans; behaviour that changed is called out so an upgrade is not a surprise.
+Operational notes for `cmd/web`. Everything here reflects the `web-sqlite-hardening`,
+`web-sqlite-leftovers` and `web-redesign` plans; behaviour that changed is called out so an upgrade is
+not a surprise. The page layout and the reader's URLs are described in
+[`internal/web/README.md`](../internal/web/README.md).
 
 ## Reverse proxy
 
@@ -103,12 +105,99 @@ from the line count. The usual cause is a rewritten `Host` (see above).
   not the pool size. Both are hardcoded in `internal/database/db_init.go` (`DefaultDBConfig`): changing
   either is a code change, not a setting.
 
-## Templates
+## Templates and static files
 
 Templates, static files and the favicon are embedded in the binary, parsed once and cached for the
 process lifetime; no `web/` directory is needed next to the binary (an optional `web/robots.txt` is
-still read from disk). Set `PUGLEAF_DEV_TEMPLATES=1` to re-parse `web/templates/` from disk on every
-request while editing templates.
+still read from disk, see below). Set `PUGLEAF_DEV_TEMPLATES=1` to re-parse `web/templates/` from disk
+on every request while editing templates.
+
+- **Versioned assets.** Files under `/static/` are answered with `Cache-Control: public, max-age=3600`.
+  The UI's own stylesheets and scripts (`css/pugleaf.css`, `css/reader.css`, `css/admin.css`,
+  `js/theme-init.js`, `js/pugleaf.js`, `js/reader.js`, `js/favorites.js`) are linked with
+  `?v=<version>` (the binary's `AppVersion`), so browsers fetch the new files right after an upgrade
+  instead of keeping the old ones for up to an hour; Bootstrap 5.3.7 and Bootstrap Icons 1.13.1 carry
+  their version in the path. A caching proxy in front must keep the query string in its cache key
+  (nginx's default `proxy_cache_key`, `$scheme$proxy_host$request_uri`, does).
+- **No external CDN.** Every stylesheet, font, script and image a page uses comes from `/static/` on
+  this server; browsers need no access to other hosts.
+- **CSP.** The webserver sends `Content-Security-Policy` on every response
+  (`contentSecurityPolicy` in `internal/web/webserver_core_routes.go`), together with
+  `X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff` and
+  `Referrer-Policy: strict-origin-when-cross-origin`. At this version the policy is:
+
+  ```
+  default-src 'self'; script-src 'self' 'unsafe-inline';
+  style-src 'self' 'unsafe-inline' https://cdn.jsdelivr.net https://fonts.googleapis.com;
+  font-src 'self' data: https://cdn.jsdelivr.net https://fonts.gstatic.com; img-src 'self' data:;
+  connect-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'none'; form-action 'self'
+  ```
+
+  The CDN hosts in `style-src`/`font-src` are left over: no page loads from them. Do not add a second
+  CSP in the proxy: a browser enforces every policy it receives, so the stricter one wins and can
+  break pages.
+
+## Search engines and robots
+
+- **`/robots.txt`** is the file `web/robots.txt` below the **working directory**, when it exists at
+  start-up (a restart is needed after creating or removing it; edits to an existing file apply at
+  once, it is read on every request). Without it the answer is `User-agent: *` / `Disallow:`, which
+  allows everything. `/sitemap.xml` answers 404.
+- **`web/robots.template.txt`** is a starting point: copy it to `web/robots.txt`. It shuts out a list
+  of AI and scraper bots completely and asks every other crawler to skip the reader's state variants:
+  the `?pane=` fragments, the `?open=` and `?expand=` list states, the flat list's cursor pages
+  (`?cdate=...&cursor=...`) and the sidebar fragments under `/nav/`. Group pages, thread views,
+  article and message-id pages and the whole-thread pages stay crawlable. The rules use the `*`
+  wildcard of RFC 9309, which Google, Bing and Yandex honour; a crawler without wildcard support reads
+  those rules as plain path prefixes that match nothing, and still sees the noindex markers below.
+- Independently of robots.txt, the reader marks what should not be indexed: fragments (`?pane=list`,
+  `?pane=article`) and `/nav/tree` send `X-Robots-Tag: noindex` and `Cache-Control: private,
+  no-store` (their content depends on the viewer, so no proxy may store them); pages with `?open=` or
+  `?expand=` carry `<meta name="robots" content="noindex, follow">`. Every reader page names its
+  canonical URL: an article's is `/groups/{g}/articles/{n}` without list state, also on its
+  message-id URL.
+
+## Old links (301)
+
+The reader replaced the old thread list, tree view and section group pages. Their URLs answer
+**301 Moved Permanently** after the same group (404) and number (400) checks as before; whether the
+article or thread exists, or is hidden, is decided at the target, so a redirect tells nothing about it.
+
+| Old URL | Redirects to |
+|---|---|
+| `/groups/{g}/threads[?page=N]` | `/groups/{g}?view=threads[&page=N]` (only the page is kept) |
+| `/groups/{g}/tree/{root}` | `/groups/{g}/threads/{root}` |
+| `/{section}/{g}/` | `/groups/{g}` |
+| `/{section}/{g}/articles/{n}` | `/groups/{g}/articles/{n}` |
+| `/{section}/{g}/message/{mid}` | `/groups/{g}/message/{mid}` |
+| `/{section}/{g}/tree/{root}` | `/groups/{g}/threads/{root}` |
+
+The 301s carry no `Cache-Control`, so browsers and caching proxies may keep them indefinitely, which is
+intended: the targets do not change. The one redirect that depends on the viewer, a thread URL whose
+number is a reply (`/groups/{g}/threads/{reply}` to the thread it belongs to), is a **302**, which
+caches do not keep. `/{section}` stays a page listing the section's groups.
+
+Two old URL forms still answer 200 but mean something else now: `/groups/{g}?page=N` is page N of
+the threads view (50 threads per page) on a group with a thread index, no longer page N of 128
+articles; and `/groups/{g}?cursor=N` without the `cdate=` key that the reader's own links carry starts
+the flat list at the newest article.
+
+The paths `/favorites` and `/nav` are built in now. A section with one of these names cannot be opened
+any more: it is no longer linked, and the webserver logs at start-up
+
+```
+[WEB]: Warning: section 'nav' is shadowed by the built-in path /nav and cannot be opened: rename it in Admin > Sections
+```
+
+## Favorites (migration 0040)
+
+Logged-in users keep favorite newsgroups on the server; guests keep them in their browser
+(`localStorage`) and are offered an import after logging in. The first start of the new binary applies
+main-database migration `0040_main_user_favorite_groups.sql` automatically, like every main migration:
+it creates the empty table `user_favorite_groups` (rows deleted with their user or newsgroup by
+`ON DELETE CASCADE`) and two indexes, and changes no existing table, so it is quick on any install.
+Back up `<data>/cfg/pugleaf.sq3` before the upgrade as usual; afterwards that file also holds the
+favorites. A user keeps at most 200 favorites; one import posts at most 500 names.
 
 ## Data directory
 
@@ -125,14 +214,14 @@ The fetcher exits with a clear error when no provider is **enabled**, instead of
 
 ## Known limitations
 
-- Article listings clamp `?page=` to **101** (`maxOffsetArticles/pageSize + 1` = 12800/128 + 1,
-  `clampOffsetPage` in `internal/web/web_apiHandlers.go`). This affects a group page, a group viewed
-  inside a section, and the `/api/v1` group listings — **not** the section group-list page, which
-  clamps to its real last page. The clamp is silent: on a large group the template still renders a
-  "Last" link to the true page count, and following it serves page 101's articles under that URL.
-  The handlers *do* accept `?cursor=<article_num>` (`webgroupPage.go`, `web_sectionsPage.go`), so
-  deeper articles are reachable by hand; `web/templates/pagination.html` simply never emits a cursor
-  link.
+- The API article listing `/api/v1/groups/{group}/overview` clamps `?page=` to **101**
+  (`maxOffsetArticles/pageSize + 1` = 12800/128 + 1, `clampOffsetPage` in
+  `internal/web/web_apiHandlers.go`) and then sets `X-Page-Clamped: 1`; deeper articles are reachable
+  with `?cursor=<article_num>`. The web reader has no such limit on articles: its flat view pages by
+  keyset (`?cursor=` with `cdate=`). Its threads view clamps `?page=` to **1001** (50 threads per page,
+  `ThreadRootsMaxOffset` 50000 in `internal/database/thread_list.go`) silently; the pager shows no
+  Next link past that page; the rest of a very large group is reached with the reversed order
+  (`order=asc`) or in the flat view.
 - The bad-bots and blocked-IP lists both apply immediately when saved from the admin settings form.
 - `MaxCrossPosts` (admin settings, default 9, range 1-99) is the most newsgroups one article may list;
   the web post form, the NNTP intake and the fetcher reject articles above it. The webserver applies a
