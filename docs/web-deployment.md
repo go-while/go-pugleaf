@@ -154,10 +154,12 @@ on every request while editing templates.
   the keys `pane`, `open`, `expand`, `sort`, `order`, `cdate` or `cursor`, and everything under
   `/nav/`. Everything else stays crawlable, among it group pages and their threads-view pages
   (`?page=N`, the way to older threads), thread views, article and message-id pages and the
-  whole-thread pages. The `sort` rule also covers the sort buttons of `/hierarchies` and
-  `/hierarchy/...` (their default order and `?page=` links stay crawlable). The rules use the `*` wildcard of RFC 9309, which Google, Bing and Yandex honour; a
-  crawler without wildcard support reads those rules as plain path prefixes that match nothing, and
-  still sees the noindex markers below.
+  whole-thread pages. The `sort` rule also covers the sort buttons of `/hierarchies`,
+  `/hierarchy/...` and the section pages `/{section}`; their default-sort pages and `?page=` links
+  stay crawlable (the `/hierarchy/...` pager appends `&sort=<key>` for a non-default sort, so those
+  pages are skipped too). The rules use the `*` wildcard of RFC 9309, which Google, Bing and Yandex
+  honour; a crawler without wildcard support reads those rules as plain path prefixes that match
+  nothing, and still sees the noindex markers below.
 - **Groups without a thread index.** The template skips the flat list's cursor pages
   (`?cdate=...&cursor=...`). In a group imported with `-no-threading`, whose reader shows only the flat
   list, a crawler therefore reaches the articles past the newest 100 only through the older/newer links

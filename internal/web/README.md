@@ -238,8 +238,8 @@ the reader URLs, fragments, legacy redirects, hidden articles, favorites (includ
 the admin tabs, the shell and the removed files over HTTP with curl. Run it on a test host only, never on
 the workstation, from the checkout: `bash scripts/test-web-redesign.sh`. `DATA` (default
 `./data-test-webui`; it must be `./data-test-<name>`, one level below the checkout) is the scratch root:
-the script deletes it at the start (anything already in it is lost) and again on exit unless `KEEP=1`; `PORT` (default 18970; 11980 is refused, and so is a port where
-something already answers) is the web port; `NNTPHOST` overrides the resolvable host name it looks for.
-It needs `go`, `curl`, `timeout`, `getent` and `script` (util-linux) or `python3` (`sqlite3` is
-optional), prints PASS/FAIL per check and a summary, and exits with the number of failures (at most
+the script deletes it at the start (anything already in it is lost) and again on exit unless `KEEP=1`;
+`PORT` (default 18970; 11980 is refused, and so is a port where something already answers) is the web
+port; `NNTPHOST` overrides the resolvable host name it looks for. It needs `go`, `curl`, `timeout`,
+`getent`, `awk`, `sed`, `grep` and `script` (util-linux) or `python3` (`sqlite3` is optional), prints PASS/FAIL per check and a summary, and exits with the number of failures (at most
 125; 2 when the setup fails).
