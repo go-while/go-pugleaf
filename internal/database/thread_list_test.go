@@ -505,7 +505,7 @@ func TestThreadListBuildTreeNoWrites(t *testing.T) {
 // tlFullScan reports a plan step that scans a table without an index.
 func tlFullScan(plan string) bool {
 	for _, step := range strings.Split(plan, " | ") {
-		if strings.HasPrefix(step, "SCAN ") && !strings.Contains(step, " USING ") {
+		if strings.HasPrefix(step, "SCAN ") && !strings.Contains(step, " USING ") && step != "SCAN CONSTANT ROW" {
 			return true
 		}
 	}
