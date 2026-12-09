@@ -195,7 +195,7 @@ func main() {
 GO
   go build -o "$BIN_DIR/sqlq" "$DATA/sqlq" >"$DATA_ABS/build-sqlq.log" 2>&1 || die "go build sqlq" "$DATA_ABS/build-sqlq.log"
   SQLCMD=("$BIN_DIR/sqlq")
-  info S00 setup "sqlite3 is not installed: using the sqlq helper"
+  info S00 setup "querying with the sqlq helper (sqlite3 missing or SQLQ=1)"
 fi
 
 # ---------------------------------------------------------------- schema, users, groups
