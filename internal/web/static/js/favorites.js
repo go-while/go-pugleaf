@@ -1,8 +1,9 @@
 // Favorites (plan web-redesign). Guests keep their favorite groups in localStorage
 // ("pugleaf.favorites.v1": a JSON array of group names); this script shows them in the sidebar
 // (#pl-guest-favs) and on /favorites, and makes the guest star buttons toggle them. Logged-in
-// users get an offer to import a list left in this browser (a real form posting to
-// /favorites/import), and /favorites gets drag-and-drop reordering for POST /favorites/reorder.
+// users get an offer to import the browser's names that are not on the server yet (a real form
+// posting to /favorites/import); the browser list is cleared only by the user ("Forget them").
+// /favorites gets drag-and-drop reordering for POST /favorites/reorder.
 // Every page works without this script. DOM is built with createElement/textContent only.
 (function () {
     'use strict';
@@ -55,29 +56,6 @@
             sessionStorage.setItem(key, value ? '1' : '0');
         } catch (e) { /* storage blocked */ }
         return false;
-    }
-
-    // The import marker: set when this tab submits the import banner, so the cleanup on
-    // ?fav_imported=1 runs only after an import this browser started, never because a link,
-    // bookmark or shared URL carries the parameter.
-    var PENDING_KEY = 'pugleaf.favorites.importPending';
-    var PENDING_TTL = 5 * 60 * 1000; // ms
-    function markImportPending() {
-        try { sessionStorage.setItem(PENDING_KEY, String(Date.now())); } catch (e) { /* storage blocked */ }
-    }
-    // takeImportPending reports whether a fresh marker exists, and deletes it.
-    function takeImportPending() {
-        var raw = null;
-        try {
-            raw = sessionStorage.getItem(PENDING_KEY);
-            sessionStorage.removeItem(PENDING_KEY);
-        } catch (e) { return false; }
-        var at = Number(raw);
-        if (!raw || !isFinite(at)) {
-            return false;
-        }
-        var age = Date.now() - at;
-        return age >= 0 && age <= PENDING_TTL;
     }
 
     function groupHref(name) {
@@ -262,27 +240,23 @@
         return names;
     }
 
-    // afterImport runs on the page an import redirected to (?fav_imported=1 and a fresh import
-    // marker, see takeImportPending). It drops from the
-    // browser's list only the names that are now in the user's server list and keeps the rest,
-    // so names the import could not take (list full, unknown or inactive groups) are not lost.
-    // It returns the names kept.
-    function afterImport() {
+    // notOnServer returns the browser's names that are not in the user's server list. The
+    // browser list itself is never changed automatically (only "Forget them" clears it), so no
+    // link, failed import or blocked storage can lose a name: after a good import the names are
+    // on the server and simply drop out of the offer.
+    function notOnServer() {
         var have = serverNames();
-        var rest = load().filter(function (n) {
+        return load().filter(function (n) {
             return !have.has(n);
         });
-        if (rest.length === 0) {
-            clearStored();
-        } else {
-            save(rest);
-        }
-        return rest;
     }
 
-    // Logged in: offer to import the list this browser still holds. full (?fav=full): the
-    // server list has no room, so say that plainly instead of offering an import that cannot fit.
-    function importBanner(list, full) {
+    // Logged in: offer to import the browser's names that are not on the server yet. full
+    // (?fav=full): the server list has no room, so say that plainly instead of offering an
+    // import that cannot fit. imported (?fav_imported=1, wording only): the server had room, so
+    // the names left were refused (unknown or inactive groups); say so without an Import button.
+    // Later pages offer them again until "Not now" (this session) or "Forget them".
+    function importBanner(list, full, imported) {
         var main = document.getElementById('main');
         if (!main || list.length === 0 || (!full && sessionFlag(DISMISS_KEY))) {
             return;
@@ -294,7 +268,6 @@
         form.method = 'post';
         form.action = '/favorites/import';
         form.className = 'pl-panel-body pl-toolbar';
-        form.addEventListener('submit', markImportPending);
         list.forEach(function (name) {
             var h = document.createElement('input');
             h.type = 'hidden';
@@ -312,6 +285,9 @@
         if (full) {
             form.appendChild(text('span', 'flex-grow-1', 'Your favorites list is full: ' + count +
                 ' saved in this browser did not fit. Remove some favorites to import the rest later.'));
+        } else if (imported) {
+            form.appendChild(text('span', 'flex-grow-1', count + ' saved in this browser could not be imported' +
+                ' (unknown or inactive groups).'));
         } else {
             form.appendChild(text('span', 'flex-grow-1', count + (list.length === 1 ? ' is' : ' are') +
                 ' saved in this browser. Import into your account?'));
@@ -403,21 +379,8 @@
 
     var params = new URLSearchParams(location.search);
     if (loggedIn) {
-        var full = params.get('fav') === 'full';
-        // Clean up only after an import this tab submitted (fresh marker); a ?fav_imported=1
-        // without one is treated like any other page and removes nothing.
-        if (params.get('fav_imported') === '1' && takeImportPending()) {
-            var rest = afterImport();
-            if (full) {
-                importBanner(rest, true);
-            } else if (rest.length > 0) {
-                // The import had room, so the server refused these (unknown or inactive groups):
-                // keep them, but do not offer them again in this browser session.
-                sessionFlag(DISMISS_KEY, true);
-            }
-        } else {
-            importBanner(load(), full);
-        }
+        // The query notes only choose the banner's wording; nothing is removed here.
+        importBanner(notOnServer(), params.get('fav') === 'full', params.get('fav_imported') === '1');
         dragReorder();
     } else {
         renderAll();

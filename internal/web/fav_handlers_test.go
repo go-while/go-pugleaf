@@ -281,7 +281,7 @@ func TestFavImport(t *testing.T) {
 		t.Errorf("inactive group imported (%d rows)", n)
 	}
 
-	// An empty import still reports that it ran, so favorites.js clears the browser's list.
+	// An empty import still reports that it ran.
 	favWant303(t, "empty import", favPost(t, "/favorites/import", url.Values{"return": {"/favorites"}}, cookie), "/favorites?fav_imported=1")
 
 	// Limits: maxFavImportNames names pass, one more is refused without a write.
@@ -516,14 +516,23 @@ func TestFavScript(t *testing.T) {
 		t.Fatal(err)
 	}
 	js := string(src)
-	for _, want := range []string{"pugleaf.favorites.v1", "/favorites/import", "fav_imported", "encodeURIComponent", "pl-guest-favs", "#pl-user-favs", "data-pl-fav-group", "new Set(", "pugleaf.favorites.importPending", "takeImportPending()"} {
+	for _, want := range []string{"pugleaf.favorites.v1", "/favorites/import", "fav_imported", "encodeURIComponent", "pl-guest-favs", "#pl-user-favs", "data-pl-fav-group", "new Set(", "notOnServer()"} {
 		if !strings.Contains(js, want) {
 			t.Errorf("favorites.js lacks %q", want)
 		}
 	}
-	for _, bad := range []string{"innerHTML", "outerHTML", "insertAdjacentHTML", "document.write", "eval("} {
+	for _, bad := range []string{"innerHTML", "outerHTML", "insertAdjacentHTML", "document.write", "eval(",
+		"importPending", "ImportPending", "afterImport"} {
 		if strings.Contains(js, bad) {
 			t.Errorf("favorites.js contains %q", bad)
 		}
+	}
+	// The browser list is cleared only by the "Forget them" button: one call of clearStored and
+	// one removeItem (inside clearStored), no automatic removal after an import.
+	if n := strings.Count(js, "clearStored();"); n != 1 {
+		t.Errorf("favorites.js calls clearStored %d times, want 1 (Forget them)", n)
+	}
+	if n := strings.Count(js, "removeItem("); n != 1 {
+		t.Errorf("favorites.js has %d removeItem calls, want 1 (in clearStored)", n)
 	}
 }

@@ -35,7 +35,7 @@ const (
 // Query keys of the notes a favorites redirect carries.
 const (
 	favNoteKey     = "fav"          // "full": the list holds MaxFavoriteGroups, a group did not fit
-	favImportedKey = "fav_imported" // "1": an import ran; favorites.js clears the browser's list
+	favImportedKey = "fav_imported" // "1": an import ran (a notice on /favorites, wording in favorites.js)
 )
 
 // FavStarData is the data of the "fav_star" template (fav_star.html): the star button of one
@@ -435,8 +435,7 @@ func (s *WebServer) favoritesImport(c *Context) {
 		have[n] = true
 		id, ok, err := s.favGroupID(c, n)
 		if err != nil {
-			// Abort the whole import: no fav_imported redirect, so favorites.js keeps the
-			// browser's list for another try.
+			// Abort the whole import: nothing written, no fav_imported redirect.
 			s.favWriteFailed(c, "import", session.UserID, err)
 			return
 		}
