@@ -28,7 +28,8 @@ package web
 // config.GroupSearchCacheSizeLimit list/map slots, for any number of groups and any setting.
 // With 145k groups and the default size of 50, fifty broad terms ("*", "comp") keep 50 x 1000
 // hits: at most 50 x (256 + 200 + 1365 x 48) bytes (entry, key of at most maxGroupSearchTerm
-// bytes, a hit slice whose append growth ends at cap 1365), about 3.3 MB, plus their strings,
+// bytes, a hit slice of 1000 used slots whose append growth stops below cap 1365; 1194 measured
+// with Go 1.27), about 3.3 MB, plus their strings,
 // about 3.5 MB at 70 bytes of name and description per group; the 16 MiB budget caps the strings
 // should the descriptions be long.
 
@@ -136,7 +137,11 @@ func (c *groupSearchCache) lookup(key string, gen uint64, now time.Time, page, p
 		return nil, 0, false
 	}
 	start, end := groupSearchPageBounds(e.total, page, pageSize)
-	if start < end && end > len(e.hits) {
+	if start >= end { // past the last match: nothing to cut, start may lie past the kept hits
+		c.hits.Add(1)
+		return nil, e.total, true
+	}
+	if end > len(e.hits) {
 		c.misses.Add(1)
 		return nil, 0, false
 	}
