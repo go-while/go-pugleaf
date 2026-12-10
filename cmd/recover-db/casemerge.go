@@ -80,7 +80,9 @@ func runCaseMergeMode(db *database.Database, dataDir, groupArg string, force, ve
 	var hist *history.History
 	var before history.HistoryStats
 	histDir := filepath.Join(dataDir, "history")
-	if _, err := os.Stat(filepath.Join(histDir, "hashdb_0.sqlite3")); err == nil {
+	_, v2err := os.Stat(filepath.Join(histDir, "hashdb_0.sqlite3"))
+	_, v3err := os.Stat(filepath.Join(histDir, history.V3VersionFile))
+	if v2err == nil || v3err == nil {
 		history.ENABLE_HISTORY = true
 		cfg := history.DefaultConfig()
 		cfg.HistoryDir = histDir

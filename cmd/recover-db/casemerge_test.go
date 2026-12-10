@@ -98,6 +98,7 @@ func TestCaseMergeVariantsIntoLowercase(t *testing.T) {
 	history.ENABLE_HISTORY = true
 	cfg := history.DefaultConfig()
 	cfg.HistoryDir = filepath.Join(dir, "history")
+	cfg.AllowInit = true // a new v3 index, as with -history-init
 	h, err := history.NewHistory(cfg, nil)
 	if err != nil {
 		t.Fatalf("NewHistory: %v", err)
