@@ -18,6 +18,7 @@ import (
 	"path"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/go-while/go-pugleaf/internal/database"
 	"github.com/go-while/go-pugleaf/internal/processor"
@@ -62,7 +63,29 @@ func main() {
 
 // chunkRows is how many backup article numbers one transaction copies (bounds its memory); a
 // variable for the tests.
-var chunkRows int64 = 5000
+var chunkRows int64 = 1000
+
+// stat counts the backup articles checked and copied over the whole run; logState prints the
+// speeds since its last line each time one of them passes another 1000.
+var stat struct {
+	checked, copied, lastChecked, lastCopied int64
+	last                                     time.Time
+}
+
+func logState(checked, copied int64) {
+	if stat.last.IsZero() {
+		stat.last = time.Now()
+	}
+	stat.checked += checked
+	stat.copied += copied
+	if stat.checked/1000 == stat.lastChecked/1000 && stat.copied/1000 == stat.lastCopied/1000 {
+		return
+	}
+	sec := time.Since(stat.last).Seconds()
+	log.Printf("[BACKUP-IMPORT] state: checked %d (%.0f/s), copied %d (%.0f/s)", stat.checked,
+		float64(stat.checked-stat.lastChecked)/sec, stat.copied, float64(stat.copied-stat.lastCopied)/sec)
+	stat.lastChecked, stat.lastCopied, stat.last = stat.checked, stat.copied, time.Now()
+}
 
 // run copies every selected group of the backup and reports an error if one failed.
 func run(backupDir, dataDir, groupsFlag string) (err error) {
@@ -289,6 +312,10 @@ func copyGroup(db *database.Database, backupDir, name, desc string) (n int64, er
 		if err == nil {
 			c, err = res.RowsAffected()
 		}
+		var k int64
+		if err == nil {
+			err = conn.QueryRowContext(ctx, "SELECT COUNT(*) FROM bak.articles WHERE article_num BETWEEN ? AND ?", start, end).Scan(&k)
+		}
 		if err == nil {
 			_, err = conn.ExecContext(ctx, "COMMIT")
 		}
@@ -296,6 +323,7 @@ func copyGroup(db *database.Database, backupDir, name, desc string) (n int64, er
 			_, rerr := conn.ExecContext(ctx, "ROLLBACK")
 			return n, errors.Join(err, rerr)
 		}
+		logState(k, c+f)
 		if n += c + f; end == hi.Int64 {
 			break
 		}
