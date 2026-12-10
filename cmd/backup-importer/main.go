@@ -32,7 +32,7 @@ const articleColumns = `message_id, subject, from_header, date_sent, date_string
 func main() {
 	backup := flag.String("backup", "", "old go-pugleaf data folder (cfg/pugleaf.sq3, db/<md5>/<group>.db); only read (required)")
 	data := flag.String("data", "", "installed go-pugleaf data directory the articles are copied into (required)")
-	groups := flag.String("groups", "", "only these groups: comma-separated names or shell patterns (comp.lang.*,sci.misc)")
+	groups := flag.String("groups", "", "groups to copy, in name order: patterns separated by space, ',' or ';', each a name, a shell pattern (comp.lang.*, sci.m*) or '$all' (default: empty = all)")
 	flag.Usage = func() {
 		fmt.Fprint(os.Stderr, `Usage: backup-importer -backup DIR -data DIR [-groups LIST]
   Copies the articles of the backup's groups (its newsgroups table) that the installed data directory
@@ -177,21 +177,27 @@ func backupNewsgroups(backupDir string) (groups [][2]string, err error) {
 
 // checkPatterns reports a malformed -groups pattern.
 func checkPatterns(groupsFlag string) error {
-	for _, p := range strings.Split(groupsFlag, ",") {
-		if _, err := path.Match(strings.TrimSpace(p), ""); err != nil {
+	for _, p := range patterns(groupsFlag) {
+		if _, err := path.Match(p, ""); err != nil {
 			return fmt.Errorf("-groups pattern %q: %w", p, err)
 		}
 	}
 	return nil
 }
 
-// selected reports whether -groups selects name ("" selects every group).
+// patterns splits -groups at spaces, ',' and ';'.
+func patterns(groupsFlag string) []string {
+	return strings.FieldsFunc(groupsFlag, func(r rune) bool { return r == ' ' || r == ',' || r == ';' })
+}
+
+// selected reports whether -groups selects name ("" and "$all" select every group).
 func selected(name, groupsFlag string) bool {
-	if groupsFlag == "" {
+	ps := patterns(groupsFlag)
+	if len(ps) == 0 {
 		return true
 	}
-	for _, p := range strings.Split(groupsFlag, ",") {
-		if ok, _ := path.Match(strings.TrimSpace(p), name); ok {
+	for _, p := range ps {
+		if ok, _ := path.Match(p, name); ok || p == "$all" {
 			return true
 		}
 	}
