@@ -32,7 +32,7 @@ const articleColumns = `message_id, subject, from_header, date_sent, date_string
 func main() {
 	backup := flag.String("backup", "", "old go-pugleaf data folder (cfg/pugleaf.sq3, db/<md5>/<group>.db); only read (required)")
 	data := flag.String("data", "", "installed go-pugleaf data directory the articles are copied into (required)")
-	groups := flag.String("groups", "", "groups to copy, in name order: patterns separated by space, ',' or ';', each a name, a shell pattern (comp.lang.*, sci.m*) or '$all' (default: empty = all)")
+	groups := flag.String("groups", "", "groups to copy, in name order: patterns separated by space, ',' or ';', each a name, a shell pattern (comp.lang.*, sci.m*), '$all', or '!pattern' to exclude (default: empty = all)")
 	flag.Usage = func() {
 		fmt.Fprint(os.Stderr, `Usage: backup-importer -backup DIR -data DIR [-groups LIST]
   Copies the articles of the backup's groups (its newsgroups table) that the installed data directory
@@ -190,18 +190,23 @@ func patterns(groupsFlag string) []string {
 	return strings.FieldsFunc(groupsFlag, func(r rune) bool { return r == ' ' || r == ',' || r == ';' })
 }
 
-// selected reports whether -groups selects name ("" and "$all" select every group).
+// selected reports whether -groups selects name: a "!pattern" excludes, the others include
+// ("" and "$all" include every group, as does a list of exclusions only).
 func selected(name, groupsFlag string) bool {
-	ps := patterns(groupsFlag)
-	if len(ps) == 0 {
-		return true
-	}
-	for _, p := range ps {
-		if ok, _ := path.Match(p, name); ok || p == "$all" {
-			return true
+	in, pos := false, false
+	for _, p := range patterns(groupsFlag) {
+		if neg, ok := strings.CutPrefix(p, "!"); ok {
+			if m, _ := path.Match(neg, name); m {
+				return false
+			}
+			continue
+		}
+		pos = true
+		if m, _ := path.Match(p, name); m || p == "$all" {
+			in = true
 		}
 	}
-	return false
+	return in || !pos
 }
 
 // copyGroup copies the articles of one backup group the installed group does not have and
