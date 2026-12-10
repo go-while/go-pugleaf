@@ -968,6 +968,7 @@ var httpxMainRoutes = []string{
 	"POST /admin/newsgroups/bulk-enable",
 	"POST /admin/newsgroups/bulk-disable",
 	"POST /admin/newsgroups/bulk-delete",
+	"POST /admin/newsgroups/bulk-settings",
 	"POST /admin/providers",
 	"POST /admin/providers/update",
 	"POST /admin/providers/delete",
@@ -1070,10 +1071,10 @@ var httpxFallbackRoutes = []string{
 // TestHttpxProductionRouteTable registers the converted production table (no conflict panic)
 // and checks that representative requests reach the intended pattern.
 func TestHttpxProductionRouteTable(t *testing.T) {
-	// 149 registrations (setupRoutes also has one commented-out api.GET): 147 of setupRoutes
+	// 150 registrations (setupRoutes also has one commented-out api.GET): 148 of setupRoutes
 	// itself plus the two of setupReaderRoutes.
-	if n := len(httpxMainRoutes) + len(httpxFallbackRoutes); n != 149 {
-		t.Errorf("route table has %d registrations, want 149", n)
+	if n := len(httpxMainRoutes) + len(httpxFallbackRoutes); n != 150 {
+		t.Errorf("route table has %d registrations, want 150", n)
 	}
 	r := NewRouter()
 	r.Use(SecureHeaders(SecureConfig{}))
