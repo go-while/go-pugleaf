@@ -1,6 +1,6 @@
 ---
 name: run-plan
-description: Execute a go-pugleaf plan from .claude/plans (queued → wip → done) with parallel pugleaf-implementer waves in worktrees under /tank0/claude/trees, then review, merge and verify.
+description: Execute a go-pugleaf plan from .claude/plans (queued → wip → done) with parallel pugleaf-implementer waves in worktrees under /claude/trees, then review, merge and verify.
 when_to_use: Only when the user asks to run, execute or implement a plan file (e.g. "/run-plan <file>", "work on the queued plan"). Not for small single-file changes.
 argument-hint: "[plan file in .claude/plans/queued or wip]"
 ---
@@ -23,7 +23,7 @@ splitting, spawning, merging and bookkeeping. Keep the user informed at each wav
 - Create the integration branch from it: `git switch -c plan-<slug>` (or switch to it when resuming).
   The WorktreeCreate hook branches every worktree from the main checkout's HEAD, so later waves
   automatically include merged earlier waves.
-- Confirm `/tank0/claude/trees` is writable.
+- Confirm `/claude/trees` is writable.
 
 ## 3. Waves
 If the plan has no `## Waves` section, write one into the plan file first:
@@ -47,15 +47,20 @@ Owned files (edit only these):
 Goal: <1-3 sentences, copied/condensed from the slice>
 Constraints: <interfaces other slices rely on, names to keep, things not to touch>
 Checks: gofmt -l <dirs>; go vet ./...; go build ./...; go test -race <pkgs>
+Builds, tests and test programs only on the test hosts, never on this machine (guard G1; /etc/agents/hosts.md).
 Report: worktree path, branch, commit SHAs, files changed, check results, open issues.
 ```
 
 ## 5. After a wave reports
+Review: as /etc/agents/approval.md "Review council" says: one reviewer per round, at most two rounds.
+For go-pugleaf the reviewer is a fresh `pugleaf-reviewer` on Opus (the user, 2026-12-10; no Sol). Before round 1 a
+test-host run: builds, tests pass, a new test fails on the base and passes on the head. One line
+"review r<N>: <model>, <findings fixed>/<notes>" in the plan's progress note.
 1. Read each report. Branch names are `worktree-<name>`; `git log --oneline <base>..<branch>`.
 2. Spawn `pugleaf-reviewer` for each branch in one message (task: branch, base, plan path, slice,
    owned files).
-3. Blockers/majors: send them to the same implementer with SendMessage (its context is intact) and
-   wait for the fix commit. Minor findings: fix, defer to leftovers, or drop, and say which.
+3. Findings (every severity, G2): send them to the same implementer with SendMessage (its context is
+   intact) and wait for the fix commit. Notes need no fix.
 4. Merge each branch into `plan-<slug>`: `git merge --no-ff worktree-<name>`. Resolve conflicts
    yourself; if a conflict reveals a design mismatch, stop and ask.
 5. Run the CLAUDE.md checks on the merged tree. Fix integration breakage inline (commit on `plan-<slug>`)
@@ -73,7 +78,7 @@ Failures → back to step 5 (fix inline or via a new implementer slice), then ve
   Never push.
 - Append `## Outcome` to the plan (integration branch, merge commit, worktree branches and paths,
   verification summary, leftovers/known issues), then move it to `.claude/plans/done/`.
-- Leave the worktrees in `/tank0/claude/trees` and the `worktree-*` branches alone; the user cleans
+- Leave the worktrees in `/claude/trees` and the `worktree-*` branches alone; the user cleans
   them up. Just list them in the Outcome.
 
 ## Plan structure template
