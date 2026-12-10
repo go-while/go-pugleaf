@@ -93,11 +93,13 @@ func run() int {
 		useShortHashLen = flag.Int("useshorthashlen", 7, "short hash length for history storage (2-7) - NOTE: cannot be changed once set!")
 		nntphostname    = flag.String("nntphostname", "", "your NNTP hostname: required on the first run, later runs fall back to the value stored in the database")
 		useHistory      = flag.Bool("history", true, "maintain and use the message-id history index (<data>/history)")
+		historyInit     = flag.Bool("history-init", false, database.HistoryInitFlagUsage)
 		pprofAddr       = flag.String("pprof", "", "serve net/http/pprof on this loopback address (e.g. localhost:6060); empty = off")
 	)
 
 	flag.Parse()
 	history.ENABLE_HISTORY = *useHistory
+	processor.HistoryAllowInit = *historyInit // read by processor.NewProcessorE
 
 	if *dataDir == "" || *legacyPath == "" {
 		fmt.Fprintf(os.Stderr, "Usage: %s -etc <path> [-spool <path>] [-data <path>] [options]\n", os.Args[0])
@@ -114,6 +116,8 @@ func run() int {
 		fmt.Fprintln(os.Stderr, "          -nntphostname <host>    your NNTP hostname: required on the first run, later runs")
 		fmt.Fprintln(os.Stderr, "                                  fall back to the value stored in the database")
 		fmt.Fprintln(os.Stderr, "          -history=false          do not use the message-id history index <data>/history (default: true)")
+		fmt.Fprintln(os.Stderr, "          -history-init           create a new empty v3 history index although group databases with")
+		fmt.Fprintln(os.Stderr, "                                  articles exist; for one run only (see -h)")
 		fmt.Fprintln(os.Stderr, "          -pprof <addr>           serve pprof on a loopback address, e.g. localhost:6060 (default: off)")
 		fmt.Fprintln(os.Stderr, "          -YESresetallgroupsYES   ⚠️  DANGER: Permanently deletes ALL articles, threads,")
 		fmt.Fprintln(os.Stderr, "                                  overview, and cache data from ALL newsgroups!")

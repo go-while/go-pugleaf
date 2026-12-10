@@ -4,79 +4,281 @@ Maintenance tool for the go-pugleaf message-id history index.
 
 ## What the history index is
 
-A global lookup table `message-id -> newsgroup IDs` (IDs of the `newsgroups` table in
-`<data>/cfg/pugleaf.sq3`). It is used for duplicate checks (posting, IHAVE, TAKETHIS)
-and to find an article by message-id without searching every group database.
+A global lookup table `message-id -> (newsgroup ID, article number)` (IDs of the `newsgroups`
+table in `<data>/cfg/pugleaf.sq3`). It is used for duplicate checks (posting, IHAVE, TAKETHIS),
+the local `Xref:` header and to find an article by message-id without searching every group
+database. It also remembers rejected message-ids for a while (remembertrash).
 
-The per-group databases (`<data>/db/...`) are the source of truth. The index only
-mirrors them, so it can always be rebuilt from the group databases.
+The per-group databases (`<data>/db/...`) are the source of truth for the locations. The index
+mirrors them, so it can always be rebuilt from the group databases; only the remembered rejects
+and the "seen" entries of articles expired without `-trim-history` exist in the index alone.
 
-## File layout
+There are two formats. The tool picks the mode by the history directory: **a `VERSION` file
+means v3**, and every mode then works on the v3 files; without it the directory is v2 (or empty).
+A `VERSION` file that cannot be read stops the tool (it is never taken for a v2 directory).
+
+## v3 layout (current)
+
+```
+<data>/history/VERSION                                  "pugleaf-history v3", format, files, salt, created (mode 0600)
+<data>/history/hist3_0.sqlite3 ... hist3_f.sqlite3      16 SQLite files (page size 16 KiB, WAL)
+    loc(k INTEGER PRIMARY KEY, v BLOB)                  one row per message-id with locations
+    rej(k INTEGER PRIMARY KEY, day INTEGER)             remembered rejects (+ index rej_day)
+<data>/history/history.init.lock                        lock of the first start / migration / rebuild
+<data>/history/v2-pre-migration/hashdb_X.sqlite3        the v2 files after -v3-migrate (until you delete them)
+<data>/history/hashdb_X.sqlite3/                        16 empty placeholder directories (see below)
+```
+
+`k` is the first 64 bits of MD5(salt || message-id), the file is the top 4 bits of `k`; `v` is the
+list of (group ID, article number) pairs as varints (number 0 = unknown). The **salt** is 16
+random bytes chosen at the migration or the first start, kept in `VERSION`; it stops peers from
+forging message-ids that collide with ones the server has not seen yet. Two different message-ids
+share a key with a tiny chance (about 4% that it happens once at all among 1.2 billion ids); they
+then share one location list (documented in the plan; ARTICLE by message-id still checks the exact
+message-id).
+
+**Back up `VERSION` with the hist3 files.** Without it the index is unusable (the keys cannot be
+computed); a copy of the index (e.g. to a test VM) must carry its `VERSION`. A lost salt can only
+be replaced by a new one: `-v3-rebuild -new-salt` (below).
+
+## v2 layout (before the migration)
 
 ```
 <data>/history/hashdb_0.sqlite3 ... hashdb_f.sqlite3   16 SQLite files
     tables _00 ... _ff                                 256 tables per file
-        message_id TEXT PRIMARY KEY, newsgroups TEXT   newsgroups = "12:4711,345:88"
+        message_id TEXT PRIMARY KEY, newsgroups TEXT   newsgroups = "12:4711,345:88" or "r<day>"
 <data>/history/rebuild.progress                        last fully rebuilt group (resume)
 ```
 
-Each token is `groupID:articleNum` (the article number in that group's database, used for the
-local `Xref:` header). Rows written before the numbers were recorded hold a plain `groupID`
-(number unknown). A full rebuild over the existing index records the missing numbers and
-corrects wrong ones (a numbered add replaces any token of that group), so the history directory
-does not have to be moved away after a renumbering (e.g. `recover-db`). `-validate-only` counts
-both cases.
-
-Routing: `md5(message-id)` as hex; the 1st char selects the file, chars 2-3 select the table.
-Full message-ids are stored, so there are no hash collisions. `-useshorthashlen` is still
-accepted but has no effect since Nov 2025.
+Each token is `groupID:articleNum`; rows written before the numbers were recorded hold a plain
+`groupID` (number unknown). Routing: `md5(message-id)` as hex; the 1st char selects the file,
+chars 2-3 select the table. `-useshorthashlen` is still accepted but has no effect.
 
 ## Modes
 
-| Command | What it does | Writes |
-|---------|--------------|--------|
-| `history-rebuild` | Rebuild: scan all groups (sorted by name) and add every article with its article number | yes |
-| `history-rebuild -restart` | Rebuild from the first group, ignore/remove `rebuild.progress` | yes |
-| `history-rebuild -validate-only [-verbose]` | Check every article: missing message-id, or entry without this group. The summary also counts found entries whose token has no article number (`Without number`) or another number than the group DB (`Wrong number`); a full rebuild records or corrects them. `-verbose` prints the first 100 misses | no |
-| `history-rebuild -analyze-only [-verbose]` | Open the 16 files read-only: rows per file (per table with `-verbose`), total, histogram of groups per message-id | no |
-| `history-rebuild -trim` | Full sweep over all history rows: remove group IDs whose group is gone from the main DB, has no group DB file, or no longer has the article (the group's token is removed whatever number it holds) | yes |
-| `history-rebuild -convert-pagesize [-history-page-size N]` | Rewrite the 16 files with another SQLite page size (`VACUUM`, one file at a time; the copy is built in a temp file in `<data>/history`, so a file needs up to about twice its size in extra disk space while it runs). **Stop every go-pugleaf process first**: a file another process still has open is skipped and the run exits 1. A failure leaves that file as it was. Entries are not changed. See [docs/sqlite-pagesize.md](../../docs/sqlite-pagesize.md) | yes |
+Only one mode flag per run. Without a mode flag the tool rebuilds (v2) or tops up (v3).
 
-Only one of `-validate-only`, `-analyze-only`, `-trim`, `-convert-pagesize` can be used per run.
+| Command | v2 directory | v3 directory | Writes |
+|---------|--------------|--------------|--------|
+| `history-rebuild [-restart]` | Rebuild: scan all groups (sorted by name) and add every article with its article number | **Top-up** (live): scan all groups the same way, look each range up in one batch and add only the locations the index lacks (group missing, number 0 or another number) with key-level adds | yes |
+| `-validate-only [-verbose]` | Check every article of every group (missing, group not in the entry, without number, wrong number) | **By key sets** (spill in `-tmp`): missing, not in the entry, without number, wrong number, plus stale locations (article gone from the group DB) and locations of groups gone from the main DB | no |
+| `-trim` | Sweep all rows, remove group IDs whose group is gone, has no group DB file or no longer has the article | **By key sets** (spill in `-tmp`), see below | yes |
+| `-analyze-only [-verbose]` | Rows per file/table, groups-per-message-id histogram | loc and rej rows, locations (and how many without number), size and -wal per file, load per file (share of the rows, 6.25% each when even), page counts with `-verbose`, locations-per-message-id histogram | no |
+| `-convert-pagesize [-history-page-size N]` | Rewrite the 16 files with another page size | Rewrite the hist3 files back to 16384 (the v3 page size; `-history-page-size` does not apply) | yes |
+| `-v3-migrate -tmp DIR` | Migrate to v3 (offline, below) | Only finishes a migration's cleanup | yes |
+| `-v3-rebuild -tmp DIR [-new-salt]` | refused (migrate first) | **Full offline rebuild** (below) | yes |
 
 Other flags: `-data <dir>` (default `./data`), `-progress N` (progress line every N articles,
 default 100000), `-batch-size N` (article_num range per query, default 10000), `-verbose`,
 `-pprof localhost:6060` (loopback addresses only; `:6060` means `127.0.0.1:6060`),
-`-history-page-size N` (page size of history files a rebuild creates and the target of
-`-convert-pagesize`, a power of two 4096-65536, default 16384).
+`-history-page-size N` (v2 only: page size of v2 history files a rebuild creates and the target
+of `-convert-pagesize`, a power of two 4096-65536; a v3 index always has 16 KiB pages),
+`-tmp DIR` (scratch directory for spill files, outside the history dataset; created when
+missing, refused inside the history directory), `-mem SIZE` (sort memory budget, default `1G`;
+e.g. `512M`), `-history-init` (default mode only, see below).
+
+**Empty history directory:** the default mode opens the index like the services do: in an empty
+history directory it creates a new v3 index only when no group DB holds articles. Group DBs with
+articles beside an empty history directory usually mean that the history dataset is not mounted,
+so the tool refuses. `-history-init` allows the new index anyway (default mode only; use it for
+one run only, never in a unit file or cron job); the run then fills it from the group DBs. The
+other modes never create an index: `-validate-only` and `-trim` refuse a directory without
+`VERSION` and without v2 files, and the other modes refuse `-history-init`. Remembered rejects and expired-not-trimmed entries
+of a lost index cannot come back; an existing v2 index is converted with `-v3-migrate` instead.
 
 Exit code: 0 ok, 1 errors, 130 interrupted. Validation misses are reported but are not errors.
-`-analyze-only` exits 1 when one of the 16 files is missing; `-validate-only` and `-trim` exit 1
-when `<data>/history` does not exist. `-convert-pagesize` exits 1 when a file was not converted
-(busy or failed).
+`-analyze-only` exits 1 when one of the 16 files is missing (v3: also when rows do not decode);
+`-validate-only` and `-trim` exit 1 when `<data>/history` does not exist; `-convert-pagesize`
+exits 1 when a file was not converted (busy, short of space, missing or failed).
 
-## Resuming and idempotency
+While a `MANIFEST` file names an unfinished job beside `VERSION` (an interrupted `-v3-rebuild`,
+or a migration whose cleanup did not finish) the v3 modes refuse to run (`-analyze-only` only
+warns), and so do the services (the history backend refuses to open the index); finish the job
+first. A `MANIFEST` kind=init beside `VERSION` (an init that stopped before removing it) is
+removed when its salt is the salt of `VERSION` and all 16 hist3 files exist; otherwise the tool
+refuses with the reason.
 
-- After each fully processed group its name is written to `rebuild.progress`
-  (tmp file + rename). A new run skips all groups up to and including that name.
-  When the run reaches the end, the file is removed.
-- Ctrl+C stops after the current range. Queued history writes are flushed before exit;
-  the interrupted group is not marked done and is scanned again on the next run.
-- Adding is idempotent (a group ID is stored once; a numbered add replaces a plain or
-  wrong-numbered token of that group), so re-running a rebuild or rebuilding while the
-  index already has entries is safe.
-- Groups without a group DB file are skipped.
+## Top-up (v3) and rebuild (v2): resuming and idempotency
 
-## When to use -trim
+- After each fully processed group its name is written to `rebuild.progress` (tmp file + rename).
+  A new run skips all groups up to and including that name. When the run reaches the end, the
+  file is removed. `-restart` ignores and removes it.
+- Ctrl+C stops after the current range. Queued history writes are flushed before exit; the
+  interrupted group is not marked done and is scanned again on the next run.
+- Adding is idempotent (a group is stored once; a numbered add replaces a missing or wrong
+  number of that group; an add replaces a remembered reject), so re-running is safe. The v3
+  top-up does not write locations that are already present with their number.
+- Groups without a group DB file are skipped; rows with an empty message-id are skipped.
+- The top-up runs live, next to the services. It never removes anything: stale locations are
+  `-trim`'s job.
+
+## -trim and -validate-only
 
 Articles deleted from group databases (expire-news without `-trim-history`, deleted groups,
-manual deletes) keep their history entries, so they are still rejected as duplicates.
-This is intended (INN-style remember). Run `-trim` when you want the index to match the
-group databases again, e.g. after deleting groups or to reclaim space.
+manual deletes) keep their history entries, so they are still rejected as duplicates. This is
+intended (INN-style remember). Run `-trim` when you want the index to match the group databases
+again, e.g. after deleting groups or to reclaim space. `-trim` refuses to run without a
+readable, non-empty group catalog (`<data>/cfg/pugleaf.sq3`) and a non-empty `<data>/db`.
+`-validate-only` on a v3 index writes nothing and needs only the main DB file: an empty catalog
+or a missing or empty `<data>/db` is reported in its counts (locations of groups missing from
+the catalog count as gone groups) and the run exits 0.
 
-`-trim` is slow: every row triggers lookups in the group databases. Run it while no
-fetcher / nntp-server is importing articles, otherwise a just-imported article whose
+**v3** (`history-rebuild -trim [-tmp /scratch/dir] [-mem 1G]`; without `-tmp` the spill goes to a
+new directory in the system temp directory, `$TMPDIR` or `/tmp`, removed afterwards, but only while
+the space estimate below is at most 1 GiB: `/tmp` is often a tmpfs in RAM, so a larger index
+needs `-tmp DIR` on a disk filesystem outside the history dataset, and a `-tmp` on a tmpfs is
+refused above 1 GiB too): the index holds keys, not
+message-ids, so both modes work on key sets and never decide by article number alone:
+
+1. One pass over all loc rows of the 16 files, read in key ranges of 10000 rows with short read
+   transactions (a reader held for hours would stop the WAL checkpoints of the live writers),
+   writes every location as a (group, key, number) record into 256 spill files in `-tmp`,
+   bucketed by group ID (about 24 bytes per location: ~30 GB for 1.2 billion locations). The
+   tool estimates this from the size of the hist3 files and their `-wal` minus their free pages
+   (`freelist_count` x `page_size`, left by expiry and trims), at one location per 16 bytes, and
+   refuses when `-tmp` has less free space than that plus an eighth for the sorted runs, and
+   again after the pass when the largest spill file would not fit twice. It warns when `-tmp` is
+   on the filesystem of `<data>/db` or of the history directory (the services write there). On
+   ZFS the check cannot see that two datasets of one pool share their free space: a `-tmp` on
+   another dataset of the pool that holds the group DBs or the history competes with the
+   services for that space just the same.
+2. Per spill file the records are sorted by group and key (in RAM up to half of `-mem`, else in
+   sorted runs on disk that are merged, at most 64 run files at once and within the open file
+   limit, in several passes when there are more); per group its group DB is read in full
+   (article_num ranges, message-id -> salted key) and sorted the same way; both lists are merged.
+
+Group handling (as v2): a group of the main DB whose group DB file is missing or unreadable is
+skipped and its locations are kept (reported); a group DB scan that fails midway aborts that
+group, its locations are kept and the run exits 1; the locations of a group ID that is not in the
+main DB are removed. `-trim` removes a location only when its key is absent from a fully read
+group DB (key-level removes through the history writer). Locations of articles the group DB
+still holds are kept, also with number 0 or another number (a top-up fixes the numbers).
+Remembered rejects are left to the reject prune of the running services.
+
+`-validate-only` counts missing locations (article in the group DB, key not in the index), keys
+in the index without this group (or only as a reject), locations without number or with another
+number, stale locations and locations of gone groups; with `-verbose` the first 100 findings
+are logged by key. It reads the group DBs of groups without any location too.
+
+**Caveat (importer restore race):** an importer can store a message-id again (a restore, a
+re-import after renumbering) without consulting the history. If that happens in a group after
+`-trim` read its group DB and before the removal is committed, the location the importer relies on
+is removed (expire-news `-trim-history` closes this window with a group transaction; a full sweep
+cannot hold one per group for that long). Run `-trim` with the importers and fetchers stopped;
+a top-up re-adds such locations.
+
+**v2**: `-trim` is a slow full sweep where every row triggers lookups in the group databases. Run
+it while no fetcher / nntp-server is importing articles, otherwise a just-imported article whose
 group DB write is still queued can be trimmed (a rebuild fixes that).
+
+## Migration to v3 (-v3-migrate)
+
+```bash
+# 1. stop everything that opens the history or the group DBs: nntp-server, web, fetchers, cron jobs
+#    (expire-news, post-queue, ...) and importers, also importers running with -history=false
+#    (they write group DBs)
+# 2. install binaries with v3 support (all tools: an old binary cannot read v3)
+# 3. migrate
+history-rebuild -data /path/to/data -v3-migrate -tmp /scratch/pugleaf-tmp [-mem 1G]
+# 4. start the services again
+```
+
+- `-tmp DIR` (required): spill files, about 32 bytes per v2 location and per group DB row
+  (~77 GB for 2.4 billion records), plus SQLite's temp files of the index builds. It must not be
+  on the history dataset. `-mem` (default 1G) is the memory for sorting one spill bucket; a bucket
+  over it is split further.
+- The history filesystem needs room for the new files (about 22 bytes per message-id: ~25 GB for
+  1.15 billion ids) while the v2 files stay. The tool checks both and refuses with the numbers.
+- The tool refuses while any other process holds a history, group DB or main DB file (Linux
+  `/proc`), checks again before publishing, and refuses when the sources changed meanwhile.
+- `MANIFEST` (kind=migrate, with the salt) is written first; the services refuse to open the
+  history index while it exists (also once `VERSION` is written, until the cleanup removed it). A re-run (same `-data` and `-tmp`) continues an interrupted migration: finished files
+  (`hist3_X.done`) and the spill are reused while the v2 files and group DBs are unchanged, else
+  the work starts over with the same salt.
+- At the end the v2 files and their `-wal`/`-shm` move to `history/v2-pre-migration/`, an empty
+  **placeholder directory** is created under each old name `hashdb_X.sqlite3` (so an old binary
+  fails loudly instead of creating a new empty v2 index), the new files are renamed into place
+  and `VERSION` is written (the commit point). Leave the placeholders while v2 rollback is
+  possible.
+- `-v3-migrate-from-groupdbs`: without v2 files but with group DBs that hold articles the tool
+  refuses (an unmounted history dataset looks the same). This flag builds the index from the
+  group DBs alone (remembered rejects and expired-not-trimmed ids are lost).
+- Rows of a v2 entry without a usable token keep their message-id "seen" as a reject of the
+  migration day (they expire with the reject retention).
+
+### Rollback to v2 (before deleting v2-pre-migration/)
+
+1. Stop every service and install the old (v2) binaries.
+2. In the history directory remove the 16 placeholder directories `hashdb_X.sqlite3/`, `VERSION`
+   and the `hist3_X.sqlite3*` files.
+3. Move `v2-pre-migration/hashdb_X.sqlite3*` back into the history directory.
+4. Run a v2 top-up (`history-rebuild -data ...` without a mode flag) so the locations written in
+   v3 mode come back from the group DBs. Rejects remembered during the v3 period are lost.
+
+Delete `v2-pre-migration/` only after a verified v3 index (`-validate-only`) and a backup of the
+history directory with `VERSION`.
+
+## Full rebuild (v3: -v3-rebuild)
+
+```bash
+# stop every service, cron job and importer (as for the migration), then
+history-rebuild -data /path/to/data -v3-rebuild -tmp /scratch/pugleaf-tmp [-mem 1G] [-new-salt]
+```
+
+- Offline, like the migration and with its machinery: `MANIFEST` kind=rebuild beside `VERSION`
+  (the history backend refuses to open the index while it exists, so no service, cron job or
+  importer starts meanwhile), the `/proc` holder checks for processes that were already running
+  (at the start, after `MANIFEST` and before the publish), the free-space checks, spill files in
+  `-tmp`, `hist3_X.sqlite3.new` files with done markers, and a re-run that continues an
+  interrupted rebuild (same `-data`, `-tmp` and `-new-salt` setting).
+- Sources: the current v3 rows (same salt) and every group DB, merged as in the migration: the
+  index locations first in their order, the group DB number wins (and fills 0), then the group DB
+  locations the index lacks; a message-id with locations drops its reject. Remembered rejects
+  and expired-not-trimmed entries are kept. A v3 row whose location list does not decode keeps
+  its message-id "seen" as a reject of the run day. The index holds no message-ids, so a
+  same-salt rebuild cannot report keys shared by different message-ids (the migration logged
+  them). The tool holds an exclusive transaction on every hist3 file until it publishes. The new
+  files get 16 KiB pages (a page size set with `-convert-pagesize` is not kept).
+- Publish: `MANIFEST.publish`, then each `.new` replaces its `hist3_X.sqlite3` by a rename (the
+  old `-wal`/`-shm` are removed first), then `VERSION` is rewritten only for a new salt, then the
+  markers, `MANIFEST` and `MANIFEST.publish` are removed. A crash after `MANIFEST.publish` is
+  finished by the next run.
+- `-new-salt`: builds the index from the group DBs alone with a new random salt (a new salt needs
+  the message-ids). **Remembered rejects and expired-not-trimmed "seen" entries are lost**, so
+  peers can offer those message-ids again and they are accepted. This is the rotation path for
+  the salt. Back up the history directory first.
+- Free space: the new files (about the size of the current ones) on the history filesystem
+  while the old ones stay, plus the spill (about 32 bytes per location and group DB row) on
+  `-tmp`.
+
+### Lost VERSION (hist3 files without VERSION)
+
+Restore `VERSION` from the backup of the history directory if you can: it holds the salt, and
+the hist3 files are useless without it. Without a backup the index has to be built anew from the
+group DBs (remembered rejects and expired-not-trimmed entries are lost):
+
+1. Stop every service, cron job and importer (the services refuse to open a directory with hist3
+   files and no `VERSION` anyway).
+2. Move the `hist3_X.sqlite3*` files (and any `MANIFEST*`, `hist3_X.done`) and `v2-pre-migration/`
+   out of the history directory, e.g. into a `lost-version/` directory beside it, and remove the
+   16 empty placeholder directories `hashdb_X.sqlite3/` (the migration refuses to start beside
+   leftovers of an earlier one).
+3. Run `history-rebuild -data ... -v3-migrate -v3-migrate-from-groupdbs -tmp /scratch/dir`: it
+   builds a new index with a new salt from the group DBs and writes a new `VERSION`.
+   If `v2-pre-migration/` still holds the v2 files, you can instead move those back into the
+   history directory and run `-v3-migrate` without `-v3-migrate-from-groupdbs`: the rejects and
+   "seen" entries from before the migration come back, those of the v3 period stay lost.
+4. Back up the new `VERSION`, start the services, and delete the moved files.
+
+## -convert-pagesize
+
+Rewrites the files with another SQLite page size (`VACUUM`, one file at a time; the copy is
+built in a temp file in `<data>/history`, so a file needs up to about twice its size in extra
+disk space while it runs; v3 checks the free space first and skips a file that would not fit).
+On a v3 index it only rewrites files back to 16 KiB pages, the v3 page size.
+**Stop every go-pugleaf process first**: a file another process still has open is skipped and the
+run exits 1. A failure leaves that file as it was. Entries are not changed. See
+[docs/sqlite-pagesize.md](../../docs/sqlite-pagesize.md).
 
 ## Building
 

@@ -60,6 +60,7 @@ var (
 	dataDir               string
 	webFeedOut            bool
 	useHistory            bool
+	historyInit           bool
 	//ignoreInitialTinyGroups int64 // code path disabled
 
 	// Migration flags
@@ -111,6 +112,7 @@ func main() {
 	//flag.Int64Var(&ignoreInitialTinyGroups, "ignore-initial-tiny-groups", 0, "If > 0: initial fetch ignores tiny groups with fewer articles than this (default: 0)")
 	flag.StringVar(&nntphostname, "nntphostname", "", "your hostname must be set")
 	flag.BoolVar(&useHistory, "history", true, "maintain and use the message-id history index (data/history)")
+	flag.BoolVar(&historyInit, "history-init", false, database.HistoryInitFlagUsage)
 	flag.StringVar(&webcertFile, "websslcert", "", "SSL certificate file (/path/to/fullchain.pem)")
 	flag.StringVar(&webkeyFile, "websslkey", "", "SSL key file (/path/to/privkey.pem)")
 	flag.IntVar(&nntptcpport, "nntptcpport", 0, "ignored (no embedded NNTP server): run cmd/nntp-server")
@@ -152,6 +154,7 @@ func main() {
 	*/
 	flag.Parse()
 	history.ENABLE_HISTORY = useHistory
+	processor.HistoryAllowInit = historyInit // read by processor.NewProcessorE
 	// One-shot maintenance modes (A-ops-12) need only the databases: no caches, no
 	// hostname, no processor, no progress DB, no history. They run right after
 	// OpenDatabase and exit there.

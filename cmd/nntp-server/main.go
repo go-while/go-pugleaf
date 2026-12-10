@@ -38,6 +38,7 @@ var (
 	peerStatsDays   int
 	noPostThreads   bool
 	useHistory      bool
+	historyInit     bool
 	laxMsgID        bool
 
 	idleTimeout         time.Duration
@@ -62,6 +63,7 @@ func main() {
 
 	flag.StringVar(&nntphostname, "nntphostname", "", "Your hostname must be set!")
 	flag.BoolVar(&useHistory, "history", true, "maintain and use the message-id history index (data/history)")
+	flag.BoolVar(&historyInit, "history-init", false, database.HistoryInitFlagUsage)
 	flag.StringVar(&nntpbind, "nntpbind", "", "IP address to bind the NNTP listeners to (default: all interfaces; e.g. 127.0.0.1 or ::1)")
 	flag.IntVar(&nntptcpport, "nntptcpport", 0, "NNTP TCP port")
 	flag.IntVar(&nntptlsport, "nntptlsport", 0, "NNTP TLS port")
@@ -90,6 +92,7 @@ func main() {
 	flag.BoolVar(&laxMsgID, "laxmid", false, "accept RFC 3977 message-ids without '@' (like INN's laxmid) in IHAVE, CHECK, TAKETHIS and the outgoing feed (POST stays strict; without it queued such articles wait); default: RFC 5536 msg-id only")
 	flag.Parse()
 	history.ENABLE_HISTORY = useHistory
+	processor.HistoryAllowInit = historyInit // read by processor.NewProcessorE
 	common.SetLaxMessageID(laxMsgID)
 	if laxMsgID {
 		log.Printf("[NNTP]: -laxmid: message-ids without '@' are accepted (RFC 3977 syntax)")

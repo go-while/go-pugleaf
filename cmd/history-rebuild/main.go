@@ -36,7 +36,8 @@ type RebuildStats struct {
 	GroupsProcessed    int64
 	GroupsSkipped      int64 // resumed or without group DB file
 	ArticlesProcessed  int64
-	HistoryQueued      int64 // AddArticle calls (rebuild)
+	HistoryQueued      int64 // AddArticle calls (rebuild); v3 top-up: key-level adds
+	HistoryPresent     int64 // v3 top-up: location already in the index with this number (not written)
 	HistoryFound       int64 // validate: message-id found with this group
 	HistoryMissing     int64 // validate: message-id not in history
 	HistoryWrongGroup  int64 // validate: message-id in history, but without this group
@@ -90,8 +91,15 @@ func main() {
 		useShortHashLen  = flag.Int("useshorthashlen", 7, "No effect since Nov 2025 (history stores full message-ids), accepted for compatibility")
 		pprofAddr        = flag.String("pprof", "", "pprof HTTP server address, loopback only (e.g. 'localhost:6060'; ':6060' means 127.0.0.1:6060)")
 		dataDir          = flag.String("data", "./data", "Directory to store database files")
-		convertPageSize  = flag.Bool("convert-pagesize", false, "Only rewrite the 16 history database files with the page size -history-page-size (VACUUM, one file at a time, up to about twice its size in extra disk space while it runs) and exit; stop every go-pugleaf process first (a file still open elsewhere is skipped)")
-		histPageSize     = flag.Int("history-page-size", history.DefaultShardPageSize, "SQLite page size for -convert-pagesize and for history files created by this run (a power of two, 4096-65536)")
+		convertPageSize  = flag.Bool("convert-pagesize", false, "Only rewrite the 16 history database files with another page size (VACUUM, one file at a time, up to about twice its size in extra disk space while it runs) and exit: a v2 index to -history-page-size, a v3 index always to 16 KiB pages (-history-page-size applies to v2 only); stop every go-pugleaf process first (a file still open elsewhere is skipped)")
+		histPageSize     = flag.Int("history-page-size", history.DefaultShardPageSize, "v2 history files only: SQLite page size for -convert-pagesize and for v2 files created by this run (a power of two, 4096-65536); a v3 index always uses 16384 (-convert-pagesize and -v3-rebuild write 16 KiB pages)")
+		historyInit      = flag.Bool("history-init", false, historyInitFlagUsage)
+		v3Migrate        = flag.Bool("v3-migrate", false, "Migrate the history index to v3 (offline: stop every go-pugleaf process first; needs -tmp); a re-run continues an interrupted migration")
+		v3Rebuild        = flag.Bool("v3-rebuild", false, "v3 only: rebuild the whole index offline from the index rows and the group DBs (stop every go-pugleaf process first; needs -tmp); a re-run continues an interrupted rebuild")
+		v3NewSalt        = flag.Bool("new-salt", false, "-v3-rebuild: build the index with a new salt from the group DBs alone (remembered rejects and expired-not-trimmed message-ids are lost)")
+		v3TmpDir         = flag.String("tmp", "", "scratch directory for the spill files, outside the history dataset: required by -v3-migrate and -v3-rebuild; -trim/-validate-only on a v3 index use a new directory in $TMPDIR (removed afterwards) when it is not given and the spill estimate is at most 1 GiB; above that give a directory on a disk filesystem (not a tmpfs)")
+		v3Mem            = flag.String("mem", "1G", "-v3-migrate, -v3-rebuild, and -trim/-validate-only on a v3 index: memory budget for sorting (e.g. 512M, 1G)")
+		v3FromGroupDBs   = flag.Bool("v3-migrate-from-groupdbs", false, "-v3-migrate without v2 files: build the index from the group DBs alone (rejects and expired-not-trimmed ids are lost); refused otherwise, as an empty history directory may be an unmounted dataset")
 	)
 	flag.Parse()
 	flag.Visit(func(f *flag.Flag) {
@@ -102,14 +110,26 @@ func main() {
 	})
 
 	modes := 0
-	for _, m := range []bool{*validateOnly, *analyzeOnly, *trim, *convertPageSize} {
+	for _, m := range []bool{*validateOnly, *analyzeOnly, *trim, *convertPageSize, *v3Migrate, *v3Rebuild} {
 		if m {
 			modes++
 		}
 	}
 	if modes > 1 {
-		log.Fatalf("Only one of -validate-only, -analyze-only, -trim, -convert-pagesize can be used")
+		log.Fatalf("Only one of -validate-only, -analyze-only, -trim, -convert-pagesize, -v3-migrate, -v3-rebuild can be used")
 	}
+	if *v3NewSalt && !*v3Rebuild {
+		log.Fatalf("-new-salt is only used with -v3-rebuild")
+	}
+	if *historyInit && modes > 0 {
+		log.Fatalf("-history-init is only used in the default mode (top-up/rebuild without a mode flag): the other modes never create a history index")
+	}
+	pageSizeSet := false
+	flag.Visit(func(f *flag.Flag) {
+		if f.Name == "history-page-size" {
+			pageSizeSet = true
+		}
+	})
 	if !database.ValidSQLitePageSize(*histPageSize) {
 		log.Fatalf("-history-page-size %d: not a power of two in %d-%d", *histPageSize, database.MinSQLitePageSize, database.MaxSQLitePageSize)
 	}
@@ -137,10 +157,34 @@ func main() {
 
 	historyDir := filepath.Join(*dataDir, "history")
 
+	// mode detection: VERSION present = v3 (every mode works on the hist3 files), else v2. A
+	// VERSION that cannot be read is fatal: it must never be taken for a v2 directory.
+	ver, err := v3ReadVersion(historyDir)
+	if err != nil {
+		log.Fatalf("History directory %s: %v", historyDir, err)
+	}
+	isV3 := ver != nil
+	if *v3Rebuild && !isV3 && !history.DirExists(historyDir) {
+		log.Fatalf("History directory %s does not exist, nothing to rebuild with -v3-rebuild", historyDir)
+	}
+
 	fmt.Println("Go-Pugleaf History Rebuild Utility")
 	fmt.Println("==================================")
 	fmt.Printf("  Data dir:       %s\n", *dataDir)
 	fmt.Printf("  History dir:    %s\n", historyDir)
+	switch {
+	case isV3:
+		fmt.Printf("  Index:          v3 (VERSION present)\n")
+	case checkV2IndexPresent(historyDir) == nil:
+		fmt.Printf("  Index:          v2 (no VERSION)\n")
+	default:
+		fmt.Printf("  Index:          none (no VERSION, no v2 files)\n")
+	}
+	// a v3 index always has 16 KiB pages: -convert-pagesize in v3 mode only restores them
+	v3TargetPageSize := history.V3PageSize
+	if isV3 && pageSizeSet && *histPageSize != history.V3PageSize {
+		log.Printf("[HISTORY-REBUILD] -history-page-size %d applies to v2 files only: the v3 index keeps %d", *histPageSize, history.V3PageSize)
+	}
 	switch {
 	case *analyzeOnly:
 		fmt.Printf("  Mode:           analyze (read-only)\n")
@@ -148,14 +192,38 @@ func main() {
 		fmt.Printf("  Mode:           validate (read-only)\n")
 	case *trim:
 		fmt.Printf("  Mode:           trim\n")
+	case *convertPageSize && isV3:
+		fmt.Printf("  Mode:           convert page size to %d\n", v3TargetPageSize)
 	case *convertPageSize:
 		fmt.Printf("  Mode:           convert page size to %d\n", *histPageSize)
+	case *v3Migrate:
+		fmt.Printf("  Mode:           migrate to v3 (tmp %s, mem %s)\n", *v3TmpDir, *v3Mem)
+	case *v3Rebuild:
+		fmt.Printf("  Mode:           v3 full rebuild (new salt=%t, tmp %s, mem %s)\n", *v3NewSalt, *v3TmpDir, *v3Mem)
+	case isV3:
+		fmt.Printf("  Mode:           top-up (restart=%t)\n", *restart)
 	default:
 		fmt.Printf("  Mode:           rebuild (restart=%t)\n", *restart)
 	}
 	fmt.Println()
 
 	// analyze reads the history files directly, no main DB needed
+	if *analyzeOnly && isV3 {
+		if err := v3CheckNoJob(historyDir); err != nil {
+			log.Printf("[HISTORY-REBUILD] WARNING: %v", err)
+		}
+		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+		res, err := analyzeV3Dir(ctx, historyDir, v3ChunkRows)
+		stop()
+		if err != nil {
+			log.Fatalf("Failed to analyze history: %v", err)
+		}
+		printV3Analysis(res, *verbose)
+		if res.MissingFiles > 0 || res.BadRows > 0 {
+			os.Exit(1)
+		}
+		return
+	}
 	if *analyzeOnly {
 		res, err := analyzeHistoryDir(historyDir)
 		if err != nil {
@@ -178,7 +246,15 @@ func main() {
 			log.Fatalf("-convert-pagesize: %v", err)
 		}
 		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-		notConverted := convertHistoryPageSize(ctx, historyDir, *histPageSize)
+		var notConverted int
+		if isV3 {
+			if err := v3CheckNoJob(historyDir); err != nil {
+				log.Fatalf("-convert-pagesize: %v", err)
+			}
+			notConverted = convertV3PageSize(ctx, historyDir, v3TargetPageSize)
+		} else {
+			notConverted = convertHistoryPageSize(ctx, historyDir, *histPageSize)
+		}
 		stop()
 		if notConverted > 0 {
 			os.Exit(1)
@@ -186,8 +262,47 @@ func main() {
 		return
 	}
 
+	if *v3Migrate {
+		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+		code := v3MigrateMain(ctx, *dataDir, historyDir, *v3TmpDir, *v3Mem, *v3FromGroupDBs, *verbose)
+		stop()
+		if code != 0 {
+			os.Exit(code)
+		}
+		return
+	}
+
+	if *v3Rebuild {
+		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+		code := v3RebuildMain(ctx, *dataDir, historyDir, *v3TmpDir, *v3Mem, *v3NewSalt, *verbose)
+		stop()
+		if code != 0 {
+			os.Exit(code)
+		}
+		return
+	}
+
 	if (*validateOnly || *trim) && !history.DirExists(historyDir) {
 		log.Fatalf("History directory %s does not exist, nothing to validate/trim", historyDir)
+	}
+	// -trim and -validate-only never create an index: without VERSION they need the v2 files
+	if (*validateOnly || *trim) && !isV3 {
+		if err := checkV2IndexPresent(historyDir); err != nil {
+			log.Fatal(err)
+		}
+	}
+
+	// v3: -trim and -validate-only work on key sets (v3maint_trim.go)
+	if isV3 && (*validateOnly || *trim) {
+		if code := v3TrimMain(*dataDir, historyDir, *v3TmpDir, *v3Mem, *validateOnly, *verbose); code != 0 {
+			os.Exit(code)
+		}
+		return
+	}
+	if isV3 {
+		if err := v3CheckNoJob(historyDir); err != nil {
+			log.Fatal(err)
+		}
 	}
 
 	if *trim {
@@ -211,6 +326,16 @@ func main() {
 	history.ENABLE_HISTORY = true
 	hcfg := history.DefaultConfig()
 	hcfg.HistoryDir = historyDir
+	switch {
+	case isV3:
+		hcfg.Format = history.HistoryFormatV3
+	case *validateOnly || *trim:
+		hcfg.Format = history.HistoryFormatV2 // the v2 files were checked above
+	}
+	// an empty history directory beside group DBs with articles is most likely an unmounted
+	// history dataset: no new index there without -history-init (default mode, one run only)
+	hcfg.GroupDBs = db
+	hcfg.AllowInit = *historyInit
 	h, err := history.NewHistory(hcfg, db.WG)
 	if err != nil {
 		log.Printf("Failed to open history: %v", err)
@@ -455,6 +580,11 @@ func processRange(groupDB *database.GroupDB, h historyIndex, group *models.Newsg
 	}
 	defer rows.Close()
 
+	// v3 top-up: the range is read first, then looked up in one batch (v3maint_topup.go)
+	ki, topUpV3 := v3IndexOf(h)
+	topUpV3 = topUpV3 && !validateOnly
+	var arts []v3Article
+
 	var n int64
 	for rows.Next() {
 		var messageID string
@@ -467,6 +597,10 @@ func processRange(groupDB *database.GroupDB, h historyIndex, group *models.Newsg
 		n++
 		stats.ArticlesProcessed++
 
+		if topUpV3 {
+			arts = append(arts, v3Article{messageID: messageID, num: articleNum})
+			continue
+		}
 		if !validateOnly {
 			h.AddArticleAt(messageID, group.ID, articleNum)
 			stats.HistoryQueued++
@@ -506,6 +640,14 @@ func processRange(groupDB *database.GroupDB, h historyIndex, group *models.Newsg
 	}
 	if err := rows.Err(); err != nil {
 		return n, fmt.Errorf("error reading article range %d-%d: %w", from, to, err)
+	}
+	if topUpV3 {
+		if err := rows.Close(); err != nil { // end the group DB read before the lookups and adds
+			return n, fmt.Errorf("error reading article range %d-%d: %w", from, to, err)
+		}
+		if err := v3TopUpRange(ki, group, arts, stats); err != nil {
+			return n, err
+		}
 	}
 	return n, nil
 }
@@ -729,6 +871,11 @@ func checkTrimPaths(dataDir string) error {
 // usable: none of its articles exist. A group in the main DB whose group DB file is missing or
 // unreadable is skipped (its refs are kept). Other lookup errors are returned (no removal).
 func resolveTrimGroup(db *database.Database, dataDir string, groupID int64, cache map[int64]*trimGroupInfo) (*trimGroupInfo, error) {
+	return resolveGroupFor(db, dataDir, groupID, cache, false)
+}
+
+// resolveGroupFor is resolveTrimGroup with the log wording of -trim or -validate-only
+func resolveGroupFor(db *database.Database, dataDir string, groupID int64, cache map[int64]*trimGroupInfo, validate bool) (*trimGroupInfo, error) {
 	if info, ok := cache[groupID]; ok {
 		return info, nil
 	}
@@ -736,7 +883,11 @@ func resolveTrimGroup(db *database.Database, dataDir string, groupID int64, cach
 	ng, err := db.MainDBGetNewsgroupByID(groupID)
 	switch {
 	case errors.Is(err, sql.ErrNoRows):
-		log.Printf("[TRIM] group id %d does not exist in the main DB: removing its history refs", groupID)
+		if validate {
+			log.Printf("[VALIDATE] group id %d does not exist in the main DB: its history refs are counted as gone (-trim removes them)", groupID)
+		} else {
+			log.Printf("[TRIM] group id %d does not exist in the main DB: removing its history refs", groupID)
+		}
 	case err != nil:
 		return nil, err
 	default:
@@ -744,7 +895,11 @@ func resolveTrimGroup(db *database.Database, dataDir string, groupID int64, cach
 		database.NewsgroupDBsIDcache.SetNewsgroupNameByID(groupID, ng.Name)
 		path := groupDBFilePath(dataDir, ng.Name)
 		if err := checkGroupDBFile(path); err != nil {
-			log.Printf("[TRIM] group '%s' (id=%d) has no readable group DB file (%v): keeping its history refs", ng.Name, groupID, err)
+			prefix := "[TRIM]"
+			if validate {
+				prefix = "[VALIDATE]"
+			}
+			log.Printf("%s group '%s' (id=%d) has no readable group DB file (%v): keeping its history refs", prefix, ng.Name, groupID, err)
 			info.skip = true
 		} else {
 			info.usable = true
@@ -827,6 +982,9 @@ func (s *RebuildStats) PrintFinal(validateOnly, interrupted bool) {
 		}
 	} else {
 		fmt.Printf("History Ops Queued:  %d\n", s.HistoryQueued)
+		if s.HistoryPresent > 0 {
+			fmt.Printf("Already present:     %d (v3 top-up: location with this number already in the index)\n", s.HistoryPresent)
+		}
 	}
 	fmt.Printf("Errors:              %d\n", s.Errors)
 	fmt.Printf("Scan Time:           %v (without final flush)\n", elapsed.Truncate(time.Millisecond))

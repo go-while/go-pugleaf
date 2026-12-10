@@ -11,7 +11,7 @@ func BenchmarkHistoryFlush10k(b *testing.B) {
 	old := ENABLE_HISTORY
 	ENABLE_HISTORY = true
 	b.Cleanup(func() { ENABLE_HISTORY = old })
-	cfg := histTestConfig(b.TempDir() + "/history")
+	cfg := histTestConfigV2(b.TempDir() + "/history")
 	cfg.BatchTimeout = 3600000 // the benchmark flushes itself
 	cfg.BatchSize = 100000
 	h, err := NewHistory(cfg, nil)
