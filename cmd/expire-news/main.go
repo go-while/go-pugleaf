@@ -49,6 +49,11 @@ func showUsageExamples() {
 	fmt.Println("                 (default: history entries are kept, so expired articles are still")
 	fmt.Println("                 rejected as duplicates when offered again). It also prunes the")
 	fmt.Println("                 remembered rejects older than the HistoryRejectDays setting")
+	fmt.Println("  -history-init: with -trim-history: create a new empty v3 history index although group")
+	fmt.Println("                 databases with articles exist; for one run only, then drop it. Only for")
+	fmt.Println("                 a deliberately empty history: convert a v2 index with history-rebuild")
+	fmt.Println("                 -v3-migrate; without a v2 index use history-rebuild -v3-migrate")
+	fmt.Println("                 -v3-migrate-from-groupdbs")
 	fmt.Println()
 	fmt.Println("Safety Features:")
 	fmt.Println("  - Always runs in dry-run mode first unless -force is specified")
@@ -93,6 +98,7 @@ func main() {
 		peerCutoff    = flag.Bool("peer-cutoff", false, "Expire using the configured peer intake age limit and sender timestamp")
 		prune         = flag.Bool("prune", false, "Remove oldest articles to respect max_articles limit per group")
 		trimHistory   = flag.Bool("trim-history", false, "Trim history one day after article deletion (default: keep history entries)")
+		historyInit   = flag.Bool("history-init", false, "with -trim-history: "+database.HistoryInitFlagUsage)
 		showHelp      = flag.Bool("help", false, "Show usage examples and exit")
 		dataDir       = flag.String("data", "./data", "Directory to store database files")
 	)
@@ -149,11 +155,16 @@ func main() {
 	if *trimHistory && *dryRun {
 		log.Printf("DRY RUN MODE: -trim-history has no effect")
 	}
+	if *historyInit && (!*trimHistory || *dryRun) {
+		log.Printf("WARNING: -history-init has no effect without -trim-history in live mode (the history index is not opened)")
+	}
 	if *trimHistory && !*dryRun {
 		history.ENABLE_HISTORY = true
 		hcfg := history.DefaultConfig()
 		hcfg.HistoryDir = filepath.Join(*dataDir, "history")
 		hcfg.BatchTimeout = 50 // milliseconds; due trims hold the group write lock until history flushes
+		hcfg.GroupDBs = db     // an empty history directory beside group DBs with articles is refused
+		hcfg.AllowInit = *historyInit
 		hist, err = history.NewHistory(hcfg, db.WG)
 		if err != nil {
 			log.Printf("Failed to open history: %v", err)

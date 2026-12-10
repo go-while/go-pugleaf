@@ -58,6 +58,9 @@ const (
 	opAdd    uint8 = 1
 	opRemove uint8 = 2
 	opReject uint8 = 3 // remember messageID as rejected (history_rejects.go)
+	// v3 key-level ops (maintenance): add/remove a location of key, no message-id (v3_writer.go)
+	opAddKey    uint8 = 4
+	opRemoveKey uint8 = 5
 )
 
 // historyOp is one queued write: add or remove groupID for messageID, or remember messageID
@@ -67,6 +70,7 @@ type historyOp struct {
 	messageID  string
 	groupID    int64
 	articleNum int64 // article number in groupID; 0 = unknown (plan xref-history)
+	key        int64 // v3 key of opAddKey/opRemoveKey
 }
 
 // Location is one place an article is stored: a main-DB newsgroup ID and the article
@@ -214,8 +218,8 @@ func NewHistory(cfg *HistoryConfig, mainWG *sync.WaitGroup) (*History, error) {
 		}
 	}
 
-	// Initialize database backend
-	if err := h.initDatabase(); err != nil {
+	// Initialize database backend: v2 or v3 by the directory (v3_open.go)
+	if err := h.openIndex(); err != nil {
 		return nil, fmt.Errorf("failed to initialize database: %w", err)
 	}
 
@@ -299,9 +303,9 @@ func (h *History) queueOp(op historyOp) bool {
 	}
 	h.opChan <- op
 	switch op.op {
-	case opAdd:
+	case opAdd, opAddKey:
 		h.stats.adds.Add(1)
-	case opRemove:
+	case opRemove, opRemoveKey:
 		h.stats.removes.Add(1)
 	case opReject:
 		h.stats.rejects.Add(1)
@@ -316,6 +320,9 @@ func (h *History) Exists(messageID string) (bool, error) {
 	}
 	if h.dbClosed.Load() {
 		return false, ErrHistoryClosed
+	}
+	if h.v3 != nil {
+		return h.v3Exists(messageID)
 	}
 	db, tableName, err := h.readDB(messageID)
 	if err != nil {
@@ -344,6 +351,9 @@ func (h *History) LookupGroups(messageID string) ([]int64, error) {
 	if h.dbClosed.Load() {
 		return nil, ErrHistoryClosed
 	}
+	if h.v3 != nil {
+		return h.v3LookupGroups(messageID)
+	}
 	db, tableName, err := h.readDB(messageID)
 	if err != nil {
 		return nil, err
@@ -371,6 +381,9 @@ func (h *History) LookupLocations(messageID string) ([]Location, error) {
 	}
 	if h.dbClosed.Load() {
 		return nil, ErrHistoryClosed
+	}
+	if h.v3 != nil {
+		return h.v3LookupLocations(messageID)
 	}
 	db, tableName, err := h.readDB(messageID)
 	if err != nil {
@@ -420,6 +433,9 @@ func (h *History) LookupLocationsBatch(messageIDs []string) (map[string][]Locati
 	}
 	if h.dbClosed.Load() {
 		return nil, ErrHistoryClosed
+	}
+	if h.v3 != nil {
+		return h.v3LookupLocationsBatch(messageIDs)
 	}
 	groups := make(map[historyShardTable][]string)
 	var shardTables [historyNumDBs][]historyShardTable // per database, tables in first appearance order
@@ -637,6 +653,7 @@ func (h *History) Close() error {
 		}
 		h.dbClosed.Store(true)
 		h.closeWriters()
+		closeV3Stmts(h.v3)
 		if h.db != nil {
 			err = h.db.Close()
 		}
@@ -724,13 +741,30 @@ func (h *History) checkpointAll() {
 	}
 }
 
-// flushBatch writes batch grouped by database file (op order kept within a file), files in parallel
+// flushBatch writes batch grouped by database file (op order kept within a file), files in
+// parallel (v3: flushV3), then releases its pending count and admission slots
 func (h *History) flushBatch(batch []historyOp) {
 	n := len(batch)
 	if n == 0 {
 		return
 	}
 	start := time.Now()
+	if h.v3 != nil {
+		h.flushV3(batch)
+	} else {
+		h.flushV2(batch)
+	}
+
+	h.stats.flushes.Add(1)
+	h.pending.Add(-int64(n))
+	h.releaseAdmission(n)
+	if HistoryDEBUG {
+		log.Printf("[HISTORY] flushBatch: %d ops took %v (pending=%d)", n, time.Since(start), h.pending.Load())
+	}
+}
+
+// flushV2 writes batch to the v2 files
+func (h *History) flushV2(batch []historyOp) {
 	var perFile [historyNumDBs][]routedOp
 	for _, op := range batch {
 		dbIndex, tableName, err := h.routeHash(op.messageID)
@@ -762,13 +796,6 @@ func (h *History) flushBatch(batch []historyOp) {
 		}(dbIndex, ops)
 	}
 	wg.Wait()
-
-	h.stats.flushes.Add(1)
-	h.pending.Add(-int64(n))
-	h.releaseAdmission(n)
-	if HistoryDEBUG {
-		log.Printf("[HISTORY] flushBatch: %d ops took %v (pending=%d)", n, time.Since(start), h.pending.Load())
-	}
 }
 
 // isBusyError reports SQLITE_BUSY / SQLITE_LOCKED

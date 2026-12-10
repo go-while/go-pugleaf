@@ -104,18 +104,53 @@ func TestToolsTestToNullTime(t *testing.T) {
 	}
 }
 
-func TestToolsTestDeleteArticlesTrimHistory(t *testing.T) {
-	g := toolsTestGroupDB(t)
+// toolsTestModes are the history index formats the trim and prune tests run against
+var toolsTestModes = []struct {
+	name string
+	v3   bool
+}{{"v2", false}, {"v3", true}}
 
+// toolsTestHistory opens an enabled history index in a temp dir: the v2 files, or a new v3
+// index (as with -history-init); closed via t.Cleanup.
+func toolsTestHistory(t *testing.T, v3 bool) *history.History {
+	t.Helper()
+	old := history.ENABLE_HISTORY
 	history.ENABLE_HISTORY = true
+	t.Cleanup(func() { history.ENABLE_HISTORY = old })
 	cfg := history.DefaultConfig()
 	cfg.HistoryDir = t.TempDir()
 	cfg.BatchTimeout = 50
+	cfg.MaxConnections = 4
+	if v3 {
+		cfg.AllowInit = true
+	} else {
+		cfg.Format = history.HistoryFormatV2
+	}
 	h, err := history.NewHistory(cfg, nil)
 	if err != nil {
 		t.Fatalf("NewHistory: %v", err)
 	}
-	defer h.Close()
+	t.Cleanup(func() {
+		if err := h.Close(); err != nil {
+			t.Errorf("history close: %v", err)
+		}
+	})
+	if h.IsV3() != v3 {
+		t.Fatalf("history IsV3 = %v, want %v", h.IsV3(), v3)
+	}
+	return h
+}
+
+// TestToolsTestDeleteArticlesTrimHistory runs the -trim-history path against a v2 and a v3 index.
+func TestToolsTestDeleteArticlesTrimHistory(t *testing.T) {
+	for _, m := range toolsTestModes {
+		t.Run(m.name, func(t *testing.T) { toolsTestDeleteArticlesTrimHistory(t, m.v3) })
+	}
+}
+
+func toolsTestDeleteArticlesTrimHistory(t *testing.T, v3 bool) {
+	g := toolsTestGroupDB(t)
+	h := toolsTestHistory(t, v3)
 
 	const groupID, otherGroupID = 7, 9
 	for i, mid := range []string{"<1@test>", "<2@test>", "<3@test>", "<4@test>", "<5@test>"} {

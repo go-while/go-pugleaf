@@ -103,7 +103,7 @@ func TestArticleAdmissionReturnsCanceledSlots(t *testing.T) {
 
 func TestArticleAdmissionReturnsSlotsOnFlushFailure(t *testing.T) {
 	histTestEnable(t, true)
-	cfg := histTestConfig(filepath.Join(t.TempDir(), "history"))
+	cfg := histTestConfigV2(filepath.Join(t.TempDir(), "history"))
 	cfg.BatchSize = 1
 	h, err := NewHistory(cfg, nil)
 	if err != nil {

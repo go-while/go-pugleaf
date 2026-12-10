@@ -102,6 +102,12 @@ var (
 	HistoryPageCacheMB int = 0
 	HistoryMmapMB      int = 0
 
+	// HistoryAllowInit is passed to the history index as HistoryConfig.AllowInit by
+	// NewProcessorE (-history-init, database.HistoryInitFlagUsage): an empty history directory
+	// becomes a new v3 index even when group databases with articles exist. Set it before
+	// NewProcessorE.
+	HistoryAllowInit bool = false
+
 	// Global Batch Queue (proc_DLArt.go)
 	Batch = NewBatchQueue()
 )
@@ -118,9 +124,11 @@ func NewBatchQueue() *BatchQueue {
 }
 
 // HistoryConfigFor returns the history configuration NewProcessorE opens the history index
-// with: <dataDir>/history, the hardcoded values, and HistoryPageCacheMB / HistoryMmapMB as
-// they are at the call. Tests that build their own processor (no DNS check) use it too.
-func HistoryConfigFor(dataDir string, useShortHashLen int) *history.HistoryConfig {
+// with: <dataDir>/history, the hardcoded values, HistoryPageCacheMB / HistoryMmapMB /
+// HistoryAllowInit as they are at the call, and groupDBs as the group database check of an
+// empty history directory (NewProcessorE passes its *database.Database; nil = unchecked, plan
+// history-v3 section 7). Tests that build their own processor (no DNS check) use it too.
+func HistoryConfigFor(dataDir string, useShortHashLen int, groupDBs history.GroupDBChecker) *history.HistoryConfig {
 	return &history.HistoryConfig{
 		HistoryDir:      filepath.Join(dataDir, "history"),
 		CacheExpires:    60,                   // HARDCODED
@@ -130,6 +138,8 @@ func HistoryConfigFor(dataDir string, useShortHashLen int) *history.HistoryConfi
 		UseShortHashLen: useShortHashLen,      // Use the configurable short hash length
 		PageCacheMB:     HistoryPageCacheMB,   // 0 = default
 		MmapMB:          HistoryMmapMB,        // 0 = default
+		AllowInit:       HistoryAllowInit,     // -history-init
+		GroupDBs:        groupDBs,             // an empty history directory beside group DBs with articles is refused
 	}
 }
 
@@ -154,7 +164,7 @@ func NewProcessorE(db *database.Database, nntpPool *nntp.Pool, useShortHashLen i
 	}
 
 	// Initialize history system with 16-DB sharding
-	hist, err := history.NewHistory(HistoryConfigFor(db.GetDataDir(), useShortHashLen), db.WG)
+	hist, err := history.NewHistory(HistoryConfigFor(db.GetDataDir(), useShortHashLen, db), db.WG)
 	if err != nil {
 		return nil, fmt.Errorf("history init: %w", err)
 	}
