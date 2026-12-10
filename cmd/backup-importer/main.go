@@ -36,9 +36,9 @@ func main() {
 	flag.Usage = func() {
 		fmt.Fprint(os.Stderr, `Usage: backup-importer -backup DIR -data DIR [-groups LIST]
   Copies the articles of the backup's groups (its newsgroups table) that the installed data directory
-  does not have (by message-id); a group it does not have is created (active, posting allowed). Running
-  it again copies nothing twice, but brings back articles expired or deleted in the installed group
-  since. The backup must not change meanwhile. No threads and no history are written: run recover-db
+  does not have (by message-id); a group it does not have is created (active, posting allowed). Each
+  copied backup group database is listed in DATA/backup-import.db and skipped by later runs (delete its
+  row to copy it again). The backup must not change meanwhile. No threads and no history are written: run recover-db
   -group G -rebuild-threads for each group afterwards, and history-rebuild if the history index is used.
 `)
 		flag.PrintDefaults()
@@ -90,10 +90,26 @@ func run(backupDir, dataDir, groupsFlag string) (err error) {
 			err = cerr
 		}
 	}()
+	done, err := sql.Open("sqlite3", filepath.Join(dataDir, "backup-import.db"))
+	if err != nil {
+		return err
+	}
+	defer done.Close()
+	if _, err := done.Exec("CREATE TABLE IF NOT EXISTS imported (file TEXT PRIMARY KEY, at DATETIME DEFAULT CURRENT_TIMESTAMP)"); err != nil {
+		return err
+	}
 	failed := 0
 	for _, g := range groups {
-		name := g[0]
+		name, file := g[0], database.GroupDBFile(backupDir, g[0])
 		if !selected(name, groupsFlag) {
+			continue
+		}
+		var seen int
+		if err := done.QueryRow("SELECT COUNT(*) FROM imported WHERE file = ?", file).Scan(&seen); err != nil {
+			return err
+		}
+		if seen > 0 {
+			log.Printf("[BACKUP-IMPORT] '%s' skipped: %s imported before", name, file)
 			continue
 		}
 		n, err := copyGroup(db, backupDir, name, g[1])
@@ -101,6 +117,9 @@ func run(backupDir, dataDir, groupsFlag string) (err error) {
 			log.Printf("[BACKUP-IMPORT] '%s' failed: %v", name, err)
 			failed++
 			continue
+		}
+		if _, err := done.Exec("INSERT INTO imported (file) VALUES (?)", file); err != nil {
+			return err
 		}
 		log.Printf("[BACKUP-IMPORT] '%s': %d articles copied", name, n)
 	}
