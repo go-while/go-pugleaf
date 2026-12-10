@@ -165,12 +165,13 @@ func main() {
 		dataDir             = flag.String("data", "./data", "Data directory to open (the write modes require it given explicitly)")
 		scanOutOfOrderCheck = flag.Bool("scan-out-of-order-overview", false, "Scan newsgroups for articles with out-of-order date_sent values")
 		reorderByDateSent   = flag.Bool("reorder-by-datesent", false, "Reorder all articles by date_sent and write to new database file with .new extension")
-		force               = flag.Bool("force", false, "Required, together with an explicit -data (or the deprecated -db), by the write modes -repair, -rebuild-threads, -rewritedates, -reorder-by-datesent, -convert-pagesize")
+		force               = flag.Bool("force", false, "Required, together with an explicit -data (or the deprecated -db), by the write modes -repair, -rebuild-threads, -rewritedates, -reorder-by-datesent, -convert-pagesize; turns the -merge-case-variants dry run into the merge")
 		convertPageSize     = flag.Bool("convert-pagesize", false, "Rewrite the group databases of -group with the page size -sqlite-page-size (VACUUM; needs up to about twice the file size in extra disk space while it runs) and exit; a database another process has open is skipped (stop the web, NNTP server, fetcher and importers first)")
 		pageSize            = flag.Int("sqlite-page-size", database.DefaultSQLitePageSize, "SQLite page size for -convert-pagesize and for group databases created by this run (a power of two, 4096-65536)")
 		convertMaxMB        = flag.Int("convert-pagesize-max-mb", 0, "With -convert-pagesize: leave group databases larger than this many MiB as they are (0 = no limit)")
 		convertMinMB        = flag.Int("convert-pagesize-min-mb", database.DefaultConvertPageSizeMinMB, "With -convert-pagesize: leave group databases smaller than this many MiB as they are, only counted (0 = no minimum): a small database grows with large pages")
 		convertLargestFirst = flag.Bool("convert-largest-first", false, "With -convert-pagesize: convert the largest group databases first")
+		mergeCaseVariants   = flag.Bool("merge-case-variants", false, "List newsgroups whose names differ only in case (-group: $all, prefix* or a name, compared lowercased; needs an explicit -data); with -force merge each into its lowercase spelling (created if missing, active if any spelling was): articles copied (message-ids it has are skipped, its rows without a body filled), history re-pointed, threads rebuilt, section/favorite/post_queue rows moved, then the variant's database files and newsgroups row removed; its spam list rows and user spam flags are dropped (the articles keep their spam/hide counters). No backup: snapshot first; after a crash run it again. Stop every writer first (importers, fetcher, web server, NNTP server: a post or feed article that reaches a variant after its copy is deleted with it) and do not run expire-news during the merge; start them again afterwards")
 	)
 	flag.Parse()
 
@@ -218,6 +219,19 @@ func main() {
 	if *convertPageSize {
 		modes = append(modes, "-convert-pagesize")
 	}
+	if *mergeCaseVariants {
+		if len(modes) > 0 || *parseDates || *scanOutOfOrderCheck {
+			fmt.Fprintf(os.Stderr, "Error: -merge-case-variants is a mode of its own: no other mode with it\n")
+			os.Exit(2)
+		}
+		if !(dbSet || dataSet) {
+			fmt.Fprintf(os.Stderr, "Error: -merge-case-variants needs an explicit -data <dir>, also to list\n")
+			os.Exit(2)
+		}
+		if *force {
+			modes = append(modes, "-merge-case-variants") // without -force it only lists
+		}
+	}
 	if len(modes) > 0 && (!(dbSet || dataSet) || !*force) {
 		fmt.Fprintf(os.Stderr, "Refusing write modes %s on data directory '%s'\n", strings.Join(modes, " "), resolvedDataDir)
 		fmt.Fprintf(os.Stderr, "The write modes require an explicit -data <dir> (or the deprecated -db) and -force; nothing was opened or changed.\n")
@@ -242,6 +256,9 @@ func main() {
 	db, err := database.OpenDatabase(dbConfig)
 	if err != nil {
 		log.Fatalf("Failed to initialize database: %v", err)
+	}
+	if *mergeCaseVariants {
+		recoverExit(db, runCaseMergeMode(db, resolvedDataDir, *newsgroup, *force, *verbose))
 	}
 	var newsgroups []*models.Newsgroup
 	isWildcard := strings.HasSuffix(*newsgroup, "*")
