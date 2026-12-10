@@ -52,7 +52,8 @@ type TrimStats struct {
 	RowsScanned    int64
 	GroupRefs      int64
 	Removed        int64
-	GroupsMissing  int64 // refs to a group ID not in the main DB (or without group DB file)
+	GroupsMissing  int64 // refs to a group ID not in the main DB
+	GroupsSkipped  int64 // groups in the main DB without a readable group DB file: their refs are kept
 	ArticleMissing int64 // refs where the group DB does not have the article
 	RejectsSkipped int64 // remembered rejects ("r<unixday>"): no location, left to the reject prune
 	Errors         int64
@@ -89,6 +90,8 @@ func main() {
 		useShortHashLen  = flag.Int("useshorthashlen", 7, "No effect since Nov 2025 (history stores full message-ids), accepted for compatibility")
 		pprofAddr        = flag.String("pprof", "", "pprof HTTP server address, loopback only (e.g. 'localhost:6060'; ':6060' means 127.0.0.1:6060)")
 		dataDir          = flag.String("data", "./data", "Directory to store database files")
+		convertPageSize  = flag.Bool("convert-pagesize", false, "Only rewrite the 16 history database files with the page size -history-page-size (VACUUM, one file at a time, up to about twice its size in extra disk space while it runs) and exit; stop every go-pugleaf process first (a file still open elsewhere is skipped)")
+		histPageSize     = flag.Int("history-page-size", history.DefaultShardPageSize, "SQLite page size for -convert-pagesize and for history files created by this run (a power of two, 4096-65536)")
 	)
 	flag.Parse()
 	flag.Visit(func(f *flag.Flag) {
@@ -99,14 +102,18 @@ func main() {
 	})
 
 	modes := 0
-	for _, m := range []bool{*validateOnly, *analyzeOnly, *trim} {
+	for _, m := range []bool{*validateOnly, *analyzeOnly, *trim, *convertPageSize} {
 		if m {
 			modes++
 		}
 	}
 	if modes > 1 {
-		log.Fatalf("Only one of -validate-only, -analyze-only, -trim can be used")
+		log.Fatalf("Only one of -validate-only, -analyze-only, -trim, -convert-pagesize can be used")
 	}
+	if !database.ValidSQLitePageSize(*histPageSize) {
+		log.Fatalf("-history-page-size %d: not a power of two in %d-%d", *histPageSize, database.MinSQLitePageSize, database.MaxSQLitePageSize)
+	}
+	history.NewShardPageSize = *histPageSize // page size of history files a rebuild creates
 	if *batchSize <= 0 {
 		log.Fatalf("-batch-size must be > 0")
 	}
@@ -141,6 +148,8 @@ func main() {
 		fmt.Printf("  Mode:           validate (read-only)\n")
 	case *trim:
 		fmt.Printf("  Mode:           trim\n")
+	case *convertPageSize:
+		fmt.Printf("  Mode:           convert page size to %d\n", *histPageSize)
 	default:
 		fmt.Printf("  Mode:           rebuild (restart=%t)\n", *restart)
 	}
@@ -159,18 +168,46 @@ func main() {
 		return
 	}
 
+	// convert works on the history files directly, no main DB needed
+	if *convertPageSize {
+		if !history.DirExists(historyDir) {
+			log.Fatalf("History directory %s does not exist, nothing to convert", historyDir)
+		}
+		// SQLite's process-wide temp directory (the VACUUM copy), set before the first connection
+		if err := database.SetSQLiteTempDir(historyDir); err != nil {
+			log.Fatalf("-convert-pagesize: %v", err)
+		}
+		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+		notConverted := convertHistoryPageSize(ctx, historyDir, *histPageSize)
+		stop()
+		if notConverted > 0 {
+			os.Exit(1)
+		}
+		return
+	}
+
 	if (*validateOnly || *trim) && !history.DirExists(historyDir) {
 		log.Fatalf("History directory %s does not exist, nothing to validate/trim", historyDir)
 	}
 
+	if *trim {
+		if err := checkTrimPaths(*dataDir); err != nil {
+			log.Fatal(err)
+		}
+	}
 	database.NO_CACHE_BOOT = true // prevents booting caches
 	dbConfig := database.DefaultDBConfig()
 	dbConfig.DataDir = *dataDir
+	dbConfig.RequireExistingMainDB = *trim
 	db, err := database.OpenDatabase(dbConfig)
 	if err != nil {
 		log.Fatalf("Failed to initialize database: %v", err)
 	}
 
+	if *trim && db.MainDBGetAllNewsgroupsCount() == 0 {
+		shutdownDatabase(db)
+		log.Fatal("[TRIM] refusing to trim without a readable, non-empty group catalog")
+	}
 	history.ENABLE_HISTORY = true
 	hcfg := history.DefaultConfig()
 	hcfg.HistoryDir = historyDir
@@ -509,6 +546,7 @@ func parseTrimToken(token string) (groupID, articleNum int64, err error) {
 type trimGroupInfo struct {
 	name   string
 	usable bool // group exists in the main DB and has a group DB file
+	skip   bool // group exists in the main DB but its group DB file is missing or unreadable: keep its refs
 }
 
 // runTrim sweeps every history row and removes group IDs whose article is gone from the group DB
@@ -519,6 +557,16 @@ func runTrim(ctx context.Context, db *database.Database, h historyIndex, dataDir
 	numDBs, tablesPerDB, _ := history.GetShardConfig(history.SHARD_16_256)
 	groupCache := make(map[int64]*trimGroupInfo)
 	lastReport := time.Now()
+	defer func() {
+		for _, info := range groupCache {
+			if info.skip {
+				ts.GroupsSkipped++
+			}
+		}
+		if ts.GroupsSkipped > 0 {
+			log.Printf("[TRIM] skipped %d group(s) without a readable group DB file: their history refs are kept", ts.GroupsSkipped)
+		}
+	}()
 
 	for dbIndex := 0; dbIndex < numDBs; dbIndex++ {
 		path := historyFilePath(historyDir, dbIndex)
@@ -616,6 +664,9 @@ func trimTable(ctx context.Context, db *database.Database, h historyIndex, rodb 
 					ts.Errors++
 					continue
 				}
+				if info.skip {
+					continue
+				}
 				if !info.usable {
 					ts.GroupsMissing++
 					h.RemoveArticleAt(r.messageID, groupID, articleNum)
@@ -645,8 +696,38 @@ func trimTable(ctx context.Context, db *database.Database, h historyIndex, rodb 
 	}
 }
 
-// resolveTrimGroup resolves (and caches) a group ID. A group that is not in the main DB or has no
-// group DB file is not usable: none of its articles exist. Other lookup errors are returned (no removal).
+// checkTrimPaths rejects incomplete data roots before opening any databases.
+func checkTrimPaths(dataDir string) error {
+	catalog := filepath.Join(dataDir, "cfg", "pugleaf.sq3")
+	info, err := os.Stat(catalog)
+	if err != nil {
+		return fmt.Errorf("[TRIM] cannot access group catalog: %w", err)
+	}
+	if !info.Mode().IsRegular() || info.Size() == 0 {
+		return fmt.Errorf("[TRIM] %s must be a non-empty group catalog", catalog)
+	}
+	groups := filepath.Join(dataDir, "db")
+	info, err = os.Stat(groups)
+	if err != nil {
+		return fmt.Errorf("[TRIM] cannot access group database directory: %w", err)
+	}
+	if !info.IsDir() {
+		return fmt.Errorf("[TRIM] %s must be a group database directory", groups)
+	}
+	dir, err := os.Open(groups)
+	if err != nil {
+		return fmt.Errorf("[TRIM] cannot open group database directory: %w", err)
+	}
+	defer dir.Close()
+	if _, err := dir.Readdirnames(1); err != nil {
+		return fmt.Errorf("[TRIM] cannot trim with an empty or unreadable group database directory %s: %w", groups, err)
+	}
+	return nil
+}
+
+// resolveTrimGroup resolves (and caches) a group ID. A group that is not in the main DB is not
+// usable: none of its articles exist. A group in the main DB whose group DB file is missing or
+// unreadable is skipped (its refs are kept). Other lookup errors are returned (no removal).
 func resolveTrimGroup(db *database.Database, dataDir string, groupID int64, cache map[int64]*trimGroupInfo) (*trimGroupInfo, error) {
 	if info, ok := cache[groupID]; ok {
 		return info, nil
@@ -661,14 +742,33 @@ func resolveTrimGroup(db *database.Database, dataDir string, groupID int64, cach
 	default:
 		info.name = ng.Name
 		database.NewsgroupDBsIDcache.SetNewsgroupNameByID(groupID, ng.Name)
-		if database.FileExists(groupDBFilePath(dataDir, ng.Name)) {
-			info.usable = true
+		path := groupDBFilePath(dataDir, ng.Name)
+		if err := checkGroupDBFile(path); err != nil {
+			log.Printf("[TRIM] group '%s' (id=%d) has no readable group DB file (%v): keeping its history refs", ng.Name, groupID, err)
+			info.skip = true
 		} else {
-			log.Printf("[TRIM] group '%s' (id=%d) has no group DB file: removing its history refs", ng.Name, groupID)
+			info.usable = true
 		}
 	}
 	cache[groupID] = info
 	return info, nil
+}
+
+// checkGroupDBFile reports why the group DB file at path cannot be used by -trim: missing,
+// not a regular file, or not readable (the file is opened and closed again).
+func checkGroupDBFile(path string) error {
+	fi, err := os.Stat(path)
+	if err != nil {
+		return err
+	}
+	if !fi.Mode().IsRegular() {
+		return fmt.Errorf("not a regular file")
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	return f.Close()
 }
 
 // articleExistsInGroup is like GroupDB.LookupMsgIdInArticlesDB (the old ExistsMsgIdInArticlesDB is gone), but returns query errors
@@ -739,6 +839,7 @@ func (ts *TrimStats) PrintFinal(interrupted bool) {
 	fmt.Printf("History Rows Scanned: %d\n", ts.RowsScanned)
 	fmt.Printf("Group References:     %d\n", ts.GroupRefs)
 	fmt.Printf("Removed References:   %d (group gone: %d, article gone: %d)\n", ts.Removed, ts.GroupsMissing, ts.ArticleMissing)
+	fmt.Printf("Groups Skipped:       %d (no readable group DB file, refs kept)\n", ts.GroupsSkipped)
 	fmt.Printf("Rejects Skipped:      %d\n", ts.RejectsSkipped)
 	fmt.Printf("Errors:               %d\n", ts.Errors)
 	fmt.Printf("Scan Time:            %v (without final flush)\n", ts.EndTime.Sub(ts.StartTime).Truncate(time.Millisecond))

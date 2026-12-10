@@ -2,12 +2,113 @@ package history
 
 import (
 	"database/sql"
+	"database/sql/driver"
+	"errors"
 	"fmt"
 	"log"
+	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"time"
+
+	"github.com/mattn/go-sqlite3"
 )
+
+// DefaultShardPageSize is the default page size of new history database files (plan
+// sqlite-pagesize-64k): 16 KiB pages were the fastest for the history workload on a ZFS
+// dataset with recordsize 64K (measured 2026-11-29; the page size matters little there). The
+// cache settings are in KiB, so they do not depend on it. The group and main databases have
+// their own default (database.DefaultSQLitePageSize).
+const DefaultShardPageSize = 16384
+
+// WALAutoCheckpointBytes is the WAL size after which SQLite checkpoints a group database or a
+// history file: wal_autocheckpoint is a page count, so SetWALAutoCheckpoint divides this by
+// the page size of the opened file (old 4 KiB and new larger-page files coexist). 8 MiB is the
+// former 2000 pages of 4 KiB. internal/database uses it for the group databases.
+const WALAutoCheckpointBytes = 8 << 20
+
+// WALCheckpointPages is the wal_autocheckpoint page count for a WAL of bytes with pageSize
+// (at least 1; a page size <= 0 counts as 4096).
+func WALCheckpointPages(bytes int64, pageSize int) int64 {
+	if pageSize <= 0 {
+		pageSize = 4096
+	}
+	pages := bytes / int64(pageSize)
+	if pages < 1 {
+		pages = 1
+	}
+	return pages
+}
+
+// SetWALAutoCheckpoint sets PRAGMA wal_autocheckpoint on conn to bytes divided by the page
+// size of the opened file and returns the page count. Call it after the file is open in WAL
+// mode (a new file has its page size by then).
+func SetWALAutoCheckpoint(conn *sqlite3.SQLiteConn, bytes int64) (int64, error) {
+	rows, err := conn.Query("PRAGMA page_size", nil)
+	if err != nil {
+		return 0, fmt.Errorf("read page size: %w", err)
+	}
+	dest := make([]driver.Value, 1)
+	err = rows.Next(dest)
+	if cerr := rows.Close(); err == nil && cerr != nil {
+		err = cerr
+	}
+	if err != nil {
+		return 0, fmt.Errorf("read page size: %w", err)
+	}
+	ps, ok := dest[0].(int64)
+	if !ok {
+		return 0, fmt.Errorf("read page size: unexpected value %v", dest[0])
+	}
+	pages := WALCheckpointPages(bytes, int(ps))
+	if _, err := conn.Exec(fmt.Sprintf("PRAGMA wal_autocheckpoint = %d", pages), nil); err != nil {
+		return 0, fmt.Errorf("wal_autocheckpoint %d: %w", pages, err)
+	}
+	return pages, nil
+}
+
+// NewShardPageSize is the page size of a history database file created while
+// ShardConfig.PageSize / HistoryConfig.PageSize is 0. Tools set it from -history-page-size
+// before the history opens.
+var NewShardPageSize = DefaultShardPageSize
+
+// validPageSize reports whether n is a SQLite page size the tools accept (4096-65536, power
+// of two; the same rule as database.ValidSQLitePageSize).
+func validPageSize(n int) bool {
+	return n >= 4096 && n <= 65536 && n&(n-1) == 0
+}
+
+// createShardFile creates the history database file at path with pageSize when it does not
+// exist yet: page_size must be set before the WAL switch writes page 1, and the pool DSN
+// switches to WAL before any ConnectHook runs. An existing file is left alone.
+func createShardFile(path string, pageSize int) error {
+	if _, err := os.Stat(path); err == nil || !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	if !validPageSize(pageSize) {
+		pageSize = NewShardPageSize
+		if !validPageSize(pageSize) {
+			pageSize = DefaultShardPageSize
+		}
+	}
+	db, err := sql.Open("sqlite3", path)
+	if err != nil {
+		return err
+	}
+	defer db.Close()
+	if _, err := db.Exec(fmt.Sprintf("PRAGMA page_size = %d", pageSize)); err != nil {
+		return fmt.Errorf("page_size %d: %w", pageSize, err)
+	}
+	var mode string
+	if err := db.QueryRow("PRAGMA journal_mode = WAL").Scan(&mode); err != nil {
+		return fmt.Errorf("journal_mode WAL: %w", err)
+	}
+	if !strings.EqualFold(mode, "wal") {
+		return fmt.Errorf("journal_mode is %q, want wal", mode)
+	}
+	return db.Close()
+}
 
 // SQLite3DB represents a SQLite database connection pool
 type SQLite3DB struct {
@@ -49,6 +150,7 @@ type ShardConfig struct {
 	Timeout      int64  // Idle connection timeout in seconds
 	CacheKiB     int    // SQLite page cache per connection in KiB (0 = historyDefaultCacheKiB)
 	MmapBytes    int64  // PRAGMA mmap_size per connection in bytes (0 = historyDefaultMmapBytes)
+	PageSize     int    // page size of a database file created now (0 = NewShardPageSize)
 }
 
 // GetShardConfig returns the configuration for a given shard mode
@@ -130,8 +232,13 @@ func NewSQLite3ShardedDB(config *ShardConfig, createTables bool) (*SQLite3Sharde
 
 	// Initialize database pools
 	for i := 0; i < numDBs; i++ {
+		dbPath := filepath.Join(config.BaseDir, fmt.Sprintf("hashdb_%x.sqlite3", i))
+		if err := createShardFile(dbPath, config.PageSize); err != nil {
+			s.Close()
+			return nil, fmt.Errorf("failed to create database file %s: %v", dbPath, err)
+		}
 		opts := &SQLite3Opts{
-			dbPath:    filepath.Join(config.BaseDir, fmt.Sprintf("hashdb_%x.sqlite3", i)),
+			dbPath:    dbPath,
 			params:    historyDSNParams(config.CacheKiB),
 			maxOpen:   config.MaxOpenPerDB,
 			initOpen:  config.MaxOpenPerDB, // keep connections (and their settings) around

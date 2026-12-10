@@ -11,6 +11,8 @@ import (
 	"net/textproto"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/go-while/go-pugleaf/internal/common"
@@ -47,6 +49,32 @@ var ErrResponseTooLarge = errors.New("nntp: response too large")
 // login from any other failure (plan fetcher-hostile-peer).
 func authRequiredErr(cmd string, code int, message string) error {
 	return fmt.Errorf("%w: %s: %d %s", ErrAuthRequired, cmd, code, strings.TrimSpace(message))
+}
+
+// ErrStrayReply: server data sat unread after the last reply when an XOVER or XHDR was about
+// to start (selectGroupFor). The connection is out of step with its replies; nothing was sent
+// and the pool closes it.
+var ErrStrayReply = errors.New("nntp: stray reply lines on the connection")
+
+// ErrWrongGroup: in the fetcher's listing (Pool.XHdrFetchRangeStats) the 211 to GROUP named
+// another group than the one asked for (a name that differs only in case is accepted). An
+// XHDR under that selection would list the other group, and an empty answer would let the
+// fetcher pass the numbers of the requested one. The pool closes the connection.
+//
+// Behaviour change (fetcher-empty-gap): a provider that answers GROUP with another group's
+// name (an alias, a renamed or canonical name) now fails the fetcher's listing of that group
+// with ErrWrongGroup on every run, so the group is not fetched from that provider until its
+// name is fixed in the routing or on the provider; before, its counts were used and XHDR ran
+// under whatever the provider had selected.
+var ErrWrongGroup = errors.New("nntp: GROUP selected another group")
+
+// selectedIs reports whether the group selected on c is groupName: remembered after a 211
+// with exactly that name, or the last 211 named it in another case (RFC 3977 names are
+// case-sensitive, but some providers echo another case; selectedAs). selectedAs is cleared
+// wherever selected is, so a connection without a known selection never matches. The caller
+// holds c.mux.
+func (c *BackendConn) selectedIs(groupName string) bool {
+	return (c.selected != nil && c.selected.Name == groupName) || strings.EqualFold(c.selectedAs, groupName)
 }
 
 // ErrNoArticlesInRange is wrapped into the XOver error when the server answers
@@ -109,6 +137,11 @@ func (c *BackendConn) GetArticle(messageID *string, bulkmode bool) (*models.Arti
 	}
 
 	c.lastUsed = time.Now()
+	// the whole exchange is bounded, not only each Read (BackendConfig.ArticleDeadline)
+	if d, dc := c.Backend.ArticleDeadline(), c.dconn; d > 0 && dc != nil {
+		dc.setHardDeadline(time.Now().Add(d))
+		defer dc.setHardDeadline(time.Time{})
+	}
 	id, err := c.sendCmd("ARTICLE %s", *messageID)
 	if err != nil {
 		return nil, fmt.Errorf("failed to send ARTICLE '%s' command: %w", *messageID, err)
@@ -318,7 +351,9 @@ func (c *BackendConn) ListGroups() ([]GroupInfo, error) {
 	return groups, nil
 }
 
-// SelectGroup selects a newsgroup for operation
+// SelectGroup selects a newsgroup for operation. It always sends GROUP: the caller asks for
+// the group's current counts (the fetcher's check of a group). Commands that only need the
+// group selected use selectGroupFor, which reuses the connection's selected group.
 func (c *BackendConn) SelectGroup(groupName string) (*GroupInfo, int, error) {
 	if err := validGroupArg(groupName); err != nil {
 		return nil, 0, err
@@ -329,6 +364,99 @@ func (c *BackendConn) SelectGroup(groupName string) (*GroupInfo, int, error) {
 	if !c.IsConnected() {
 		return nil, 0, fmt.Errorf("not connected")
 	}
+	return c.selectGroupLocked(groupName)
+}
+
+// selectGroupFor makes groupName the selected group of this connection for a command on
+// article numbers up to need. It sends GROUP only when the connection has another group (or
+// none) selected, or when need lies above the Last of the connection's last GROUP of that
+// group (articles may have arrived since: a server answers for the numbers it knew at GROUP
+// time, and xhdrStreamedBatch refuses a range above Last). Otherwise it returns a copy of
+// the remembered GroupInfo with code 211 and sends nothing: a stream of XHDR or XOVER windows
+// on one connection selects the group once, not once per window.
+func (c *BackendConn) selectGroupFor(groupName string, need int64) (*GroupInfo, int, error) {
+	if err := validGroupArg(groupName); err != nil {
+		return nil, 0, err
+	}
+	c.mux.Lock()
+	defer c.mux.Unlock()
+
+	if !c.IsConnected() {
+		return nil, 0, fmt.Errorf("not connected")
+	}
+	if n := c.unreadReplyBytes(); n > 0 {
+		// The last reply had more lines than its command allows (a broken server: a 423
+		// and then a "221 ..." line and a "."). The next status read on this connection
+		// would be one of those lines: a reused selection would let the next XHDR take
+		// them as an empty success. Nothing more is sent; the caller closes it.
+		c.selected = nil
+		c.selectedAs = ""
+		return nil, 0, fmt.Errorf("%w: %d unread bytes after the last reply before GROUP %s", ErrStrayReply, n, groupName)
+	}
+	if gi := c.selected; gi != nil && gi.Name == groupName && need <= gi.Last {
+		c.lastUsed = time.Now()
+		cp := *gi
+		return &cp, 211, nil
+	}
+	return c.selectGroupLocked(groupName)
+}
+
+// forgetGroup clears the connection's selected group: the next command that needs a group
+// sends GROUP again. Callers must not hold c.mux.
+func (c *BackendConn) forgetGroup() {
+	c.mux.Lock()
+	c.selected = nil
+	c.selectedAs = ""
+	c.mux.Unlock()
+}
+
+// settleGroup is deferred by XOVER/XHDR after their group is selected: it forgets the
+// selected group when the command failed (keepsGroup) or panicked. A panic leaves the named
+// error nil, so it is recovered here, the selection is cleared and the panic goes on
+// unchanged (xhdrStreamed turns it into an error further up; elsewhere it stays a crash).
+func (c *BackendConn) settleGroup(err *error) {
+	if r := recover(); r != nil {
+		c.forgetGroup()
+		panic(r)
+	}
+	if !keepsGroup(*err) {
+		c.forgetGroup()
+	}
+}
+
+// keepsGroup reports whether the connection's selected group stays known after an XOVER or
+// XHDR that needed it returned err: only on success. Every error forgets it, a 423 as well
+// (round-2 finding A): a broken server may follow a 423 with lines no 423 has, written later
+// in a second segment, which neither Put nor selectGroupFor sees in the buffer yet. Without
+// the remembered selection the next XOVER/XHDR on the connection sends GROUP first, and the
+// stray line read as its reply fails the 211 check instead of passing as an empty 221/224.
+// A 423 thus costs one GROUP more (an empty window of the date search, a re-ask of the XHDR
+// stream that finds nothing). Commands by message-id do not touch the selection (see
+// BackendConn.selected).
+//
+// Accepted (council round 2): stray data after a complete 221/224 reply (after its
+// terminator) that arrives in a later segment is caught only by the buffer checks of Put and
+// selectGroupFor; before the remembered selection, the GROUP in front of every window
+// caught it too.
+func keepsGroup(err error) bool {
+	return err == nil
+}
+
+// selectGroupLocked sends GROUP and remembers the answer as the connection's selected group;
+// on any failure the selected group is cleared. A 211 that names another group than the one
+// asked for (compared exactly: RFC 3977 newsgroup names are case-sensitive) still returns its
+// counts as before, but is not remembered: the next XOVER/XHDR sends GROUP again. The caller
+// holds c.mux.
+func (c *BackendConn) selectGroupLocked(groupName string) (gi *GroupInfo, code int, err error) {
+	c.selected = nil // until a 211 is parsed: a failed or unreadable GROUP leaves it unknown
+	c.selectedAs = ""
+	remember := false
+	defer func() {
+		if remember && err == nil && gi != nil {
+			cp := *gi
+			c.selected = &cp
+		}
+	}()
 
 	c.lastUsed = time.Now()
 
@@ -374,6 +502,13 @@ func (c *BackendConn) SelectGroup(groupName string) (*GroupInfo, int, error) {
 
 	//log.Printf("Selected group '%s' with %d articles (range: %d-%d)", groupName, count, first, last)
 
+	c.selectedAs = parts[3]
+	if parts[3] == groupName {
+		remember = true
+	} else {
+		logGroupNameMismatch(c.Backend.providerLabel(), groupName, parts[3])
+	}
+
 	return &GroupInfo{
 		Name:  groupName,
 		Count: count,
@@ -383,10 +518,39 @@ func (c *BackendConn) SelectGroup(groupName string) (*GroupInfo, int, error) {
 	}, code, nil
 }
 
+// groupMismatchLogged holds "provider\x00group" of the 211 replies with another group name
+// that were logged already (once per provider and group); groupMismatchLogCap bounds it.
+var (
+	groupMismatchLogged sync.Map
+	groupMismatchCount  atomic.Int64
+)
+
+const groupMismatchLogCap = 1000
+
+// logGroupNameMismatch logs, once per provider and group (at most groupMismatchLogCap
+// groups), that a GROUP reply named another group than the one asked for.
+func logGroupNameMismatch(provider, asked, answered string) {
+	if groupMismatchCount.Load() >= groupMismatchLogCap {
+		return // the cap bounds the map as well
+	}
+	if _, seen := groupMismatchLogged.LoadOrStore(provider+"\x00"+asked, struct{}{}); seen {
+		return
+	}
+	n := groupMismatchCount.Add(1) // counted only for a group not logged before
+	if strings.EqualFold(asked, answered) {
+		log.Printf("[NNTP-CLIENT] provider '%s': GROUP %s answered with group '%s' (case only): selection not remembered, every XOVER/XHDR sends GROUP again; the fetcher's XHDR listing accepts it", provider, asked, answered)
+	} else {
+		log.Printf("[NNTP-CLIENT] provider '%s': GROUP %s answered with group '%s': selection not remembered, every XOVER/XHDR sends GROUP again; the fetcher's XHDR listing of the group will stop (ErrWrongGroup)", provider, asked, answered)
+	}
+	if n == groupMismatchLogCap {
+		log.Printf("[NNTP-CLIENT] %d GROUP name mismatches logged: further ones are not logged", n)
+	}
+}
+
 // XOver retrieves overview data for a range of articles
 // This is essential for efficiently building newsgroup databases
 // enforceLimit controls whether to limit to max 1000 articles to prevent SQLite overload
-func (c *BackendConn) XOver(groupName string, start, end int64, enforceLimit bool) ([]OverviewLine, error) {
+func (c *BackendConn) XOver(groupName string, start, end int64, enforceLimit bool) (_ []OverviewLine, err error) {
 	if groupName == "" {
 		return nil, fmt.Errorf("error XOver: group name is required")
 	}
@@ -397,7 +561,15 @@ func (c *BackendConn) XOver(groupName string, start, end int64, enforceLimit boo
 	if !c.IsConnected() {
 		return nil, fmt.Errorf("not connected")
 	}
-	groupInfo, code, err := c.SelectGroup(groupName)
+	// Limit to 1000 articles maximum to prevent SQLite overload (only if enforceLimit is true)
+	if enforceLimit && end > 0 && (end-start+1) > MaxReadLinesXover {
+		end = start + MaxReadLinesXover - 1
+	}
+	need := end // the highest number asked for: the selected group must cover it
+	if end <= 0 {
+		need = start
+	}
+	groupInfo, code, err := c.selectGroupFor(groupName, need)
 	if err != nil {
 		if code == 411 {
 			return nil, fmt.Errorf("XOVER group '%s': %w", groupName, ErrNewsgroupNotFound)
@@ -405,12 +577,8 @@ func (c *BackendConn) XOver(groupName string, start, end int64, enforceLimit boo
 		return nil, fmt.Errorf("failed to select group '%s': code=%d err=%w", groupName, code, err)
 	}
 	_ = groupInfo // groupInfo is not used further, but we keep it for clarity
+	defer c.settleGroup(&err)
 	c.lastUsed = time.Now()
-
-	// Limit to 1000 articles maximum to prevent SQLite overload (only if enforceLimit is true)
-	if enforceLimit && end > 0 && (end-start+1) > MaxReadLinesXover {
-		end = start + MaxReadLinesXover - 1
-	}
 
 	// The server may not return more lines than numbers requested (as XHdrStreamed checks): a broken or
 	// hostile server answering "XOVER 5-5" with endless rows would otherwise fill up to the list
@@ -474,7 +642,7 @@ func (c *BackendConn) XOver(groupName string, start, end int64, enforceLimit boo
 
 // XHdr retrieves specific header field for a range of articles
 // Automatically limits to max 1000 articles to prevent SQLite overload
-func (c *BackendConn) XHdr(groupName, field string, start, end int64) ([]HeaderLine, error) {
+func (c *BackendConn) XHdr(groupName, field string, start, end int64) (_ []HeaderLine, err error) {
 	if err := validGroupArg(groupName); err != nil {
 		return nil, err
 	}
@@ -487,7 +655,15 @@ func (c *BackendConn) XHdr(groupName, field string, start, end int64) ([]HeaderL
 		return nil, fmt.Errorf("not connected")
 	}
 	c.mux.Unlock()
-	groupInfo, code, err := c.SelectGroup(groupName)
+	// Limit to 1000 articles maximum to prevent SQLite overload
+	if end > 0 && (end-start+1) > MaxReadLinesXover {
+		end = start + MaxReadLinesXover - 1
+	}
+	need := end // the highest number asked for: the selected group must cover it
+	if end <= 0 {
+		need = start
+	}
+	groupInfo, code, err := c.selectGroupFor(groupName, need)
 	if err != nil {
 		if code == 411 {
 			return nil, fmt.Errorf("XHDR group '%s': %w", groupName, ErrNewsgroupNotFound)
@@ -495,12 +671,8 @@ func (c *BackendConn) XHdr(groupName, field string, start, end int64) ([]HeaderL
 		return nil, fmt.Errorf("failed to select group '%s': code=%d err=%w", groupName, code, err)
 	}
 	_ = groupInfo // groupInfo is not used further, but we keep it for clarity
+	defer c.settleGroup(&err)
 	c.lastUsed = time.Now()
-
-	// Limit to 1000 articles maximum to prevent SQLite overload
-	if end > 0 && (end-start+1) > MaxReadLinesXover {
-		end = start + MaxReadLinesXover - 1
-	}
 	log.Printf("XHdr group '%s' field '%s' start=%d end=%d", groupName, field, start, end)
 	var id uint
 	if end > 0 {
@@ -565,8 +737,72 @@ func (c *BackendConn) WantShutdown(shutdownChan <-chan struct{}) bool {
 // XHdrStreamed performs XHDR command and streams results line by line through a channel
 // Fetches max 1000 hdrs and starts a new fetch if the channel is less than 10% capacity.
 // xhdrChan is always closed when it returns; a panic is turned into an error.
-func (c *BackendConn) XHdrStreamed(groupName, field string, start, end int64, xhdrChan chan<- HeaderLine, shutdownChan <-chan struct{}) (err error) {
+func (c *BackendConn) XHdrStreamed(groupName, field string, start, end int64, xhdrChan chan<- HeaderLine, shutdownChan <-chan struct{}) error {
+	return c.xhdrStreamed(groupName, field, start, end, xhdrChan, shutdownChan, false, nil)
+}
+
+// XHdrRangeStats is what Pool.XHdrFetchRangeStats reports about the replies of a range besides
+// the records it streamed.
+type XHdrRangeStats struct {
+	// Dropped counts reply lines that were read but not streamed: malformed, with an article
+	// number <= 0, or outside the request (window or re-ask) that named it. Such a line may
+	// stand for an article of the range, so a range with dropped lines is not shown empty where
+	// it streamed nothing. A record outside its request is counted on purpose (conservative): a
+	// provider whose reply to a-b also names b+1 does not answer a-b cleanly, so its empty
+	// ranges are held, not passed.
+	Dropped int64
+	// Malformed counts the part of Dropped whose article number is unknown: a line that does
+	// not parse, or a number <= 0. Such a line may stand for any number of the range, which is
+	// what a partial checkpoint must not pass.
+	Malformed int64
+	// MisplacedMin is the lowest article number (0: none) of a dropped record that lies inside
+	// the whole listed range but outside the request that named it (a broken answer to a
+	// later window or re-ask, e.g. 1200 in the reply to 1500-2000): the listing may never name
+	// it in its own window, so a partial checkpoint must stay below it. A record outside the
+	// whole range names a number the checkpoint never passes and only counts in Dropped.
+	MisplacedMin int64
+
+	rangeStart, rangeEnd int64 // the whole listed range, set by xhdrStreamed
+}
+
+// drop counts one reply line that was read but not streamed; malformed: its article number is
+// unknown (s may be nil).
+func (s *XHdrRangeStats) drop(malformed bool) {
+	if s != nil {
+		s.Dropped++
+		if malformed {
+			s.Malformed++
+		}
+	}
+}
+
+// dropOutside counts a record whose number n lies outside the request that named it: in
+// Dropped, and in MisplacedMin when n lies inside the whole listed range (s may be nil).
+func (s *XHdrRangeStats) dropOutside(n int64) {
+	if s == nil {
+		return
+	}
+	s.Dropped++
+	if n >= s.rangeStart && n <= s.rangeEnd && (s.MisplacedMin == 0 || n < s.MisplacedMin) {
+		s.MisplacedMin = n
+	}
+}
+
+// XHdrContinuationLimit reports the last article covered by complete replies
+// when the fetcher exhausted its continuation budget.
+type XHdrContinuationLimit struct {
+	Last int64
+}
+
+func (e *XHdrContinuationLimit) Error() string {
+	return fmt.Sprintf("XHDR continuation limit reached at article %d", e.Last)
+}
+
+func (c *BackendConn) xhdrStreamed(groupName, field string, start, end int64, xhdrChan chan<- HeaderLine, shutdownChan <-chan struct{}, fetchRange bool, stats *XHdrRangeStats) (err error) {
 	defer close(xhdrChan)
+	if stats != nil {
+		stats.rangeStart, stats.rangeEnd = start, end
+	}
 	defer func() {
 		if r := recover(); r != nil {
 			log.Printf("[NNTP-CLIENT] XHdrStreamed panic ng='%s': %v", groupName, r)
@@ -581,7 +817,8 @@ func (c *BackendConn) XHdrStreamed(groupName, field string, start, end int64, xh
 
 	currentStart := start
 	var isleep int64 = 10
-	reask := 0 // requests of the current batch that continued a capped reply
+	reask := 0        // requests of the current batch that continued a capped reply
+	emptyEnd := false // the last request ended on a 423 or a complete reply without a record
 	for currentStart <= end {
 		// Check for shutdown signal
 		if c.WantShutdown(shutdownChan) {
@@ -606,13 +843,28 @@ func (c *BackendConn) XHdrStreamed(groupName, field string, start, end int64, xh
 
 		// Fetch this batch
 		startStream := time.Now()
-		highest, err := c.xhdrStreamedBatch(groupName, field, currentStart, batchEnd, xhdrChan, shutdownChan)
+		highest, err := c.xhdrStreamedBatch(groupName, field, currentStart, batchEnd, xhdrChan, shutdownChan, fetchRange, stats)
 		if err != nil {
 			// A re-asked range the provider has no article in (423) is the end of this
 			// batch, not a failure: the numbers above the last record really are gone.
-			if reask > 0 && errors.Is(err, ErrNoArticlesInRange) {
+			// For the fetcher's range (fetchRange) every 423 is that answer (by analogy with
+			// HDR, RFC 3977 8.5.2: no article in that range; XHDR is RFC 2980), also to the
+			// first ask of a batch: the batch lies within the group's Last
+			// (xhdrStreamedBatch refuses it otherwise), so its numbers are empty and the
+			// fetcher may pass them. Not when more of a reply sits unread behind the 423 (a
+			// broken server): then it proves nothing.
+			if (reask > 0 || fetchRange) && errors.Is(err, ErrNoArticlesInRange) {
+				if fetchRange {
+					c.mux.Lock()
+					n := c.unreadReplyBytes()
+					c.mux.Unlock()
+					if n > 0 {
+						return fmt.Errorf("%w: %d unread bytes after the 423 to XHDR %d-%d", ErrStrayReply, n, currentStart, batchEnd)
+					}
+				}
 				currentStart = batchEnd + 1
 				reask = 0
+				emptyEnd = true
 				continue
 			}
 			return fmt.Errorf("XHdrStreamedBatch failed for range %d-%d: %w", currentStart, batchEnd, err)
@@ -621,6 +873,7 @@ func (c *BackendConn) XHdrStreamed(groupName, field string, start, end int64, xh
 		if isleep < 10 {
 			isleep = 10
 		}
+		emptyEnd = highest == 0 // a complete reply that streamed no record
 
 		// Move to the next batch. A provider that caps the records of one request answers
 		// with the terminating dot after its first N records although the range asked for
@@ -634,14 +887,17 @@ func (c *BackendConn) XHdrStreamed(groupName, field string, start, end int64, xh
 		// A range whose tail holds no articles any more costs one extra request per run that
 		// way. MaxXHdrReasks bounds the continuations of one batch: a provider that serves
 		// very few records per request would otherwise turn one batch into hundreds of round
-		// trips. When the bound is reached, one line is logged and the batch ends as before
-		// (the numbers above the last record are then skipped, as without the re-asking).
+		// trips. When the fetcher reaches the bound, it checkpoints the covered prefix.
+		// Other callers retain the legacy behavior of moving to the next batch.
 		next := batchEnd + 1
 		if highest >= currentStart && highest < batchEnd {
 			if reask < MaxXHdrReasks {
 				next = highest + 1
 				reask++
 			} else {
+				if fetchRange {
+					return &XHdrContinuationLimit{Last: highest}
+				}
 				log.Printf("[NNTP-CLIENT] XHdrStreamed ng '%s': %d continuations in range %d-%d, last record %d: giving up on the rest of the batch (provider caps the records per request?)",
 					groupName, reask, currentStart, batchEnd, highest)
 			}
@@ -652,8 +908,56 @@ func (c *BackendConn) XHdrStreamed(groupName, field string, start, end int64, xh
 		currentStart = next
 
 	}
-
+	if fetchRange && emptyEnd {
+		if err := c.checkAfterEmptyEnd(groupName, start, end); err != nil {
+			return err
+		}
+	}
 	return nil // the deferred close ends the stream
+}
+
+// checkAfterEmptyEnd is the last step of a fetcher listing (fetchRange) whose final request
+// ended on a 423 or on a complete reply without a record: no later command on the connection
+// would read reply lines that a broken server sends after that answer in a later segment
+// (unreadReplyBytes sees only what has arrived), and the fetcher would pass the numbers as
+// empty. So the group is selected again with GROUP: the reply must be a 211 that names the
+// group (ignoring case, as for every request of the listing: selectedIs), with nothing unread
+// behind it. Data that is no GROUP answer (a 1xx-3xx line other than a parseable 211, or a
+// line without a status code) is ErrStrayReply, a 211 for another group ErrWrongGroup, and a
+// GROUP failure (411, 480, 5xx, a timeout) is returned as what it is; in every case the pool
+// closes the connection and the listing does not count. The fetcher already sends GROUP to every
+// provider (DATE may be missing on old XHDR servers). After a 423 to a request that is not the
+// last, the next request selects the group first anyway (settleGroup); stray lines after a
+// complete reply that arrive in a later segment otherwise stay the limit accepted at
+// keepsGroup. What this check cannot see: bytes a server sends only after the 211.
+func (c *BackendConn) checkAfterEmptyEnd(groupName string, start, end int64) error {
+	c.mux.Lock()
+	defer c.mux.Unlock()
+	if !c.IsConnected() {
+		return fmt.Errorf("not connected")
+	}
+	if n := c.unreadReplyBytes(); n > 0 {
+		c.selected = nil
+		c.selectedAs = ""
+		return fmt.Errorf("%w: %d unread bytes after the empty end of XHDR %d-%d", ErrStrayReply, n, start, end)
+	}
+	_, code, err := c.selectGroupLocked(groupName)
+	if err != nil {
+		var pe textproto.ProtocolError
+		if errors.As(err, &pe) || (code >= 100 && code < 400) {
+			return fmt.Errorf("%w: GROUP %s after the empty end of XHDR %d-%d (code %d): %w", ErrStrayReply, groupName, start, end, code, err)
+		}
+		return fmt.Errorf("GROUP %s after the empty end of XHDR %d-%d (code %d): %w", groupName, start, end, code, err)
+	}
+	if !c.selectedIs(groupName) {
+		return fmt.Errorf("%w: GROUP %s after the empty end of XHDR %d-%d named %q", ErrWrongGroup, groupName, start, end, c.selectedAs)
+	}
+	if n := c.unreadReplyBytes(); n > 0 {
+		c.selected = nil
+		c.selectedAs = ""
+		return fmt.Errorf("%w: %d unread bytes after the GROUP %s that ended XHDR %d-%d", ErrStrayReply, n, groupName, start, end)
+	}
+	return nil
 }
 
 // MaxXHdrReasks bounds how often XHdrStreamed continues one batch after the last record of a
@@ -663,14 +967,15 @@ var MaxXHdrReasks = 16
 
 // XHdrStreamedBatch performs XHDR command and streams results line by line through a channel
 func (c *BackendConn) XHdrStreamedBatch(groupName, field string, start, end int64, xhdrChan chan<- HeaderLine, shutdownChan <-chan struct{}) error {
-	_, err := c.xhdrStreamedBatch(groupName, field, start, end, xhdrChan, shutdownChan)
+	_, err := c.xhdrStreamedBatch(groupName, field, start, end, xhdrChan, shutdownChan, false, nil)
 	return err
 }
 
 // xhdrStreamedBatch is XHdrStreamedBatch with the highest article number it streamed (0 when
 // the reply held no usable record, so a positive value also means "at least one record"):
 // XHdrStreamed needs it to continue a reply whose records end below the end of the request.
-func (c *BackendConn) xhdrStreamedBatch(groupName, field string, start, end int64, xhdrChan chan<- HeaderLine, shutdownChan <-chan struct{}) (highest int64, err error) {
+// Every reply line it reads but does not stream is counted in stats (nil: not counted).
+func (c *BackendConn) xhdrStreamedBatch(groupName, field string, start, end int64, xhdrChan chan<- HeaderLine, shutdownChan <-chan struct{}, fetchRange bool, stats *XHdrRangeStats) (highest int64, err error) {
 	if err := validGroupArg(groupName); err != nil {
 		return highest, err
 	}
@@ -684,23 +989,41 @@ func (c *BackendConn) xhdrStreamedBatch(groupName, field string, start, end int6
 	}
 	c.mux.Unlock()
 
-	groupInfo, code, err := c.SelectGroup(groupName)
+	// Limit to 1000 articles maximum to prevent SQLite overload
+	const maxFetchLimit = 1000
+	if end > 0 && (end-start+1) > maxFetchLimit {
+		end = start + maxFetchLimit - 1
+	}
+	// The group is selected once per connection, not once per window: xhdrStreamed asks a
+	// range in windows of 1000 numbers, and before each one sent GROUP again (a provider's
+	// log showed "GROUP g / XHDR 11-1010 / GROUP g / XHDR 1011-2010 / ..." on one connection).
+	// A window above the remembered Last selects again for fresh counts.
+	need := end
+	if end <= 0 {
+		need = start
+	}
+	groupInfo, code, err := c.selectGroupFor(groupName, need)
 	if err != nil || groupInfo == nil {
 		if code == 411 {
 			return highest, fmt.Errorf("XHDR group '%s': %w", groupName, ErrNewsgroupNotFound)
 		}
 		return highest, fmt.Errorf("failed to select group '%s': code=%d err=%w", groupName, code, err)
 	}
+	if fetchRange {
+		// the fetcher passes numbers the listing shows empty: the XHDR must run under the
+		// group asked for, not under a 211 that named another one (case aside)
+		c.mux.Lock()
+		ok, as := c.selectedIs(groupName), c.selectedAs
+		c.mux.Unlock()
+		if !ok {
+			return highest, fmt.Errorf("%w: GROUP %s answered for %q, XHDR %d-%d not sent", ErrWrongGroup, groupName, as, start, end)
+		}
+	}
 	if end > groupInfo.Last {
 		return highest, ErrOutOfRange
 	}
+	defer c.settleGroup(&err)
 	c.lastUsed = time.Now()
-
-	// Limit to 1000 articles maximum to prevent SQLite overload
-	const maxFetchLimit = 1000
-	if end > 0 && (end-start+1) > maxFetchLimit {
-		end = start + maxFetchLimit - 1
-	}
 	//log.Printf("XHdrStreamed group '%s' field '%s' start=%d end=%d", groupName, field, start, end)
 
 	// The server may not return more lines than articles requested (A-nntp-client-1).
@@ -779,10 +1102,17 @@ func (c *BackendConn) xhdrStreamedBatch(groupName, field string, start, end int6
 		header, parseErr := c.parseHeaderLine(field, line)
 		if parseErr != nil {
 			log.Printf("[ERROR] XHdrStreamed parse error ng: '%s' err='%v'", groupName, parseErr)
+			stats.drop(true)
 			continue // Skip malformed lines
 		}
 		if header.ArticleNum <= 0 {
+			stats.drop(true)
 			continue // Skip invalid article numbers (A-nntp-client-7)
+		}
+		if fetchRange && (header.ArticleNum < start || header.ArticleNum > end) {
+			log.Printf("[ERROR] XHdrStreamed ng: '%s' article number %d outside %d-%d: skipped", groupName, header.ArticleNum, start, end)
+			stats.dropOutside(header.ArticleNum)
+			continue // Skip records outside the requested range
 		}
 
 		if c.WantShutdown(shutdownChan) {
@@ -813,6 +1143,10 @@ func (c *BackendConn) ListGroup(groupName string, start, end int64) ([]int64, er
 	}
 
 	c.lastUsed = time.Now()
+	// LISTGROUP selects the group (RFC 3977 6.1.2) or, failing, leaves the selection as it
+	// was; its counts are not parsed here, so the next command selects again.
+	c.selected = nil
+	c.selectedAs = ""
 
 	var id uint
 	var err error
@@ -1706,6 +2040,11 @@ func (c *BackendConn) SwitchToModeReader() error {
 	}
 
 	c.lastUsed = time.Now()
+	// innd hands a MODE READER connection to a fresh nnrpd: nothing selected. Written without
+	// c.mux like ModeReader below: the caller owns the connection while it switches (the pool
+	// holds c.mux around the switch of an idle connection; a new one is not shared yet).
+	c.selected = nil
+	c.selectedAs = ""
 
 	// Send MODE READER command
 	id, err := c.sendCmd("MODE READER")
@@ -1752,6 +2091,10 @@ func (c *BackendConn) ModeStreamCode() (int, error) {
 	}
 
 	c.lastUsed = time.Now()
+	// a mode switch ends what the reader session had selected; written without c.mux like
+	// ModeStream below (the caller owns the connection, see SwitchToModeReader)
+	c.selected = nil
+	c.selectedAs = ""
 
 	// Send MODE STREAM command
 	id, err := c.sendCmd("MODE STREAM")

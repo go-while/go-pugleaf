@@ -49,14 +49,14 @@ func (h TestFlDLDropHelper) waiter(ret error) *atomic.Int64 {
 }
 
 // run calls commitThenProgress and fails the test if it does not return within testWait.
-func (h TestFlDLDropHelper) run(pdb *database.ProgressDB, end, gots, gotQueued, dups int64) error {
+func (h TestFlDLDropHelper) run(pdb *database.ProgressDB, end, gots, gotQueued, dups int64, listedAll bool) error {
 	h.t.Helper()
 	proc := &Processor{}
 	stop := make(chan struct{})
 	defer close(stop)
 	done := make(chan error, 1)
 	go func() {
-		done <- proc.commitThenProgress(flDLDropGroup, flDLDropProvider, database.CommitMark{}, pdb, end, gots, gotQueued, dups, stop)
+		done <- proc.commitThenProgress(flDLDropGroup, flDLDropProvider, database.CommitMark{}, pdb, end, gots, gotQueued, dups, listedAll, stop, nil)
 	}()
 	select {
 	case err := <-done:
@@ -84,7 +84,7 @@ func TestFlDLDropHoldsProgress(t *testing.T) {
 	h := TestFlDLDropHelper{t}
 	pdb := h.progressDB()
 	calls := h.waiter(fmt.Errorf("%w: test", database.ErrBatchDropped))
-	err := h.run(pdb, 20, 1, 1, 0)
+	err := h.run(pdb, 20, 1, 1, 0, true)
 	if !errors.Is(err, database.ErrBatchDropped) {
 		t.Fatalf("commitThenProgress = %v, want ErrBatchDropped", err)
 	}
@@ -99,7 +99,7 @@ func TestFlDLDropCommittedMovesProgress(t *testing.T) {
 	h := TestFlDLDropHelper{t}
 	pdb := h.progressDB()
 	calls := h.waiter(nil)
-	if err := h.run(pdb, 20, 1, 1, 0); err != nil {
+	if err := h.run(pdb, 20, 1, 1, 0, true); err != nil {
 		t.Fatalf("commitThenProgress = %v, want nil", err)
 	}
 	if n := calls.Load(); n != 1 {
@@ -114,7 +114,7 @@ func TestFlDLDropNoGotsSkipsBarrier(t *testing.T) {
 	h := TestFlDLDropHelper{t}
 	pdb := h.progressDB()
 	calls := h.waiter(fmt.Errorf("%w: test", database.ErrBatchDropped))
-	if err := h.run(pdb, 20, 0, 1, 0); err != nil {
+	if err := h.run(pdb, 20, 0, 1, 0, true); err != nil {
 		t.Fatalf("commitThenProgress = %v, want nil", err)
 	}
 	if n := calls.Load(); n != 0 {
@@ -123,18 +123,53 @@ func TestFlDLDropNoGotsSkipsBarrier(t *testing.T) {
 	h.wantProgress(pdb, 20)
 }
 
-// Nothing queued and no duplicates: the progress stays.
+// Nothing queued, no duplicates and a reply line dropped (not listedAll): the progress stays.
 func TestFlDLDropNothingQueuedKeepsProgress(t *testing.T) {
 	h := TestFlDLDropHelper{t}
 	pdb := h.progressDB()
 	calls := h.waiter(nil)
-	if err := h.run(pdb, 20, 0, 0, 0); err != nil {
+	if err := h.run(pdb, 20, 0, 0, 0, false); err != nil {
 		t.Fatalf("commitThenProgress = %v, want nil", err)
 	}
 	if n := calls.Load(); n != 0 {
 		t.Errorf("waiter called %d times, want 0", n)
 	}
 	h.wantProgress(pdb, 10)
+}
+
+// Nothing queued (gotQueued -1: the feeder queued nothing), no duplicate counted, and the
+// listing answered every number (listedAll): the range is empty and the progress moves past
+// it, without a barrier (nothing was stored).
+func TestFlDLDropEmptyListingMovesProgress(t *testing.T) {
+	h := TestFlDLDropHelper{t}
+	pdb := h.progressDB()
+	calls := h.waiter(fmt.Errorf("%w: test", database.ErrBatchDropped))
+	if err := h.run(pdb, 20, 0, -1, 0, true); err != nil {
+		t.Fatalf("commitThenProgress = %v, want nil", err)
+	}
+	if n := calls.Load(); n != 0 {
+		t.Errorf("waiter called %d times, want 0", n)
+	}
+	h.wantProgress(pdb, 20)
+}
+
+// downloadRangeDone: the table of when a complete listing may move the progress.
+func TestDownloadRangeDone(t *testing.T) {
+	for _, c := range []struct {
+		gotQueued, dups int64
+		listedAll       bool
+		want            bool
+	}{
+		{1, 0, false, true},   // queued items, all with their outcome
+		{-1, 1, false, true},  // a duplicate counted (as before)
+		{-1, 0, true, true},   // nothing queued, every number listed or absent
+		{-1, 0, false, false}, // nothing queued, a reply line dropped: not shown empty
+		{0, 0, false, false},
+	} {
+		if got := downloadRangeDone(c.gotQueued, c.dups, c.listedAll); got != c.want {
+			t.Errorf("downloadRangeDone(%d, %d, %v) = %v, want %v", c.gotQueued, c.dups, c.listedAll, got, c.want)
+		}
+	}
 }
 
 // A failing UpdateProgress (closed progress DB) is returned, not only logged.
@@ -145,7 +180,7 @@ func TestFlDLDropUpdateProgressErrorReturned(t *testing.T) {
 	if err := pdb.Close(); err != nil {
 		t.Fatalf("Close: %v", err)
 	}
-	if err := h.run(pdb, 20, 1, 1, 0); err == nil {
+	if err := h.run(pdb, 20, 1, 1, 0, true); err == nil {
 		t.Fatal("commitThenProgress on a closed progress DB = nil, want an error")
 	}
 }

@@ -1085,6 +1085,7 @@ func (proc *Processor) AnalyzeMode(testGrp string, forceRefresh bool, maxAnalyze
 		if err != nil {
 			return nil, fmt.Errorf("invalid end date format (use YYYY-MM-DD): %w", err)
 		}
+		endDateParsed = endDateParsed.AddDate(0, 0, 1).Add(-time.Nanosecond)
 	}
 
 	// Create analysis options

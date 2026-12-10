@@ -1,5 +1,3 @@
-{{template "base.html" .}}
-
 {{define "breadcrumb"}}
 <nav aria-label="breadcrumb">
     <ol class="breadcrumb">
@@ -14,46 +12,53 @@
 {{end}}
 
 {{define "content"}}
-<div class="row justify-content-center">
-    <div class="col-lg-8 col-md-10">
-        <div class="card">
-            <div class="card-header bg-primary text-white">
-                <h5 class="card-title mb-0">
-                    {{if .IsReply}}
-                    <i class="bi bi-reply me-2"></i>Reply to
-                    {{else}}
-                    <i class="bi bi-plus-circle me-2"></i>New Thread
-                    {{end}}
-                </h5>
+<div class="pl-page-head">
+    <div>
+        <h1>
+            {{if .IsReply}}
+            <i class="bi bi-reply me-2" aria-hidden="true"></i>Reply to
+            {{else}}
+            <i class="bi bi-pencil-square me-2" aria-hidden="true"></i>New Thread
+            {{end}}
+        </h1>
+        {{if not .Success}}
+        <p class="pl-page-sub">Plain text messages to one or more newsgroups.</p>
+        {{end}}
+    </div>
+</div>
+
+<div class="row g-3">
+    <div class="col-xl-8">
+        {{if .Error}}
+        <div class="alert alert-danger py-2" role="alert">
+            <i class="bi bi-exclamation-triangle-fill me-1" aria-hidden="true"></i>{{.Error}}
+        </div>
+        {{end}}
+
+        {{if .Success}}
+        <section class="pl-panel" aria-labelledby="sitepost-done-title">
+            <div class="pl-panel-head">
+                <h2 id="sitepost-done-title"><i class="bi bi-check-circle me-2" aria-hidden="true"></i>Message queued</h2>
             </div>
-            <div class="card-body">
-                {{if .Error}}
-                <div class="alert alert-danger" role="alert">
-                    <i class="bi bi-exclamation-triangle me-2"></i>{{.Error}}
+            <div class="pl-panel-body">
+                <div class="alert alert-success py-2" role="alert">{{.Success}}</div>
+                <div class="pl-toolbar">
+                    <a href="/groups" class="pl-btn"><i class="bi bi-collection me-2" aria-hidden="true"></i>Browse Groups</a>
+                    <a href="/SitePost" class="pl-btn"><i class="bi bi-pencil-square me-2" aria-hidden="true"></i>Post Another</a>
                 </div>
-                {{end}}
-
-                {{if .Success}}
-                <div class="alert alert-success" role="alert">
-                    <i class="bi bi-check-circle me-2"></i>{{.Success}}
-                    <hr>
-                    <p class="mb-0">
-                        <a href="/groups" class="btn btn-outline-primary">Browse Groups</a>
-                        <a href="/SitePost" class="btn btn-outline-secondary">Post Another</a>
-                    </p>
-                </div>
-                {{else}}
-
-                <form method="POST" action="/SitePostSubmit">
-                    {{if .IsReply}}
-                    <input type="hidden" name="reply_to" value="{{.ReplyToArticleNum}}">
-                    <input type="hidden" name="message_id" value="{{.ReplyToMessageID}}">
-                    {{end}}
-
-                    <div class="mb-3">
+            </div>
+        </section>
+        {{else}}
+        <section class="pl-panel" aria-labelledby="sitepost-form-title">
+            <div class="pl-panel-head">
+                <h2 id="sitepost-form-title">Compose</h2>
+            </div>
+            <div class="pl-panel-body">
+                <form class="pl-form mw-100" method="POST" action="/SitePostSubmit">
+                    <div>
                         <label for="newsgroups" class="form-label">
-                            <strong>Newsgroups</strong>
-                            <small class="text-muted">(space or comma separated)</small>
+                            Newsgroups
+                            <span class="pl-muted fw-normal">(space or comma separated)</span>
                         </label>
                         <input type="text"
                                class="form-control"
@@ -61,15 +66,16 @@
                                name="newsgroups"
                                value="{{.PrefilledNewsgroup}}"
                                placeholder="e.g. comp.lang.go alt.test"
+                               aria-describedby="newsgroups-help"
                                required>
-                        <div class="form-text">
+                        <div id="newsgroups-help" class="form-text">
                             Enter one or more newsgroup names separated by spaces or commas.
-                            <br>Examples: <code>comp.lang.go</code>, <code>alt.test misc.test</code>
+                            Examples: <code>comp.lang.go</code>, <code>alt.test misc.test</code>
                         </div>
                     </div>
 
-                    <div class="mb-3">
-                        <label for="subject" class="form-label"><strong>Subject</strong></label>
+                    <div>
+                        <label for="subject" class="form-label">Subject</label>
                         <input type="text"
                                class="form-control"
                                id="subject"
@@ -79,55 +85,58 @@
                                required>
                     </div>
 
-                    <div class="mb-3">
-                        <label for="body" class="form-label"><strong>Message</strong></label>
-                        <textarea class="form-control"
+                    <div>
+                        <label for="body" class="form-label">Message</label>
+                        <textarea class="form-control font-monospace"
                                   id="body"
                                   name="body"
-                                  rows="40"
+                                  rows="24"
                                   placeholder="Enter your message here..."
+                                  aria-describedby="body-help"
                                   required>{{.PrefilledBody}}</textarea>
-                        <div class="form-text">
-                            Plain text only. No HTML formatting.
-                            <span class="float-end">
+                        <div id="body-help" class="form-text d-flex flex-wrap justify-content-between gap-2">
+                            <span>Plain text only. No HTML formatting.</span>
+                            <span>
                                 <span id="charCount">0</span> / <span id="maxChars">{{.WebPostMaxArticleSize}}</span> characters
                                 <span id="charStatus" class="ms-1"></span>
                             </span>
                         </div>
                     </div>
 
-                    <div class="d-grid gap-2 d-md-flex justify-content-md-end">
-                        <a href="/" class="btn btn-secondary me-md-2">Cancel</a>
-                        <button type="submit" class="btn btn-primary">
-                            <i class="bi bi-send me-2"></i>Post Message
+                    <div class="d-flex flex-wrap justify-content-end gap-2">
+                        <a href="/" class="pl-btn">Cancel</a>
+                        <button type="submit" class="pl-btn pl-btn-primary">
+                            <i class="bi bi-send me-2" aria-hidden="true"></i>Post Message
                         </button>
                     </div>
+                    {{if .IsReply}}
+                    <input type="hidden" name="reply_to" value="{{.ReplyToArticleNum}}">
+                    <input type="hidden" name="message_id" value="{{.ReplyToMessageID}}">
+                    {{end}}
                 </form>
-
-                {{end}}
             </div>
-        </div>
+        </section>
+        {{end}}
     </div>
-</div>
 
-{{if not .Success}}
-<div class="row justify-content-center mt-4">
-    <div class="col-lg-8 col-md-10">
-        <div class="alert alert-info" role="alert">
-            <h6 class="alert-heading">
-                <i class="bi bi-info-circle me-2"></i>Posting Guidelines
-            </h6>
-            <ul class="mb-0">
-                <li>Choose appropriate newsgroups for your message and use a descriptive subject line</li>
-                <li>Be respectful and follow newsgroup etiquette</li>
-                <li>We are friends of free speech, but advertisements, bullying, harassment, and racism are strictly prohibited</li>
-                <li><li>
-                <li>Your message will be queued and processed shortly</li>
-            </ul>
-        </div>
+    {{if not .Success}}
+    <div class="col-xl-4">
+        <aside class="pl-panel" aria-labelledby="sitepost-rules-title">
+            <div class="pl-panel-head">
+                <h2 id="sitepost-rules-title"><i class="bi bi-info-circle me-2" aria-hidden="true"></i>Posting guidelines</h2>
+            </div>
+            <div class="pl-panel-body">
+                <ul class="ps-3 mb-0">
+                    <li>Choose appropriate newsgroups for your message and use a descriptive subject line</li>
+                    <li>Be respectful and follow newsgroup etiquette</li>
+                    <li>We are friends of free speech, but advertisements, bullying, harassment, and racism are strictly prohibited</li>
+                    <li>Your message will be queued and processed shortly</li>
+                </ul>
+            </div>
+        </aside>
     </div>
+    {{end}}
 </div>
-{{end}}
 
 {{if not .Success}}
 <script>

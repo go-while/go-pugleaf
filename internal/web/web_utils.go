@@ -24,8 +24,6 @@ import (
 //   Creates base template data used by all page handlers
 // - func (s *WebServer) renderError(c *Context, statusCode int, message string, errstring string) (line ~1280)
 //   Renders error pages with consistent formatting
-// - func (s *WebServer) renderTemplate(c *Context, templateName string, data interface{}) (line ~1308)
-//   Renders templates with base template data
 // - func (s *WebServer) GetGroupCount() int (line ~1320)
 //   Returns the total number of active newsgroups
 // - func referencesAnyInThread(references string, threadMessageIDs map[string]bool) bool (line ~1329)
@@ -74,7 +72,7 @@ func (s *WebServer) getBaseTemplateData(c *Context, title string) TemplateData {
 	// Load available sections for global navigation
 	var availableSections []*models.Section
 	if sections, err := s.DB.GetHeaderSections(); err == nil {
-		availableSections = sections
+		availableSections = openableSections(sections)
 	}
 
 	// Load available AI models for conditional navigation
@@ -102,8 +100,22 @@ func (s *WebServer) getBaseTemplateData(c *Context, title string) TemplateData {
 		data.User = session.User
 		data.IsAdmin = s.isAdminRequest(c)
 	}
+	data.Shell = s.buildShell(c, data.User, data.IsAdmin)
 
 	return data
+}
+
+// openableSections returns the sections that can be opened: a section named like a built-in
+// path (knownNonSectionPaths, e.g. "favorites") is shadowed by it and only 404s, so it is never
+// linked (loadSectionsCache logs a warning for it). The input slice is not modified.
+func openableSections(sections []*models.Section) []*models.Section {
+	out := make([]*models.Section, 0, len(sections))
+	for _, sec := range sections {
+		if sec != nil && !knownNonSectionPaths[sec.Name] {
+			out = append(out, sec)
+		}
+	}
+	return out
 }
 
 // requireAdminAuth checks authentication and admin permissions for admin handlers
@@ -145,11 +157,6 @@ func (s *WebServer) renderError(c *Context, statusCode int, message string, errs
 		log.Printf("[WEB]: Error rendering error template: %v", err)
 		c.String(statusCode, "Error: %s - %s", message, errstring)
 	}
-}
-
-// renderTemplate renders a template with base template data
-func (s *WebServer) renderTemplate(c *Context, templateName string, data interface{}) {
-	s.renderPage(c, http.StatusOK, data, templateName)
 }
 
 // GetGroupCount returns the total number of active newsgroups

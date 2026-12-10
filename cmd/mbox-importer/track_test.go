@@ -300,6 +300,10 @@ func TestMboxTrackFinishStatus(t *testing.T) {
 	commit.CommitFailed = true
 	fileErrs := newCounters("/fe")
 	fileErrs.FileErrors = 2 // unreadable spool files do not block done
+	stoppedEarly := newCounters("/parser-stop")
+	stoppedEarly.StoppedEarly = true
+	unread := newCounters("/unread")
+	unread.Unread = true
 	cases := []struct {
 		path       string
 		c          *counters
@@ -315,6 +319,8 @@ func TestMboxTrackFinishStatus(t *testing.T) {
 		{"/e", errs, false, false, trackFailed, "article error"},
 		{"/c", commit, false, false, trackFailed, "commit"},
 		{"/fe", fileErrs, false, false, trackDone, "unreadable"},
+		{"/parser-stop", stoppedEarly, false, false, trackFailed, "stopped early"},
+		{"/unread", unread, false, false, trackFailed, "unread"},
 	}
 	for _, tc := range cases {
 		in := plannedInput{Path: tc.path, Source: sourceCLI, Supported: true}

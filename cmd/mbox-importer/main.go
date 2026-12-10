@@ -63,6 +63,11 @@ func runWith(args []string, stopChan <-chan struct{}) (code int) {
 		useHistory      = fs.Bool("history", true, "maintain and use the message-id history index (<data>/history)")
 		histCacheMB     = fs.Int("history-cache-mb", 0, fmt.Sprintf("SQLite page cache of the history index, private to each connection, in MiB (0 = default 8000 KiB; sensible: a few tens; the total can reach 128 x the value: 8 connections per file, 16 files; at most %d, larger values are clamped)", history.MaxPageCacheMB))
 		histMmapMB      = fs.Int("history-mmap-mb", 0, fmt.Sprintf("SQLite mmap size of the history index per connection in MiB, the setting that shares memory: mapped pages are the kernel page cache (0 = default 16; at most %d, SQLite's own limit, larger values are clamped). On ZFS the mapped pages are held on top of the ARC, so the ARC size matters more there; a disk I/O error on a mapped page ends the process with SIGBUS", history.MaxMmapMB))
+		pageSize        = fs.Int("sqlite-page-size", database.DefaultSQLitePageSize, "SQLite page size of group databases created by this run (a power of two, 4096-65536; best equal to the ZFS recordsize of the dataset) and the target of -convert-pagesize; existing files keep theirs (a new main database always gets 4096)")
+		histPageSize    = fs.Int("history-page-size", history.DefaultShardPageSize, "SQLite page size of history index files created by this run (a power of two, 4096-65536); existing files keep theirs (history-rebuild -convert-pagesize)")
+		convertPS       = fs.Bool("convert-pagesize", false, "rewrite a group database whose page size differs from -sqlite-page-size when the run first opens it (VACUUM, needs up to about twice its size in extra disk space while it runs; only when no other process has the file open, else it is skipped, logged once and tried again on a later open; a failure leaves the database as it was and the import goes on)")
+		convertPSMinMB  = fs.Int("convert-pagesize-min-mb", database.DefaultConvertPageSizeMinMB, "with -convert-pagesize: leave group databases smaller than this many MiB as they are, only counted in the log (0 = no minimum): every table and index takes at least one page, so a small database grows (an empty one from about 151 KB to 2.2 MB with 64 KiB pages)")
+		convertPSMaxMB  = fs.Int("convert-pagesize-max-mb", database.DefaultConvertPageSizeMaxMB, "with -convert-pagesize: leave group databases larger than this many MiB as they are (0 = no limit); the writer of a group waits while its file is converted, convert larger ones offline with recover-db")
 		forceGroup      = fs.String("group", "", "file every article into this group (default: the input's own group when the article lists it, else the first group of its Newsgroups header, see -foreign)")
 		groupFromName   = fs.Bool("group-from-name", false, "file every article of an input into the group named by its file name (de.comm.foo.mbox.gz -> de.comm.foo); not with -group")
 		foreignFlag     = fs.String("foreign", foreignSkip, "an article in an input whose file name names a group or hierarchy (alt.test.20141010.mbox.gz, free.pt.mbox.7z) that lists neither that group nor a group below it: skip (counted as skipped foreign) or file (into the first group of its Newsgroups header); no effect with -group, -group-from-name or a name without a dot")
@@ -70,6 +75,7 @@ func runWith(args []string, stopChan <-chan struct{}) (code int) {
 		discReader      = fs.String("disc-reader", discReaderAuto, "how a disc image is read: mount (fuseiso for .iso/.cdr, squashfuse for .sqsh, read in place), 7z (unpack into -tmpdir), auto (mount when the tool is installed and the mount works, else 7z)")
 		zstdProg        = fs.String("zstd", "zstd", "program used to read UAT archives (.usenet, .usenet.xz, .usenet.7z; name in PATH or a full path)")
 		xzProg          = fs.String("xz", "xz", "program used to unpack .usenet.xz inputs; when it is not found, -7z is used (7z e -txz)")
+		skipUAT         = fs.Bool("skip-uat", false, "never open or import UAT archives (.usenet, .usenet.xz, .usenet.7z), in every input mode (positional files, directories, -spool, -from-iafetch): they are counted once per scan as skip-uat=N in the \"not imported\" log line and get no row in the tracking database, so a later run without the flag still imports them")
 		tmpDir          = fs.String("tmpdir", "", "directory for the unpacked copy of a .usenet.xz / .usenet.7z input or of a disc image (as large as the unpacked contents) and the zstd dictionary (\"\" = system temp dir)")
 		spoolFlag       = fs.Bool("spool", false, "read a positional directory or .zip input as a news spool (one article per file, as on a CD image) instead of scanning the directory for *.mbox* files; disc images (.iso, .cdr, .sqsh, .img) are always read this way")
 		dryRun          = fs.Bool("dry-run", false, "parse, check and count only: no database is opened, no input is renamed; the processor's article-only checks run as in a real run, with the default crosspost limit (9) instead of the database setting, and no article is looked up as present (with -drop-empty-groups: list only, the databases are opened read-only)")
@@ -78,7 +84,8 @@ func runWith(args []string, stopChan <-chan struct{}) (code int) {
 		strictMsgID     = fs.Bool("strict-msgid", false, "require Message-IDs that pass go-pugleaf's validator instead of the lax mbox2nntp rules")
 		commitTimeout   = fs.Duration("commit-timeout", 30*time.Minute, "per input: how long to wait until the batch writer committed its articles (0 = no limit)")
 		parallel        = fs.Int("parallel", 1, "inputs imported at the same time (1-32; each worker takes the next input in order)")
-		maxBatch        = fs.Int("max-batch", 1000, "articles the batch writer commits per group database transaction (100-1000)")
+		workers         = fs.Int("workers", defaultWorkers(), fmt.Sprintf("goroutines that parse and check the articles of one input while one goroutine hands them to the database in file order (1-%d; 1 = the reader does it all; default: GOMAXPROCS, at most 8)", maxWorkers))
+		maxBatch        = fs.Int("max-batch", 1000, fmt.Sprintf("articles the batch writer commits per group database transaction (%d-%d)", database.MinDBbatch, database.MaxDBbatchCap))
 		maxArtSize      = fs.Int("max-article-size", defaultMaxArticleSize, "skip articles larger than this many bytes, header and body, counted as too-big (0 = no limit)")
 		maxQueue        = fs.Int("max-queue", 0, "articles the batch writer may hold queued over all groups (16-100000; 0 = 2 x parallel x max-batch, at least 1280)")
 		noThreading     = fs.Bool("no-threading", false, "store articles without threading them (no threads, thread_cache or reply_count updates): faster bulk imports; the web view shows the new articles in threads only after recover-db -rebuild-threads (or -reorder-by-datesent) for each imported group")
@@ -194,12 +201,24 @@ func runWith(args []string, stopChan <-chan struct{}) (code int) {
 		fmt.Fprintf(fs.Output(), "mbox-importer: -commit-timeout %v is negative\n", *commitTimeout)
 		return 2
 	}
+	if !database.ValidSQLitePageSize(*pageSize) || !database.ValidSQLitePageSize(*histPageSize) {
+		fmt.Fprintf(fs.Output(), "mbox-importer: -sqlite-page-size %d / -history-page-size %d: not a power of two in %d-%d\n", *pageSize, *histPageSize, database.MinSQLitePageSize, database.MaxSQLitePageSize)
+		return 2
+	}
+	if *convertPSMaxMB < 0 || *convertPSMinMB < 0 {
+		fmt.Fprintf(fs.Output(), "mbox-importer: -convert-pagesize-min-mb %d / -convert-pagesize-max-mb %d: negative\n", *convertPSMinMB, *convertPSMaxMB)
+		return 2
+	}
 	if *parallel < 1 || *parallel > maxParallel {
 		fmt.Fprintf(fs.Output(), "mbox-importer: -parallel %d is not in 1-%d\n", *parallel, maxParallel)
 		return 2
 	}
-	if *maxBatch < 100 || *maxBatch > 1000 {
-		fmt.Fprintf(fs.Output(), "mbox-importer: -max-batch %d is not in 100-1000\n", *maxBatch)
+	if *workers < 1 || *workers > maxWorkers {
+		fmt.Fprintf(fs.Output(), "mbox-importer: -workers %d is not in 1-%d\n", *workers, maxWorkers)
+		return 2
+	}
+	if *maxBatch < database.MinDBbatch || *maxBatch > database.MaxDBbatchCap {
+		fmt.Fprintf(fs.Output(), "mbox-importer: -max-batch %d is not in %d-%d\n", *maxBatch, database.MinDBbatch, database.MaxDBbatchCap)
 		return 2
 	}
 	if *maxQueue != 0 && (*maxQueue < minBatchQueue || *maxQueue > maxBatchQueue) {
@@ -222,8 +241,10 @@ func runWith(args []string, stopChan <-chan struct{}) (code int) {
 		xz:              *xzProg,
 		tmpDir:          *tmpDir,
 		spool:           *spoolFlag,
+		skipUAT:         *skipUAT,
 		useShortHashLen: *useShortHashLen,
 		parallel:        *parallel,
+		workers:         *workers,
 		groupFromName:   *groupFromName,
 		foreignFile:     *foreignFlag == foreignFile,
 		history:         *useHistory,
@@ -246,6 +267,7 @@ func runWith(args []string, stopChan <-chan struct{}) (code int) {
 	// SQLite memory of the history index, read by processor.NewProcessorE (0 = default)
 	processor.HistoryPageCacheMB = *histCacheMB
 	processor.HistoryMmapMB = *histMmapMB
+	history.NewShardPageSize = *histPageSize // page size of history files this run creates
 	database.GlobalDateParser = processor.ParseNNTPDate
 
 	stop := stopChan
@@ -287,6 +309,14 @@ func runWith(args []string, stopChan <-chan struct{}) (code int) {
 	// after it) catches the shutdown lines too. A run with nothing to import does not
 	// create it (and a dry run never touches it); a -follow run does, because a later scan
 	// will have inputs.
+	// -convert-pagesize: SQLite's process-wide temp directory (the VACUUM copy) on the data
+	// filesystem, set once before the first SQLite connection of the run
+	if *convertPS && !opts.dryRun {
+		if err := database.SetSQLiteTempDir(filepath.Join(opts.dataDir, "db")); err != nil {
+			log.Printf("[MBOX-IMPORT] -convert-pagesize: %v", err)
+			return 1
+		}
+	}
 	var track *tracker
 	if trackPath != "" && !opts.dryRun && (len(planned) > 0 || opts.follow > 0) {
 		t, err := openTracker(trackPath, args, *reimport, *logDB, *logKeepRuns)
@@ -298,7 +328,7 @@ func runWith(args []string, stopChan <-chan struct{}) (code int) {
 		opts.tracked = true
 		defer func() { track.close(lastRun, code) }()
 	}
-	log.Printf("[MBOX-IMPORT] Starting go-pugleaf mbox-importer (version %s) parallel=%d max-batch=%d max-queue=%d", config.AppVersion, *parallel, *maxBatch, queueSize)
+	log.Printf("[MBOX-IMPORT] Starting go-pugleaf mbox-importer (version %s) parallel=%d max-batch=%d max-queue=%d workers=%d", config.AppVersion, *parallel, *maxBatch, queueSize, *workers)
 	if !opts.history && (*histCacheMB != 0 || *histMmapMB != 0) {
 		log.Printf("[MBOX-IMPORT] -history-cache-mb / -history-mmap-mb have no effect with -history=false")
 	}
@@ -339,6 +369,13 @@ func runWith(args []string, stopChan <-chan struct{}) (code int) {
 	cfg.MaxDBbatch = *maxBatch // articles per group database transaction (db_batch.go)
 	cfg.MaxQueued = queueSize  // queued over all groups before the batch divider brakes (db_batch.go)
 	cfg.DisableThreading = *noThreading
+	cfg.PageSize = *pageSize
+	cfg.ConvertPageSize = *convertPS
+	cfg.ConvertPageSizeMaxMB = *convertPSMaxMB
+	cfg.ConvertPageSizeMinMB = *convertPSMinMB
+	if *convertPS {
+		log.Printf("[MBOX-IMPORT] -convert-pagesize: group databases are rewritten with %d byte pages when first opened (min %d MiB, max %d MiB, 0 = no limit)", *pageSize, *convertPSMinMB, *convertPSMaxMB)
+	}
 	if *noThreading {
 		log.Printf("[MBOX-IMPORT] -no-threading: articles are stored without threads; run recover-db -rebuild-threads for each imported group afterwards")
 	}
@@ -525,7 +562,7 @@ func usage(fs *flag.FlagSet) {
 	fmt.Fprintln(out, "       mbox-importer [flags] -status [-json]   (prints the tracking database, imports nothing)")
 	fmt.Fprintln(out, "       mbox-importer -data DIR [-dry-run] [-force-stale-runs] -drop-empty-groups FILE   (deletes the listed groups without articles, imports nothing)")
 	fmt.Fprintln(out, "  INPUT: NAME.mbox, NAME.bag, NAME.mbox.gz, NAME.mbox.zip, NAME.mbox.7z (via -7z),")
-	fmt.Fprintln(out, "         UAT archives NAME.usenet, NAME.usenet.xz (via -xz), NAME.usenet.7z (via -7z), all via -zstd,")
+	fmt.Fprintln(out, "         UAT archives NAME.usenet, NAME.usenet.xz (via -xz), NAME.usenet.7z (via -7z), all via -zstd (left out with -skip-uat),")
 	fmt.Fprintln(out, "         disc images IMAGE.iso, IMAGE.cdr, IMAGE.sqsh, IMAGE.img (news spools, unpacked into -tmpdir via -7z),")
 	fmt.Fprintln(out, "         a directory (its *.mbox* / *.bag* / *.usenet* files not ending in .done, sorted by name),")
 	fmt.Fprintln(out, "         or, with -spool, a directory or SPOOL.zip read as a news spool (one article per file)")
@@ -540,6 +577,7 @@ func usage(fs *flag.FlagSet) {
 	fmt.Fprintln(out, "  mbox-importer -data ./data-test-mbox -parallel 4 -max-batch 500 /archive/usenet/")
 	fmt.Fprintln(out, "  mbox-importer -data ./data-test-mbox -group-from-name -parallel 4 /archive/uat-mbox/   # de.comm.foo.mbox.gz -> de.comm.foo")
 	fmt.Fprintln(out, "  mbox-importer -data ./data-test-mbox -status                                         # what the tracking database knows")
+	fmt.Fprintln(out, "  mbox-importer -data ./data-test-mbox -convert-pagesize -convert-pagesize-max-mb 2048 /archive/usenet/   # convert the touched groups to -sqlite-page-size")
 	fmt.Fprintln(out, "  mbox-importer -data ./data-test-mbox -dry-run -drop-empty-groups empty.txt          # then again without -dry-run")
 	fmt.Fprintln(out, "  mbox-importer -data ./data-test-mbox -from-iafetch /archive.org/.iafetch/iafetch.sqlite -group-from-name -parallel 4 -follow 10m")
 	fmt.Fprintln(out, "Exit codes: 0 ok, 1 input, article, commit or database error, 2 bad command line, 130 stopped by a signal")

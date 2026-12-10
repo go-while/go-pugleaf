@@ -10,15 +10,18 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
 	"time"
 
+	"github.com/go-while/go-pugleaf/internal/common"
 	"github.com/go-while/go-pugleaf/internal/config"
 	"github.com/go-while/go-pugleaf/internal/database"
 	"github.com/go-while/go-pugleaf/internal/history"
 	"github.com/go-while/go-pugleaf/internal/models"
+	"github.com/go-while/go-pugleaf/internal/processor"
 )
 
 var appVersion = "-unset-"
@@ -36,12 +39,13 @@ func showUsageExamples() {
 	fmt.Println()
 	fmt.Println("Options:")
 	fmt.Println("  -group: Newsgroup(s) to expire ('$all' for all groups, prefix.* for wildcard)")
-	fmt.Println("  -days: Delete articles older than N days (required unless using -prune)")
+	fmt.Println("  -days: Delete articles older than N days")
 	fmt.Println("  -dry-run: Show what would be deleted without actually deleting")
 	fmt.Println("  -batch-size: Number of articles to process per batch (default: 1000)")
 	fmt.Println("  -respect-expiry: Honor per-group expiry_days settings from database")
+	fmt.Println("  -peer-cutoff: Match peer intake's age limit and sender timestamp")
 	fmt.Println("  -prune: Remove oldest articles to respect max_articles limit per group")
-	fmt.Println("  -trim-history: Also remove deleted articles from the message-id history index")
+	fmt.Println("  -trim-history: Trim history locations one day after article deletion")
 	fmt.Println("                 (default: history entries are kept, so expired articles are still")
 	fmt.Println("                 rejected as duplicates when offered again). It also prunes the")
 	fmt.Println("                 remembered rejects older than the HistoryRejectDays setting")
@@ -69,7 +73,7 @@ func showUsageExamples() {
 	fmt.Println("  # Combine expiry and pruning")
 	fmt.Println("  ./expire-news -group '$all' -days 30 -prune -force")
 	fmt.Println()
-	fmt.Println("  # Expire and forget the message-ids of deleted articles in the history index")
+	fmt.Println("  # Expire articles and trim their history after one day")
 	fmt.Println("  ./expire-news -group '$all' -days 30 -force -trim-history")
 	fmt.Println()
 }
@@ -86,8 +90,9 @@ func main() {
 		force         = flag.Bool("force", false, "Actually perform deletions (required for non-dry-run)")
 		batchSize     = flag.Int("batch-size", 1000, "Number of articles to process per batch")
 		respectExpiry = flag.Bool("respect-expiry", false, "Use per-group expiry_days settings from database")
+		peerCutoff    = flag.Bool("peer-cutoff", false, "Expire using the configured peer intake age limit and sender timestamp")
 		prune         = flag.Bool("prune", false, "Remove oldest articles to respect max_articles limit per group")
-		trimHistory   = flag.Bool("trim-history", false, "Remove deleted articles from the history index (default: keep history entries)")
+		trimHistory   = flag.Bool("trim-history", false, "Trim history one day after article deletion (default: keep history entries)")
 		showHelp      = flag.Bool("help", false, "Show usage examples and exit")
 		dataDir       = flag.String("data", "./data", "Directory to store database files")
 	)
@@ -104,8 +109,11 @@ func main() {
 		log.Fatal("Error: -group flag is required. Use -help for examples.")
 	}
 
-	if !*respectExpiry && *expireDays <= 0 && !*prune {
-		log.Fatal("Error: -days must be > 0, or use -respect-expiry, or use -prune to use database settings")
+	if *peerCutoff && (*expireDays != 0 || *respectExpiry) {
+		log.Fatal("Error: -peer-cutoff cannot be combined with -days or -respect-expiry")
+	}
+	if !*peerCutoff && !*respectExpiry && *expireDays <= 0 && !*prune {
+		log.Fatal("Error: use -days > 0, -respect-expiry, -peer-cutoff, or -prune")
 	}
 
 	if *batchSize <= 0 || *batchSize > 10000 {
@@ -126,6 +134,16 @@ func main() {
 		log.Fatalf("Failed to initialize database: %v", err)
 	}
 
+	var peerExpiryCutoff time.Time
+	if *peerCutoff {
+		if age := db.PeerDateMaxAge(); age > 0 {
+			peerExpiryCutoff = time.Now().Add(-age)
+			log.Printf("PEER CUTOFF: expiring articles older than %s by their effective sender date%s", age, peerCutoffDefaultNote(db, age))
+		} else {
+			log.Printf("PEER CUTOFF: age expiry disabled by PeerArticleMaxAgeHours=0")
+		}
+	}
+
 	// History index: only opened for -trim-history in live mode
 	var hist *history.History
 	if *trimHistory && *dryRun {
@@ -135,13 +153,14 @@ func main() {
 		history.ENABLE_HISTORY = true
 		hcfg := history.DefaultConfig()
 		hcfg.HistoryDir = filepath.Join(*dataDir, "history")
+		hcfg.BatchTimeout = 50 // milliseconds; due trims hold the group write lock until history flushes
 		hist, err = history.NewHistory(hcfg, db.WG)
 		if err != nil {
 			log.Printf("Failed to open history: %v", err)
 			shutdown(db, nil)
 			os.Exit(1)
 		}
-		log.Printf("TRIM HISTORY: deleted articles will be removed from the history index")
+		log.Printf("TRIM HISTORY: deleted articles will be kept in history for one day")
 		log.Printf("TRIM HISTORY: remembered rejects older than %d days will be pruned (0 = kept)", db.HistoryRejectDays())
 	}
 
@@ -187,7 +206,7 @@ func main() {
 	if *prune {
 		log.Printf("PRUNE MODE: Will respect max_articles limits")
 	}
-	if *expireDays > 0 || *respectExpiry {
+	if *expireDays > 0 || *respectExpiry || !peerExpiryCutoff.IsZero() {
 		log.Printf("EXPIRY MODE: Will remove old articles")
 	}
 
@@ -207,16 +226,18 @@ groupLoop:
 		}
 
 		// history trimming needs the main DB newsgroup ID
-		var trim historyTrim // hist stays a nil interface without -trim-history
+		var trimGroupID int64
 		if hist != nil {
-			trim.hist = hist
-			mng, err := db.MainDBGetNewsgroup(ng.Name)
-			if err != nil || mng.ID <= 0 {
-				log.Printf("Error: can not resolve newsgroup ID of %s for -trim-history, skipping group: %v", ng.Name, err)
+			trimGroupID = ng.ID
+			if trimGroupID <= 0 {
+				log.Printf("Error: no newsgroup ID for %s, skipping -trim-history", ng.Name)
 				errorCount++
 				continue
 			}
-			trim.groupID = mng.ID
+			if err := trimGroupHistory(db, ng.Name, hist, stopChan); err != nil {
+				log.Printf("Error trimming history for %s: %v", ng.Name, err)
+				errorCount++
+			}
 		}
 
 		// Determine what operations to perform
@@ -224,65 +245,48 @@ groupLoop:
 		var totalExpiredInGroup, totalScannedInGroup int
 
 		// 1. First handle expiry by date if requested
-		if (*expireDays > 0) || (*respectExpiry && ng.ExpiryDays > 0) {
-			// Determine expiry days for this group
+		cutoffDate := peerExpiryCutoff
+		if !*peerCutoff && (*expireDays > 0 || *respectExpiry) {
 			effectiveExpireDays := *expireDays
-			if *respectExpiry && ng.ExpiryDays > 0 {
+			if *respectExpiry {
 				effectiveExpireDays = ng.ExpiryDays
-				log.Printf("\n[%d/%d] Processing %s expiry (using group setting: %d days)",
-					i+1, len(newsgroups), ng.Name, effectiveExpireDays)
-			} else if *respectExpiry && ng.ExpiryDays == 0 {
-				log.Printf("\n[%d/%d] Skipping %s expiry (no expiry days set)",
-					i+1, len(newsgroups), ng.Name)
-				effectiveExpireDays = 0
-			} else {
-				log.Printf("\n[%d/%d] Processing %s expiry (using command line: %d days)",
-					i+1, len(newsgroups), ng.Name, effectiveExpireDays)
 			}
-
 			if effectiveExpireDays > 0 {
-				// Calculate cutoff date
-				cutoffDate := time.Now().AddDate(0, 0, -effectiveExpireDays)
-				log.Printf("Expiring articles older than: %s", cutoffDate.Format("2006-01-02 15:04:05"))
-
-				// Expire articles in this group
-				expired, scanned, err := expireArticlesInGroup(db, ng.Name, cutoffDate, *batchSize, *dryRun, trim)
-				if err != nil {
-					log.Printf("Error expiring articles in %s: %v", ng.Name, err)
-					errorCount++
-					continue
-				}
-
-				totalExpiredInGroup += expired
-				totalScannedInGroup += scanned
-				operations = append(operations, fmt.Sprintf("expired %d (age)", expired))
+				cutoffDate = time.Now().AddDate(0, 0, -effectiveExpireDays)
 			}
+		}
+		if !cutoffDate.IsZero() {
+			log.Printf("[%d/%d] Expiring %s articles older than %s", i+1, len(newsgroups), ng.Name, cutoffDate.Format(time.RFC3339))
+			expired, scanned, err := expireArticlesInGroup(db, ng.Name, cutoffDate, *batchSize, *dryRun, *peerCutoff, trimGroupID)
+			totalExpiredInGroup += expired
+			totalScannedInGroup += scanned
+			if err != nil {
+				log.Printf("Error expiring articles in %s: %v", ng.Name, err)
+				errorCount++
+				totalExpired += totalExpiredInGroup
+				totalScanned += totalScannedInGroup
+				continue
+			}
+			operations = append(operations, fmt.Sprintf("expired %d (age)", expired))
 		}
 
 		// 2. Then handle pruning by count if requested
 		if *prune && ng.MaxArticles > 0 {
 			log.Printf("Pruning %s to max %d articles", ng.Name, ng.MaxArticles)
 
-			pruned, scanned, err := pruneArticlesInGroup(db, ng.Name, ng.MaxArticles, *batchSize, *dryRun, trim)
+			pruned, scanned, err := pruneArticlesInGroup(db, ng.Name, ng.MaxArticles, *batchSize, *dryRun, totalExpiredInGroup, trimGroupID)
+			totalExpiredInGroup += pruned
+			totalScannedInGroup += scanned
 			if err != nil {
 				log.Printf("Error pruning articles in %s: %v", ng.Name, err)
 				errorCount++
+				totalExpired += totalExpiredInGroup
+				totalScanned += totalScannedInGroup
 				continue
 			}
-
-			totalExpiredInGroup += pruned
-			totalScannedInGroup += scanned
 			operations = append(operations, fmt.Sprintf("pruned %d (count)", pruned))
 		} else if *prune && ng.MaxArticles == 0 {
 			log.Printf("Skipping %s pruning (no max_articles limit set)", ng.Name)
-		}
-
-		// 3. Update newsgroup counters after processing
-		if !*dryRun && totalExpiredInGroup > 0 {
-			err := updateNewsgroupCounters(db, ng.Name)
-			if err != nil {
-				log.Printf("Warning: failed to update counters for %s: %v", ng.Name, err)
-			}
 		}
 
 		// Report results
@@ -321,7 +325,6 @@ groupLoop:
 		log.Printf("Use -force to actually perform deletions")
 	} else {
 		log.Printf("Processed %d articles total (scanned %d articles)", totalExpired, totalScanned)
-		log.Printf("Database counters have been updated for affected newsgroups")
 	}
 	if interrupted {
 		log.Printf("Interrupted by shutdown signal")
@@ -390,24 +393,6 @@ func pruneExpiredRejects(p rejectPruner, days int, stop <-chan struct{}) (ok boo
 	return true
 }
 
-// historyRemover is the part of *history.History the history trim uses (tests record the calls)
-type historyRemover interface {
-	RemoveArticleAt(messageID string, groupID, articleNum int64)
-}
-
-// historyTrim carries what deleteArticles needs to remove deleted articles from the history index.
-// hist == nil: history entries are kept (default).
-type historyTrim struct {
-	hist    historyRemover
-	groupID int64
-}
-
-// trimEntry is one deleted article whose history token is removed after the commit
-type trimEntry struct {
-	articleNum int64
-	messageID  string
-}
-
 // getNewsgroupsToExpire returns newsgroups matching the target pattern
 func getNewsgroupsToExpire(db *database.Database, targetGroup string) ([]*models.Newsgroup, error) {
 	var newsgroups []*models.Newsgroup
@@ -468,8 +453,28 @@ func getNewsgroupsToExpire(db *database.Database, targetGroup string) ([]*models
 	return newsgroups, nil
 }
 
+// Keep the intake getter authoritative. Inspect the raw setting only to
+// distinguish its default from an explicitly configured age of 240 hours.
+func peerCutoffDefaultNote(db *database.Database, age time.Duration) string {
+	if age != time.Duration(config.DefaultPeerDateMaxAgeHours)*time.Hour {
+		return ""
+	}
+	value, err := db.GetConfigValue(config.CFG_KEY_PEERDATEMAXAGE)
+	if err != nil {
+		return " (default, PeerArticleMaxAgeHours unreadable)"
+	}
+	value = strings.TrimSpace(value)
+	if value == "" {
+		return " (default, PeerArticleMaxAgeHours unset)"
+	}
+	if hours, err := strconv.Atoi(value); err != nil || hours != config.DefaultPeerDateMaxAgeHours {
+		return " (default, PeerArticleMaxAgeHours invalid)"
+	}
+	return ""
+}
+
 // expireArticlesInGroup expires articles older than cutoffDate in the specified group
-func expireArticlesInGroup(db *database.Database, groupName string, cutoffDate time.Time, batchSize int, dryRun bool, trim historyTrim) (int, int, error) {
+func expireArticlesInGroup(db *database.Database, groupName string, cutoffDate time.Time, batchSize int, dryRun, peerCutoff bool, trimGroupID int64) (int, int, error) {
 	// Get group database
 	groupDB, err := db.GetGroupDB(groupName)
 	if err != nil {
@@ -479,11 +484,13 @@ func expireArticlesInGroup(db *database.Database, groupName string, cutoffDate t
 
 	totalExpired := 0
 	totalScanned := 0
-	noDate := 0 // articles without a valid date_sent are never expired by age
-	cutoffTimestamp := cutoffDate.Unix()
+	noDate := 0
+	if !peerCutoff {
+		cutoffDate = cutoffDate.Truncate(time.Second)
+	}
 	defer func() {
 		if noDate > 0 {
-			log.Printf("  %s: skipped %d articles without a valid date_sent", groupName, noDate)
+			log.Printf("  %s: skipped %d articles without a usable expiry date", groupName, noDate)
 		}
 	}()
 	// Process articles in batches using keyset paging on article_num
@@ -491,7 +498,7 @@ func expireArticlesInGroup(db *database.Database, groupName string, cutoffDate t
 	var lastArticleNum int64 = 0
 	for {
 		// Get batch of articles with article_num > lastArticleNum
-		articles, err := getArticleBatch(groupDB, lastArticleNum, batchSize)
+		articles, err := getArticleBatch(groupDB, lastArticleNum, batchSize, peerCutoff)
 		if err != nil {
 			return totalExpired, totalScanned, fmt.Errorf("failed to get article batch: %v", err)
 		}
@@ -511,8 +518,7 @@ func expireArticlesInGroup(db *database.Database, groupName string, cutoffDate t
 				noDate++
 				continue
 			}
-			// Check if article is older than cutoff (using DateSent instead of PostedAt)
-			if article.DateSent.Time.Unix() < cutoffTimestamp {
+			if article.DateSent.Time.Before(cutoffDate) {
 				expiredInBatch++
 				articlesToDelete = append(articlesToDelete, article.Num)
 
@@ -530,10 +536,11 @@ func expireArticlesInGroup(db *database.Database, groupName string, cutoffDate t
 
 		// Delete articles in this batch if not dry run
 		if !dryRun && len(articlesToDelete) > 0 {
-			if err := deleteArticles(groupDB, articlesToDelete, trim); err != nil {
-				return totalExpired, totalScanned, fmt.Errorf("failed to delete articles: %v", err)
+			deleted, err := expireBatch(db, groupDB, groupName, articlesToDelete, trimGroupID)
+			expiredInBatch = deleted
+			if err != nil {
+				return totalExpired + deleted, totalScanned, err
 			}
-			cleanupAfterDelete(db, groupName, articlesToDelete)
 		}
 
 		totalExpired += expiredInBatch
@@ -552,16 +559,20 @@ func expireArticlesInGroup(db *database.Database, groupName string, cutoffDate t
 	return totalExpired, totalScanned, nil
 }
 
-// expireCandidate is an article number with its date_sent, used by the age-based expiry scan
+// expireCandidate carries an article number and the date used by the expiry scan.
 type expireCandidate struct {
 	Num      int64
-	DateSent sql.NullTime // NULL date_sent: Valid == false
+	DateSent sql.NullTime // Effective expiry date, which can come from Injection-Date.
 }
 
 // getArticleBatch retrieves up to limit articles with article_num > afterNum from the group database
-func getArticleBatch(groupDB *database.GroupDB, afterNum int64, limit int) ([]expireCandidate, error) {
+func getArticleBatch(groupDB *database.GroupDB, afterNum int64, limit int, peerCutoff bool) ([]expireCandidate, error) {
+	headersColumn := "NULL"
+	if peerCutoff {
+		headersColumn = "headers_json"
+	}
 	query := `
-		SELECT article_num, date_sent
+		SELECT article_num, date_sent, ` + headersColumn + `
 		FROM articles
 		WHERE article_num > ?
 		ORDER BY article_num
@@ -578,10 +589,17 @@ func getArticleBatch(groupDB *database.GroupDB, afterNum int64, limit int) ([]ex
 	for rows.Next() {
 		var c expireCandidate
 		var dateSent interface{}
-		if err := rows.Scan(&c.Num, &dateSent); err != nil {
+		var headers sql.NullString
+		if err := rows.Scan(&c.Num, &dateSent, &headers); err != nil {
 			return nil, err
 		}
 		c.DateSent = toNullTime(dateSent)
+		if peerCutoff && headers.Valid {
+			injected := common.HeaderValue(strings.Split(headers.String, "\n"), "Injection-Date")
+			if date := processor.PeerArticleAgeDate(time.Time{}, injected); !date.IsZero() {
+				c.DateSent = sql.NullTime{Time: date, Valid: true}
+			}
+		}
 		articles = append(articles, c)
 	}
 
@@ -622,22 +640,28 @@ func toNullTime(v interface{}) sql.NullTime {
 	return sql.NullTime{}
 }
 
-// deleteArticles removes articles from the database using proper batch operations.
-// With trim.hist set, the message-ids of the deleted articles are removed from the history index
-// after the transaction has been committed.
-func deleteArticles(groupDB *database.GroupDB, articleNums []int64, trim historyTrim) error {
+// deleteArticles returns the number of article rows actually deleted and committed.
+// With trim enabled, it records the future history removals in the same transaction.
+func deleteArticles(groupDB *database.GroupDB, articleNums []int64, trimGroupID int64) (int, error) {
 	if len(articleNums) == 0 {
-		return nil
+		return 0, nil
 	}
 
 	// Begin transaction
 	tx, err := groupDB.DB.Begin()
 	if err != nil {
-		return err
+		return 0, err
 	}
 	defer tx.Rollback()
 
-	var trimEntries []trimEntry // only collected with trim.hist
+	var trimAt int64
+	if trimGroupID > 0 {
+		if _, err := tx.Exec(createPendingHistory); err != nil {
+			return 0, fmt.Errorf("create pending history table: %w", err)
+		}
+		trimAt = time.Now().Add(historyRetentionAfterExpiry).UnixNano()
+	}
+	var deleted int64
 
 	// Process in chunks to avoid SQLite parameter limits (max ~32k parameters)
 	const maxChunkSize = 5000 // Stay well under SQLite limits
@@ -659,20 +683,25 @@ func deleteArticles(groupDB *database.GroupDB, articleNums []int64, trim history
 			args[j] = num
 		}
 
-		if trim.hist != nil {
-			entries, err := selectTrimEntries(tx, placeholders, args)
-			if err != nil {
-				return err
+		if trimGroupID > 0 {
+			if err := queueHistoryTrim(tx, trimGroupID, trimAt, placeholders, args); err != nil {
+				return 0, err
 			}
-			trimEntries = append(trimEntries, entries...)
+		} else if err := cancelHistoryTrim(tx, placeholders, args); err != nil {
+			return 0, err
 		}
 
 		// Delete from articles table (main table)
 		query := fmt.Sprintf("DELETE FROM articles WHERE article_num IN (%s)", placeholders)
-		_, err = tx.Exec(query, args...)
+		result, err := tx.Exec(query, args...)
 		if err != nil {
-			return fmt.Errorf("failed to batch delete articles: %v", err)
+			return 0, fmt.Errorf("delete article batch: %w", err)
 		}
+		count, err := result.RowsAffected()
+		if err != nil {
+			return 0, fmt.Errorf("count deleted articles: %w", err)
+		}
+		deleted += count
 
 		// No overview delete: the legacy overview table is gone since the unified schema (migrations/old/).
 
@@ -699,21 +728,15 @@ func deleteArticles(groupDB *database.GroupDB, articleNums []int64, trim history
 		// Thread caches of deleted roots (INT-5): otherwise a new article that got the same
 		// number would inherit them.
 		if err := deleteDerivedThreadRows(tx, placeholders, args); err != nil {
-			return err
+			return 0, err
 		}
 	}
 
 	// Commit transaction
 	if err := tx.Commit(); err != nil {
-		return err
+		return 0, err
 	}
-	if trim.hist != nil {
-		// with the article number the exact "groupID:articleNum" token is removed
-		for _, e := range trimEntries {
-			trim.hist.RemoveArticleAt(e.messageID, trim.groupID, e.articleNum)
-		}
-	}
-	return nil
+	return int(deleted), nil
 }
 
 // derivedThreadTables hold per-thread rows keyed by the thread root's article number. Child
@@ -749,31 +772,6 @@ func cleanupAfterDelete(db *database.Database, groupName string, articleNums []i
 	}
 }
 
-// selectTrimEntries returns the article numbers and message-ids of the articles in one delete chunk
-// (inside the delete transaction)
-func selectTrimEntries(tx *sql.Tx, placeholders string, args []interface{}) ([]trimEntry, error) {
-	rows, err := tx.Query(fmt.Sprintf("SELECT article_num, message_id FROM articles WHERE article_num IN (%s)", placeholders), args...)
-	if err != nil {
-		return nil, fmt.Errorf("failed to select message-ids: %v", err)
-	}
-	defer rows.Close()
-	var entries []trimEntry
-	for rows.Next() {
-		var num int64
-		var messageID sql.NullString
-		if err := rows.Scan(&num, &messageID); err != nil {
-			return nil, fmt.Errorf("failed to scan message-id: %v", err)
-		}
-		if messageID.Valid && messageID.String != "" {
-			entries = append(entries, trimEntry{articleNum: num, messageID: messageID.String})
-		}
-	}
-	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("failed to read message-ids: %v", err)
-	}
-	return entries, nil
-}
-
 // getPlaceholders returns a comma-separated string of SQL placeholders (?) for the given count
 func getPlaceholders(count int) string {
 	if count <= 0 {
@@ -787,7 +785,7 @@ func getPlaceholders(count int) string {
 }
 
 // pruneArticlesInGroup removes oldest articles to keep the group under maxArticles limit
-func pruneArticlesInGroup(db *database.Database, groupName string, maxArticles int, batchSize int, dryRun bool, trim historyTrim) (int, int, error) {
+func pruneArticlesInGroup(db *database.Database, groupName string, maxArticles int, batchSize int, dryRun bool, ageExpired int, trimGroupID int64) (int, int, error) {
 	// Get group database
 	groupDB, err := db.GetGroupDB(groupName)
 	if err != nil {
@@ -802,6 +800,10 @@ func pruneArticlesInGroup(db *database.Database, groupName string, maxArticles i
 		return 0, 0, fmt.Errorf("failed to count articles: %v", err)
 	}
 
+	if dryRun {
+		survivors := max(0, totalArticles-ageExpired)
+		return max(0, survivors-maxArticles), survivors, nil
+	}
 	if totalArticles <= maxArticles {
 		log.Printf("Group %s has %d articles (under limit of %d)", groupName, totalArticles, maxArticles)
 		return 0, totalArticles, nil
@@ -839,9 +841,9 @@ func pruneArticlesInGroup(db *database.Database, groupName string, maxArticles i
 		return 0, totalArticles, fmt.Errorf("error reading article results: %v", err)
 	}
 
-	// Delete articles in batches if not dry run
+	// Delete articles in batches
 	totalPruned := 0
-	if !dryRun && len(articlesToDelete) > 0 {
+	if len(articlesToDelete) > 0 {
 		// Process in smaller batches to avoid transaction size issues
 		for i := 0; i < len(articlesToDelete); i += batchSize {
 			end := i + batchSize
@@ -850,69 +852,63 @@ func pruneArticlesInGroup(db *database.Database, groupName string, maxArticles i
 			}
 
 			batch := articlesToDelete[i:end]
-			if err := deleteArticles(groupDB, batch, trim); err != nil {
-				return totalPruned, totalArticles, fmt.Errorf("failed to delete article batch: %v", err)
+			deleted, err := expireBatch(db, groupDB, groupName, batch, trimGroupID)
+			totalPruned += deleted
+			if err != nil {
+				return totalPruned, totalArticles, err
 			}
-			cleanupAfterDelete(db, groupName, batch)
-
-			totalPruned += len(batch)
 
 			// Progress update for large deletions
 			if len(articlesToDelete) > 1000 && totalPruned%1000 == 0 {
 				log.Printf("  Pruned %d/%d articles so far...", totalPruned, len(articlesToDelete))
 			}
 		}
-	} else {
-		totalPruned = len(articlesToDelete)
 	}
 
 	return totalPruned, totalArticles, nil
 }
 
-// updateNewsgroupCounters updates the message count, the last article number and the water marks
-// (high_water, low_water: the marks LIST ACTIVE prints) of a newsgroup in the main database.
-// With articles left: last_article = high_water = the highest remaining number, low_water = the
-// lowest one. An emptied group keeps its place: last_article = high_water = next-1 and
-// low_water = next, where next is the number the next article gets (article_num_seq), so LIST
-// ACTIVE shows low = high+1 like GROUP does; a never-used group gives 0 and 1. The count and
-// the marks include hidden articles (as last_article did before); GROUP counts visible ones
-// only. LIST ACTIVE prints last_article as the high mark and low_water as the low mark;
-// high_water is kept equal to last_article.
-func updateNewsgroupCounters(db *database.Database, groupName string) error {
-	// Get group database to count current articles
-	groupDB, err := db.GetGroupDB(groupName)
-	if err != nil {
-		return fmt.Errorf("failed to get group database: %v", err)
+// expireBatch accounts for each committed delete before starting the next batch.
+func expireBatch(db *database.Database, groupDB *database.GroupDB, groupName string, nums []int64, trimGroupID int64) (int, error) {
+	deleted, err := deleteArticles(groupDB, nums, trimGroupID)
+	if err != nil || deleted == 0 {
+		return deleted, err
 	}
-	defer groupDB.Return()
 
-	// Count current articles, lowest and highest article number
-	var messageCount, lowWater, lastArticle int64
-	err = database.RetryableQueryRowScan(groupDB.DB,
-		"SELECT COUNT(*), COALESCE(MIN(article_num), 0), COALESCE(MAX(article_num), 0) FROM articles",
-		nil, &messageCount, &lowWater, &lastArticle)
-	if err != nil {
-		return fmt.Errorf("failed to count articles: %v", err)
+	// Read both marks in one snapshot. If expiry removes a row before the
+	// writer reads back its assigned number, the persisted sequence still
+	// records it. Use that number as a floor for the catalog's high marks.
+	var lowWater, lastAssigned sql.NullInt64
+	markErr := database.RetryableQueryRowScan(groupDB.DB, `
+		WITH sequence AS (
+		    SELECT COALESCE((SELECT last_num FROM article_num_seq WHERE id = 1), 0) AS last_num
+		)
+		SELECT COALESCE((SELECT MIN(article_num) FROM articles), last_num + 1), last_num
+		FROM sequence
+	`, nil, &lowWater, &lastAssigned)
+	if markErr != nil {
+		lowWater, lastAssigned = sql.NullInt64{}, sql.NullInt64{}
+		markErr = fmt.Errorf("read watermarks after %d committed deletes: %w", deleted, markErr)
 	}
-	if messageCount == 0 {
-		next, err := db.NNTPGroupNextArticleNum(groupDB)
-		if err != nil {
-			return fmt.Errorf("failed to get next article number: %v", err)
+	// The delta commutes with the writer's increment. Publish it even if the
+	// watermark read failed, and preserve any newer marks the writer published.
+	result, err := database.RetryableExec(db.GetMainDB(), `
+		UPDATE newsgroups
+		SET message_count = COALESCE(message_count, 0) - ?1,
+		    low_water = MAX(COALESCE(low_water, 1), COALESCE(?2, 1)),
+		    last_article = MAX(COALESCE(last_article, 0), COALESCE(?3, 0)),
+		    high_water = MAX(COALESCE(high_water, 0), COALESCE(?3, 0))
+		WHERE name = ?4`, deleted, lowWater, lastAssigned, groupName)
+	if err == nil {
+		var updated int64
+		updated, err = result.RowsAffected()
+		if err == nil && updated == 0 {
+			err = sql.ErrNoRows
 		}
-		lastArticle = next - 1
-		lowWater = next
 	}
-	highWater := lastArticle
-
-	// Update the main newsgroups table (high_water/low_water as in query_UpdateNewsgroupWatermarks)
-	_, err = database.RetryableExec(db.GetMainDB(), `
-		UPDATE newsgroups SET message_count = ?, last_article = ?, high_water = ?, low_water = ? WHERE name = ?`,
-		messageCount, lastArticle, highWater, lowWater, groupName)
 	if err != nil {
-		return fmt.Errorf("failed to update newsgroup counters: %v", err)
+		err = fmt.Errorf("update catalog after %d committed deletes: %w", deleted, err)
 	}
-
-	log.Printf("Updated %s counters: %d articles, last article %d, high water %d, low water %d",
-		groupName, messageCount, lastArticle, highWater, lowWater)
-	return nil
+	cleanupAfterDelete(db, groupName, nums)
+	return deleted, errors.Join(markErr, err)
 }

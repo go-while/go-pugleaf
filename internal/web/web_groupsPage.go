@@ -2,10 +2,14 @@
 package web
 
 import (
+	"errors"
+	"fmt"
 	"log"
 	"net/http"
 	"strconv"
+	"strings"
 
+	"github.com/go-while/go-pugleaf/internal/database"
 	"github.com/go-while/go-pugleaf/internal/models"
 )
 
@@ -26,6 +30,11 @@ func (s *WebServer) groupsPage(c *Context) {
 		if parsed, err := strconv.Atoi(p); err == nil && parsed > 0 {
 			page = parsed
 		}
+	}
+
+	if q := strings.TrimSpace(c.Query("q")); q != "" {
+		s.groupSearchPage(c, q, page, pageSize)
+		return
 	}
 
 	// Try to get from cache first
@@ -54,5 +63,32 @@ func (s *WebServer) groupsPage(c *Context) {
 	}
 	data.GroupCount = totalCount
 
+	s.renderPage(c, http.StatusOK, data, "groups.html", "pagination.html")
+}
+
+// groupSearchPage is /groups?q=: the active groups whose names match q (groupGlob: a plain term
+// anywhere in the name, '*'/'%' wildcards anchored at both ends), from the in-memory snapshot.
+func (s *WebServer) groupSearchPage(c *Context, query string, page, pageSize int) {
+	groups, totalCount, err := s.groupSearch.search(query, page, pageSize)
+	switch {
+	case errors.Is(err, database.ErrTooManyWildcards):
+		s.renderError(c, http.StatusBadRequest, "Search Error", fmt.Sprintf("Use at most %d wildcards (* or %%) in a search.", database.MaxNewsgroupSearchWildcards))
+		return
+	case errors.Is(err, errGroupSearchTermTooLong):
+		s.renderError(c, http.StatusBadRequest, "Search Error", fmt.Sprintf("Use at most %d characters in a search.", maxGroupSearchTerm))
+		return
+	case err != nil:
+		log.Printf("[WEB]: groupsPage: group search: %v", err)
+		s.renderError(c, http.StatusInternalServerError, "Search Error", publicErrorDetail)
+		return
+	}
+
+	data := GroupsPageData{
+		TemplateData: s.getBaseTemplateData(c, "Groups matching "+query),
+		Groups:       groups,
+		Pagination:   models.NewPaginationInfo(page, pageSize, totalCount),
+		GroupCount:   totalCount,
+		Query:        query,
+	}
 	s.renderPage(c, http.StatusOK, data, "groups.html", "pagination.html")
 }

@@ -175,6 +175,7 @@ var maxANewsArticle = 4 * defaultMaxArticleSize
 // an article whose body passes maxANewsArticle is logged and not emitted. An error is
 // returned for a read error, and for a batch that holds no article at all (with the dropped,
 // oversized and article counts in its message); emit may have been called before either.
+// After a read error the article being read is cut short and is not emitted.
 func parseANews(r io.Reader, emit func(head []string, body io.Reader)) error {
 	a := &anewsReader{br: bufio.NewReader(r)}
 	var (
@@ -232,10 +233,11 @@ func parseANews(r io.Reader, emit func(head []string, body io.Reader)) error {
 			dropped++
 		}
 	}
-	flush()
 	if a.err != nil {
+		// the read failed inside the last article: it is cut short, so it is discarded
 		return fmt.Errorf("read A-news batch: %w", a.err)
 	}
+	flush()
 	if emitted == 0 {
 		return fmt.Errorf("no A-news article in the batch (%d lines dropped, %d over %d bytes)",
 			dropped, oversize, maxANewsArticle)

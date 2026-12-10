@@ -29,16 +29,13 @@ func TestCliOverviewTrimsMessageID(t *testing.T) {
 		{Expect: "GROUP g", Reply: []string{"211 3 1 3 g"}},
 		{Expect: "XHDR message-id 1-3", Reply: []string{"221 message-id follows",
 			"1  <m1@x.invalid>", "2 <m2@x.invalid> ", "3 \t<m3@x.invalid>\t", "."}},
-		// XHdr (analyze)
-		{Expect: "GROUP g", Reply: []string{"211 3 1 3 g"}},
+		// XHdr (analyze): g is selected on this connection already, no GROUP again
 		{Expect: "XHDR Message-ID 1-3", Reply: []string{"221 message-id follows",
 			"1  <m1@x.invalid>", "2 <m2@x.invalid>", "3 <m3@x.invalid>  ", "."}},
 		// another field: left as sent
-		{Expect: "GROUP g", Reply: []string{"211 3 1 3 g"}},
 		{Expect: "XHDR Subject 1-3", Reply: []string{"221 subject follows",
 			"1  padded ", "2 plain", "3 x", "."}},
 		// XOVER (import-overview, date search)
-		{Expect: "GROUP g", Reply: []string{"211 3 1 3 g"}},
 		{Expect: "XOVER 1-3", Reply: []string{"224 overview follows",
 			"1\t s \tf\t" + cliCmdDate + "\t <m1@x.invalid>\t <r@x.invalid>\t10\t1",
 			"2\ts\tf\t" + cliCmdDate + "\t<m2@x.invalid> \t\t10\t1",

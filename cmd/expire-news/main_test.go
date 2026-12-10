@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/go-while/go-pugleaf/internal/config"
 	"github.com/go-while/go-pugleaf/internal/database"
 	"github.com/go-while/go-pugleaf/internal/history"
 	"github.com/go-while/go-pugleaf/internal/models"
@@ -57,7 +58,7 @@ func toolsTestGroupDB(t *testing.T) *database.GroupDB {
 
 func TestToolsTestGetArticleBatchNullDate(t *testing.T) {
 	g := toolsTestGroupDB(t)
-	got, err := getArticleBatch(g, 0, 10)
+	got, err := getArticleBatch(g, 0, 10, false)
 	if err != nil {
 		t.Fatalf("getArticleBatch: %v", err)
 	}
@@ -75,7 +76,7 @@ func TestToolsTestGetArticleBatchNullDate(t *testing.T) {
 	}
 
 	// keyset paging
-	got, err = getArticleBatch(g, 3, 1)
+	got, err = getArticleBatch(g, 3, 1, false)
 	if err != nil || len(got) != 1 || got[0].Num != 4 {
 		t.Fatalf("paging: %v %v", got, err)
 	}
@@ -124,14 +125,27 @@ func TestToolsTestDeleteArticlesTrimHistory(t *testing.T) {
 	toolsTestWaitPending(t, h)
 
 	// without trim: history is kept
-	if err := deleteArticles(g, []int64{4}, historyTrim{}); err != nil {
+	if _, err := deleteArticles(g, []int64{4}, 0); err != nil {
 		t.Fatalf("deleteArticles (keep): %v", err)
 	}
-	// with trim
-	if err := deleteArticles(g, []int64{1, 2}, historyTrim{hist: h, groupID: groupID}); err != nil {
+	// Trim on a later pass. A pass before the deadline must leave the IDs alone.
+	if _, err := deleteArticles(g, []int64{1, 2}, groupID); err != nil {
 		t.Fatalf("deleteArticles (trim): %v", err)
 	}
-	toolsTestWaitPending(t, h)
+	var trimAt int64
+	if err := g.DB.QueryRow("SELECT MIN(trim_at) FROM expire_history_pending").Scan(&trimAt); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Unix(0, trimAt)
+	if err := trimDueHistory(g, h, deadline.Add(-time.Nanosecond), nil); err != nil {
+		t.Fatal(err)
+	}
+	if exists, err := h.Exists("<2@test>"); err != nil || !exists {
+		t.Fatalf("history before deadline: exists=%v, err=%v", exists, err)
+	}
+	if err := trimDueHistory(g, h, deadline, nil); err != nil {
+		t.Fatal(err)
+	}
 
 	var left int
 	if err := g.DB.QueryRow("SELECT COUNT(*) FROM articles").Scan(&left); err != nil || left != 2 {
@@ -184,7 +198,7 @@ func TestToolsTestDeleteArticlesNoOverviewWarning(t *testing.T) {
 	prev := log.Writer()
 	log.SetOutput(&buf)
 	t.Cleanup(func() { log.SetOutput(prev) })
-	err := deleteArticles(g, []int64{1, 2, 3}, historyTrim{})
+	_, err := deleteArticles(g, []int64{1, 2, 3}, 0)
 	log.SetOutput(prev)
 	if err != nil {
 		t.Fatalf("deleteArticles: %v", err)
@@ -218,7 +232,7 @@ func TestToolsTestDeleteArticlesKeepsSurvivingReplyRows(t *testing.T) {
 		(4, NULL, 4), (4, 4, 5), (4, 5, 2)`); err != nil {
 		t.Fatalf("insert threads: %v", err)
 	}
-	if err := deleteArticles(g, []int64{5}, historyTrim{}); err != nil {
+	if _, err := deleteArticles(g, []int64{5}, 0); err != nil {
 		t.Fatalf("deleteArticles: %v", err)
 	}
 	var left int
@@ -249,20 +263,16 @@ func toolsTestCountersGroup(t *testing.T, db *database.Database, name string, n 
 	}
 }
 
-// toolsTestDeleteAndCount deletes nums from the group and runs updateNewsgroupCounters.
-func toolsTestDeleteAndCount(t *testing.T, db *database.Database, name string, nums []int64) *models.Newsgroup {
+// toolsTestDeleteAndCount applies the same committed-batch path as the CLI.
+func toolsTestDeleteAndCount(t *testing.T, db *database.Database, name string, nums []int64, wantDeleted int) *models.Newsgroup {
 	t.Helper()
 	g, err := db.GetGroupDB(name)
 	if err != nil {
 		t.Fatalf("GetGroupDB %s: %v", name, err)
 	}
-	err = deleteArticles(g, nums, historyTrim{})
-	g.Return()
-	if err != nil {
-		t.Fatalf("deleteArticles: %v", err)
-	}
-	if err := updateNewsgroupCounters(db, name); err != nil {
-		t.Fatalf("updateNewsgroupCounters: %v", err)
+	defer g.Return()
+	if deleted, err := expireBatch(db, g, name, nums, 0); deleted != wantDeleted || err != nil {
+		t.Fatalf("expireBatch: deleted=%d err=%v, want %d", deleted, err, wantDeleted)
 	}
 	ng, err := db.MainDBGetNewsgroup(name)
 	if err != nil {
@@ -271,46 +281,135 @@ func toolsTestDeleteAndCount(t *testing.T, db *database.Database, name string, n
 	return ng
 }
 
-// TestToolsTestUpdateNewsgroupCountersWatermarks: after an expiry the main database row carries
-// the marks LIST ACTIVE prints: high_water = last_article, low_water = first survivor. An emptied
-// group keeps its place (article_num_seq): last_article = high_water = old max, low_water = old
-// max + 1, so LIST ACTIVE shows low = high+1 like GROUP.
 func TestToolsTestUpdateNewsgroupCountersWatermarks(t *testing.T) {
 	db := adfOptExpireDB(t)
+	const some = "tools.test.counters.some"
+	toolsTestCountersGroup(t, db, some, 6)
 
-	// survivors: 1..6, delete 1, 2 and the top article 6
-	toolsTestCountersGroup(t, db, "tools.test.counters.some", 6)
-	ng := toolsTestDeleteAndCount(t, db, "tools.test.counters.some", []int64{1, 2, 6})
-	if ng.MessageCount != 3 || ng.LastArticle != 5 || ng.HighWater != 5 || ng.LowWater != 3 {
-		t.Fatalf("survivors: message_count %d, last_article %d, high_water %d, low_water %d; want 3, 5, 5, 3",
+	// A duplicate number and a missing number contribute no additional delta.
+	ng := toolsTestDeleteAndCount(t, db, some, []int64{1, 2, 2, 6, 99}, 3)
+	if ng.MessageCount != 3 || ng.LastArticle != 6 || ng.HighWater != 6 || ng.LowWater != 3 {
+		t.Fatalf("survivors: message_count %d, last_article %d, high_water %d, low_water %d; want 3, 6, 6, 3",
 			ng.MessageCount, ng.LastArticle, ng.HighWater, ng.LowWater)
 	}
+	ng = toolsTestDeleteAndCount(t, db, some, []int64{1, 2, 6}, 0)
+	if ng.MessageCount != 3 || ng.LowWater != 3 {
+		t.Fatalf("retry changed counters: %+v", ng)
+	}
 
-	// emptied: all of 1..4 deleted, article_num_seq.last_num stays 4
-	toolsTestCountersGroup(t, db, "tools.test.counters.empty", 4)
-	ng = toolsTestDeleteAndCount(t, db, "tools.test.counters.empty", []int64{1, 2, 3, 4})
+	const empty = "tools.test.counters.empty"
+	toolsTestCountersGroup(t, db, empty, 4)
+	ng = toolsTestDeleteAndCount(t, db, empty, []int64{1, 2, 3, 4}, 4)
 	if ng.MessageCount != 0 || ng.LastArticle != 4 || ng.HighWater != 4 || ng.LowWater != 5 {
 		t.Fatalf("emptied: message_count %d, last_article %d, high_water %d, low_water %d; want 0, 4, 4, 5",
 			ng.MessageCount, ng.LastArticle, ng.HighWater, ng.LowWater)
 	}
 
-	// never used: no article ever, next number 1. The row starts with stale values so the
-	// test proves the write (the defaults of a new row are already 0, 0, 0, 1).
-	toolsTestCountersGroup(t, db, "tools.test.counters.never", 0)
+	// Model a count delta already applied by another writer while the group
+	// snapshot still has an older value. Also verify the low mark only rises.
+	const ahead = "tools.test.counters.ahead"
+	toolsTestCountersGroup(t, db, ahead, 4)
 	if _, err := database.RetryableExec(db.GetMainDB(),
-		`UPDATE newsgroups SET message_count = 7, last_article = 9, high_water = 9, low_water = 3 WHERE name = ?`,
-		"tools.test.counters.never"); err != nil {
-		t.Fatalf("stale counters: %v", err)
+		`UPDATE newsgroups SET message_count = message_count + 1, last_article = 6, high_water = 6, low_water = 3 WHERE name = ?`, ahead); err != nil {
+		t.Fatal(err)
 	}
-	if err := updateNewsgroupCounters(db, "tools.test.counters.never"); err != nil {
-		t.Fatalf("updateNewsgroupCounters: %v", err)
-	}
-	ng, err := db.MainDBGetNewsgroup("tools.test.counters.never")
-	if err != nil {
-		t.Fatalf("MainDBGetNewsgroup: %v", err)
-	}
-	if ng.MessageCount != 0 || ng.LastArticle != 0 || ng.HighWater != 0 || ng.LowWater != 1 {
-		t.Fatalf("never used: message_count %d, last_article %d, high_water %d, low_water %d; want 0, 0, 0, 1",
+	ng = toolsTestDeleteAndCount(t, db, ahead, []int64{4}, 1)
+	if ng.MessageCount != 4 || ng.LastArticle != 6 || ng.HighWater != 6 || ng.LowWater != 3 {
+		t.Fatalf("ahead: message_count %d, last_article %d, high_water %d, low_water %d; want 4, 6, 6, 3",
 			ng.MessageCount, ng.LastArticle, ng.HighWater, ng.LowWater)
+	}
+}
+
+func TestExpiryRaisesUnpublishedHighWaterFromSequence(t *testing.T) {
+	db := adfOptExpireDB(t)
+	const name = "tools.test.counters.unpublished"
+	toolsTestCountersGroup(t, db, name, 1)
+	groupDB, err := db.GetGroupDB(name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer groupDB.Return()
+
+	// Simulate a writer that committed article 2 but has yet to look up its
+	// assigned number or publish its catalog delta.
+	if _, err := groupDB.DB.Exec("INSERT INTO articles (article_num, message_id) VALUES (2, '<late@test>')"); err != nil {
+		t.Fatal(err)
+	}
+	ng := toolsTestDeleteAndCount(t, db, name, []int64{1, 2}, 2)
+	if ng.LastArticle != 2 || ng.HighWater != 2 || ng.LowWater != 3 {
+		t.Fatalf("watermarks after expiry beat the writer: last=%d high=%d low=%d, want 2, 2, 3",
+			ng.LastArticle, ng.HighWater, ng.LowWater)
+	}
+	if _, err := db.GetMainDB().Exec("UPDATE newsgroups SET message_count = message_count + 1 WHERE name = ?", name); err != nil {
+		t.Fatal(err)
+	}
+	ng, err = db.MainDBGetNewsgroup(name)
+	if err != nil || ng.MessageCount != 0 {
+		t.Fatalf("catalog after the writer finished: %+v, %v", ng, err)
+	}
+}
+
+func TestExpiryAccountsForCommittedBatchBeforeLaterFailure(t *testing.T) {
+	db := adfOptExpireDB(t)
+	const name = "tools.test.counters.partial"
+	toolsTestCountersGroup(t, db, name, 3)
+	groupDB, err := db.GetGroupDB(name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer groupDB.Return()
+	if _, err := groupDB.DB.Exec(`
+		UPDATE articles SET date_sent = '2001-01-01 00:00:00';
+		CREATE TRIGGER fail_second_expiry BEFORE DELETE ON articles
+		WHEN OLD.article_num = 2 BEGIN SELECT RAISE(ABORT, 'second batch failed'); END;
+	`); err != nil {
+		t.Fatal(err)
+	}
+
+	deleted, _, err := expireArticlesInGroup(db, name, time.Date(2002, 1, 1, 0, 0, 0, 0, time.UTC), 1, false, false, 0)
+	if deleted != 1 || err == nil || !strings.Contains(err.Error(), "second batch failed") {
+		t.Fatalf("deleted=%d, err=%v", deleted, err)
+	}
+	ng, err := db.MainDBGetNewsgroup(name)
+	if err != nil || ng.MessageCount != 2 || ng.LowWater != 2 || ng.LastArticle != 3 || ng.HighWater != 3 {
+		t.Fatalf("catalog after partial expiry: %+v, %v", ng, err)
+	}
+}
+
+func TestExpiryMatchesPeerCutoff(t *testing.T) {
+	db := adfOptExpireDB(t)
+	const name = "tools.test.peer.cutoff"
+	toolsTestCountersGroup(t, db, name, 4)
+	if err := db.SetConfigValue(config.CFG_KEY_PEERDATEMAXAGE, "168"); err != nil {
+		t.Fatal(err)
+	}
+	groupDB, err := db.GetGroupDB(name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer groupDB.Return()
+
+	now := time.Date(2026, 11, 30, 12, 0, 0, 0, time.UTC)
+	cutoff := now.Add(-db.PeerDateMaxAge())
+	layout := "2006-01-02 15:04:05"
+	old := cutoff.Add(-time.Second)
+	if _, err := groupDB.DB.Exec(`UPDATE articles SET
+		date_sent = CASE article_num WHEN 2 THEN ? WHEN 4 THEN ? ELSE ? END,
+		headers_json = CASE article_num WHEN 1 THEN ? WHEN 3 THEN 'Injection-Date: invalid' WHEN 4 THEN ? END`,
+		cutoff.Format(layout), now.Format(layout), old.Format(layout),
+		"Injection-Date: "+cutoff.Add(time.Second).Format(time.RFC1123Z),
+		"Injection-Date: "+old.Format(time.RFC1123Z)); err != nil {
+		t.Fatal(err)
+	}
+
+	if deleted, _, err := expireArticlesInGroup(db, name, cutoff, 2, true, false, 0); err != nil || deleted != 2 {
+		t.Fatalf("legacy dry run: deleted=%d err=%v, want 2 from Date", deleted, err)
+	}
+	if deleted, _, err := expireArticlesInGroup(db, name, cutoff, 2, false, true, 0); err != nil || deleted != 2 {
+		t.Fatalf("peer cutoff: deleted=%d err=%v, want 2", deleted, err)
+	}
+	got, err := db.NNTPArticleNumbers(groupDB, 1, 4, 4)
+	if err != nil || len(got) != 2 || got[0] != 1 || got[1] != 2 {
+		t.Fatalf("survivors=%v err=%v, want [1 2]", got, err)
 	}
 }

@@ -1,121 +1,117 @@
 {{template "base.html" .}}
 
 {{define "breadcrumb"}}
-<nav aria-label="breadcrumb">
+<nav aria-label="Breadcrumb">
     <ol class="breadcrumb">
-        <li class="breadcrumb-item"><a href="/" class="text-decoration-none">Home</a></li>
+        <li class="breadcrumb-item"><a href="/">Home</a></li>
+        {{- if .Query}}
+        <li class="breadcrumb-item"><a href="/groups">Newsgroups</a></li>
+        <li class="breadcrumb-item active" aria-current="page">Search</li>
+        {{- else}}
         <li class="breadcrumb-item active" aria-current="page">Newsgroups</li>
+        {{- end}}
     </ol>
 </nav>
 {{end}}
 
 {{define "content"}}
-<!-- Navigation Menu -->
-<!--
-<div class="row mb-4">
-    <div class="col-12">
-        <div class="card">
-            <div class="card-header bg-primary text-white">
-                <h5 class="card-title mb-0">
-                    <i class="bi bi-collection me-2"></i>Newsgroup Browser
-                </h5>
-            </div>
-
-            <div class="card-body">
-                <div class="btn-group" role="group" aria-label="Navigation">
-                    <a href="/" class="btn btn-outline-secondary">
-                        <strong>[H]</strong> Return to Main Menu
-                    </a>
-                    <a href="/search" class="btn btn-outline-info">
-                        <strong>[S]</strong> Search Groups
-                    </a>
-                </div>
-            </div>
-
-        </div>
+<div class="pl-page-head">
+    <div>
+        {{- if .Query}}
+        <h1>Groups matching &ldquo;{{.Query}}&rdquo;</h1>
+        <p class="pl-page-sub"><span class="pl-badge">{{.Pagination.TotalCount}}</span> {{if eq .Pagination.TotalCount 1}}group{{else}}groups{{end}} found &middot; <a href="/groups">all groups</a></p>
+        {{- else}}
+        <h1>Newsgroups</h1>
+        {{- if .Pagination}}
+        <p class="pl-page-sub"><span class="pl-badge">{{.Pagination.TotalCount}}</span> active groups</p>
+        {{- end}}
+        {{- end}}
     </div>
-</div>
--->
-
-{{template "pagination" .}}
-
-<!-- Groups List -->
-<div class="row">
-    <div class="col-12">
-        <div class="card">
-            <div class="card-header bg-success text-white d-flex justify-content-between align-items-center">
-                <h5 class="card-title mb-0">
-                    <i class="bi bi-list me-2"></i>Available Newsgroups
-                </h5>
-                {{if .Pagination}}
-                <span class="badge bg-light text-dark">{{.Pagination.TotalCount}} total</span>
-                {{end}}
-            </div>
-            <div class="table-responsive">
-                {{if .Groups}}
-                <table class="table table-hover mb-0">
-                    <thead class="table-light">
-                        <tr>
-                        <!--
-                            <th scope="col" style="width: 5%">
-                                <i class="bi bi-arrow-down-up"></i>
-                            </th>
-                        -->
-                            <th scope="col" style="width: 80%">Newsgroup</th>
-                            <th scope="col" style="width: 10%" class="text-center">Articles</th>
-                            <th scope="col" style="width: 10%" class="text-center">Last Article</th>
-                            <!--<th scope="col" style="width: 15%">Created</th>-->
-                        </tr>
-                    </thead>
-                    <tbody>
-                        {{range .Groups}}
-                        <tr>
-                            <!--
-                            <td class="text-center align-middle">
-                                <i class="bi bi-collection text-primary fs-4"></i>
-                            </td>
-                            -->
-                            <td class="align-middle">
-                                <div>
-                                    <a href="/groups/{{.Name}}/threads" class="text-decoration-none fw-bold">
-                                        {{.Name}}
-                                    </a>
-                                </div>
-                                {{if .Description}}
-                                <small class="text-muted">{{.Description}}</small>
-                                {{end}}
-                            </td>
-
-                            <td class="text-center align-middle">
-                                {{.MessageCount}}
-                            </td>
-
-
-                            <td class="text-center align-middle">
-                                <small><a href="/groups/{{.Name}}/articles/{{.LastArticle}}" class="text-decoration-none fw-bold">#{{.LastArticle}}</a></small>
-                            </td>
-
-                            <!--
-                            <td class="align-middle">
-                                <small class="text-muted">{{.CreatedAt.Format "2006-01-02"}}</small>
-                            </td>
-                            -->
-                        </tr>
-                        {{end}}
-                    </tbody>
-                </table>
-                {{else}}
-                <div class="alert alert-warning" role="alert">
-                    <h6 class="alert-heading">
-                        <i class="bi bi-exclamation-triangle me-2"></i>No Newsgroups Found
-                    </h6>
-                    <p class="mb-3">No registered newsgroups found in main database.</p>
-                </div>
-                {{end}}
-            </div>
-        </div>
+    <div class="pl-toolbar">
+        <a href="/hierarchies" class="pl-btn pl-btn-sm"><i class="bi bi-diagram-3 me-1" aria-hidden="true"></i>By hierarchy</a>
+        <form method="get" action="/groups" role="search" class="d-flex gap-1">
+            <input type="search" name="q" value="{{.Query}}" maxlength="200" class="form-control form-control-sm"
+                placeholder="Filter group names" aria-label="Filter group names" title="A plain term matches anywhere in the name; * is a wildcard (comp.lang.*, *.test)">
+            <button class="pl-btn pl-btn-sm" type="submit"><i class="bi bi-search me-1" aria-hidden="true"></i>Filter</button>
+        </form>
     </div>
 </div>
 
-{{template "pagination" .}}
+{{template "groups_pager" .}}
+
+<section class="pl-panel" aria-label="Newsgroups">
+    {{- if .Groups}}
+    <div class="pl-table-wrap">
+        <table class="pl-table">
+            <thead>
+                <tr>
+                    <th scope="col">Newsgroup</th>
+                    <th scope="col" class="num">Articles</th>
+                    <th scope="col" class="num">Last article</th>
+                </tr>
+            </thead>
+            <tbody>
+                {{- range .Groups}}
+                <tr>
+                    <td>
+                        <a href="/groups/{{.Name}}/threads" class="fw-semibold">{{.Name}}</a>
+                        {{- if .Description}}<div class="pl-muted small">{{.Description}}</div>{{end}}
+                    </td>
+                    <td class="num">{{.MessageCount}}</td>
+                    <td class="num">{{if gt .LastArticle 0}}<a href="/groups/{{.Name}}/articles/{{.LastArticle}}">#{{.LastArticle}}</a>{{else}}<span class="pl-muted">&ndash;</span>{{end}}</td>
+                </tr>
+                {{- end}}
+            </tbody>
+        </table>
+    </div>
+    {{- else if and .Query (gt .Pagination.TotalCount 0)}}
+    <div class="pl-empty">
+        <i class="bi bi-search d-block fs-3 mb-2" aria-hidden="true"></i>
+        This page is past the last one. <a href="?q={{.Query}}&page=1">Go to the first page</a>.
+    </div>
+    {{- else if .Query}}
+    <div class="pl-empty">
+        <i class="bi bi-search d-block fs-3 mb-2" aria-hidden="true"></i>
+        No group name contains &ldquo;{{.Query}}&rdquo;. Try a shorter term, or use <code>*</code> as a wildcard
+        (<code>comp.lang.*</code>). <a href="/groups">Show all groups</a>.
+    </div>
+    {{- else}}
+    <div class="pl-empty">
+        <i class="bi bi-inbox d-block fs-3 mb-2" aria-hidden="true"></i>
+        No newsgroups yet. Groups appear here once an administrator adds them.
+    </div>
+    {{- end}}
+</section>
+
+{{template "groups_pager" .}}
+{{end}}
+
+{{/* The search results keep q in their page links; the plain listing uses the shared pager. */}}
+{{define "groups_pager"}}
+{{- if not .Query}}{{template "pagination" .}}
+{{- else if .Pagination}}{{if gt .Pagination.TotalPages 1}}
+<div class="d-flex flex-wrap align-items-center justify-content-between gap-2 my-2">
+    <p class="pl-muted small mb-0">
+        Page <strong>{{.Pagination.CurrentPage}}</strong> of <strong>{{.Pagination.TotalPages}}</strong>
+        &middot; <strong>{{.Pagination.TotalCount}}</strong> groups, up to <strong>{{.Pagination.PageSize}}</strong> per page
+    </p>
+    <nav class="pl-pager m-0" aria-label="Pages">
+        {{- if .Pagination.HasPrev}}
+        <a href="?q={{.Query}}&page=1" aria-label="First" title="First page"><i class="bi bi-chevron-double-left" aria-hidden="true"></i></a>
+        <a href="?q={{.Query}}&page={{.Pagination.PrevPage}}" aria-label="Previous" title="Previous page"><i class="bi bi-chevron-left me-1" aria-hidden="true"></i>Previous</a>
+        {{- else}}
+        <span class="disabled" aria-hidden="true"><i class="bi bi-chevron-double-left"></i></span>
+        <span class="disabled" aria-hidden="true"><i class="bi bi-chevron-left me-1"></i>Previous</span>
+        {{- end}}
+        <span aria-current="page">{{.Pagination.CurrentPage}}</span>
+        {{- if .Pagination.HasNext}}
+        <a href="?q={{.Query}}&page={{.Pagination.NextPage}}" aria-label="Next" title="Next page">Next<i class="bi bi-chevron-right ms-1" aria-hidden="true"></i></a>
+        <a href="?q={{.Query}}&page={{.Pagination.TotalPages}}" aria-label="Last" title="Last page"><i class="bi bi-chevron-double-right" aria-hidden="true"></i></a>
+        {{- else}}
+        <span class="disabled" aria-hidden="true">Next<i class="bi bi-chevron-right ms-1"></i></span>
+        <span class="disabled" aria-hidden="true"><i class="bi bi-chevron-double-right"></i></span>
+        {{- end}}
+    </nav>
+</div>
+{{- end}}{{end}}
 {{end}}

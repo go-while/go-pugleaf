@@ -21,7 +21,8 @@ import (
 	"github.com/go-while/go-pugleaf/internal/common"
 )
 
-// inputBufferSize is the read buffer between the decompressor (or file) and the parser.
+// inputBufferSize is the read buffer between the decompressor (or file) and the parser, and
+// between a .gz / .tar.gz file and its decompressor.
 const inputBufferSize = 1024 * 1024
 
 // stderrKeep bounds how much of the 7z program's stderr is kept for error messages.
@@ -220,7 +221,10 @@ func openSource(path, sevenZip string) (*source, error) {
 		r = fh
 	case "gz":
 		s.closers = append(s.closers, fh)
-		gz, err := gzip.NewReader(fh)
+		// gzip wraps a plain *os.File in a 4 KiB bufio.Reader: give it the 1 MiB buffer, so
+		// the compressed file is read in whole records (1 MiB on the archive.org dataset,
+		// which caches metadata only), as targz.go does.
+		gz, err := gzip.NewReader(bufio.NewReaderSize(fh, inputBufferSize))
 		if err != nil {
 			_ = s.Close()
 			return nil, fmt.Errorf("%s: gzip: %w", path, err)

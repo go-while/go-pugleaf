@@ -8,246 +8,178 @@
 {{end}}
 
 {{define "content"}}
-<div class="row">
-    <div class="col-md-6">
-        <div class="card">
-            <div class="card-header">
-                <h4 class="card-title mb-0">👤 User Profile</h4>
+<div class="pl-page-head">
+    <div>
+        <h1><i class="bi bi-person-circle me-2" aria-hidden="true"></i>Profile</h1>
+        <p class="pl-page-sub">Signed in as <strong>{{.User.Username}}</strong></p>
+    </div>
+</div>
+
+{{if .Success}}
+<div class="alert alert-success py-2" role="alert">
+    <i class="bi bi-check-circle-fill me-1" aria-hidden="true"></i>{{.Success}}
+</div>
+{{end}}
+
+{{if .Error}}
+<div class="alert alert-danger py-2" role="alert">
+    <i class="bi bi-exclamation-triangle-fill me-1" aria-hidden="true"></i>{{.Error}}
+</div>
+{{end}}
+
+<div class="row g-3">
+    <div class="col-lg-6">
+        <section class="pl-panel" aria-labelledby="profile-settings-title">
+            <div class="pl-panel-head">
+                <h2 id="profile-settings-title"><i class="bi bi-pencil-square me-2" aria-hidden="true"></i>Account settings</h2>
             </div>
-            <div class="card-body">
-                {{if .Success}}
-                <div class="alert alert-success" role="alert">
-                    <i class="bi bi-check-circle-fill"></i> {{.Success}}
-                </div>
-                {{end}}
+            <div class="pl-panel-body">
+                <form class="pl-form mw-100" method="POST" action="/profile">
+                    <div>
+                        <label for="email" class="form-label">Email address</label>
+                        <input type="email" class="form-control" id="email" name="email" required
+                            autocomplete="email" value="{{.User.Email}}">
+                    </div>
 
-                {{if .Error}}
-                <div class="alert alert-danger" role="alert">
-                    <i class="bi bi-exclamation-triangle-fill"></i> {{.Error}}
-                </div>
-                {{end}}
-
-                <form method="POST" action="/profile">
-                <!--
-                    <div class="row">
-                        <div class="col-md-6">
-                            <div class="mb-3">
-                                <label for="username" class="form-label">Username</label>
-                                <input type="text" class="form-control" id="username" name="username"
-                                    value="{{.User.Username}}" readonly>
-                                <div class="form-text">Username cannot be changed</div>
-                            </div>
+                    <div>
+                        <label for="display_name" class="form-label">From name</label>
+                        <input type="text" class="form-control" id="display_name" name="display_name"
+                            value="{{.User.DisplayName}}" placeholder="Your display name (optional)"
+                            aria-describedby="display_name-help">
+                        <div id="display_name-help" class="form-text">
+                            <ul class="ps-3 mb-1">
+                                <li>Posts use 'Your Name &lt;noreply@…&gt;'.</li>
+                                <li>Up to 64 characters; &lt;, &gt; and " are not allowed.</li>
+                                <li>The system adds tracking headers to all posted articles.</li>
+                                <li>Spam messages are prohibited. Peace be upon you.</li>
+                            </ul>
                         </div>
                     </div>
-                -->
-                    <div class="row">
-                            <div class="mb-3">
-                                <label for="email" class="form-label">Email Address</label>
-                                <input type="email" class="form-control" id="email" name="email" required
-                                    value="{{.User.Email}}">
-                            </div>
+
+                    <fieldset class="border-top pt-3">
+                        <legend class="fs-6 fw-semibold mb-1">Change password</legend>
+                        <p class="form-text mt-0 mb-2">Optional: leave both fields empty to keep your password.</p>
+                        <div class="mb-3">
+                            <label for="new_password" class="form-label">New password</label>
+                            <input autocomplete="new-password" type="password" class="form-control"
+                                id="new_password" name="new_password" placeholder="Enter new password">
+                        </div>
+                        <div>
+                            <label for="confirm_password" class="form-label">Confirm new password</label>
+                            <input autocomplete="new-password" type="password" class="form-control"
+                                id="confirm_password" name="confirm_password" placeholder="Confirm new password">
+                        </div>
+                    </fieldset>
+
+                    <div class="border-top pt-3">
+                        <label for="current_password" class="form-label">Current password</label>
+                        <input autocomplete="current-password" type="password" class="form-control"
+                            id="current_password" name="current_password" placeholder="Enter current password"
+                            aria-describedby="current_password-help">
+                        <div id="current_password-help" class="form-text">Required to save any change.</div>
                     </div>
 
-                    <div class="row">
-                            <div class="mb-3">
-                                <label for="display_name" class="form-label">From Name</label>
-                                <input type="text" class="form-control" id="display_name" name="display_name"
-                                    value="{{.User.DisplayName}}" placeholder="Your display name (optional)">
-                                <div class="form-text small text-light">
-                                    <strong>Display Name:</strong><br>
-                                    • Posts use 'Your Name &lt;noreply@…&gt;'.<br>
-                                    • Up to 64 characters; &lt;, &gt; and " are not allowed.<br>
-                                    <span class="text-warning"><u>⚠️ Important:</u><br>
-                                        The system adds tracking headers to all posted articles.</span><br>
-                                    <em class="text-info">Spam messages are prohibited. Peace be upon you.</em>
-                                </div>
-                            </div>
-                    </div>
-
-                    <hr>
-
-                    <h5>Change Password</h5>
-                    <div class="row">
-                            <div class="mb-3">
-                                <label for="current_password" class="form-label">Current Password</label>
-                                <input autocomplete="new-password" type="password" class="form-control"
-                                    id="current_password" name="current_password" placeholder="Enter current password">
-                            </div>
-                    </div>
-                    <div class="row">
-                            <div class="mb-3">
-                                <label for="new_password" class="form-label">New Password</label>
-                                <input autocomplete="new-password" type="password" class="form-control"
-                                    id="new_password" name="new_password" placeholder="Enter new password">
-                            </div>
-                    </div>
-                    <div class="row">
-                            <div class="mb-3">
-                                <label for="confirm_password" class="form-label">Confirm New Password</label>
-                                <input autocomplete="new-password" type="password" class="form-control"
-                                    id="confirm_password" name="confirm_password" placeholder="Confirm new password">
-                            </div>
-                    </div>
-                    <div class="row">
-                            <div class="mb-3">
-                                <button type="submit" class="btn btn-primary">
-                                    💾 Update Profile
-                                </button>
-                            </div>
+                    <div>
+                        <button type="submit" class="pl-btn pl-btn-primary">
+                            <i class="bi bi-check2 me-2" aria-hidden="true"></i>Update profile
+                        </button>
                     </div>
                 </form>
             </div>
-        </div>
+        </section>
     </div>
-    <!--
-    <div class="col-md-4">
-        <div class="card">
-            <div class="card-header">
-                <h5 class="card-title mb-0">Chat Rooms</h5>
-            </div>
-            <div class="card-body">
-                <dl class="row">
-                    <div class="d-grid">
-                        <a href="/ircchat" class="btn btn-success">
-                            💬 Chat
-                        </a>
-                    </div>
-                </dl>
-                <dl class="row">
-                    <div class="d-grid">
-                        <a href="/aichat" class="btn btn-success">
-                            💬 Ollama AI Chat
-                        </a>
-                    </div>
-                </dl>
-            </div>
-        </div>
-    </div>
-    -->
-    <div class="col-md-6">
 
-    <!--
-        {{if .IsAdmin}}
-        <div class="card mt-3">
-            <div class="card-header">
-                <h5 class="card-title mb-0">Administration</h5>
+    <div class="col-lg-6">
+        <section class="pl-panel" aria-labelledby="profile-info-title">
+            <div class="pl-panel-head">
+                <h2 id="profile-info-title"><i class="bi bi-person-vcard me-2" aria-hidden="true"></i>Account information</h2>
             </div>
-            <div class="card-body">
-                <div class="d-grid">
-                    <a href="/admin" class="btn btn-warning">
-                        🛠️ Admin Panel
-                    </a>
-                </div>
-            </div>
-        </div>
-        {{end}}
-    -->
-        <div class="card">
-            <div class="card-header">
-                <h5 class="card-title mb-0">Account Information</h5>
-            </div>
-            <div class="card-body">
-                <dl class="row">
-                    <!--
-                    <dt class="col-sm-4">User ID:</dt>
-                    <dd class="col-sm-8">{{.User.ID}}</dd>
-                    -->
-                    <dt class="col-sm-4">Username:</dt>
+            <div class="pl-panel-body">
+                <dl class="row mb-0">
+                    <dt class="col-sm-4">Username</dt>
                     <dd class="col-sm-8">{{.User.Username}}</dd>
-                    <!--
-                    <dt class="col-sm-4">Email:</dt>
-                    <dd class="col-sm-8">{{.User.Email}}</dd>
-                    -->
-                    <dt class="col-sm-4">Status:</dt>
+
+                    <dt class="col-sm-4">Status</dt>
                     <dd class="col-sm-8">
                         {{if .User.Verified}}
-                            <span class="badge bg-success">Verified</span>
+                            <span class="pl-badge pl-badge-accent">Verified</span>
                         {{else}}
-                            <span class="badge bg-secondary">Unverified</span>
+                            <span class="pl-badge">Unverified</span>
                         {{end}}
                         {{if .User.Disabled}}
-                            <span class="badge bg-danger">Disabled</span>
+                            <span class="badge text-bg-danger">Disabled</span>
                         {{else}}
-                            <span class="badge bg-success">Active</span>
+                            <span class="pl-badge pl-badge-accent">Active</span>
                         {{end}}
                     </dd>
 
-                    <dt class="col-sm-4">Web Post:</dt>
+                    <dt class="col-sm-4">Web posting</dt>
                     <dd class="col-sm-8">
                         {{if .User.NoPosting}}
-                            <span class="badge bg-secondary">Read-Only</span>
+                            <span class="pl-badge">Read-only</span>
                         {{else}}
-                            <span class="badge bg-success">Allowed</span>
+                            <span class="pl-badge pl-badge-accent">Allowed</span>
                         {{end}}
                     </dd>
 
-                    <dt class="col-sm-4">Post Count:</dt>
+                    <dt class="col-sm-4">Post count</dt>
                     <dd class="col-sm-8">
                         <strong>{{.User.PostCount}}</strong> articles
                         {{if .User.LastPostUnix}}
-                            <br><small class="text-muted">Last post: {{.User.LastPostUnix}}</small>
+                            <br><small class="pl-muted">Last post: {{.User.LastPostUnix}}</small>
                         {{end}}
                     </dd>
 
-                    <dt class="col-sm-4">Joined:</dt>
-                    <dd class="col-sm-8">{{.Joined}}</dd>
+                    <dt class="col-sm-4">Joined</dt>
+                    <dd class="col-sm-8 mb-0">{{.Joined}}</dd>
                 </dl>
-                <!--
-                <hr>
-
-                <div class="d-grid">
-                    <a href="/logout" class="btn btn-outline-danger">
-                        🚪 Logout
-                    </a>
-                </div>
-                -->
             </div>
-        </div>
+        </section>
 
         {{if .NNTPUser}}
-        <div class="card mt-3">
-            <div class="card-header">
-                <h5 class="card-title mb-0">📰 Newsreader (NNTP) Account</h5>
+        <section class="pl-panel" aria-labelledby="profile-nntp-title">
+            <div class="pl-panel-head">
+                <h2 id="profile-nntp-title"><i class="bi bi-newspaper me-2" aria-hidden="true"></i>Newsreader (NNTP) account</h2>
             </div>
-            <div class="card-body">
-                <div class="alert alert-info small">
+            <div class="pl-panel-body">
+                <div class="alert alert-info small py-2">
                     Your newsreader login is <strong>separate from your website login</strong>.
                     In your newsreader (Thunderbird, SeaMonkey, slrn, tin, ...) use the
                     <strong>NNTP username and NNTP password</strong> below, not your web username and password.
                 </div>
                 <dl class="row">
                     {{if .LocalNNTPServerAddr}}
-                    <dt class="col-sm-4">Server:</dt>
+                    <dt class="col-sm-4">Server</dt>
                     <dd class="col-sm-8"><code>{{.LocalNNTPServerAddr}}</code></dd>
                     {{end}}
 
-                    <dt class="col-sm-4">NNTP username:</dt>
+                    <dt class="col-sm-4">NNTP username</dt>
                     <dd class="col-sm-8"><code>{{.NNTPUser.Username}}</code></dd>
 
-                    <dt class="col-sm-4">NNTP password:</dt>
+                    <dt class="col-sm-4">NNTP password</dt>
                     <dd class="col-sm-8">
-                        <span class="text-muted">not shown here.</span>
+                        <span class="pl-muted">not shown here.</span>
                         Click <em>Create new NNTP password</em> below: the new password is shown once,
                         at the top of this page. Copy it into your newsreader; the previous NNTP password
                         stops working.
                     </dd>
 
-                    <dt class="col-sm-4">Status:</dt>
+                    <dt class="col-sm-4">Status</dt>
                     <dd class="col-sm-8">
                         {{if .NNTPUser.IsActive}}
-                            <span class="badge bg-success">Active</span>
+                            <span class="pl-badge pl-badge-accent">Active</span>
                         {{else}}
-                            <span class="badge bg-danger">Inactive</span>
+                            <span class="badge text-bg-danger">Inactive</span>
                         {{end}}
                     </dd>
 
-                    <dt class="col-sm-4">Posting:</dt>
+                    <dt class="col-sm-4">Posting</dt>
                     <dd class="col-sm-8">
                         {{if .NNTPUser.Posting}}
-                            <span class="badge bg-success">Allowed</span>
+                            <span class="pl-badge pl-badge-accent">Allowed</span>
                         {{else}}
-                            <span class="badge bg-secondary">Read-Only</span>
-                            <div class="small text-muted mt-1">
+                            <span class="pl-badge">Read-only</span>
+                            <div class="small pl-muted mt-1">
                                 This NNTP account can read but not post. The server refuses a post with
                                 "440 posting not permitted", which some newsreaders show as a connection
                                 failure. Ask an administrator to allow posting for your NNTP account.
@@ -256,36 +188,32 @@
                         {{end}}
                     </dd>
 
-                    <dt class="col-sm-4">Max. connections:</dt>
+                    <dt class="col-sm-4">Max. connections</dt>
                     <dd class="col-sm-8">{{.NNTPUser.MaxConns}}</dd>
 
                     {{if .NNTPUser.LastLogin}}
-                    <dt class="col-sm-4">Last Login:</dt>
+                    <dt class="col-sm-4">Last login</dt>
                     <dd class="col-sm-8">{{.NNTPUser.LastLogin.Format "2006-01-02 15:04"}}</dd>
                     {{end}}
                 </dl>
 
-                <hr>
-
-                <form method="POST" action="/profile">
+                <form method="POST" action="/profile" class="border-top pt-3">
                     <input type="hidden" name="reset_nntp_password" value="true">
-                    <div class="d-grid">
-                        <button type="submit" class="btn btn-outline-warning">
-                            🔄 Create new NNTP password
-                        </button>
-                    </div>
+                    <button type="submit" class="pl-btn">
+                        <i class="bi bi-arrow-repeat me-2" aria-hidden="true"></i>Create new NNTP password
+                    </button>
                 </form>
             </div>
-        </div>
+        </section>
         {{else}}
-        <div class="card mt-3">
-            <div class="card-header">
-                <h5 class="card-title mb-0">📰 NNTP Account</h5>
+        <section class="pl-panel" aria-labelledby="profile-nntp-title">
+            <div class="pl-panel-head">
+                <h2 id="profile-nntp-title"><i class="bi bi-newspaper me-2" aria-hidden="true"></i>NNTP account</h2>
             </div>
-            <div class="card-body">
-                <p class="text-muted">No NNTP account found. Contact an administrator to create an NNTP account for newsreader access.</p>
+            <div class="pl-panel-body">
+                <p class="pl-muted mb-0">No NNTP account found. Contact an administrator to create an NNTP account for newsreader access.</p>
             </div>
-        </div>
+        </section>
         {{end}}
     </div>
 </div>

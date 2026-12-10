@@ -1,0 +1,60 @@
+{{template "base.html" .}}
+{{/* The reader of one group (plan web-redesign): header with the favorites star, the list pane
+     (pane_threadlist.html), a splitter and the article pane (pane_article.html: the article of an
+     article URL, else the group summary). Data: web.ReaderPageData (web_readerPage.go,
+     web_articlePage.go). On an article URL the reader carries pl-reader-article: on a narrow
+     screen the article comes first. "nav_tree" is the /nav/tree fragment of the sidebar tree. */}}
+
+{{define "layout"}}panes{{end}}
+
+{{define "head"}}
+{{- with .Canonical}}
+    <link rel="canonical" href="{{.}}">
+{{- end}}
+{{- if .NoIndex}}
+    <meta name="robots" content="noindex, follow">
+{{- end}}
+{{end}}
+
+{{define "content"}}
+<div class="pl-reader{{if .Article}} pl-reader-article{{end}}" data-pl-reader data-pl-split-root{{with .DefaultView}} data-pl-default-view="{{.}}"{{end}}>
+    <header class="pl-reader-head">
+        <div class="pl-reader-title">
+            <i class="bi bi-chat-left-text pl-muted" aria-hidden="true"></i>
+            <h1 title="{{.Group}}">{{.Group}}</h1>
+            {{template "fav_star" .Star}}
+        </div>
+        {{- if .User}}
+        <form method="post" action="/SitePost" class="pl-reader-post">
+            <input type="hidden" name="newsgroup" value="{{.Group}}">
+            <button type="submit" class="pl-btn pl-btn-sm pl-btn-primary"><i class="bi bi-pencil-square" aria-hidden="true"></i> New thread</button>
+        </form>
+        {{- end}}
+    </header>
+    <section class="pl-pane pl-pane-list" id="pl-list-pane" aria-label="Message list">
+        {{- template "pane_threadlist" .List}}
+    </section>
+    <div class="pl-splitter" data-pl-splitter="--pl-list-h" data-pl-orient="y" role="separator" tabindex="0" aria-orientation="horizontal" aria-controls="pl-list-pane" aria-label="Resize the message list"></div>
+    <section class="pl-pane pl-pane-article" id="pl-article-pane" aria-label="Article">
+        {{- if .Article}}
+        {{- template "pane_article" .Article}}
+        {{- else}}
+        {{- template "pane_article_empty" .}}
+        {{- end}}
+    </section>
+</div>
+{{end}}
+
+{{define "nav_tree"}}
+<ul class="pl-side-list pl-navtree-sub" id="{{.ID}}">
+    {{- range .Items}}
+    <li{{with .Path}} data-pl-navtree-path="{{.}}"{{end}}><a href="{{.Href}}" title="{{.Title}}"><i class="bi bi-{{.Icon}}" aria-hidden="true"></i><span class="pl-side-label">{{.Label}}</span>{{if .Count}}<span class="pl-side-count">{{.Count}}</span>{{end}}</a></li>
+    {{- end}}
+    {{- with .MoreHref}}
+    <li><a href="{{.}}" class="pl-side-more"><i class="bi bi-three-dots" aria-hidden="true"></i><span class="pl-side-label">More</span></a></li>
+    {{- end}}
+    {{- if not .Items}}{{if not .MoreHref}}
+    <li><span class="pl-side-empty">Nothing here.</span></li>
+    {{- end}}{{end}}
+</ul>
+{{end}}

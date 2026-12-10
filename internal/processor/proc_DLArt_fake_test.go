@@ -125,7 +125,7 @@ func (e *dlFakeEnv) startWorkers(n int) {
 				if item == nil {
 					continue
 				}
-				art, err := e.pool.GetArticle(item.MessageID, true)
+				art, err := FetchBatchItem(e.pool, item)
 				if err != nil {
 					item.Error = err
 				} else if art == nil {

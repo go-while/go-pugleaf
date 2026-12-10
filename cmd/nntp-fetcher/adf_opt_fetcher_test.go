@@ -24,7 +24,7 @@ func TestAdfOptFetchFeedSkipsFailedLookup(t *testing.T) {
 	}
 	out := make(chan *string, len(groups))
 	calls := 0
-	st := feedCheckQueue(groups, "a.", true, lookup, out, func() bool { return false }, func() { calls++ })
+	st := feedCheckQueue(groups, "a.", true, lookup, out, nil, nil, func() { calls++ })
 	close(out)
 
 	var got []string
@@ -39,28 +39,44 @@ func TestAdfOptFetchFeedSkipsFailedLookup(t *testing.T) {
 	}
 }
 
-// TestAdfOptFetchFeedStopsOnShutdown: nothing is queued once shutdown is wanted.
+// TestAdfOptFetchFeedStopsOnShutdown: nothing is queued once shutdown (or the DB stop) is
+// closed.
 func TestAdfOptFetchFeedStopsOnShutdown(t *testing.T) {
-	groups := []*models.Newsgroup{{Name: "a.one"}}
-	out := make(chan *string, 1)
-	st := feedCheckQueue(groups, "", true, func(string) (*models.Newsgroup, error) {
-		t.Fatal("lookup called after shutdown")
-		return nil, nil
-	}, out, func() bool { return true }, nil)
-	if st.queued != 0 || len(out) != 0 {
-		t.Fatalf("queued %d (chan %d) after shutdown", st.queued, len(out))
+	closed := make(chan struct{})
+	close(closed)
+	for _, tc := range []struct {
+		name             string
+		shutdown, dbStop <-chan struct{}
+	}{
+		{"shutdown", closed, nil},
+		{"dbstop", nil, closed},
+	} {
+		groups := []*models.Newsgroup{{Name: "a.one"}}
+		out := make(chan *string, 1)
+		st := feedCheckQueue(groups, "", true, func(string) (*models.Newsgroup, error) {
+			t.Errorf("%s: lookup called after the stop", tc.name)
+			return nil, nil
+		}, out, tc.shutdown, tc.dbStop, nil)
+		if st.queued != 0 || len(out) != 0 {
+			t.Fatalf("%s: queued %d (chan %d) after the stop", tc.name, st.queued, len(out))
+		}
 	}
 }
 
-// TestAdfOptFetchClampFlags: decision D-O3. -max-batch is clamped to 10..1000.
+// TestAdfOptFetchClampFlags: decision D-O3. -max-batch is clamped to 10..10000 (the database's
+// MaxDBbatchCap).
 func TestAdfOptFetchClampFlags(t *testing.T) {
+	if fetcherMaxBatch != 10000 {
+		t.Errorf("fetcherMaxBatch = %d, want 10000", fetcherMaxBatch)
+	}
 	cases := []struct {
 		in, threads, queued, par         int
 		wantBatch, wantThr, wantQ, wantP int
 	}{
 		{1000, 4, 1280, 1, 1000, 4, 1280, 1},
-		{5000, 4, 1280, 1, fetcherMaxBatch, 4, 1280, 1},
-		{1001, 2000, 0, 0, fetcherMaxBatch, 1024, 1, 1},
+		{5000, 4, 1280, 1, 5000, 4, 1280, 1},
+		{20000, 4, 1280, 1, fetcherMaxBatch, 4, 1280, 1},
+		{10001, 2000, 0, 0, fetcherMaxBatch, 1024, 1, 1},
 		{1, 0, -5, -1, fetcherMinBatch, 1, 1, 1},
 		{500, 16, 10, 3, 500, 16, 10, 3},
 	}

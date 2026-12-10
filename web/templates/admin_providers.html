@@ -1,706 +1,563 @@
 {{define "admin_providers"}}
 <!-- Providers Tab -->
-<div class="tab-pane fade show active" id="providers" role="tabpanel" aria-labelledby="providers-tab">
+<section class="adm-tab" id="providers" aria-labelledby="providers-title">
+  <div class="pl-page-head">
+      <div>
+          <h1 id="providers-title"><i class="bi bi-hdd-network" aria-hidden="true"></i>News Server</h1>
+          <p class="pl-page-sub">Upstream providers the fetcher reads from and post-queue posts to, and the global routing.</p>
+      </div>
+      <div class="pl-toolbar">
+          <span class="pl-badge">{{len .Providers}} providers</span>
+          <a href="#add-provider" class="pl-btn pl-btn-sm"><i class="bi bi-plus-lg" aria-hidden="true"></i>Add Provider</a>
+          <a href="#global-routing" class="pl-btn pl-btn-sm"><i class="bi bi-pin-angle" aria-hidden="true"></i>Global routing</a>
+      </div>
+  </div>
+
   <!-- Provider List -->
-  <div class="row mt-3">
-      <div class="col-12">
-          <div class="card">
-              <div class="card-header bg-dark text-white">
-                  <div class="d-flex justify-content-between align-items-center">
-                      <h5 class="card-title mb-0">📡 News Server</h5>
-                      <span class="badge bg-light text-dark">{{len .Providers}} providers</span>
-                  </div>
-                  <div class="row">
-                    <div class="col-md-8">
-                        <br>
-                        <p>
-                        <strong>Important:</strong> The Provider Name is directly linked to news fetching progress.<br>
-                        Changing the name will reset your progress!<br>
-                        When you've finished fetching news from an Archive Server:<br>
-                        • Disable the Archive Server<br>
-                        • Enable a pugleaf Server instead<br>
-                        All 'news-*.pugleaf.net' servers begin retention in September 2025.<br>
-                        Enable only your nearest pugleaf server for best performance!<br>
-                        <br>
-                        pugleaf-fetcher: the primary is the first enabled provider (by priority) without routing.<br>
-                        A provider with routing serves the groups its patterns want first, the primary is their fallback.<br>
-                        Global routing (below) pins groups to providers: only the pinned providers are used, no fallback.<br>
-                        post-queue will try to post articles to all providers where posting is enabled.
-                        </p>
-                    </div>
-                  </div>
-              </div>
-              <div class="card-body">
-                  {{if .Providers}}
-                  <div class="table-responsive">
-                      <table class="table table-striped">
-                          <thead>
-                              <tr>
-                                  <th>Use</th>
-                                  <th>Edit</th>
-                                  <th>Post</th>
-                                  <th>Host:Port</th>
-                                  <th>SSL</th>
-                                  <th>C</th>
-                                  <th>Size</th>
-                                  <th>Routing</th>
-                                  <!--<th>Created</th>-->
-                                  <th>Delete</th>
-                                  <th>Prio</th>
-                              </tr>
-                          </thead>
-                          <tbody>
-                              {{range .Providers}}
-                              <tr>
-                                  <td>
-                                      {{if .Enabled}}
-                                      <span alt="{{.Name}}: enabled" class="badge">✅</span>
-                                      {{else}}
-                                      <span alt="{{.Name}}: disabled" class="badge">🔴</span>
-                                      {{end}}
-                                  </td>
-                                  <td>
-                                    <button alt="edit provider name" type="button" class="btn btn-outline-primary btn-sm"
-                                        data-bs-toggle="collapse" data-bs-target="#edit-prov-{{.ID}}">
-                                            Edit
-                                    </button> {{.Name}}
-                                  </td>
-
-                                  <td>
-                                      {{if .Posting}}
-                                      <span alt="posting enabled" class="badge">✅</span>
-                                      {{else}}
-                                      <span alt="posting disabled" class="badge">⚪</span>
-                                      {{end}}
-                                  </td>
-                                  <td>{{.Host}}:{{.Port}}</td>
-                                  <td>
-                                      {{if .SSL}}
-                                      <span alt="ssl on" class="badge">✅</span>
-                                      {{else}}
-                                      <span alt="no ssl" class="badge">⚪</span>
-                                      {{end}}
-                                  </td>
-
-                                  <td alt="max conns">{{.MaxConns}}</td>
-                                  <td alt="max article size">{{.MaxArtSize}}</td>
-                                  <td alt="routing" title="{{.Routing}}">{{if .Routing}}<code>{{routingShort .Routing}}</code>{{else}}<span class="text-muted">&ndash;</span>{{end}}</td>
-                                  <!--<td>{{.CreatedAt.Format "2006-01-02 15:04"}}</td>-->
-                                  <td>
-                                    {{if not .Enabled}}
-                                    <div class="btn-group btn-group-sm">
-                                    <form method="POST" action="/admin/providers/delete?tab=providers" style="display: inline;">
-                                        <input type="hidden" name="id" value="{{.ID}}">
-                                        <button type="submit" class="btn btn-outline-danger btn-sm">Delete</button>
-                                    </form>
-                                    </div>
-                                    {{else}}
-                                    <form style="display: inline;">
-                                        <button disabled type="submit" class="btn btn-outline-danger btn-sm">
-                                            Delete
-                                        </button>
-                                    </form>
-                                    {{end}}
-                                  </td>
-                                  <td alt="prio">{{.Priority}}</td>
-                              </tr>
-                              <!-- Collapsible Edit Form -->
-                              <tr class="collapse" id="edit-prov-{{.ID}}">
-                                <td colspan="11">
-                                    <div class="card">
-                                        <div class="card-header bg-dark text-white">
-                                            <h6>Edit Provider: {{.Name}}</h6>
-                                        </div>
-                                        <div class="card-body">
-                                            <form method="POST" action="/admin/providers/update?tab=providers">
-                                                <input type="hidden" name="id" value="{{.ID}}">
-                                                <div class="row">
-                                                    <div class="col-md-2">
-                                                        <div class="form-check">
-                                                            <input class="form-check-input" type="checkbox" name="enabled" {{if .Enabled}}checked{{end}}>
-                                                            <label class="form-check-label">Enabled</label>
-                                                        </div>
-                                                    </div>
-                                                    <div class="col-md-2">
-                                                        <div class="form-check">
-                                                            <input class="form-check-input" type="checkbox" name="posting_enabled" {{if .Posting}}checked{{end}}>
-                                                            <label class="form-check-label">Posting</label>
-                                                        </div>
-                                                    </div>
-                                                    <div class="col-md-2">
-                                                        <div class="form-check">
-                                                            <input class="form-check-input" type="checkbox" name="compress" {{if .Compress}}checked{{end}}>
-                                                            <label class="form-check-label">Compress (DEFLATE)</label>
-                                                        </div>
-                                                    </div>
-                                                </div>
-                                                <hr class="my-3">
-                                                <div class="row">
-                                                    <div class="col-md-2">
-                                                        <div class="mb-3">
-                                                            <label class="form-label">Name</label>
-                                                            <input readonly type="text" class="form-control" name="name" value="{{.Name}}" required>
-                                                        </div>
-                                                    </div>
-                                                <!-- disabled for now. no support for grouping provider accounts into one...
-                                                    <div class="col-md-2">
-                                                        <div class="mb-3">
-                                                        <label class="form-label">Group</label>
-                                                        <input type="text" class="form-control" name="grp" value="{{.Grp}}">
-                                                        </div>
-                                                    </div>
-                                                -->
-                                                    <div class="col-md-3">
-                                                        <div class="mb-3">
-                                                            <label class="form-label">Host</label>
-                                                            <input type="text" class="form-control" name="host" value="{{.Host}}" required>
-                                                        </div>
-                                                    </div>
-                                                    <div class="col-md-2">
-                                                        <div class="mb-3">
-                                                            <label class="form-label">Port</label>
-                                                            <input type="number" class="form-control" name="port" value="{{.Port}}" required>
-                                                        </div>
-                                                    </div>
-                                                    <div class="col-md-2">
-                                                        <div class="form-check mt-4">
-                                                            <input class="form-check-input" type="checkbox" name="ssl" {{if .SSL}}checked{{end}}>
-                                                            <label class="form-check-label">Use SSL</label>
-                                                        </div>
-                                                    </div>
-                                                </div>
-                                                <hr class="my-3">
-                                                <div class="row">
-                                                    <div class="col-md-3">
-                                                        <div class="mb-3">
-                                                            <label class="form-label">Username</label>
-                                                            <input autocomplete="off"  type="text" class="form-control" name="username" value="{{.Username}}">
-                                                            <div class="form-check mt-2">
-                                                                <input type="checkbox" class="form-check-input" name="clear_username" id="clear_username">
-                                                                <label class="form-check-label" for="clear_username">
-                                                                    Clear username
-                                                                </label>
-                                                            </div>
-                                                        </div>
-                                                    </div>
-                                                    <div class="col-md-3">
-                                                        <div class="mb-3">
-                                                            <label class="form-label">Password</label>
-                                                            <input autocomplete="new-password" type="password" class="form-control" name="password" placeholder="Leave blank to keep current">
-                                                            <div class="form-check mt-2">
-                                                                <input type="checkbox" class="form-check-input" name="clear_password" id="clear_password">
-                                                                <label class="form-check-label" for="clear_password">
-                                                                    Clear password
-                                                                </label>
-                                                            </div>
-                                                        </div>
-                                                    </div>
-                                                </div>
-                                                <hr class="my-3">
-                                                <div class="row">
-                                                    <div class="col-md-2">
-                                                        <div class="mb-3">
-                                                            <label class="form-label">Max Connections</label>
-                                                            <input type="number" class="form-control" name="max_conns" value="{{.MaxConns}}" min="1" max="1000">
-                                                        </div>
-                                                    </div>
-                                                    <div class="col-md-2">
-                                                        <div class="mb-3">
-                                                            <label class="form-label">Priority</label>
-                                                            <input type="number" class="form-control" name="priority" value="{{.Priority}}" min="1" max="1000">
-                                                        </div>
-                                                    </div>
-                                                    <div class="col-md-2">
-                                                        <div class="mb-3">
-                                                            <label class="form-label">Max Article Size</label>
-                                                            <input type="number" class="form-control" name="max_art_size" value="{{.MaxArtSize}}" min="0" max="16777216"><small>bytes (0 = no limit)</small>
-                                                        </div>
-                                                    </div>
-                                                    <div class="col-md-6">
-                                                        <div class="mb-3">
-                                                            <label class="form-label">Fetcher routing</label>
-                                                            <textarea class="form-control" name="routing" rows="2" placeholder="empty = no restriction, e.g. gmane.*, gwene.*">{{.Routing}}</textarea>
-                                                            <small class="text-muted">Groups the fetcher takes from this provider: patterns separated by commas or blanks, '!' excludes, the last match wins, '@' is not supported.</small>
-                                                        </div>
-                                                    </div>
-                                                </div>
-                                                <hr class="my-3">
-
-                                                <!-- Proxy Configuration Section -->
-                                                <div class="row mt-3">
-                                                    <div class="col-12">
-                                                        <h6 class="text-muted">🔒 Proxy Configuration</h6>
-                                                    </div>
-                                                </div>
-                                                <div class="row">
-                                                    <div class="col-md-2">
-                                                        <div class="form-check">
-                                                            <input class="form-check-input" type="checkbox" name="proxy_enabled" {{if .ProxyEnabled}}checked{{end}}>
-                                                            <label class="form-check-label">Enable Proxy</label>
-                                                        </div>
-                                                    </div>
-                                                    <div class="col-md-2">
-                                                        <div class="mb-3">
-                                                            <label class="form-label">Proxy Type</label>
-                                                            <select class="form-control" name="proxy_type">
-                                                                <option value="socks5" {{if or (eq .ProxyType "socks5") (eq .ProxyType "tor") (eq .ProxyType "direct")}}selected{{end}}>SOCKS5 (including Tor)</option>
-                                                                <option value="socks4" {{if eq .ProxyType "socks4"}}selected{{end}}>SOCKS4</option>
-                                                            </select>
-                                                        </div>
-                                                    </div>
-                                                </div>
-
-                                                <div class="row">
-                                                    <div class="col-md-3">
-                                                        <div class="mb-3">
-                                                            <label class="form-label">Proxy Host</label>
-                                                            <input type="text" class="form-control" name="proxy_host" value="{{.ProxyHost}}"
-                                                                   placeholder="127.0.0.1 for Tor">
-                                                        </div>
-                                                    </div>
-                                                    <div class="col-md-2">
-                                                        <div class="mb-3">
-                                                            <label class="form-label">Proxy Port</label>
-                                                            <input type="number" class="form-control" name="proxy_port" value="{{if .ProxyPort}}{{.ProxyPort}}{{end}}"
-                                                                   placeholder="9050 for Tor" min="1" max="65535">
-                                                        </div>
-                                                    </div>
-                                                </div>
-
-                                                <div class="row">
-                                                    <div class="col-md-3">
-                                                        <div class="mb-3">
-                                                            <label class="form-label">Proxy Username</label>
-                                                            <input type="text" class="form-control" name="proxy_username" value="{{.ProxyUsername}}"
-                                                                   placeholder="Optional">
-                                                            <div class="form-check mt-2">
-                                                                <input type="checkbox" class="form-check-input" name="clear_proxy_username">
-                                                                <label class="form-check-label">Clear proxy username</label>
-                                                            </div>
-                                                        </div>
-                                                    </div>
-                                                    <div class="col-md-3">
-                                                        <div class="mb-3">
-                                                            <label class="form-label">Proxy Password</label>
-                                                            <input type="password" class="form-control" name="proxy_password"
-                                                                   placeholder="Leave blank to keep current">
-                                                            <div class="form-check mt-2">
-                                                                <input type="checkbox" class="form-check-input" name="clear_proxy_password">
-                                                                <label class="form-check-label">Clear proxy password</label>
-                                                            </div>
-                                                        </div>
-                                                    </div>
-                                                    <div class="col-md-9">
-                                                        <div class="mb-3">
-                                                            <small class="text-muted">
-                                                                <strong>Tor:</strong> Use SOCKS5, host 127.0.0.1, port 9050. Supports .onion addresses in Host field.<br>
-                                                            </small>
-                                                        </div>
-                                                    </div>
-                                                </div>
-
-                                                <button type="submit" class="btn btn-primary">Update Provider</button>
-                                            </form>
-                                        </div>
-                                    </div>
-                                </td>
-                              </tr>
-                              {{end}}
-                          </tbody>
-                      </table>
-                  </div>
-                  {{else}}
-                  <div class="alert alert-info">
-                      <strong>No providers found.</strong> Create the first provider above.
-                  </div>
-                  {{end}}
-              </div>
+  <div class="pl-panel">
+      <div class="pl-panel-head">
+          <h2><i class="bi bi-list-ul" aria-hidden="true"></i>Providers</h2>
+      </div>
+      <div class="pl-panel-body">
+          <div class="adm-help">
+          <p class="mb-2">
+          <strong>Important:</strong> The Provider Name is directly linked to news fetching progress.
+          Changing the name will reset your progress!
+          When you've finished fetching news from an Archive Server, disable the Archive Server and
+          enable a pugleaf Server instead.
+          All 'news-*.pugleaf.net' servers begin retention in September 2025.
+          Enable only your nearest pugleaf server for best performance!
+          </p>
+          <p class="mb-0">
+          pugleaf-fetcher: the primary is the first enabled provider (by priority) without routing.
+          A provider with routing serves the groups its patterns want first, the primary is their fallback.
+          Global routing (below) pins groups to providers: only the pinned providers are used, no fallback.
+          post-queue will try to post articles to all providers where posting is enabled.
+          </p>
           </div>
       </div>
+      {{if .Providers}}
+      <div class="pl-table-wrap">
+          <table class="pl-table">
+              <thead>
+                  <tr>
+                      <th scope="col">Use</th>
+                      <th scope="col">Name</th>
+                      <th scope="col">Post</th>
+                      <th scope="col">Host:Port</th>
+                      <th scope="col">SSL</th>
+                      <th scope="col" class="num" title="Max connections">C</th>
+                      <th scope="col" class="num" title="Max article size">Size</th>
+                      <th scope="col">Routing</th>
+                      <!--<th>Created</th>-->
+                      <th scope="col">Delete</th>
+                      <th scope="col" class="num">Prio</th>
+                  </tr>
+              </thead>
+              <tbody>
+                  {{range .Providers}}
+                  <tr{{if not .Enabled}} class="adm-row-off"{{end}}>
+                      <td>
+                          {{if .Enabled}}
+                          <span class="pl-badge pl-badge-accent" title="{{.Name}}: enabled">on</span>
+                          {{else}}
+                          <span class="pl-badge adm-badge-off" title="{{.Name}}: disabled">off</span>
+                          {{end}}
+                      </td>
+                      <td class="nowrap">
+                        <a href="#edit-prov-{{.ID}}" class="pl-btn pl-btn-sm" role="button" title="Edit provider {{.Name}}"
+                            data-bs-toggle="collapse" data-bs-target="#edit-prov-{{.ID}}" aria-controls="edit-prov-{{.ID}}" aria-expanded="false">
+                                <i class="bi bi-pencil" aria-hidden="true"></i>Edit
+                        </a> {{.Name}}
+                      </td>
+
+                      <td>
+                          {{if .Posting}}
+                          <span class="pl-badge pl-badge-accent" title="posting enabled">yes</span>
+                          {{else}}
+                          <span class="pl-badge" title="posting disabled">no</span>
+                          {{end}}
+                      </td>
+                      <td>{{.Host}}:{{.Port}}</td>
+                      <td>
+                          {{if .SSL}}
+                          <span class="pl-badge pl-badge-accent" title="ssl on">yes</span>
+                          {{else}}
+                          <span class="pl-badge" title="no ssl">no</span>
+                          {{end}}
+                      </td>
+
+                      <td class="num" title="max conns">{{.MaxConns}}</td>
+                      <td class="num" title="max article size">{{.MaxArtSize}}</td>
+                      <td title="{{.Routing}}">{{if .Routing}}<code>{{routingShort .Routing}}</code>{{else}}<span class="pl-muted">&ndash;</span>{{end}}</td>
+                      <!--<td>{{.CreatedAt.Format "2006-01-02 15:04"}}</td>-->
+                      <td>
+                        {{if not .Enabled}}
+                        <div class="adm-actions">
+                        <form method="POST" action="/admin/providers/delete?tab=providers" style="display: inline;">
+                            <input type="hidden" name="id" value="{{.ID}}">
+                            <button type="submit" class="pl-btn pl-btn-sm pl-btn-danger"><i class="bi bi-trash" aria-hidden="true"></i>Delete</button>
+                        </form>
+                        </div>
+                        {{else}}
+                        <form style="display: inline;">
+                            <button disabled type="submit" class="pl-btn pl-btn-sm pl-btn-danger" title="Disable the provider before deleting it">
+                                <i class="bi bi-trash" aria-hidden="true"></i>Delete
+                            </button>
+                        </form>
+                        {{end}}
+                      </td>
+                      <td class="num" title="prio">{{.Priority}}</td>
+                  </tr>
+                  <!-- Collapsible Edit Form -->
+                  <tr class="collapse adm-edit-row" id="edit-prov-{{.ID}}">
+                    <td colspan="10">
+                        <div class="pl-panel mb-0">
+                            <div class="pl-panel-head">
+                                <h3>Edit Provider: {{.Name}}</h3>
+                            </div>
+                            <div class="pl-panel-body">
+                                <form method="POST" action="/admin/providers/update?tab=providers" class="pl-form adm-form-wide">
+                                    <input type="hidden" name="id" value="{{.ID}}">
+                                    <div class="adm-inline">
+                                        <div class="form-check">
+                                            <input class="form-check-input" type="checkbox" id="p{{.ID}}-enabled" name="enabled" {{if .Enabled}}checked{{end}}>
+                                            <label class="form-check-label" for="p{{.ID}}-enabled">Enabled</label>
+                                        </div>
+                                        <div class="form-check">
+                                            <input class="form-check-input" type="checkbox" id="p{{.ID}}-posting" name="posting_enabled" {{if .Posting}}checked{{end}}>
+                                            <label class="form-check-label" for="p{{.ID}}-posting">Posting</label>
+                                        </div>
+                                        <div class="form-check">
+                                            <input class="form-check-input" type="checkbox" id="p{{.ID}}-compress" name="compress" {{if .Compress}}checked{{end}}>
+                                            <label class="form-check-label" for="p{{.ID}}-compress">Compress (DEFLATE)</label>
+                                        </div>
+                                    </div>
+                                    <div class="adm-form-grid">
+                                        <div>
+                                            <label class="form-label" for="p{{.ID}}-name">Name</label>
+                                            <input readonly type="text" class="form-control form-control-sm" id="p{{.ID}}-name" name="name" value="{{.Name}}" required>
+                                        </div>
+                                    <!-- disabled for now. no support for grouping provider accounts into one...
+                                        <div class="col-md-2">
+                                            <div class="mb-3">
+                                            <label class="form-label">Group</label>
+                                            <input type="text" class="form-control" name="grp" value="{{.Grp}}">
+                                            </div>
+                                        </div>
+                                    -->
+                                        <div>
+                                            <label class="form-label" for="p{{.ID}}-host">Host</label>
+                                            <input type="text" class="form-control form-control-sm" id="p{{.ID}}-host" name="host" value="{{.Host}}" required>
+                                        </div>
+                                        <div>
+                                            <label class="form-label" for="p{{.ID}}-port">Port</label>
+                                            <input type="number" class="form-control form-control-sm" id="p{{.ID}}-port" name="port" value="{{.Port}}" required>
+                                        </div>
+                                        <div class="form-check adm-check-cell">
+                                            <input class="form-check-input" type="checkbox" id="p{{.ID}}-ssl" name="ssl" {{if .SSL}}checked{{end}}>
+                                            <label class="form-check-label" for="p{{.ID}}-ssl">Use SSL</label>
+                                        </div>
+                                    </div>
+                                    <div class="adm-form-grid">
+                                        <div>
+                                            <label class="form-label" for="p{{.ID}}-username">Username</label>
+                                            <input autocomplete="off"  type="text" class="form-control form-control-sm" id="p{{.ID}}-username" name="username" value="{{.Username}}">
+                                            <label class="form-check mt-1 mb-0">
+                                                <input type="checkbox" class="form-check-input" name="clear_username" id="clear_username">
+                                                <span class="form-check-label">Clear username</span>
+                                            </label>
+                                        </div>
+                                        <div>
+                                            <label class="form-label" for="p{{.ID}}-password">Password</label>
+                                            <input autocomplete="new-password" type="password" class="form-control form-control-sm" id="p{{.ID}}-password" name="password" placeholder="Leave blank to keep current">
+                                            <label class="form-check mt-1 mb-0">
+                                                <input type="checkbox" class="form-check-input" name="clear_password" id="clear_password">
+                                                <span class="form-check-label">Clear password</span>
+                                            </label>
+                                        </div>
+                                    </div>
+                                    <div class="adm-form-grid">
+                                        <div>
+                                            <label class="form-label" for="p{{.ID}}-maxconns">Max Connections</label>
+                                            <input type="number" class="form-control form-control-sm" id="p{{.ID}}-maxconns" name="max_conns" value="{{.MaxConns}}" min="1" max="1000">
+                                        </div>
+                                        <div>
+                                            <label class="form-label" for="p{{.ID}}-priority">Priority</label>
+                                            <input type="number" class="form-control form-control-sm" id="p{{.ID}}-priority" name="priority" value="{{.Priority}}" min="1" max="1000">
+                                        </div>
+                                        <div>
+                                            <label class="form-label" for="p{{.ID}}-maxartsize">Max Article Size</label>
+                                            <input type="number" class="form-control form-control-sm" id="p{{.ID}}-maxartsize" name="max_art_size" value="{{.MaxArtSize}}" min="0" max="16777216">
+                                            <div class="form-text">bytes (0 = no limit)</div>
+                                        </div>
+                                        <div class="adm-span">
+                                            <label class="form-label" for="p{{.ID}}-routing">Fetcher routing</label>
+                                            <textarea class="form-control form-control-sm" name="routing" rows="2" id="p{{.ID}}-routing" placeholder="empty = no restriction, e.g. gmane.*, gwene.*">{{.Routing}}</textarea>
+                                            <div class="form-text">Groups the fetcher takes from this provider: patterns separated by commas or blanks, '!' excludes, the last match wins, '@' is not supported.</div>
+                                        </div>
+                                    </div>
+
+                                    <!-- Proxy Configuration Section -->
+                                    <h4 class="h6 border-bottom pb-1 mb-0"><i class="bi bi-shield-lock me-1" aria-hidden="true"></i>Proxy Configuration</h4>
+                                    <div class="adm-form-grid">
+                                        <div class="form-check adm-check-cell">
+                                            <input class="form-check-input" type="checkbox" id="p{{.ID}}-proxy" name="proxy_enabled" {{if .ProxyEnabled}}checked{{end}}>
+                                            <label class="form-check-label" for="p{{.ID}}-proxy">Enable Proxy</label>
+                                        </div>
+                                        <div>
+                                            <label class="form-label" for="p{{.ID}}-proxytype">Proxy Type</label>
+                                            <select class="form-select form-select-sm" id="p{{.ID}}-proxytype" name="proxy_type">
+                                                <option value="socks5" {{if or (eq .ProxyType "socks5") (eq .ProxyType "tor") (eq .ProxyType "direct")}}selected{{end}}>SOCKS5 (including Tor)</option>
+                                                <option value="socks4" {{if eq .ProxyType "socks4"}}selected{{end}}>SOCKS4</option>
+                                            </select>
+                                        </div>
+                                        <div>
+                                            <label class="form-label" for="p{{.ID}}-proxyhost">Proxy Host</label>
+                                            <input type="text" class="form-control form-control-sm" id="p{{.ID}}-proxyhost" name="proxy_host" value="{{.ProxyHost}}"
+                                                   placeholder="127.0.0.1 for Tor">
+                                        </div>
+                                        <div>
+                                            <label class="form-label" for="p{{.ID}}-proxyport">Proxy Port</label>
+                                            <input type="number" class="form-control form-control-sm" id="p{{.ID}}-proxyport" name="proxy_port" value="{{if .ProxyPort}}{{.ProxyPort}}{{end}}"
+                                                   placeholder="9050 for Tor" min="1" max="65535">
+                                        </div>
+                                        <div>
+                                            <label class="form-label" for="p{{.ID}}-proxyuser">Proxy Username</label>
+                                            <input type="text" class="form-control form-control-sm" id="p{{.ID}}-proxyuser" name="proxy_username" value="{{.ProxyUsername}}"
+                                                   placeholder="Optional">
+                                            <label class="form-check mt-1 mb-0">
+                                                <input type="checkbox" class="form-check-input" name="clear_proxy_username">
+                                                <span class="form-check-label">Clear proxy username</span>
+                                            </label>
+                                        </div>
+                                        <div>
+                                            <label class="form-label" for="p{{.ID}}-proxypass">Proxy Password</label>
+                                            <input type="password" class="form-control form-control-sm" id="p{{.ID}}-proxypass" name="proxy_password"
+                                                   placeholder="Leave blank to keep current">
+                                            <label class="form-check mt-1 mb-0">
+                                                <input type="checkbox" class="form-check-input" name="clear_proxy_password">
+                                                <span class="form-check-label">Clear proxy password</span>
+                                            </label>
+                                        </div>
+                                    </div>
+                                    <p class="adm-help mb-0">
+                                        <strong>Tor:</strong> Use SOCKS5, host 127.0.0.1, port 9050. Supports .onion addresses in Host field.
+                                    </p>
+
+                                    <div class="adm-form-foot">
+                                        <button type="submit" class="pl-btn pl-btn-primary"><i class="bi bi-check-lg" aria-hidden="true"></i>Update Provider</button>
+                                    </div>
+                                </form>
+                            </div>
+                        </div>
+                    </td>
+                  </tr>
+                  {{end}}
+              </tbody>
+          </table>
+      </div>
+      {{else}}
+      <div class="pl-panel-body pt-0">
+      <div class="alert alert-info mb-0">
+          <strong>No providers found.</strong> Create the first provider below.
+      </div>
+      </div>
+      {{end}}
   </div><!-- end Provider List -->
 
   <!-- Add Provider -->
-  <div class="row mt-3">
-      <div class="col-12">
-          <div class="card">
-              <div class="card-header bg-dark text-white">
-                  <h5 class="card-title mb-0">🌐 Add News Server / Provider</h5>
+  <div class="pl-panel" id="add-provider">
+      <div class="pl-panel-head">
+          <h2><i class="bi bi-plus-square" aria-hidden="true"></i>Add News Server / Provider</h2>
+      </div>
+      <div class="pl-panel-body">
+          <form autocomplete="off" method="POST" action="/admin/providers?tab=providers" class="pl-form adm-form-wide">
+              <input autocomplete="false" name="hidden" type="text" style="display:none;">
+              {{if .ProviderPresets}}
+              <div class="adm-form-grid">
+                  <div class="adm-span">
+                      <label for="provider_preset" class="form-label">Preset (public servers listed by newsdeef.eu)</label>
+                      <select class="form-select form-select-sm" id="provider_preset" aria-label="provider preset">
+                          <option value="">preset&hellip;</option>
+                          {{range .ProviderPresets}}<option value="{{.Host}}" data-name="{{.Name}}" data-routing="{{.Routing}}">{{.Host}}: {{.Routing}}</option>{{end}}
+                      </select>
+                      <div class="form-text">
+                          Fills host, name and routing; type port and SSL yourself (119 without SSL when unsure). Nothing is saved until you press Add Provider.
+                          {{range .ProviderPresets}}{{if .Note}}<br><strong>{{.Host}}:</strong> {{.Note}}{{end}}{{end}}
+                      </div>
+                  </div>
               </div>
-              <div class="card-body">
-                  <form autocomplete="off" method="POST" action="/admin/providers?tab=providers">
-                      <input autocomplete="false" name="hidden" type="text" style="display:none;">
-                      {{if .ProviderPresets}}
-                      <div class="row">
-                          <div class="col-md-6">
-                              <div class="mb-3">
-                                  <label for="provider_preset" class="form-label">Preset (public servers listed by newsdeef.eu)</label>
-                                  <select class="form-select" id="provider_preset" aria-label="provider preset">
-                                      <option value="">preset&hellip;</option>
-                                      {{range .ProviderPresets}}<option value="{{.Host}}" data-name="{{.Name}}" data-routing="{{.Routing}}">{{.Host}}: {{.Routing}}</option>{{end}}
-                                  </select>
-                                  <div class="form-text">
-                                      Fills host, name and routing; type port and SSL yourself (119 without SSL when unsure). Nothing is saved until you press Add Provider.
-                                      {{range .ProviderPresets}}{{if .Note}}<br><strong>{{.Host}}:</strong> {{.Note}}{{end}}{{end}}
-                                  </div>
-                              </div>
-                          </div>
-                      </div>
-                      <hr class="my-3">
-                      {{end}}
-                      <div class="row">
-                          <div class="col-md-2">
-                              <div class="mb-3">
-                                  <div class="form-check mt-2">
-                                      <input class="form-check-input" type="checkbox" id="provider_enabled" name="enabled">
-                                      <label class="form-check-label" for="provider_enabled">
-                                          Enabled
-                                      </label>
-                                  </div>
-                              </div>
-                          </div>
-                          <div class="col-md-2">
-                              <div class="mb-3">
-                                  <div class="form-check mt-2">
-                                      <input class="form-check-input" type="checkbox" id="provider_posting" name="posting_enabled">
-                                      <label class="form-check-label" for="provider_posting">
-                                          Posting
-                                      </label>
-                                  </div>
-                              </div>
-                          </div>
-                          <div class="col-md-2">
-                              <div class="mb-3">
-                                  <div class="form-check mt-2">
-                                      <input class="form-check-input" type="checkbox" id="provider_compress" name="compress">
-                                      <label class="form-check-label" for="provider_compress">
-                                          Compress (DEFLATE)
-                                      </label>
-                                  </div>
-                              </div>
-                          </div>
-                      </div>
-                      <hr class="my-3">
-                      <div class="row">
-                          <div class="col-md-2">
-                              <div class="mb-3">
-                                  <label for="provider_name" class="form-label">Name</label>
-                                  <input autocomplete="off" type="text" class="form-control" id="provider_name" name="name" required
-                                         placeholder="Provider name">
-                              </div>
-                          </div>
-                          <!-- disabled for now. no support for grouping provider accounts into one...
-                          <div class="col-md-2">
-                              <div class="mb-3">
-                                  <label for="provider_grp" class="form-label">Group</label>
-                                  <input autocomplete="off" type="text" class="form-control" id="provider_grp" name="grp"
-                                         placeholder="Prov-Group">
-                              </div>
-                          </div>
-                          -->
-                          <div class="col-md-3">
-                              <div class="mb-3">
-                                  <label for="provider_host" class="form-label">Host</label>
-                                  <input autocomplete="off" type="text" class="form-control" id="provider_host" name="host" required
-                                         placeholder="news.example.com">
-                              </div>
-                          </div>
-                          <div class="col-md-2">
-                              <div class="mb-3">
-                                  <label for="provider_port" class="form-label">Port</label>
-                                  <input autocomplete="off" type="number" class="form-control" id="provider_port" name="port" value="119" required>
-                              </div>
-                          </div>
-                          <div class="col-md-2">
-                              <div class="mb-3">
-                                  <label for="provider_ssl" class="form-label">SSL</label>
-                                  <div class="form-check mt-2">
-                                      <input class="form-check-input" type="checkbox" id="provider_ssl" name="ssl">
-                                      <label class="form-check-label" for="provider_ssl">
-                                          Use SSL
-                                      </label>
-                                  </div>
-                              </div>
-                          </div>
-                      </div>
-                      <hr class="my-3">
-                      <div class="row">
-                          <div class="col-md-3">
-                              <div class="mb-3">
-                                  <label for="provider_username" class="form-label">Username</label>
-                                  <input autocomplete="off" type="text" class="form-control" id="provider_username" name="username"
-                                         placeholder="Optional">
-                              </div>
-                          </div>
-                          <div class="col-md-3">
-                              <div class="mb-3">
-                                  <label for="provider_password" class="form-label">Password</label>
-                                  <input autocomplete="new-password" type="password" class="form-control" id="provider_password" name="password"
-                                         placeholder="Optional">
-                              </div>
-                          </div>
-                      </div>
-                      <hr class="my-3">
-                      <div class="row">
-                          <div class="col-md-2">
-                              <div class="mb-3">
-                                  <label for="provider_max_conns" class="form-label">Max Connections</label>
-                                  <input type="number" class="form-control" id="provider_max_conns" name="max_conns" value="5" min="1" max="1000">
-                              </div>
-                          </div>
-                          <div class="col-md-2">
-                              <div class="mb-3">
-                                  <label for="provider_priority" class="form-label">Priority</label>
-                                  <input type="number" class="form-control" id="provider_priority" name="priority" value="50" min="1" max="1000">
-                              </div>
-                          </div>
-                          <div class="col-md-2">
-                              <div class="mb-3">
-                                  <label for="provider_max_art_size" class="form-label">Max Article Size (Bytes)</label>
-                                  <input type="number" class="form-control" id="provider_max_art_size" name="max_art_size" value="32768" min="1" max="16777216">
-                              </div>
-                          </div>
-                          <div class="col-md-6">
-                              <div class="mb-3">
-                                  <label for="provider_routing" class="form-label">Fetcher routing</label>
-                                  <textarea class="form-control" id="provider_routing" name="routing" rows="2" placeholder="empty = no restriction, e.g. gmane.*, gwene.*"></textarea>
-                                  <small class="text-muted">Groups the fetcher takes from this provider: patterns separated by commas or blanks, '!' excludes, the last match wins, '@' is not supported.</small>
-                              </div>
-                          </div>
-                      </div>
-
-                      <hr class="my-3">
-
-                      <!-- Proxy Configuration Section -->
-                      <div class="row mt-3">
-                          <div class="col-12">
-                              <h6 class="text-muted">🔒 Proxy Configuration (Optional)</h6>
-                              <small class="text-muted">Configure SOCKS proxy settings. For Tor: use SOCKS5 with localhost:9050</small>
-                          </div>
-                      </div>
-
-                      <div class="row">
-                          <div class="col-md-2">
-                              <div class="mb-3">
-                                  <label for="provider_proxy_enabled" class="form-label">Enable Proxy</label>
-                                  <div class="form-check mt-2">
-                                      <input class="form-check-input" type="checkbox" id="provider_proxy_enabled" name="proxy_enabled">
-                                      <label class="form-check-label" for="provider_proxy_enabled">
-                                          Use Proxy
-                                      </label>
-                                  </div>
-                              </div>
-                          </div>
-                          <div class="col-md-2">
-                              <div class="mb-3">
-                                  <label for="provider_proxy_type" class="form-label">Proxy Type</label>
-                                  <select class="form-control" id="provider_proxy_type" name="proxy_type">
-                                      <option value="socks5">SOCKS5 (including Tor)</option>
-                                      <option value="socks4">SOCKS4</option>
-                                  </select>
-                              </div>
-                          </div>
-                      </div>
-
-                      <div class="row">
-                          <div class="col-md-3">
-                              <div class="mb-3">
-                                  <label for="provider_proxy_host" class="form-label">Proxy Host</label>
-                                  <input type="text" class="form-control" id="provider_proxy_host" name="proxy_host"
-                                         placeholder="127.0.0.1 (for Tor) or proxy.example.com">
-                              </div>
-                          </div>
-                          <div class="col-md-2">
-                              <div class="mb-3">
-                                  <label for="provider_proxy_port" class="form-label">Proxy Port</label>
-                                  <input type="number" class="form-control" id="provider_proxy_port" name="proxy_port"
-                                         placeholder="9050 (Tor default)" min="1" max="65535">
-                              </div>
-                          </div>
-                      </div>
-
-                      <div class="row">
-                          <div class="col-md-3">
-                              <div class="mb-3">
-                                  <label for="provider_proxy_username" class="form-label">Proxy Username</label>
-                                  <input type="text" class="form-control" id="provider_proxy_username" name="proxy_username"
-                                         placeholder="Optional for authenticated proxies">
-                              </div>
-                          </div>
-                          <div class="col-md-3">
-                              <div class="mb-3">
-                                  <label for="provider_proxy_password" class="form-label">Proxy Password</label>
-                                  <input type="password" class="form-control" id="provider_proxy_password" name="proxy_password"
-                                         placeholder="Optional for authenticated proxies">
-                              </div>
-                          </div>
-                          <div class="col-md-9">
-                              <div class="mb-3">
-                                  <small class="text-muted">
-                                      <strong>Tor Configuration:</strong> For Tor/Onion access, use SOCKS5 with host 127.0.0.1 and port 9050 (default Tor proxy).<br>
-                                      <strong>.onion addresses:</strong> You can use .onion addresses directly in the Host field above when proxy is enabled.<br>
-                                  </small>
-                              </div>
-                          </div>
-                      </div>
-
-                      <button type="submit" class="btn btn-success">Add Provider</button>
-                  </form>
+              {{end}}
+              <div class="adm-inline">
+                  <div class="form-check">
+                      <input class="form-check-input" type="checkbox" id="provider_enabled" name="enabled">
+                      <label class="form-check-label" for="provider_enabled">
+                          Enabled
+                      </label>
+                  </div>
+                  <div class="form-check">
+                      <input class="form-check-input" type="checkbox" id="provider_posting" name="posting_enabled">
+                      <label class="form-check-label" for="provider_posting">
+                          Posting
+                      </label>
+                  </div>
+                  <div class="form-check">
+                      <input class="form-check-input" type="checkbox" id="provider_compress" name="compress">
+                      <label class="form-check-label" for="provider_compress">
+                          Compress (DEFLATE)
+                      </label>
+                  </div>
               </div>
-          </div>
+              <div class="adm-form-grid">
+                  <div>
+                      <label for="provider_name" class="form-label">Name</label>
+                      <input autocomplete="off" type="text" class="form-control form-control-sm" id="provider_name" name="name" required
+                             placeholder="Provider name">
+                  </div>
+                  <!-- disabled for now. no support for grouping provider accounts into one...
+                  <div class="col-md-2">
+                      <div class="mb-3">
+                          <label for="provider_grp" class="form-label">Group</label>
+                          <input autocomplete="off" type="text" class="form-control" id="provider_grp" name="grp"
+                                 placeholder="Prov-Group">
+                      </div>
+                  </div>
+                  -->
+                  <div>
+                      <label for="provider_host" class="form-label">Host</label>
+                      <input autocomplete="off" type="text" class="form-control form-control-sm" id="provider_host" name="host" required
+                             placeholder="news.example.com">
+                  </div>
+                  <div>
+                      <label for="provider_port" class="form-label">Port</label>
+                      <input autocomplete="off" type="number" class="form-control form-control-sm" id="provider_port" name="port" value="119" required>
+                  </div>
+                  <div class="form-check adm-check-cell">
+                      <input class="form-check-input" type="checkbox" id="provider_ssl" name="ssl">
+                      <label class="form-check-label" for="provider_ssl">
+                          Use SSL
+                      </label>
+                  </div>
+              </div>
+              <div class="adm-form-grid">
+                  <div>
+                      <label for="provider_username" class="form-label">Username</label>
+                      <input autocomplete="off" type="text" class="form-control form-control-sm" id="provider_username" name="username"
+                             placeholder="Optional">
+                  </div>
+                  <div>
+                      <label for="provider_password" class="form-label">Password</label>
+                      <input autocomplete="new-password" type="password" class="form-control form-control-sm" id="provider_password" name="password"
+                             placeholder="Optional">
+                  </div>
+              </div>
+              <div class="adm-form-grid">
+                  <div>
+                      <label for="provider_max_conns" class="form-label">Max Connections</label>
+                      <input type="number" class="form-control form-control-sm" id="provider_max_conns" name="max_conns" value="5" min="1" max="1000">
+                  </div>
+                  <div>
+                      <label for="provider_priority" class="form-label">Priority</label>
+                      <input type="number" class="form-control form-control-sm" id="provider_priority" name="priority" value="50" min="1" max="1000">
+                  </div>
+                  <div>
+                      <label for="provider_max_art_size" class="form-label">Max Article Size (Bytes)</label>
+                      <input type="number" class="form-control form-control-sm" id="provider_max_art_size" name="max_art_size" value="262144" min="1" max="16777216">
+                  </div>
+                  <div class="adm-span">
+                      <label for="provider_routing" class="form-label">Fetcher routing</label>
+                      <textarea class="form-control form-control-sm" id="provider_routing" name="routing" rows="2" placeholder="empty = no restriction, e.g. gmane.*, gwene.*"></textarea>
+                      <div class="form-text">Groups the fetcher takes from this provider: patterns separated by commas or blanks, '!' excludes, the last match wins, '@' is not supported.</div>
+                  </div>
+              </div>
+
+              <!-- Proxy Configuration Section -->
+              <div>
+                  <h3 class="h6 border-bottom pb-1 mb-1"><i class="bi bi-shield-lock me-1" aria-hidden="true"></i>Proxy Configuration (Optional)</h3>
+                  <p class="adm-help mb-0">Configure SOCKS proxy settings. For Tor: use SOCKS5 with localhost:9050</p>
+              </div>
+
+              <div class="adm-form-grid">
+                  <div class="form-check adm-check-cell">
+                      <input class="form-check-input" type="checkbox" id="provider_proxy_enabled" name="proxy_enabled">
+                      <label class="form-check-label" for="provider_proxy_enabled">
+                          Use Proxy
+                      </label>
+                  </div>
+                  <div>
+                      <label for="provider_proxy_type" class="form-label">Proxy Type</label>
+                      <select class="form-select form-select-sm" id="provider_proxy_type" name="proxy_type">
+                          <option value="socks5">SOCKS5 (including Tor)</option>
+                          <option value="socks4">SOCKS4</option>
+                      </select>
+                  </div>
+                  <div>
+                      <label for="provider_proxy_host" class="form-label">Proxy Host</label>
+                      <input type="text" class="form-control form-control-sm" id="provider_proxy_host" name="proxy_host"
+                             placeholder="127.0.0.1 (for Tor) or proxy.example.com">
+                  </div>
+                  <div>
+                      <label for="provider_proxy_port" class="form-label">Proxy Port</label>
+                      <input type="number" class="form-control form-control-sm" id="provider_proxy_port" name="proxy_port"
+                             placeholder="9050 (Tor default)" min="1" max="65535">
+                  </div>
+                  <div>
+                      <label for="provider_proxy_username" class="form-label">Proxy Username</label>
+                      <input type="text" class="form-control form-control-sm" id="provider_proxy_username" name="proxy_username"
+                             placeholder="Optional for authenticated proxies">
+                  </div>
+                  <div>
+                      <label for="provider_proxy_password" class="form-label">Proxy Password</label>
+                      <input type="password" class="form-control form-control-sm" id="provider_proxy_password" name="proxy_password"
+                             placeholder="Optional for authenticated proxies">
+                  </div>
+              </div>
+              <p class="adm-help mb-0">
+                  <strong>Tor Configuration:</strong> For Tor/Onion access, use SOCKS5 with host 127.0.0.1 and port 9050 (default Tor proxy).<br>
+                  <strong>.onion addresses:</strong> You can use .onion addresses directly in the Host field above when proxy is enabled.
+              </p>
+
+              <div class="adm-form-foot">
+                  <button type="submit" class="pl-btn pl-btn-primary"><i class="bi bi-plus-lg" aria-hidden="true"></i>Add Provider</button>
+              </div>
+          </form>
       </div>
   </div><!-- end Add Provider -->
 
   <!-- Global routing -->
-  <div class="row mt-3">
-      <div class="col-12">
-          <div class="card">
-              <div class="card-header bg-dark text-white">
-                  <div class="d-flex justify-content-between align-items-center">
-                      <h5 class="card-title mb-0">📌 Global routing</h5>
-                      <span class="badge bg-light text-dark">{{len .GroupRoutes}} routes</span>
-                  </div>
-                  <p class="mb-0 mt-2">
-                  A group that an enabled route wants is fetched only from the route's provider (several routes: lower priority first), never from any other provider.<br>
-                  A route beats the provider's own routing. If its provider is disabled, the group is not fetched at all.
-                  </p>
-              </div>
-              <div class="card-body">
-                  {{if .GroupRoutes}}
-                  <div class="table-responsive">
-                      <table class="table table-striped">
-                          <thead>
-                              <tr>
-                                  <th>Use</th>
-                                  <th>Edit</th>
-                                  <th>Patterns</th>
-                                  <th>Provider</th>
-                                  <th>Prio</th>
-                                  <th>Notes</th>
-                                  <th>Delete</th>
-                              </tr>
-                          </thead>
-                          <tbody>
-                              {{range .GroupRoutes}}
-                              <tr>
-                                  <td>
-                                      <form method="POST" action="/admin/routes/toggle?tab=providers" style="display: inline;">
-                                          <input type="hidden" name="id" value="{{.ID}}">
-                                          <button type="submit" class="btn btn-sm btn-link p-0" title="{{if .Enabled}}disable{{else}}enable{{end}} route">{{if .Enabled}}✅{{else}}🔴{{end}}</button>
-                                      </form>
-                                  </td>
-                                  <td>
-                                      <button type="button" class="btn btn-outline-primary btn-sm" data-bs-toggle="collapse" data-bs-target="#edit-route-{{.ID}}">Edit</button>
-                                  </td>
-                                  <td><code>{{.Patterns}}</code></td>
-                                  <td>{{if .ProviderName}}{{.ProviderName}}{{if not .ProviderEnabled}} <span class="badge bg-secondary">disabled</span>{{end}}{{else}}<span class="text-danger">provider {{.ProviderID}} missing</span>{{end}}</td>
-                                  <td>{{.Priority}}</td>
-                                  <td>{{.Notes}}</td>
-                                  <td>
-                                      <form method="POST" action="/admin/routes/delete?tab=providers" style="display: inline;">
-                                          <input type="hidden" name="id" value="{{.ID}}">
-                                          <button type="submit" class="btn btn-outline-danger btn-sm">Delete</button>
-                                      </form>
-                                  </td>
-                              </tr>
-                              <tr class="collapse" id="edit-route-{{.ID}}">
-                                  <td colspan="7">
-                                      <form method="POST" action="/admin/routes/update?tab=providers">
-                                          <input type="hidden" name="id" value="{{.ID}}">
-                                          <div class="row">
-                                              <div class="col-md-4">
-                                                  <div class="mb-3">
-                                                      <label class="form-label">Patterns</label>
-                                                      <input type="text" class="form-control" name="patterns" value="{{.Patterns}}" required>
-                                                  </div>
-                                              </div>
-                                              <div class="col-md-3">
-                                                  <div class="mb-3">
-                                                      <label class="form-label">Provider</label>
-                                                      <select class="form-select" name="provider_id" required>
-                                                          {{$pid := .ProviderID}}
-                                                          {{range $.Providers}}<option value="{{.ID}}" {{if eq .ID $pid}}selected{{end}}>{{.Name}}{{if not .Enabled}} (disabled){{end}}</option>{{end}}
-                                                      </select>
-                                                  </div>
-                                              </div>
-                                              <div class="col-md-1">
-                                                  <div class="mb-3">
-                                                      <label class="form-label">Priority</label>
-                                                      <input type="number" class="form-control" name="priority" value="{{.Priority}}" min="0" max="1000000">
-                                                  </div>
-                                              </div>
-                                              <div class="col-md-3">
-                                                  <div class="mb-3">
-                                                      <label class="form-label">Notes</label>
-                                                      <input type="text" class="form-control" name="notes" value="{{.Notes}}" maxlength="1024">
-                                                  </div>
-                                              </div>
-                                              <div class="col-md-1">
-                                                  <div class="form-check mt-4">
-                                                      <input class="form-check-input" type="checkbox" name="enabled" {{if .Enabled}}checked{{end}}>
-                                                      <label class="form-check-label">Enabled</label>
-                                                  </div>
-                                              </div>
-                                          </div>
-                                          <button type="submit" class="btn btn-primary btn-sm">Update Route</button>
-                                      </form>
-                                  </td>
-                              </tr>
-                              {{end}}
-                          </tbody>
-                      </table>
-                  </div>
-                  {{else}}
-                  <div class="alert alert-info">
-                      <strong>No global routes.</strong> Groups go to the providers by their routing and to the primary.
-                  </div>
+  <div class="pl-panel" id="global-routing">
+      <div class="pl-panel-head">
+          <h2><i class="bi bi-pin-angle" aria-hidden="true"></i>Global routing</h2>
+          <span class="pl-badge">{{len .GroupRoutes}} routes</span>
+      </div>
+      <div class="pl-panel-body">
+          <p class="adm-help mb-0">
+          A group that an enabled route wants is fetched only from the route's provider (several routes: lower priority first), never from any other provider.
+          A route beats the provider's own routing. If its provider is disabled, the group is not fetched at all.
+          </p>
+      </div>
+      {{if .GroupRoutes}}
+      <div class="pl-table-wrap">
+          <table class="pl-table">
+              <thead>
+                  <tr>
+                      <th scope="col">Use</th>
+                      <th scope="col">Edit</th>
+                      <th scope="col">Patterns</th>
+                      <th scope="col">Provider</th>
+                      <th scope="col" class="num">Prio</th>
+                      <th scope="col">Notes</th>
+                      <th scope="col">Delete</th>
+                  </tr>
+              </thead>
+              <tbody>
+                  {{range .GroupRoutes}}
+                  <tr{{if not .Enabled}} class="adm-row-off"{{end}}>
+                      <td>
+                          <form method="POST" action="/admin/routes/toggle?tab=providers" style="display: inline;">
+                              <input type="hidden" name="id" value="{{.ID}}">
+                              <button type="submit" class="pl-btn pl-btn-sm" title="{{if .Enabled}}disable{{else}}enable{{end}} route">{{if .Enabled}}<i class="bi bi-toggle-on" aria-hidden="true"></i><span class="visually-hidden">enabled, click to disable route</span>{{else}}<i class="bi bi-toggle-off" aria-hidden="true"></i><span class="visually-hidden">disabled, click to enable route</span>{{end}}</button>
+                          </form>
+                      </td>
+                      <td>
+                          <a href="#edit-route-{{.ID}}" class="pl-btn pl-btn-sm" role="button" data-bs-toggle="collapse" data-bs-target="#edit-route-{{.ID}}" aria-controls="edit-route-{{.ID}}" aria-expanded="false"><i class="bi bi-pencil" aria-hidden="true"></i>Edit</a>
+                      </td>
+                      <td><code>{{.Patterns}}</code></td>
+                      <td>{{if .ProviderName}}{{.ProviderName}}{{if not .ProviderEnabled}} <span class="pl-badge">disabled</span>{{end}}{{else}}<span class="text-danger">provider {{.ProviderID}} missing</span>{{end}}</td>
+                      <td class="num">{{.Priority}}</td>
+                      <td>{{.Notes}}</td>
+                      <td>
+                          <form method="POST" action="/admin/routes/delete?tab=providers" style="display: inline;">
+                              <input type="hidden" name="id" value="{{.ID}}">
+                              <button type="submit" class="pl-btn pl-btn-sm pl-btn-danger"><i class="bi bi-trash" aria-hidden="true"></i>Delete</button>
+                          </form>
+                      </td>
+                  </tr>
+                  <tr class="collapse adm-edit-row" id="edit-route-{{.ID}}">
+                      <td colspan="7">
+                          <form method="POST" action="/admin/routes/update?tab=providers" class="pl-form adm-form-wide">
+                              <input type="hidden" name="id" value="{{.ID}}">
+                              <div class="adm-form-grid">
+                                  <div>
+                                      <label class="form-label" for="r{{.ID}}-patterns">Patterns</label>
+                                      <input type="text" class="form-control form-control-sm" id="r{{.ID}}-patterns" name="patterns" value="{{.Patterns}}" required>
+                                  </div>
+                                  <div>
+                                      <label class="form-label" for="r{{.ID}}-provider">Provider</label>
+                                      <select class="form-select form-select-sm" id="r{{.ID}}-provider" name="provider_id" required>
+                                          {{$pid := .ProviderID}}
+                                          {{range $.Providers}}<option value="{{.ID}}" {{if eq .ID $pid}}selected{{end}}>{{.Name}}{{if not .Enabled}} (disabled){{end}}</option>{{end}}
+                                      </select>
+                                  </div>
+                                  <div>
+                                      <label class="form-label" for="r{{.ID}}-priority">Priority</label>
+                                      <input type="number" class="form-control form-control-sm" id="r{{.ID}}-priority" name="priority" value="{{.Priority}}" min="0" max="1000000">
+                                  </div>
+                                  <div>
+                                      <label class="form-label" for="r{{.ID}}-notes">Notes</label>
+                                      <input type="text" class="form-control form-control-sm" id="r{{.ID}}-notes" name="notes" value="{{.Notes}}" maxlength="1024">
+                                  </div>
+                                  <div class="form-check adm-check-cell">
+                                      <input class="form-check-input" type="checkbox" id="r{{.ID}}-enabled" name="enabled" {{if .Enabled}}checked{{end}}>
+                                      <label class="form-check-label" for="r{{.ID}}-enabled">Enabled</label>
+                                  </div>
+                              </div>
+                              <div class="adm-form-foot">
+                                  <button type="submit" class="pl-btn pl-btn-sm pl-btn-primary"><i class="bi bi-check-lg" aria-hidden="true"></i>Update Route</button>
+                              </div>
+                          </form>
+                      </td>
+                  </tr>
                   {{end}}
+              </tbody>
+          </table>
+      </div>
+      {{else}}
+      <div class="pl-panel-body pt-0">
+      <div class="alert alert-info mb-0">
+          <strong>No global routes.</strong> Groups go to the providers by their routing and to the primary.
+      </div>
+      </div>
+      {{end}}
 
-                  {{if .Providers}}
-                  <h6 class="mt-3">Add route</h6>
-                  <form method="POST" action="/admin/routes?tab=providers">
-                      <div class="row">
-                          <div class="col-md-4">
-                              <div class="mb-3">
-                                  <label for="route_patterns" class="form-label">Patterns</label>
-                                  <input type="text" class="form-control" id="route_patterns" name="patterns" required placeholder="e.g. gmane.*, gwene.*">
-                              </div>
-                          </div>
-                          <div class="col-md-3">
-                              <div class="mb-3">
-                                  <label for="route_provider" class="form-label">Provider</label>
-                                  <select class="form-select" id="route_provider" name="provider_id" required>
-                                      {{range .Providers}}<option value="{{.ID}}">{{.Name}}{{if not .Enabled}} (disabled){{end}}</option>{{end}}
-                                  </select>
-                              </div>
-                          </div>
-                          <div class="col-md-1">
-                              <div class="mb-3">
-                                  <label for="route_priority" class="form-label">Priority</label>
-                                  <input type="number" class="form-control" id="route_priority" name="priority" value="0" min="0" max="1000000">
-                              </div>
-                          </div>
-                          <div class="col-md-3">
-                              <div class="mb-3">
-                                  <label for="route_notes" class="form-label">Notes</label>
-                                  <input type="text" class="form-control" id="route_notes" name="notes" maxlength="1024" placeholder="Optional">
-                              </div>
-                          </div>
-                          <div class="col-md-1">
-                              <div class="form-check mt-4">
-                                  <input class="form-check-input" type="checkbox" id="route_enabled" name="enabled" checked>
-                                  <label class="form-check-label" for="route_enabled">Enabled</label>
-                              </div>
-                          </div>
-                      </div>
-                      <small class="text-muted d-block mb-2">Patterns separated by commas or blanks, '!' excludes, the last match wins, '@' is not supported.</small>
-                      <button type="submit" class="btn btn-success">Add Route</button>
-                  </form>
-                  {{end}}
+      {{if .Providers}}
+      <div class="pl-panel-body adm-panel-sep">
+      <h3 class="h6">Add route</h3>
+      <form method="POST" action="/admin/routes?tab=providers" class="pl-form adm-form-wide">
+          <div class="adm-form-grid">
+              <div>
+                  <label for="route_patterns" class="form-label">Patterns</label>
+                  <input type="text" class="form-control form-control-sm" id="route_patterns" name="patterns" required placeholder="e.g. gmane.*, gwene.*">
+              </div>
+              <div>
+                  <label for="route_provider" class="form-label">Provider</label>
+                  <select class="form-select form-select-sm" id="route_provider" name="provider_id" required>
+                      {{range .Providers}}<option value="{{.ID}}">{{.Name}}{{if not .Enabled}} (disabled){{end}}</option>{{end}}
+                  </select>
+              </div>
+              <div>
+                  <label for="route_priority" class="form-label">Priority</label>
+                  <input type="number" class="form-control form-control-sm" id="route_priority" name="priority" value="0" min="0" max="1000000">
+              </div>
+              <div>
+                  <label for="route_notes" class="form-label">Notes</label>
+                  <input type="text" class="form-control form-control-sm" id="route_notes" name="notes" maxlength="1024" placeholder="Optional">
+              </div>
+              <div class="form-check adm-check-cell">
+                  <input class="form-check-input" type="checkbox" id="route_enabled" name="enabled" checked>
+                  <label class="form-check-label" for="route_enabled">Enabled</label>
               </div>
           </div>
+          <p class="form-text mb-0">Patterns separated by commas or blanks, '!' excludes, the last match wins, '@' is not supported.</p>
+          <div class="adm-form-foot">
+              <button type="submit" class="pl-btn pl-btn-primary"><i class="bi bi-plus-lg" aria-hidden="true"></i>Add Route</button>
+          </div>
+      </form>
       </div>
+      {{end}}
   </div><!-- end Global routing -->
-</div>
+</section>
 <script>
   // Provider presets: picking one fills host, name and routing of the create form (still editable).
   (function () {

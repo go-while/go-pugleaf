@@ -197,6 +197,11 @@ rule 4, as the versions up to 0.6.24 did.
 | `-history` | `true` | Maintain and use the message-id history index in `<data>/history` |
 | `-history-cache-mb` | `0` | SQLite page cache of the history index **per connection** in MiB; `0` = the default 8000 KiB. Each cache is private to its connection: the index has 16 files with up to 8 connections each, so the total can reach 128 × this value (a cache fills only as pages are read, and SQLite's `cache_size` is a soft limit). Sensible values are a few tens of MiB (`-history-cache-mb 64` can grow to 8 GiB in total). At most 4096; a larger value is clamped with a warning. Negative values are refused. No effect with `-history=false` |
 | `-history-mmap-mb` | `0` | SQLite mmap size of the history index per connection in MiB; `0` = the default 16. This is the setting that **shares** memory: mapped pages are the kernel's page cache pages of the file, used by all connections and processes, so a larger mmap adds no private page cache per connection (only address space and page tables). On ZFS those pages sit in the Linux page cache on top of the ARC (the data is held twice), so for a ZFS-backed history the ARC size matters more and a large mmap may bring little. With a mapping, a disk I/O error on a mapped page, or a history file truncated or replaced while the importer runs (e.g. `history-rebuild` or a copy over the live files), ends the process with SIGBUS instead of an error return (SQLite behaviour). At most 2047 (SQLite's own compile-time limit is 2 GiB − 64 KiB per file); a larger value is clamped with a warning. Negative values are refused. No effect with `-history=false`. The start log shows the effective values: `[HISTORY] page cache N MiB per connection (...), mmap K MiB per file (...)` |
+| `-sqlite-page-size` | `65536` | SQLite page size of the group databases this run **creates** (a new main database always gets 4096): a power of two from 4096 to 65536, best the recordsize of the ZFS dataset the group databases live in; it writes far less than 4 KiB pages (measured on recordsize 16K: 4 KiB pages 102 s / 8.2 GB written, 64 KiB pages 48 s / 4.5 GB, database 800 -> 498 MB; see [docs/sqlite-pagesize.md](../../docs/sqlite-pagesize.md)). Existing files keep their page size; `-convert-pagesize` rewrites group databases. The page caches are set in KiB, so the memory per connection does not depend on it |
+| `-history-page-size` | `16384` | SQLite page size of the history files this run **creates** (a power of two from 4096 to 65536). For the history the page size matters little; 16 KiB pages were the fastest on a 64K dataset. Existing files keep theirs: convert them with `history-rebuild -convert-pagesize -history-page-size N` with every process stopped |
+| `-convert-pagesize` | `false` | Rewrite a group database whose page size differs from `-sqlite-page-size` the first time the run opens it, before its writer uses it: `VACUUM` on a connection of its own, with its temporary copy in `<data>/db` (never in memory), so the file needs up to about twice its size in extra disk space while it runs. Only with exclusive access: when another process (web, NNTP server, another importer) has the file open, the group is skipped, logged once and tried again the next time the run opens it. A failure (disk full, I/O error) leaves the database as it was (VACUUM is atomic) and the import goes on. Each conversion logs `[DATABASE] page size of group '...' converted 4096 -> 65536: <bytes before> -> <bytes after> bytes in <duration>`. The history index is not converted here: use `history-rebuild -convert-pagesize` with every process stopped |
+| `-convert-pagesize-min-mb` | `64` | With `-convert-pagesize`: leave group databases smaller than this many MiB as they are; they are only counted in the shutdown log line, not listed. Every table and index takes at least one page, so a small database grows with large pages (an empty one from about 151 KB to about 2.2 MB with 64 KiB pages), and most groups are small. `0` converts every size |
+| `-convert-pagesize-max-mb` | `1024` | With `-convert-pagesize`: leave group databases larger than this many MiB as they are (logged once); `0` = no limit. The writer of a group waits while its file is converted, so this bounds the wait. Convert the large ones offline with `recover-db -convert-pagesize` |
 | `-group` | (none) | File every article of the run into this group (see [Target group](#target-group)) |
 | `-group-from-name` | `false` | File every article of an input into the group named by the input's file name: the base name cut before the first `.mbox`, `.bag` or `.usenet` (`de.comm.foo.mbox.gz` becomes `de.comm.foo`, `pl.comp.lang.c.usenet.xz` becomes `pl.comp.lang.c`); a dump date or a file count right before the suffix is cut off as well, as archive.org's collections name their files (`0.akita-inu.20140617.mbox.gz` and `pitt.mac-users.(9).mbox.7z` become `0.akita-inu` and `pitt.mac-users`). A file whose name gives no valid group is an input error. Without the flag the file name's group is still preferred for the articles that list it (see [Target group](#target-group)). A disc image or `-spool` input ignores the flag (it holds many groups; one log line says so). Not together with `-group`. This is what `mbox-import.sh` in the repository root uses for a directory of per-group archives |
 | `-foreign` | `skip` | What happens to an article of an input whose file name gives a group or hierarchy (with a dot) when it lists neither that group nor a group below it: `skip` (counted as skipped `foreign`) or `file` (into the first group of its `Newsgroups:` header, the behaviour up to 0.6.24). No effect with `-group` or `-group-from-name`, on a name without a group, or for the directory of a spool article (see [Target group](#target-group)). Another value is a command-line error |
@@ -205,6 +210,7 @@ rule 4, as the versions up to 0.6.24 did.
 | `-7z` | `7z` | Program used to unpack `.7z` and `.usenet.7z` inputs (name in `PATH` or a full path); also unpacks `.usenet.xz` when `-xz` is not found |
 | `-zstd` | `zstd` | The zstd program (name in `PATH` or a full path), needed for every UAT input (`.usenet`, `.usenet.xz`, `.usenet.7z`) |
 | `-xz` | `xz` | Program used to unpack `.usenet.xz` inputs; when it is not found, 7-Zip (`-7z`) is used with `-txz` |
+| `-skip-uat` | `false` | Never open or import a UAT archive (`.usenet`, `.usenet.xz`, `.usenet.7z`, also with a trailing `.done`), whichever way it was given: a positional file, a directory entry, a `-spool` argument or a file of `-from-iafetch`. The skipped archives are counted once per scan as `skip-uat=N` in the `tracking: not imported:` line (and, with `-from-iafetch`, in the `scan N: … planned input(s)` line); they get no row in the tracking database, so a later run without the flag still imports them. For a host whose UAT groups come from elsewhere (the fetcher) |
 | `-tmpdir` | (system temp dir) | Where `.usenet.xz`, `.usenet.7z` and disc image inputs are unpacked, into a private subdirectory that is removed afterwards, and where the zstd dictionary is written. A `.usenet.xz` or `.usenet.7z` needs free space there for its whole unpacked `.usenet` file; a disc image for its whole unpacked contents (`utzoo.sqsh`: 5.2 GB in 2.08M files) |
 | `-spool` | `false` | Read a positional **directory** or **`.zip`** input as a news spool (one article per file) instead of scanning the directory for `*.mbox*` files: one input per argument, walked article by article like an unpacked disc image. Disc images (`.iso`, `.cdr`, `.sqsh`, `.img`) are read that way without the flag. Not together with `-from-iafetch` (which has no positional inputs). With `-spool` **every** `.zip` argument is a spool, so import mbox zips in a run of their own. See [Disc images and news spools](#disc-images-and-news-spools) |
 | `-dry-run` | `false` | Parse, check and count only: no database is opened, no input is renamed; the processor's article-only checks run with the default crosspost limit (9), nothing is looked up as `present` (see [Dry run first](#dry-run-first)). With `-drop-empty-groups`: list only, the main and group databases are opened read-only |
@@ -214,7 +220,8 @@ rule 4, as the versions up to 0.6.24 did.
 | `-max-article-size` | `1048576` | Skip articles larger than this many bytes, header and body, counted as `too-big` (mbox2nntp's 1 MiB cap); `0` = no limit. A bigger mbox article is read past without being held in memory; for UAT inputs the reader skips it |
 | `-commit-timeout` | `30m` | How long to wait, per input, until the batch writer has committed its articles; `0` = no limit |
 | `-parallel` | `1` | Inputs imported at the same time (1-32). Each worker takes the next input in the given order; the summary keeps that order. Every worker still hands its articles to the one batch writer, so more workers mostly help with many small inputs or slow unpacking |
-| `-max-batch` | `1000` | Articles the batch writer commits per group database transaction (100-1000). Smaller batches commit sooner and hold less in memory; larger ones are faster on big inputs |
+| `-workers` | `GOMAXPROCS` (the usable CPUs, a container limit included), at most 8 | Goroutines that parse and check the articles of **one** input (1-64): the header checks and rewrite, the target group, building the article and the processor's article-only checks. One goroutine per input still hands the articles to the processor in file order, as with `-workers 1`. `1` = the reader does it all, as before the flag existed. See [Throughput](#throughput) |
+| `-max-batch` | `1000` | Articles the batch writer commits per group database transaction (100-10000). Smaller batches commit sooner and hold less in memory; larger ones are faster on big inputs |
 | `-max-queue` | `0` | Articles the batch writer may hold queued over all groups (16-100000) before it stops taking more. `0` sizes it from the other two flags: twice `-parallel` × `-max-batch`, at least 1280 (so `-parallel 4` gives 8000). See [Throughput](#throughput) |
 | `-no-threading` | `false` | Store the articles without threading them: the batch writer skips the `threads` and `thread_cache` rows and `reply_count`. Faster for bulk imports; the web view lists the new articles in threads only after `recover-db -rebuild-threads` (or `-reorder-by-datesent`) for each imported group. See [Throughput](#throughput) |
 | `-trackdb` | (none) | The [tracking database](#tracking-database). Empty means `<data>/cfg/mbox-import.sq3`; `off` turns the tracking off (the behaviour of the versions before it existed). A dry run never opens it, and a run with nothing to import does not create it |
@@ -305,12 +312,51 @@ summary line. The log lines of parallel inputs interleave; each carries its `fil
 
 ### Throughput
 
-The batch writer can start a group as soon as `-max-batch` articles are queued for it. Smaller
-groups flush on a timer that runs sooner as the backlog grows. The writer brakes the readers
-when the total across groups reaches 80 % of `-max-queue` and resumes at 20 %. The default
-`-max-queue 0` sizes the queue for multiple full batches. A lower explicit limit uses less queue
-memory when backlogged and can produce more partial batches. Each queued article is held in
-full.
+Within one input, `-workers N` goroutines parse the articles (the header checks, the header
+rewrite, the target group, building the article and the processor's article-only checks) while
+the reader goes on reading and unpacking. One goroutine per input takes the parsed articles in
+file order and does the rest as before: the counts, the group, the duplicate lookup, the history
+reservation and the hand-over to the batch writer. A shutdown signal drops the articles not
+handed over yet (they are not counted as read, and the input is not marked done).
+
+The duplicate lookup ("is this Message-ID already in its target group?") does not wait for the
+hand-over goroutine: with `-workers 2` or more the parsed articles are collected per target group
+in batches of up to 128 Message-IDs, and N lookup goroutines check one batch per query, several at
+once, while the hand-over goroutine goes on in file order with the answers. Re-reading an archive
+whose articles are mostly present no longer does one database read per article on one goroutine.
+For that the hand-over goroutine holds up to 256 × N parsed articles (at most 4096), and never
+more than about 64 MiB of them, besides the queue below. Two side effects:
+
+- A target group is created when its first article is queued for the lookup, before that article
+  is handed over. After a shutdown signal the articles still waiting are dropped, so such a group
+  can stay without articles (as it could before when the signal came during the history
+  admission wait).
+- The answer of a batch can be a little older than a lookup at hand-over time. A second copy of
+  an article (from another `-parallel` input, or far back in the same input) whose first copy was
+  committed in between then counts as `stored` instead of `present`. Only the count differs: the
+  article is never stored twice. Copies close together in one input (within 4 × the look-ahead)
+  are looked up again at hand-over time and count as before.
+
+Memory: each input holds at most 4 × N + 2 articles read ahead (a queue of 4 × N, the article
+the hand-over goroutine is at and the one the reader is queueing; the articles the workers parse
+are among them), plus the duplicate-lookup look-ahead above (at most about 64 MiB per input), on
+top of what the batch writer holds (`-max-queue`). Each one is a whole
+article, up to `-max-article-size` (1 MiB by default; with `-max-article-size 0` there is no
+limit per article). This multiplies with `-parallel`: `-workers 64` can hold 258 articles per
+input, several hundred MiB with large articles, and `-parallel 4` four times that.
+
+`-parallel` splits the work across inputs, `-workers` within one; on a large single archive (a
+gmane `.tar.gz`) `-workers` is the one that helps. `-workers 1` reads, parses and hands over in
+one goroutine. The default follows `GOMAXPROCS` (at most 8), which honours a container's CPU
+limit; set `-workers` to override it.
+
+The batch writer writes each group on its own: as soon as `-max-batch` articles are queued for
+it, when its oldest queued article has waited 3 seconds, or when the end of an input waits for
+it (commit barrier). The total across groups never triggers a write: the writer brakes the
+readers when the total reaches 80 % of `-max-queue` and resumes at 20 %, and the 3-second rule
+writes the waiting groups meanwhile. The default `-max-queue 0` sizes the queue for multiple
+full batches. A lower explicit limit uses less queue memory when backlogged, and the readers
+then wait for the 3-second rule more often. Each queued article is held in full.
 
 With history enabled, readers reserve capacity in a separate 20,000-operation history budget
 before sending articles to the batch writer. Committed articles enter history with their assigned
@@ -369,8 +415,8 @@ whose name already ends in `.done` (a re-run of a renamed input) keeps its name,
 `INPUT.done` is never replaced (the input is then logged as not marked done). An input
 that is not marked done is logged with its counters; an unread rest or a stuck parser is not an
 error by itself, article errors and a failed commit wait are (exit code 1). With the
-[tracking database](#tracking-database) on, a rename the file system refuses is not an error either:
-the database remembers that the input was imported.
+[tracking database](#tracking-database) on, an unread remainder or an early parser stop leaves
+the input eligible for retry. A refused rename of a fully imported input still records it as done.
 
 Exit codes:
 
@@ -378,7 +424,7 @@ Exit codes:
 |------|---------|
 | `0` | every input was read without an article error (marked done or not, see the log; also when there was nothing to import) |
 | `1` | an input could not be opened or read (open, unpack, 7z exit status, close or rename error; for a UAT input also a missing zstd, a zstd failure or a size mismatch; for a disc image a failed `7z x`, for a spool a failed walk), an article could not be stored (`errors` > 0), the commit wait failed, or every importable article of an input (or of an mbox file in a spool) was skipped as `foreign`; a database/processor/hostname error, or the tracking database could not be opened; `-drop-empty-groups`: see [Dropping empty groups](#dropping-empty-groups) |
-| `2` | bad command line (unknown flag, no input, invalid `-group` name, `-group` with `-group-from-name`, `-foreign` other than `skip` or `file`, `-spool` with `-from-iafetch`, `-useshorthashlen` outside 2-7, negative `-commit-timeout`, `-parallel` outside 1-32, `-max-batch` outside 100-1000, `-max-queue` outside 16-100000, negative `-max-article-size`, negative `-log-keep-runs`, `-status` with `-trackdb off`, `-drop-empty-groups` with inputs, `-from-iafetch` or `-status` or without an explicit `-data`, `-force-stale-runs` without `-drop-empty-groups`, `-from-iafetch` with positional inputs or with `-trackdb off`, negative `-follow`, `-from-iafetch-base`/`-verify-md5`/`-follow` without `-from-iafetch`, and the first scan of `-from-iafetch` failing: a database that cannot be read or a relative path without `-from-iafetch-base`) |
+| `2` | bad command line (unknown flag, no input, invalid `-group` name, `-group` with `-group-from-name`, `-foreign` other than `skip` or `file`, `-spool` with `-from-iafetch`, `-useshorthashlen` outside 2-7, negative `-commit-timeout`, `-parallel` outside 1-32, `-workers` outside 1-64, `-max-batch` outside 100-10000, `-max-queue` outside 16-100000, negative `-max-article-size`, negative `-log-keep-runs`, `-status` with `-trackdb off`, `-drop-empty-groups` with inputs, `-from-iafetch` or `-status` or without an explicit `-data`, `-force-stale-runs` without `-drop-empty-groups`, `-from-iafetch` with positional inputs or with `-trackdb off`, negative `-follow`, `-from-iafetch-base`/`-verify-md5`/`-follow` without `-from-iafetch`, and the first scan of `-from-iafetch` failing: a database that cannot be read or a relative path without `-from-iafetch-base`) |
 | `130` | stopped by SIGINT/SIGTERM while an input was being imported. A signal that reaches a `-follow` run between two inputs ends it with `0`: while it waits for the next scan, while it scans, and while it was hashing an input for `-verify-md5` (that input is left `stopped` in the tracking database) |
 
 ## Tracking database

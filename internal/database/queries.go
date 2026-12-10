@@ -2,6 +2,7 @@
 package database
 
 import (
+	"context"
 	"crypto/sha256"
 	"database/sql"
 	"fmt"
@@ -149,10 +150,16 @@ const query_HierarchyRecount = `INSERT INTO hierarchies (name, description, grou
 		VALUES (?, '', (SELECT COUNT(*) FROM newsgroups WHERE hierarchy = ? AND active = 1), CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
 		ON CONFLICT(name) DO UPDATE SET group_count = excluded.group_count, last_updated = CURRENT_TIMESTAMP`
 
+// InsertNewsgroup inserts g into the main newsgroups table and counts it into its hierarchy.
+// A blank (after trim) g.Status is stored, and set in g, as "y", the column default: NNTP
+// intake accepts only y, m and n and would drop every article for a group with an empty status.
 func (db *Database) InsertNewsgroup(g *models.Newsgroup) error {
 	// Auto-populate hierarchy from newsgroup name if not set
 	if g.Hierarchy == "" {
 		g.Hierarchy = ExtractHierarchyFromGroupName(g.Name)
+	}
+	if strings.TrimSpace(g.Status) == "" {
+		g.Status = "y"
 	}
 	// The group and its hierarchy count go in one transaction: the hierarchies table is
 	// what the Usenet page lists, and until 2026-10-23 only the admin button filled it.
@@ -490,6 +497,75 @@ func (db *Database) BulkUpdateNewsgroupActive(names []string, active bool) (int,
 	}
 	db.recountHierarchies(names...)
 
+	return int(rowsAffected), nil
+}
+
+// NewsgroupBulkSettings are the columns BulkUpdateNewsgroupSettings writes. A nil field is
+// left unchanged; the caller validates the values.
+type NewsgroupBulkSettings struct {
+	ExpiryDays  *int
+	MaxArticles *int
+	Status      *string
+	MaxArtSize  *int
+}
+
+// BulkUpdateNewsgroupSettings sets the given columns of the named newsgroups in one
+// transaction and returns how many newsgroups matched. Names without a row are not counted.
+// The column list comes from fixed strings only; names and values are bound as parameters.
+func (db *Database) BulkUpdateNewsgroupSettings(names []string, s NewsgroupBulkSettings) (int, error) {
+	if len(names) == 0 {
+		return 0, nil
+	}
+
+	var sets []string
+	var args []interface{}
+	if s.ExpiryDays != nil {
+		sets = append(sets, "expiry_days = ?")
+		args = append(args, *s.ExpiryDays)
+	}
+	if s.MaxArticles != nil {
+		sets = append(sets, "max_articles = ?")
+		args = append(args, *s.MaxArticles)
+	}
+	if s.Status != nil {
+		sets = append(sets, "status = ?")
+		args = append(args, *s.Status)
+	}
+	if s.MaxArtSize != nil {
+		sets = append(sets, "max_art_size = ?")
+		args = append(args, *s.MaxArtSize)
+	}
+	if len(sets) == 0 {
+		return 0, fmt.Errorf("BulkUpdateNewsgroupSettings: no settings given")
+	}
+
+	placeholders := make([]string, len(names))
+	for i, name := range names {
+		placeholders[i] = "?"
+		args = append(args, name)
+	}
+	query := fmt.Sprintf(`UPDATE newsgroups SET %s WHERE name IN (%s)`,
+		strings.Join(sets, ", "), strings.Join(placeholders, ","))
+
+	var rowsAffected int64
+	err := RetryableTransactionExec(db.mainDB, func(tx *sql.Tx) error {
+		// RetryableTransactionExec re-runs this body after a retryable error, including one
+		// from the commit, so the count of an earlier attempt must not leak out.
+		rowsAffected = 0
+		result, err := tx.Exec(query, args...)
+		if err != nil {
+			return fmt.Errorf("failed to update settings of %d newsgroups: %w", len(names), err)
+		}
+		n, err := result.RowsAffected()
+		if err != nil {
+			return fmt.Errorf("failed to get rows affected for %d newsgroups: %w", len(names), err)
+		}
+		rowsAffected = n
+		return nil
+	})
+	if err != nil {
+		return 0, err
+	}
 	return int(rowsAffected), nil
 }
 
@@ -1714,16 +1790,6 @@ func (db *Database) GetTotalThreadsCount() (int64, error) {
 	return totalThreads, nil
 }
 
-// SearchNewsgroups searches for newsgroups by name pattern with pagination
-const query_SearchNewsgroups = `
-		SELECT name, description, last_article, message_count, active, expiry_days, max_articles, max_art_size, status, created_at, updated_at
-		FROM newsgroups
-		WHERE active = 1 AND (name LIKE ? COLLATE NOCASE
-		OR description LIKE ? COLLATE NOCASE)
-		ORDER BY message_count DESC, name ASC
-		LIMIT ? OFFSET ?
-	` // SearchNewsgroups searches for newsgroups by name pattern with pagination
-
 // Search queries with description (patterns come from escapeLike, hence ESCAPE)
 const query_SearchNewsgroupsWithDesc = `
 		SELECT name, description, last_article, message_count, active, expiry_days, max_articles, max_art_size, status, created_at, updated_at
@@ -1760,19 +1826,6 @@ const query_SearchNewsgroupsAdminNameOnly = `
 		ORDER BY message_count DESC, name ASC
 		LIMIT ? OFFSET ?
 	`
-
-const query_SearchNewsgroupsAdmin = `
-		SELECT name, description, last_article, message_count, active, expiry_days, max_articles, max_art_size, status, created_at, updated_at
-		FROM newsgroups
-		WHERE (name LIKE ? COLLATE NOCASE
-		OR description LIKE ? COLLATE NOCASE)
-		ORDER BY message_count DESC, name ASC
-		LIMIT ? OFFSET ?
-	`
-
-func (db *Database) SearchNewsgroups(searchTerm string, limit, offset int, admin bool) ([]*models.Newsgroup, error) {
-	return db.SearchNewsgroupsWithOptions(searchTerm, limit, offset, admin, false)
-}
 
 // SearchNewsgroupsWithOptions searches for newsgroups with configurable options
 func (db *Database) SearchNewsgroupsWithOptions(searchTerm string, limit, offset int, admin bool, searchDescription bool) ([]*models.Newsgroup, error) {
@@ -1815,26 +1868,23 @@ func (db *Database) SearchNewsgroupsWithOptions(searchTerm string, limit, offset
 	var groups []*models.Newsgroup
 	for rows.Next() {
 		g := &models.Newsgroup{}
+		// A catalog entry can exist before a group has any article counters.
+		var last, count sql.NullInt64
+		var created, updated sql.NullTime
 		err := rows.Scan(
-			&g.Name, &g.Description, &g.LastArticle, &g.MessageCount,
-			&g.Active, &g.ExpiryDays, &g.MaxArticles, &g.MaxArtSize, &g.Status, &g.CreatedAt, &g.UpdatedAt,
+			&g.Name, &g.Description, &last, &count,
+			&g.Active, &g.ExpiryDays, &g.MaxArticles, &g.MaxArtSize, &g.Status, &created, &updated,
 		)
 		if err != nil {
 			return nil, err
 		}
+		g.LastArticle, g.MessageCount = last.Int64, count.Int64
+		g.CreatedAt, g.UpdatedAt = created.Time, updated.Time
 		groups = append(groups, g)
 	}
 
 	return groups, rows.Err()
 }
-
-// CountSearchNewsgroups counts total newsgroups matching search pattern
-const query_CountSearchNewsgroups = `
-		SELECT COUNT(*)
-		FROM newsgroups
-		WHERE active = 1 AND (name LIKE ? COLLATE NOCASE
-		OR description LIKE ? COLLATE NOCASE)
-	`
 
 // Count queries with description
 const query_CountSearchNewsgroupsWithDesc = `
@@ -1919,10 +1969,6 @@ func escapeLike(s string) string {
 		b.WriteByte(c)
 	}
 	return b.String()
-}
-
-func (db *Database) CountSearchNewsgroups(searchTerm string) (int, error) {
-	return db.CountSearchNewsgroupsWithOptions(searchTerm, false, false)
 }
 
 // CountSearchNewsgroupsWithOptions counts newsgroups with configurable options
@@ -3795,16 +3841,17 @@ func (db *Database) GetArticlesByIDs(newsgroup *string, wantedIDs []*string) ([]
 	return articles, nil
 }
 
-// GetArticlesBatchWithDateFilter retrieves articles from a group database with optional date filtering
-func (db *Database) GetMessageIDsWithDateFilter(ng *models.Newsgroup, startTime, endTime *time.Time, batchCheck int64, resultChan chan []*string) error {
-	// Get group database
+// GetMessageIDsWithDateFilter streams batches and closes resultChan on every exit.
+func (db *Database) GetMessageIDsWithDateFilter(ctx context.Context, ng *models.Newsgroup, startTime, endTime *time.Time, batchCheck int64, resultChan chan<- []*string) error {
+	defer close(resultChan)
+	if batchCheck <= 0 {
+		return fmt.Errorf("message-ID batch size must be positive")
+	}
 	groupDB, err := db.GetGroupDB(ng.Name)
 	if err != nil {
-		return fmt.Errorf("failed to get group DBs for newsgroup '%s': %v", ng.Name, err)
+		return fmt.Errorf("failed to get group DB for %q: %w", ng.Name, err)
 	}
-	defer close(resultChan)
 	defer db.ForceCloseGroupDB(groupDB)
-	var loaded uint64
 	var query string
 	var args []interface{}
 	start := time.Now()
@@ -3836,64 +3883,49 @@ func (db *Database) GetMessageIDsWithDateFilter(ng *models.Newsgroup, startTime,
 		query = query_getMessageIDsBatchWithDateFilter_selectPart + query_getMessageIDsBatchWithDateFilter_orderby
 	}
 	log.Printf("Newsgroup: '%s' | GetMessageIDsWithDateFilter: Executing query: '%s' with args: '%v'", ng.Name, query, args)
-	rows, err := groupDB.DB.Query(query, args...)
+	rows, err := groupDB.DB.QueryContext(ctx, query, args...)
 	if err != nil {
 		log.Printf("ERROR Newsgroup: '%s' | GetMessageIDsWithDateFilter: Failed to execute query: %v", ng.Name, err)
 		return err
 	}
 	defer rows.Close()
-	//out := make([]*models.Article, dbBatchSize)
-	tmpChan := make(chan *string, batchCheck)
+	batch := make([]*string, 0, batchCheck)
+	var loaded int
+	send := func() error {
+		select {
+		case resultChan <- batch:
+			loaded += len(batch)
+			return nil
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
 	for rows.Next() {
-		var msgid string
-		if err := rows.Scan(
-			&msgid,
-		); err != nil {
-			log.Printf("ERROR GetMessageIDsWithDateFilter: Failed to scan message ID in newsgroup '%s': %v", ng.Name, err)
+		var messageID string
+		if err := rows.Scan(&messageID); err != nil {
+			return fmt.Errorf("scan message-ID for %q: %w", ng.Name, err)
+		}
+		if messageID == "" {
+			continue
+		}
+		batch = append(batch, &messageID)
+		if len(batch) == cap(batch) {
+			if err := send(); err != nil {
+				return err
+			}
+			batch = make([]*string, 0, batchCheck)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return fmt.Errorf("read message-IDs for %q: %w", ng.Name, err)
+	}
+	if len(batch) > 0 {
+		if err := send(); err != nil {
 			return err
 		}
-
-		if msgid != "" {
-		load:
-			for {
-				select {
-				case tmpChan <- &msgid:
-					break load
-				default:
-					// chan full
-					loaded += db.releaseTmpChan(tmpChan, resultChan, cap(tmpChan))
-					tmpChan <- &msgid
-					break load
-				}
-			}
-		}
 	}
-	loaded += db.releaseTmpChan(tmpChan, resultChan, 0)
 	log.Printf("Newsgroup: '%s' | GetMessageIDsWithDateFilter: Loaded %d message IDs | took: %v", ng.Name, loaded, time.Since(start))
 	return nil
-}
-
-func (db *Database) releaseTmpChan(tmpChan chan *string, resultChan chan []*string, limit int) (loaded uint64) {
-	if limit > 0 && len(tmpChan) < limit && len(tmpChan) < cap(tmpChan) {
-		return 0
-	}
-	if len(tmpChan) > 0 {
-		out := make([]*string, 0, len(tmpChan))
-	empty:
-		for {
-			select {
-			case mid := <-tmpChan:
-				out = append(out, mid)
-			default:
-				break empty
-			}
-		}
-		if len(out) > 0 {
-			resultChan <- out
-			loaded += uint64(len(out))
-		}
-	}
-	return loaded
 }
 
 // GetArticlesBatchWithDateFilter retrieves articles from a group database with optional date filtering

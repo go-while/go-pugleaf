@@ -77,7 +77,9 @@ type TestIntakeDLFeeder struct {
 	complete bool  // valid after done
 }
 
-// startFeeder runs feedDownloadRun on fresh channels; the caller must close f.xhdr.
+// startFeeder runs feedDownloadRun on fresh channels; the caller must close f.xhdr. Every
+// line is its own chunk (maxLines 1) and the dupe check finds nothing stored, so prepare is
+// called per line as it arrives.
 func (h TestIntakeDLHelper) startFeeder(xhdrCap int, returnQ, getQ chan *BatchItem, prepare func(string) *BatchItem) *TestIntakeDLFeeder {
 	f := &TestIntakeDLFeeder{
 		xhdr:    make(chan nntp.HeaderLine, xhdrCap),
@@ -85,13 +87,18 @@ func (h TestIntakeDLHelper) startFeeder(xhdrCap int, returnQ, getQ chan *BatchIt
 		stopped: make(chan struct{}),
 		done:    make(chan struct{}),
 	}
-	counted := func(id string) *BatchItem {
+	counted := func(hdr nntp.HeaderLine, _ bool) *BatchItem {
 		f.prepared.Add(1)
-		return prepare(id)
+		return prepare(hdr.Value)
 	}
+	noneStored := func([]string) (map[string]bool, error) { return map[string]bool{}, nil }
 	go func() {
 		defer close(f.done)
-		f.queued, f.complete = feedDownloadRun(f.xhdr, f.runDone, f.stopped, returnQ, getQ, counted, &f.handed)
+		var err error
+		f.queued, f.complete, err = feedDownloadRun(f.xhdr, f.runDone, f.stopped, returnQ, getQ, 1, noneStored, counted, &f.handed)
+		if err != nil {
+			h.t.Errorf("feedDownloadRun: %v", err)
+		}
 	}()
 	return f
 }

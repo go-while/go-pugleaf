@@ -79,7 +79,7 @@ The webserver has no embedded NNTP server: its `-nntptcpport`, `-nntptlsport`, `
 
 - Open browser: http://localhost:11980
 - Register the first user account: user ID 1 is the admin (`usermgr -create ... -admin` works too)
-- Login → 🛠️ Admin → ⚙️ CFG → User Registration → disable (secure your instance)
+- Log in → account menu → Admin → Settings → User Registration → disable (secure your instance)
 
 ### Command Line Tool (usermgr)
 The `usermgr` tool manages web users from the command line. It is not part of `build_ALL.sh`:
@@ -110,7 +110,7 @@ NNTP users (for `pugleaf-nntp-server`) are managed with `pugleaf-nntpmgr` (`./bu
 **Step 4: Add newsgroups**
 
 Choose one method:
-- **Web interface**: Admin → 📰 Groups → add groups manually
+- **Web interface**: Admin → Newsgroups → Add Newsgroup
 - **Command line**: import an active file or a descriptions file; sample files are in
   `preload/` and `active_files/`. They may contain a large number of binary groups; modify as needed.
 - **From a provider**: `./pugleaf-fetcher -fetch-newsgroups-from-remote 'comp.*' -fetch-newsgroups-force`
@@ -141,27 +141,66 @@ Choose one method:
 
 **Step 5: Configure a provider and start fetching**
 
-- Admin → 📡 Server: the default providers are created disabled. Enable one (or add your own)
+- Admin → Providers: the default providers are created disabled. Enable one (or add your own)
   and set its credentials. Keep the connection limits your provider allows.
 - The cron jobs run inside the webserver (`-no-cronjobs` turns them off). All default jobs are
   disabled; enabling one is refused unless the webserver was started with `-edit-cronjobs`:
 ```bash
 ./webserver -edit-cronjobs      # temporarily; restart without the flag afterwards
 ```
-- Admin → 🕒 Crons → click the play button ▶ next to `pugleaf-fetcher` (runs every 5 minutes:
+- Admin → Cron jobs → click the play button next to `pugleaf-fetcher` (runs every 5 minutes:
   `./pugleaf-fetcher -group "" -max-batch 1000 ...`). Enable `post-queue` too if users may post.
 - News should arrive within 5 minutes
 
 ### Advanced: Manual Fetching
 
-For backfilling disable the cron job first and run `pugleaf-fetcher` directly. Each run fetches
-at most `-max-batch` articles (10-1000, default 1000) per group and then exits, so repeat it until
-the backfill is done. Like the webserver it needs `-nntphostname` on its first run and reads the
+For backfilling disable the cron job first and run `pugleaf-fetcher` directly. Each run fetches at
+most `-max-batch` articles (10-10000, default 1000) per group and then exits, so repeat it until
+the backfill is done, or give `-fetch-articles-per-group N`: a run then covers at most N article
+numbers of each group (numbers without an article count too) in ranges of `-max-batch` (each range
+committed with its progress before the next; a download worker stays on its group until the budget
+is used up, the group is caught up, a range fails or stores nothing, or the fetcher stops, and only
+then takes the next group; `-download-max-par` groups are fetched at the same time), `0` until
+every group is caught up; an N below `-max-batch` caps the one range. Unset it is `-max-batch` (one
+range; a range cut short by an XHDR continuation limit gets a second, short one). With `0` one run,
+and the cron lock around it, can stay busy for a long time, and groups checked later wait until a
+download worker is free: with a provider that expires articles quickly, give a finite N or a higher
+`-download-max-par` so no group waits behind a few big ones for longer than the retention.
+A range the provider lists completely without an article (an empty XHDR reply or a 423 for every
+request, within the group's last article number from GROUP, no malformed or out-of-range line)
+is passed: numbering gaps, expired and cancelled ranges no longer hold a group's progress. Each
+run logs how many numbers it passed without a listed article, and each provider pass the total.
+A provider whose GROUP reply names another group than the one asked for (an alias, a renamed or
+canonical name; a difference only in upper/lower case is accepted) fails the listing of that
+group with `ErrWrongGroup` on every run: the group is not fetched from that provider until the
+name matches (fix the group name or the routing).
+Like the webserver it needs `-nntphostname` on its first run and reads the
 databases below `-data` (default `./data`). `./pugleaf-fetcher -help` prints usage examples.
+The fetch progress lives in `<data>/progress.db/progress.db` in SQLite WAL mode (kept in the
+file, next to its `-wal` and `-shm` files). Back it up consistently: with SQLite's backup
+(`sqlite3 progress.db ".backup /path/to/copy.db"`) or with the fetchers stopped, never by
+copying the files while a fetcher runs. Every process that opens it (fetcher, webserver) needs
+write access to that directory. A fetch pass and `-reset-progress` hold a lock per provider there
+(`fetch-provider-*.lock`, flock; there is no such lock on platforms without flock, e.g. Windows):
+a second fetcher of the same provider skips that provider's pass (a `[FETCHER-ROUTE]` line names
+it, the run still exits 0), and `-reset-progress` exits with code 1 while a run of that provider
+holds it. Any new code that writes a provider's progress must take that lock too (`lockProvider`
+in `cmd/nntp-fetcher`): a fetch pass serves the progress from memory while it holds it.
+The fetched articles of a group are written to its database in one batch when the group's run
+ends, when it has `-max-batch` articles, or when its oldest article has waited `-batch-wait`
+(default 2 minutes), never because of the total over all groups (articles left over after a
+full batch start a new wait, so they can wait up to about twice `-batch-wait`). With a
+`-batch-wait` above 3 seconds the fetcher raises `-max-queue` to at least 1.25 × N ×
+`-max-batch` (N = `-download-max-par`, at most 100000), so the queue brake does not hold the
+downloads; it logs the raised value.
 
 ```bash
 # Initial backfill from specific date
 ./pugleaf-fetcher -group "news.*" -download-start-date 1980-01-01   # there is no end-date flag; use -max-batch to pace
+
+# Catch up a big backlog in one run: up to 1M articles per group, in ranges of -max-batch;
+# 4 groups at a time (each worker stays on its group, the other groups wait for a free worker)
+./pugleaf-fetcher -group "news.*" -fetch-articles-per-group 1000000 -download-max-par 4
 
 # Continuous fetching (run after initial fetch)
 ./pugleaf-fetcher -group "news.*"
@@ -191,6 +230,38 @@ commands, intake and the outgoing feed); POST and the ids this server generates 
 
 ⚠️ **Important**: Stop the fetcher before adding new groups, or it will download all from scratch.
 
+### Web interface
+
+The webserver shows Usenet like a desktop news reader, with three panes:
+
+- **Sidebar**: your favorite groups, the current group with its hierarchy, a newsgroup tree and the
+  sections. Browse all groups, hierarchies and sections from the header; the search finds newsgroups
+  by name.
+- **Message list**: a group's threads as a tree with Subject, From, Date, Lines and Replies columns,
+  sorted by latest activity or replies, or a flat list by date (the default for groups imported
+  without a thread index). Threads expand in place.
+- **Article**: headers, the body with quote levels, and buttons for the previous, next and parent
+  article of the thread, older and newer articles of the group, and "Read whole thread".
+
+Every pane state has its own URL, so links and the back button work, and everything works without
+JavaScript. With JavaScript, articles and list pages load without a page reload, and the keyboard
+moves through the list (arrow keys, Enter, `n`/`p`; `/` jumps to the search). On small screens the
+panes stack and the sidebar slides in. The theme follows the system or is set to light or dark with
+the header button.
+
+- **Favorites**: the star next to a group's name. Guests keep favorites in their browser, logged-in
+  users on the server, and after logging in the browser's favorites can be imported; `/favorites`
+  sorts and removes them.
+- **Logged-in users** start threads and reply (the posts go out through the `post-queue` job, see
+  Step 5), flag spam, edit their profile and, when AI models are set up, use the AI chat.
+- **Admins** see hidden articles, hide and unhide articles and lower spam counters, and manage the
+  instance under Admin (account menu): Settings, Providers, Newsgroups, Sections, Site news, Users,
+  Spam, API tokens, NNTP users, Peers, Peer stats, AI models, Statistics, Cron jobs and Post queue.
+
+Links of the previous web interface (thread list, tree view, section group pages) redirect to the
+new URLs. Notes for operators (reverse proxy, caching, robots, the favorites migration) are in
+[docs/web-deployment.md](docs/web-deployment.md).
+
 ### NNTP server (`pugleaf-nntp-server`, cmd/nntp-server)
 
 ```bash
@@ -203,7 +274,7 @@ commands, intake and the outgoing feed); POST and the ids this server generates 
 # -maxconnections int   maximum concurrent client connections (default: 500)
 # -readauth             require AUTHINFO before reader commands
 # -plaintextauth string AUTHINFO without TLS: accept (default), advertise or refuse
-# -maxartsize int       maximum article size in bytes (0 = config default 32768)
+# -maxartsize int       maximum article size in bytes (0 = config default 262144)
 # -xref string          Xref: header: off, partial (default) or full
 # -post-commit-wait d   wait for the commit of a POSTed article before 240 (default 5s, 0 = no wait)
 # -laxmid               accept and feed RFC 3977 message-ids without '@' (IHAVE/CHECK/TAKETHIS; POST stays strict; default: off)

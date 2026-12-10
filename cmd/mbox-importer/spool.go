@@ -125,10 +125,9 @@ type spoolWalker struct {
 // its name: the walk carries on, the input is still marked done and the exit code is
 // unchanged (a re-walk of a read-only image would only read the same bad blocks again).
 // A one-article file is read whole before it is handed over, so a read error never stores a
-// truncated article; an mbox file and an A-news batch are streamed, so a read error in one
-// of them is recorded in FileErrors, but the message it cut short is handed over as if the
-// file had ended there. StoppedEarly is only set by a stuck mbox parser inside the spool, as
-// it is for an mbox input.
+// truncated article. An mbox file and an A-news batch are streamed; a file read error
+// counts in FileErrors and the article interrupted by it is discarded. StoppedEarly
+// records a stuck mbox parser inside the spool.
 func readSpool(fsys fs.FS, label string, opts *runOptions, sink inputSink, stop <-chan struct{}) (*counters, error) {
 	w := newSpoolWalker(fsys, label, opts, sink, stop)
 	if w.stopped() {
@@ -152,13 +151,14 @@ func newSpoolWalker(fsys fs.FS, label string, opts *runOptions, sink inputSink, 
 	}
 }
 
-// stopped reports whether the shutdown signal has arrived.
+// stopped reports whether the shutdown signal has arrived, or the sink refused an article
+// because of it (admissionStopped).
 func (w *spoolWalker) stopped() bool {
 	select {
 	case <-w.stop:
 		return true
 	default:
-		return false
+		return admissionStopped(w.c, w.sink)
 	}
 }
 
@@ -331,7 +331,9 @@ func (w *spoolWalker) readArticleFile(name string, peek []byte, f io.Reader) {
 	}
 	w.body.Reset(body)
 	w.c.Read++
-	handleMessage(w.c, head, &w.body, w.opts, w.sink)
+	if err := handleMessage(w.c, head, &w.body, w.opts, w.sink); err != nil {
+		w.fileError(name, "read", err)
+	}
 	w.progress()
 }
 
@@ -354,14 +356,31 @@ func (w *spoolWalker) readMboxFile(name string, peek []byte, f io.Reader) error 
 		return nil
 	}
 	// the counts before this file: an mbox named after a group whose importable articles
-	// were all skipped as foreign fails the spool input (markAllForeign)
+	// were all skipped as foreign fails the spool input (markAllForeign); with -workers N
+	// the articles before and in the file are counted first (flushCounters). Only a file
+	// whose articles targetGroup can skip as foreign (no -group, -foreign skip and a group
+	// in its name) can fail that way: for every other file the check, and the two flushes
+	// that make the pipeline wait, are left out.
+	if w.opts.group != "" || !foreignSkips(w.opts) {
+		return w.readMboxMessages(name, stream)
+	}
+	flushCounters(w.sink)
 	since := w.c.mark()
 	defer func() {
-		if !w.stopped() && foreignOnly(w.c, since) {
+		if w.stopped() {
+			return
+		}
+		flushCounters(w.sink)
+		if foreignOnly(w.c, since) {
 			markAllForeign(w.c, fmt.Sprintf("spool file=%q mbox=%q", w.label, name), w.opts.sourceGroup,
 				w.c.Skipped[skipForeign]-since.foreign)
 		}
 	}()
+	return w.readMboxMessages(name, stream)
+}
+
+// readMboxMessages runs the per-message loop of readMboxFile over the opened mbox file.
+func (w *spoolWalker) readMboxMessages(name string, stream *mbox.MboxStream) error {
 	lastErr := ""
 	for {
 		if w.stopped() {
@@ -380,13 +399,20 @@ func (w *spoolWalker) readMboxFile(name string, peek []byte, f io.Reader) error 
 			}
 			lastErr = err.Error()
 			w.c.ParserSkipped++
+			unlock := lockCounters(w.sink)
 			w.c.noteUnknown(1, w.opts)
+			unlock()
 			log.Printf("[MBOX-IMPORT] spool file=%q: mbox %q: parser skipped a message: %v", w.label, name, err)
 			continue
 		}
 		lastErr = ""
 		w.c.Read++
-		handleMessage(w.c, msg.Headers(), msg.BodyReader(), w.opts, w.sink)
+		if err := handleMessage(w.c, msg.Headers(), msg.BodyReader(), w.opts, w.sink); err != nil {
+			if w.rest.err != nil {
+				return nil // countReadError records the damaged spool file once.
+			}
+			countBodyError(w.c, w.sink, fmt.Sprintf("[MBOX-IMPORT] spool file=%q: mbox %q: %v", w.label, name, err))
+		}
 		w.progress()
 	}
 	if misses, samples := stream.NearMisses(); misses > 0 {
@@ -419,7 +445,9 @@ func (w *spoolWalker) readANewsFile(name string, peek []byte, f io.Reader) error
 		}
 		emitted++
 		w.c.Read++
-		handleMessage(w.c, head, body, w.opts, w.sink)
+		if err := handleMessage(w.c, head, body, w.opts, w.sink); err != nil && w.rest.err == nil {
+			w.fileError(name, "read", err)
+		}
 		w.progress()
 	})
 	if err != nil {
@@ -453,6 +481,8 @@ func (w *spoolWalker) progress() {
 	if w.c.Read%progressEvery != 0 {
 		return
 	}
+	unlock := lockCounters(w.sink)
+	defer unlock()
 	log.Printf("[MBOX-IMPORT] progress file=%q files=%d read=%d stored=%d present=%d skipped=%d (%s) rejected=%d errors=%d",
 		w.label, w.c.Files, w.c.Read, w.c.Stored, w.c.Present, w.c.skippedTotal(), w.c.skippedDetail(), w.c.Rejected, w.c.Errors)
 }

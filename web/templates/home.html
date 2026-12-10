@@ -1,87 +1,84 @@
 {{template "base.html" .}}
 
 {{define "content"}}
-<!-- Welcome Section -->
-<div class="row mb-4">
-    <div class="col-12">
-        <div class="card">
-            <div class="card-body text-center">
-                <h2 class="card-title">Welcome to go-pugleaf NNTP to Web Gateway</h2>
-                <p class="card-text lead mb-0">A modern, secure, high-performance Go-based NNTP newsgroup system</p>
-            </div>
-        </div>
+<div class="pl-page-head">
+    <div>
+        <h1>Welcome to go-pugleaf</h1>
+        <p class="pl-page-sub">A web gateway to Usenet newsgroups{{if .GroupCount}} &middot; <span class="pl-badge">{{.GroupCount}}</span> active groups{{end}}</p>
     </div>
 </div>
 
-<div class="row">
-    <!-- Quick Links -->
-    <div class="col-xl-3 col-lg-4 col-md-12 mb-4">
-        <div class="card h-100">
-            <div class="card-header bg-primary text-white">
-                <h6 class="card-title mb-0">
-                    <i class="bi bi-list-ul me-2"></i>Browse
-                </h6>
+<div class="row g-3">
+    <div class="col-lg-4">
+        <section class="pl-panel h-100 mb-0" aria-labelledby="home-browse">
+            <div class="pl-panel-head">
+                <h2 id="home-browse"><i class="bi bi-compass me-2" aria-hidden="true"></i>Browse</h2>
             </div>
-            <div class="card-body">
-                <div class="d-grid gap-2">
-                    <a href="/groups" class="btn btn-outline-primary">
-                        <i class="bi bi-collection me-2"></i>Newsgroups
-                    </a>
-                    <a href="/hierarchies" class="btn btn-outline-warning">
-                        <i class="bi bi-diagram-3 me-2"></i>Hierarchies
-                    </a>
-                    <a href="/sections" class="btn btn-outline-danger">
-                        <i class="bi bi-bookmarks me-2"></i>Sections
-                    </a>
-                    <a href="/search" class="btn btn-outline-secondary">
-                        <i class="bi bi-search me-2"></i>Search
-                    </a>
-                    <a href="/stats" class="btn btn-outline-info">
-                        <i class="bi bi-bar-chart me-2"></i>Stats
-                    </a>
-                    <a href="/SiteHelp" class="btn btn-outline-success">
-                        <i class="bi bi-question-circle me-2"></i>Help
-                    </a>
-                </div>
-                <div class="text-center mt-3">
-                    <span class="badge bg-primary">{{.GroupCount}} active newsgroups</span>
-                </div>
-            </div>
-        </div>
+            <ul class="pl-list">
+                <li><a href="/groups" class="d-flex align-items-center gap-2 text-decoration-none"><i class="bi bi-collection" aria-hidden="true"></i><span class="flex-grow-1">Newsgroups</span><span class="pl-muted small">all groups</span></a></li>
+                <li><a href="/hierarchies" class="d-flex align-items-center gap-2 text-decoration-none"><i class="bi bi-diagram-3" aria-hidden="true"></i><span class="flex-grow-1">Hierarchies</span><span class="pl-muted small">comp.*, sci.*, &hellip;</span></a></li>
+                {{- if .AvailableSections}}
+                <li><a href="/sections" class="d-flex align-items-center gap-2 text-decoration-none"><i class="bi bi-bookmarks" aria-hidden="true"></i><span class="flex-grow-1">Sections</span></a></li>
+                {{- end}}
+                <li><a href="/SiteNews" class="d-flex align-items-center gap-2 text-decoration-none"><i class="bi bi-newspaper" aria-hidden="true"></i><span class="flex-grow-1">News</span></a></li>
+                <li><a href="/SiteHelp" class="d-flex align-items-center gap-2 text-decoration-none"><i class="bi bi-question-circle" aria-hidden="true"></i><span class="flex-grow-1">Help</span></a></li>
+            </ul>
+        </section>
     </div>
 
-    <!-- Site News of this node (Admin -> Site News) -->
-    <div class="col-xl-9 col-lg-8 col-md-12 mb-4">
-        <div class="card h-100">
-            <div class="card-header bg-success text-white d-flex justify-content-between align-items-center">
-                <h5 class="card-title mb-0">
-                    <i class="bi bi-newspaper me-2"></i>Site News
-                </h5>
-                <a href="/SiteNews" class="text-light small text-decoration-none">All news</a>
+    <div class="col-lg-8">
+        <section class="pl-panel h-100 mb-0" aria-labelledby="home-news">
+            <div class="pl-panel-head">
+                <h2 id="home-news"><i class="bi bi-newspaper me-2" aria-hidden="true"></i>Site News</h2>
+                <a href="/SiteNews" class="small">All news</a>
             </div>
-            <div class="card-body">
-                {{if .SiteNews}}
-                    {{range $i, $n := .SiteNews}}{{if lt $i 5}}
-                    <div class="news-entry mb-4 pb-3 border-bottom">
-                        <div class="d-flex justify-content-between align-items-start mb-2">
-                            <h6 class="fw-bold mb-1 text-warning">
-                                <i class="bi bi-newspaper me-2"></i>{{$n.Subject}}
-                            </h6>
-                            <small class="text-muted">{{$n.DatePublished.Format "January 02, 2006"}}</small>
+            {{- if .SiteNews}}
+            <ul class="pl-list">
+                {{- range $i, $n := .SiteNews}}{{if lt $i 5}}
+                <li>
+                    <article>
+                        <div class="d-flex flex-wrap justify-content-between align-items-baseline gap-2">
+                            <h3 class="h6 fw-semibold mb-1">{{$n.Subject}}</h3>
+                            <time class="pl-muted small" datetime="{{$n.DatePublished.Format "2006-01-02"}}">{{$n.DatePublished.Format "January 2, 2006"}}</time>
                         </div>
-                        <div class="mb-0">
-                            <pre>{{$n.Content}}</pre>
-                        </div>
-                    </div>
-                    {{end}}{{end}}
-                {{else}}
-                    <div class="alert alert-info mb-0">
-                        <strong>No news available at this time.</strong><br>
-                        Administrators publish node news under Admin &rarr; Site News.
-                    </div>
-                {{end}}
+                        <pre class="mb-0 small" style="white-space: pre-wrap; word-break: break-word;">{{$n.Content}}</pre>
+                    </article>
+                </li>
+                {{- end}}{{end}}
+            </ul>
+            {{- else}}
+            <div class="pl-empty">
+                <i class="bi bi-newspaper d-block fs-3 mb-2" aria-hidden="true"></i>
+                No news at this time. Administrators publish node news under Admin &rarr; Site News.
             </div>
-        </div>
+            {{- end}}
+        </section>
     </div>
 </div>
+
+<section class="pl-panel mt-3" aria-labelledby="home-reader">
+    <div class="pl-panel-head">
+        <h2 id="home-reader"><i class="bi bi-envelope-paper me-2" aria-hidden="true"></i>Read with your newsreader</h2>
+    </div>
+    <div class="pl-panel-body">
+        <p class="mb-2">
+            Every group here can also be read with a desktop newsreader such as Thunderbird, slrn, tin or Pan:
+            add a news account with this server's host name as the news server.
+        </p>
+        {{- if or (gt .NNTPtcpPort 0) (gt .NNTPtlsPort 0)}}
+        <table class="pl-table w-auto">
+            <tbody>
+                {{- if gt .NNTPtcpPort 0}}
+                <tr><th scope="row">NNTP</th><td class="num">{{.NNTPtcpPort}}</td><td class="pl-muted">plain</td></tr>
+                {{- end}}
+                {{- if gt .NNTPtlsPort 0}}
+                <tr><th scope="row">NNTPS</th><td class="num">{{.NNTPtlsPort}}</td><td class="pl-muted">TLS</td></tr>
+                {{- end}}
+            </tbody>
+        </table>
+        {{- else}}
+        <p class="pl-muted mb-0">Ask the administrator of this node for the NNTP port; the standard ports are 119 (plain) and 563 (TLS).</p>
+        {{- end}}
+    </div>
+</section>
 {{end}}

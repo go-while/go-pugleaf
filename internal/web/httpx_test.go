@@ -708,6 +708,21 @@ func TestHttpxAccessLog(t *testing.T) {
 	}
 }
 
+// TestHttpxCSPNoExternalHosts: the policy names no other origin (plan web-redesign, decision 4):
+// stylesheets and fonts come from /static; scripts keep 'self' 'unsafe-inline'.
+func TestHttpxCSPNoExternalHosts(t *testing.T) {
+	for _, bad := range []string{"http:", "https:", "cdn.jsdelivr.net", "fonts.googleapis.com", "fonts.gstatic.com"} {
+		if strings.Contains(contentSecurityPolicy, bad) {
+			t.Errorf("Content-Security-Policy %q contains %q", contentSecurityPolicy, bad)
+		}
+	}
+	for _, want := range []string{"script-src 'self' 'unsafe-inline'; ", "style-src 'self' 'unsafe-inline'; ", "font-src 'self' data:; "} {
+		if !strings.Contains(contentSecurityPolicy, want) {
+			t.Errorf("Content-Security-Policy %q lacks %q", contentSecurityPolicy, want)
+		}
+	}
+}
+
 func TestHttpxSecureHeaders(t *testing.T) {
 	want := map[string]string{
 		"X-Frame-Options":         "DENY",
@@ -953,6 +968,7 @@ var httpxMainRoutes = []string{
 	"POST /admin/newsgroups/bulk-enable",
 	"POST /admin/newsgroups/bulk-disable",
 	"POST /admin/newsgroups/bulk-delete",
+	"POST /admin/newsgroups/bulk-settings",
 	"POST /admin/providers",
 	"POST /admin/providers/update",
 	"POST /admin/providers/delete",
@@ -1036,9 +1052,10 @@ var httpxMainRoutes = []string{
 	"POST /SitePostSubmit",
 	"GET /sections",
 	"GET /sections/{$}",
-	"GET /demo/thread-tree",
-	"GET /demo/thread-tree/{$}",
 	"GET /api/thread-tree",
+	// setupReaderRoutes (web_readerRoutes.go)
+	"GET /groups/{group}/threads/{threadRoot}",
+	"GET /nav/tree",
 }
 
 // httpxFallbackRoutes are the six section routes, which conflict with the main table.
@@ -1054,9 +1071,10 @@ var httpxFallbackRoutes = []string{
 // TestHttpxProductionRouteTable registers the converted production table (no conflict panic)
 // and checks that representative requests reach the intended pattern.
 func TestHttpxProductionRouteTable(t *testing.T) {
-	// 149 live registrations (setupRoutes also has one commented-out api.GET).
-	if n := len(httpxMainRoutes) + len(httpxFallbackRoutes); n != 149 {
-		t.Errorf("route table has %d registrations, want 149", n)
+	// 150 registrations (setupRoutes also has one commented-out api.GET): 148 of setupRoutes
+	// itself plus the two of setupReaderRoutes.
+	if n := len(httpxMainRoutes) + len(httpxFallbackRoutes); n != 150 {
+		t.Errorf("route table has %d registrations, want 150", n)
 	}
 	r := NewRouter()
 	r.Use(SecureHeaders(SecureConfig{}))
@@ -1089,6 +1107,10 @@ func TestHttpxProductionRouteTable(t *testing.T) {
 		{http.MethodGet, "/hierarchy/a/b/c/d/", 200, "GET /hierarchy/{hierarchy}/{level1}/{level2}/{level3}/{$}"},
 		{http.MethodGet, "/sec/grp/articles/1", 200, "GET /{section}/{group}/articles/{articleNum}"},
 		{http.MethodGet, "/groups/grp/articles/1", 200, "GET /groups/{group}/articles/{articleNum}"},
+		{http.MethodGet, "/groups/grp/threads", 200, "GET /groups/{group}/threads"},
+		{http.MethodGet, "/groups/grp/threads/7", 200, "GET /groups/{group}/threads/{threadRoot}"},
+		{http.MethodGet, "/groups/grp/thread/7", 200, "GET /groups/{group}/thread/{threadRoot}"},
+		{http.MethodGet, "/nav/tree", 200, "GET /nav/tree"},
 		{http.MethodGet, "/static/js/x.js", 200, "GET /static/{filepath...}"},
 		{http.MethodPost, "/aichat/clear/all", 200, "POST /aichat/clear/all"},
 		{http.MethodPost, "/aichat/clear/m", 200, "POST /aichat/clear/{model}"},

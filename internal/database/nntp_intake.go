@@ -4,6 +4,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"strings"
 )
 
 // IntakeGroup is the main-DB state of a newsgroup that article intake needs. Scanned NULL-safe:
@@ -57,4 +58,64 @@ func (db *GroupDB) LookupMsgIdInArticlesDB(messageID string) (bool, error) {
 		return false, fmt.Errorf("LookupMsgIdInArticlesDB '%s' in '%s': %w", messageID, db.Newsgroup, err)
 	}
 	return exists, nil
+}
+
+// lookupMsgIdsChunk is the most message-ids LookupMsgIdsInArticlesDB binds in one query:
+// SQLite's bound on host parameters (sqliteMaxVariables). Tests lower it.
+var lookupMsgIdsChunk = sqliteMaxVariables
+
+// LookupMsgIdsInArticlesDB is LookupMsgIdInArticlesDB for many message-ids: it returns the set
+// of those of msgids that the group database stores (a message-id listed twice is looked up
+// once; one not stored is not in the set). It runs one query per chunk of at most
+// lookupMsgIdsChunk distinct ids. A failed lookup returns (nil, err), never a partial set.
+func (db *GroupDB) LookupMsgIdsInArticlesDB(msgids []string) (map[string]bool, error) {
+	if db == nil || db.DB == nil {
+		return nil, fmt.Errorf("LookupMsgIdsInArticlesDB: group database is not open")
+	}
+	seen := make(map[string]bool, len(msgids))
+	distinct := make([]string, 0, len(msgids))
+	for _, id := range msgids {
+		if !seen[id] {
+			seen[id] = true
+			distinct = append(distinct, id)
+		}
+	}
+	present := make(map[string]bool)
+	for start := 0; start < len(distinct); start += lookupMsgIdsChunk {
+		chunk := distinct[start:min(start+lookupMsgIdsChunk, len(distinct))]
+		if err := db.queryMsgIdsChunk(chunk, present); err != nil {
+			return nil, fmt.Errorf("LookupMsgIdsInArticlesDB (%d ids) in '%s': %w", len(distinct), db.Newsgroup, err)
+		}
+	}
+	return present, nil
+}
+
+// queryMsgIdsChunk adds the ids of chunk (distinct, at most lookupMsgIdsChunk) that the group
+// database stores to present.
+func (db *GroupDB) queryMsgIdsChunk(chunk []string, present map[string]bool) error {
+	var q strings.Builder
+	q.Grow(len("SELECT message_id FROM articles WHERE message_id IN ()") + 2*len(chunk))
+	q.WriteString("SELECT message_id FROM articles WHERE message_id IN (")
+	args := make([]interface{}, len(chunk))
+	for i, id := range chunk {
+		if i > 0 {
+			q.WriteByte(',')
+		}
+		q.WriteByte('?')
+		args[i] = id
+	}
+	q.WriteByte(')')
+	rows, err := RetryableQuery(db.DB, q.String(), args...)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return err
+		}
+		present[id] = true
+	}
+	return rows.Err()
 }
