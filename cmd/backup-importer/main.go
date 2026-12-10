@@ -13,6 +13,7 @@ import (
 	"flag"
 	"fmt"
 	"log"
+	"math"
 	"net/url"
 	"os"
 	"path"
@@ -33,6 +34,7 @@ const articleColumns = `message_id, subject, from_header, date_sent, date_string
 func main() {
 	backup := flag.String("backup", "", "old go-pugleaf data folder (cfg/pugleaf.sq3, db/<md5>/<group>.db); only read (required)")
 	data := flag.String("data", "", "installed go-pugleaf data directory the articles are copied into (required)")
+	flag.Int64Var(&chunkRows, "max-batch", chunkRows, "backup articles per batch (one transaction)")
 	groups := flag.String("groups", "", "groups to copy, in name order: patterns separated by space, ',' or ';', each a name, a shell pattern (comp.lang.*, sci.m*), '$all', or '!pattern' to exclude; the last matching pattern decides (default: empty = all)")
 	flag.Usage = func() {
 		fmt.Fprint(os.Stderr, `Usage: backup-importer -backup DIR -data DIR [-groups LIST]
@@ -45,7 +47,7 @@ func main() {
 		flag.PrintDefaults()
 	}
 	flag.Parse()
-	if *backup == "" || *data == "" || flag.NArg() > 0 {
+	if *backup == "" || *data == "" || flag.NArg() > 0 || chunkRows < 1 {
 		flag.Usage()
 		os.Exit(2)
 	}
@@ -61,28 +63,27 @@ func main() {
 	}
 }
 
-// chunkRows is how many backup article numbers one transaction copies (bounds its memory); a
-// variable for the tests.
+// chunkRows is how many backup rows one batch holds (one transaction; -max-batch).
 var chunkRows int64 = 1000
 
 // stat counts the backup articles checked and copied over the whole run; logState prints the
-// speeds since its last line each time one of them passes another 1000.
+// speeds since its last line and the group it works on each time one of them passes another 25000.
 var stat struct {
 	checked, copied, lastChecked, lastCopied int64
 	last                                     time.Time
 }
 
-func logState(checked, copied int64) {
+func logState(group string, checked, copied int64) {
 	if stat.last.IsZero() {
 		stat.last = time.Now()
 	}
 	stat.checked += checked
 	stat.copied += copied
-	if stat.checked/1000 == stat.lastChecked/1000 && stat.copied/1000 == stat.lastCopied/1000 {
+	if stat.checked/25000 == stat.lastChecked/25000 && stat.copied/25000 == stat.lastCopied/25000 {
 		return
 	}
 	sec := time.Since(stat.last).Seconds()
-	log.Printf("[BACKUP-IMPORT] state: checked %d (%.0f/s), copied %d (%.0f/s)", stat.checked,
+	log.Printf("[BACKUP-IMPORT] state: '%s' checked %d (%.0f/s), copied %d (%.0f/s)", group, stat.checked,
 		float64(stat.checked-stat.lastChecked)/sec, stat.copied, float64(stat.copied-stat.lastCopied)/sec)
 	stat.lastChecked, stat.lastCopied, stat.last = stat.checked, stat.copied, time.Now()
 }
@@ -248,12 +249,9 @@ func copyGroup(db *database.Database, backupDir, name, desc string) (n int64, er
 	if err != nil {
 		return 0, err
 	}
-	var lo, hi sql.NullInt64
-	err = bdb.QueryRow("SELECT MIN(article_num), MAX(article_num) FROM articles").Scan(&lo, &hi)
-	if cerr := bdb.Close(); err == nil {
-		err = cerr
-	}
-	if err != nil || !lo.Valid {
+	defer bdb.Close()
+	var any1 int64
+	if err := bdb.QueryRow("SELECT COUNT(*) FROM (SELECT 1 FROM articles LIMIT 1)").Scan(&any1); err != nil || any1 == 0 {
 		return 0, err
 	}
 	if err := processor.EnsureNewsgroup(db, name, desc); err != nil {
@@ -265,68 +263,34 @@ func copyGroup(db *database.Database, backupDir, name, desc string) (n int64, er
 	}
 	defer groupDB.Return()
 	ctx := context.Background()
-	conn, err := groupDB.DB.Conn(ctx) // ATTACH holds for one connection only
+	conn, err := groupDB.DB.Conn(ctx) // BEGIN IMMEDIATE ... COMMIT on one connection
 	if err != nil {
 		return 0, err
 	}
 	defer conn.Close()
-	if _, err := conn.ExecContext(ctx, "ATTACH DATABASE ? AS bak", uri); err != nil {
-		return 0, err
-	}
+	// a reader goroutine reads the next batch of backup rows while this one writes the batch
+	// before; the channel holds one batch
+	batches, stop := make(chan [][]any, 1), make(chan struct{})
+	var readErr error
+	go func() {
+		defer close(batches)
+		readErr = readBatches(bdb, batches, stop)
+	}()
 	defer func() {
-		if _, derr := conn.ExecContext(ctx, "DETACH DATABASE bak"); derr != nil && err == nil {
-			err = derr
+		close(stop)
+		for range batches { // until the reader has stopped
 		}
 	}()
-	// chunkRows backup article numbers (so at most as many rows) at a time, each chunk in its own
-	// transaction, numbered after the highest number the group ever handed out (article_num_seq,
-	// as the batch writer does; its trigger follows)
-	for start := lo.Int64; ; start += chunkRows {
-		end := hi.Int64 // no overflow near either end of the number range
-		if hi.Int64-start >= chunkRows {
-			end = start + chunkRows - 1
-		}
-		if _, err := conn.ExecContext(ctx, "BEGIN IMMEDIATE"); err != nil {
+	for batch := range batches {
+		c, f, err := writeBatch(ctx, conn, batch)
+		if err != nil {
 			return n, err
 		}
-		// an installed overview-only row (no body; downloaded=0 alone does not say so: recover-db
-		// -reorder-by-datesent writes complete rows with it) gets the article of the backup row with
-		// its message-id if that has a body, and keeps its number
-		var c, f int64
-		res, err := conn.ExecContext(ctx, `UPDATE main.articles AS a SET subject = b.subject, from_header = b.from_header,
-			date_sent = b.date_sent, date_string = b.date_string, "references" = b."references", bytes = b.bytes, lines = b.lines,
-			path = b.path, headers_json = b.headers_json, body_text = b.body_text, downloaded = b.downloaded
-			FROM bak.articles AS b WHERE b.message_id = a.message_id AND COALESCE(a.body_text, '') = ''
-			AND COALESCE(b.body_text, '') <> '' AND b.article_num BETWEEN ? AND ?`, start, end)
-		if err == nil {
-			f, err = res.RowsAffected()
-		}
-		if err == nil {
-			res, err = conn.ExecContext(ctx, `INSERT OR IGNORE INTO main.articles (article_num, `+articleColumns+`)
-			SELECT (SELECT MAX(last_num, COALESCE((SELECT MAX(article_num) FROM main.articles), 0)) FROM main.article_num_seq WHERE id = 1)
-				+ ROW_NUMBER() OVER (ORDER BY article_num), `+articleColumns+` FROM bak.articles b
-			WHERE b.article_num BETWEEN ? AND ?
-				AND NOT EXISTS (SELECT 1 FROM main.articles m WHERE m.message_id = b.message_id)
-			ORDER BY article_num`, start, end)
-		}
-		if err == nil {
-			c, err = res.RowsAffected()
-		}
-		var k int64
-		if err == nil {
-			err = conn.QueryRowContext(ctx, "SELECT COUNT(*) FROM bak.articles WHERE article_num BETWEEN ? AND ?", start, end).Scan(&k)
-		}
-		if err == nil {
-			_, err = conn.ExecContext(ctx, "COMMIT")
-		}
-		if err != nil {
-			_, rerr := conn.ExecContext(ctx, "ROLLBACK")
-			return n, errors.Join(err, rerr)
-		}
-		logState(k, c+f)
-		if n += c + f; end == hi.Int64 {
-			break
-		}
+		logState(name, int64(len(batch)), c+f)
+		n += c + f
+	}
+	if readErr != nil {
+		return n, readErr
 	}
 	// the counters of the main database from the group database as it is now (also right after
 	// a run that stopped between the copy and this update)
@@ -338,4 +302,109 @@ func copyGroup(db *database.Database, backupDir, name, desc string) (n int64, er
 		last_article = MAX(COALESCE(last_article, 0), ?), high_water = MAX(COALESCE(high_water, 0), ?) WHERE name = ?`,
 		count, last, last, name)
 	return n, err
+}
+
+// backupColumns are articleColumns as read from the backup: the DATETIME columns as their stored
+// text (the driver would turn them into time.Time and write them back in another format).
+const backupColumns = `message_id, subject, from_header, CAST(date_sent AS TEXT), date_string, "references", bytes, lines,
+	reply_count, path, headers_json, body_text, downloaded, CAST(imported_at AS TEXT), spam, hide`
+
+// readBatches sends the backup's article rows (backupColumns) in article number order, up to
+// chunkRows per batch, until there are no more rows or stop is closed.
+func readBatches(bdb *sql.DB, out chan<- [][]any, stop <-chan struct{}) error {
+	for last := int64(math.MinInt64); ; {
+		rows, err := bdb.Query(`SELECT article_num, `+backupColumns+` FROM articles WHERE article_num > ? ORDER BY article_num LIMIT ?`, last, chunkRows)
+		if err != nil {
+			return err
+		}
+		var batch [][]any
+		for rows.Next() {
+			v, p := make([]any, 17), make([]any, 17)
+			for i := range v {
+				p[i] = &v[i]
+			}
+			if err = rows.Scan(p...); err != nil {
+				break
+			}
+			last = v[0].(int64)
+			batch = append(batch, v[1:])
+		}
+		if err == nil {
+			err = rows.Err()
+		}
+		if cerr := rows.Close(); err == nil {
+			err = cerr
+		}
+		if err != nil || len(batch) == 0 {
+			return err
+		}
+		select {
+		case out <- batch:
+		case <-stop:
+			return nil
+		}
+	}
+}
+
+// writeBatch copies one batch of backup rows in one transaction: rows whose message-id the group
+// does not have are numbered after the highest number the group ever handed out (article_num_seq,
+// as the batch writer does; its trigger follows); an installed overview-only row (no body;
+// downloaded=0 alone does not say so: recover-db -reorder-by-datesent writes complete rows with
+// it) gets the article of the backup row with its message-id if that has a body, and keeps its
+// number. It returns how many rows it inserted (c) and filled (f).
+func writeBatch(ctx context.Context, conn *sql.Conn, batch [][]any) (c, f int64, err error) {
+	if _, err := conn.ExecContext(ctx, "BEGIN IMMEDIATE"); err != nil {
+		return 0, 0, err
+	}
+	defer func() {
+		if err != nil {
+			_, rerr := conn.ExecContext(ctx, "ROLLBACK")
+			c, f, err = 0, 0, errors.Join(err, rerr)
+		}
+	}()
+	var num int64
+	if err = conn.QueryRowContext(ctx, `SELECT MAX(last_num, COALESCE((SELECT MAX(article_num) FROM articles), 0))
+		FROM article_num_seq WHERE id = 1`).Scan(&num); err != nil {
+		return
+	}
+	ins, err := conn.PrepareContext(ctx, `INSERT OR IGNORE INTO articles (article_num, `+articleColumns+`) VALUES (?`+strings.Repeat(", ?", 16)+`)`)
+	if err != nil {
+		return
+	}
+	defer ins.Close()
+	fill, err := conn.PrepareContext(ctx, `UPDATE articles SET subject = ?, from_header = ?, date_sent = ?, date_string = ?,
+		"references" = ?, bytes = ?, lines = ?, path = ?, headers_json = ?, body_text = ?, downloaded = ?
+		WHERE message_id = ? AND COALESCE(body_text, '') = ''`)
+	if err != nil {
+		return
+	}
+	defer fill.Close()
+	for _, v := range batch {
+		var res sql.Result
+		var k int64
+		if body, _ := v[11].(string); body != "" {
+			if res, err = fill.ExecContext(ctx, v[1], v[2], v[3], v[4], v[5], v[6], v[7], v[9], v[10], v[11], v[12], v[0]); err == nil {
+				k, err = res.RowsAffected()
+			}
+			if err != nil {
+				return
+			}
+			if k > 0 {
+				f++
+				continue
+			}
+		}
+		if res, err = ins.ExecContext(ctx, append([]any{num + 1}, v...)...); err == nil {
+			k, err = res.RowsAffected()
+		}
+		if err != nil {
+			return
+		}
+		if k > 0 {
+			num++
+			c++
+		}
+	}
+	_, err = conn.ExecContext(ctx, "COMMIT")
+	return
 }
