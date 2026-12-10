@@ -48,7 +48,7 @@ func makeBackup(t *testing.T, dir string, nums ...int) {
 
 // cfgStmts create the backup's newsgroups table with names.
 func cfgStmts(names ...string) []string {
-	stmts := []string{"CREATE TABLE newsgroups (id INTEGER PRIMARY KEY, name TEXT UNIQUE NOT NULL, description TEXT)"}
+	stmts := []string{"CREATE TABLE newsgroups (id INTEGER PRIMARY KEY, name TEXT UNIQUE NOT NULL, description TEXT, message_count INTEGER)"}
 	for _, name := range names {
 		stmts = append(stmts, "INSERT INTO newsgroups (name, description) VALUES ('"+name+"', 'a group')")
 	}

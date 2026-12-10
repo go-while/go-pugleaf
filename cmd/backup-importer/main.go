@@ -18,6 +18,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -69,8 +70,8 @@ var chunkRows int64 = 1000
 // stat counts the backup articles checked and copied over the whole run; logState prints the
 // speeds since its last line and the group it works on each time one of them passes another 25000.
 var stat struct {
-	checked, copied, lastChecked, lastCopied int64
-	last                                     time.Time
+	checked, copied, lastChecked, lastCopied, total int64
+	last                                            time.Time
 }
 
 func logState(group string, checked, copied int64) {
@@ -83,7 +84,7 @@ func logState(group string, checked, copied int64) {
 		return
 	}
 	sec := time.Since(stat.last).Seconds()
-	log.Printf("[BACKUP-IMPORT] state: '%s' checked %d (%.0f/s), copied %d (%.0f/s)", group, stat.checked,
+	log.Printf("[BACKUP-IMPORT] state: '%s' checked %d / %d (%.0f/s), copied %d (%.0f/s)", group, stat.checked, stat.total,
 		float64(stat.checked-stat.lastChecked)/sec, stat.copied, float64(stat.copied-stat.lastCopied)/sec)
 	stat.lastChecked, stat.lastCopied, stat.last = stat.checked, stat.copied, time.Now()
 }
@@ -122,7 +123,8 @@ func run(backupDir, dataDir, groupsFlag string) (err error) {
 	if _, err := done.Exec("CREATE TABLE IF NOT EXISTS imported (file TEXT PRIMARY KEY, at DATETIME DEFAULT CURRENT_TIMESTAMP)"); err != nil {
 		return err
 	}
-	failed := 0
+	// the groups to copy: selected and not imported before; stat.total sums their message_count
+	var todo [][3]string
 	for _, g := range groups {
 		name, file := g[0], database.GroupDBFile(backupDir, g[0])
 		if !selected(name, groupsFlag) {
@@ -136,6 +138,14 @@ func run(backupDir, dataDir, groupsFlag string) (err error) {
 			log.Printf("[BACKUP-IMPORT] '%s' skipped: %s imported before", name, file)
 			continue
 		}
+		cnt, _ := strconv.ParseInt(g[2], 10, 64)
+		stat.total += cnt
+		todo = append(todo, g)
+	}
+	log.Printf("[BACKUP-IMPORT] %d groups to copy, %d articles in the backup's newsgroups table", len(todo), stat.total)
+	failed := 0
+	for _, g := range todo {
+		name, file := g[0], database.GroupDBFile(backupDir, g[0])
 		n, err := copyGroup(db, backupDir, name, g[1])
 		if err != nil {
 			log.Printf("[BACKUP-IMPORT] '%s' failed: %v", name, err)
@@ -153,10 +163,10 @@ func run(backupDir, dataDir, groupsFlag string) (err error) {
 	return nil
 }
 
-// backupNewsgroups reads name and description of every row of the backup's newsgroups table,
+// backupNewsgroups reads name, description and message_count of every row of the backup's newsgroups table,
 // from a temporary copy of the backup's main database, where SQLite applies a pending -wal or
 // -journal (the backup's main database often has one).
-func backupNewsgroups(backupDir string) (groups [][2]string, err error) {
+func backupNewsgroups(backupDir string) (groups [][3]string, err error) {
 	tmp, err := os.MkdirTemp("", "backup-importer-")
 	if err != nil {
 		return nil, err
@@ -184,14 +194,14 @@ func backupNewsgroups(backupDir string) (groups [][2]string, err error) {
 		return nil, err
 	}
 	defer bdb.Close()
-	rows, err := bdb.Query("SELECT name, COALESCE(description, '') FROM newsgroups ORDER BY name")
+	rows, err := bdb.Query("SELECT name, COALESCE(description, ''), COALESCE(message_count, 0) FROM newsgroups ORDER BY name")
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
 	for rows.Next() {
-		var g [2]string
-		if err := rows.Scan(&g[0], &g[1]); err != nil {
+		var g [3]string
+		if err := rows.Scan(&g[0], &g[1], &g[2]); err != nil {
 			return nil, err
 		}
 		groups = append(groups, g)
