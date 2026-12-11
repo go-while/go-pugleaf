@@ -739,9 +739,10 @@ func TestPeerInPatternsRefused(t *testing.T) {
 
 // TestPeerFeedRememberedRejects (plan nntp-peering): the permanent refusals this layer
 // decides on its own are remembered, so the peer stops offering the id: an article over
-// MaxArticleBytes, an unparsable one and a Message-ID that does not match the command.
-// Refusals with no valid id (TAKETHIS of a malformed message-id) and the temporary answers
-// are not remembered.
+// MaxArticleBytes. An unparsable article and a Message-ID that does not match the command
+// are refused but not remembered (H-08: the id may belong to a good article the peer did
+// not send); neither are refusals with no valid id (TAKETHIS of a malformed message-id) and
+// the temporary answers.
 func TestPeerFeedRememberedRejects(t *testing.T) {
 	g := hGroup(t, "t8.remember", 0, nil)
 	proc := &hFakeProcessor{checkResult: history.CasePass, processResult: history.CasePass}
@@ -804,7 +805,17 @@ func TestPeerFeedRememberedRejects(t *testing.T) {
 		t.Fatalf("TAKETHIS of a malformed id: code=%d line=%q err=%v, want 439", code, line, err)
 	}
 
-	want := []string{idBig, idMismatch, idBig2, idMismatch2}
+	// an empty (unparsable) article is refused and not remembered either
+	idEmpty := hMessageID(g, 8)
+	if err := c.Send("TAKETHIS " + idEmpty + "\r\n.\r\n"); err != nil {
+		t.Fatalf("send: %v", err)
+	}
+	code, line, err = c.ReadStatus()
+	if err != nil || code != 439 || !strings.Contains(line, "invalid article") {
+		t.Fatalf("TAKETHIS of an empty article: code=%d line=%q err=%v, want 439 ... invalid article", code, line, err)
+	}
+
+	want := []string{idBig, idBig2} // idMismatch, idMismatch2 and idEmpty are not remembered
 	if got := proc.rejectedIDs(); strings.Join(got, " ") != strings.Join(want, " ") {
 		t.Errorf("remembered rejects %q, want %q", got, want)
 	}

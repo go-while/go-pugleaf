@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/go-while/go-pugleaf/internal/common"
+	"github.com/go-while/go-pugleaf/internal/config"
 	"github.com/go-while/go-pugleaf/internal/history"
 	"github.com/go-while/go-pugleaf/internal/models"
 )
@@ -47,6 +48,12 @@ func (c *ClientConnection) handlePost() error {
 	// Check if user has posting permission
 	if c.user != nil && !c.user.Posting {
 		return c.sendResponse(440, "Posting not permitted for this user")
+	}
+	// A web user muted by the admin (users.no_posting) may not post over NNTP either.
+	if c.user != nil && c.user.WebUserID > 0 && c.server.DB != nil {
+		if u, err := c.server.DB.GetUserByID(c.user.WebUserID); err == nil && u.NoPosting != 0 {
+			return c.sendResponse(440, "Posting not permitted for this user")
+		}
 	}
 
 	// Start article reception
@@ -100,6 +107,9 @@ func (c *ClientConnection) handlePost() error {
 	reply, text, closeConn := intakeReply(intakePost, code, perr, messageID)
 	if reply == 240 {
 		c.server.noteArrival(messageID, groups)
+	}
+	if reply == 441 {
+		c.rateLimitOnError()
 	}
 	if closeConn {
 		return c.closeAfterReply(reply, text)
@@ -190,7 +200,6 @@ func (c *ClientConnection) handleIHave(args []string) error {
 	article, err := c.buildIncomingArticle(head, body)
 	if err != nil {
 		log.Printf("[NNTP] IHAVE %s: invalid article: %v", messageID, err)
-		c.rememberReject(messageID)
 		c.rateLimitOnError()
 		text := "Rejected (invalid article)"
 		c.peerStatsFeed(offer, messageID, 437, size, false, text)
@@ -199,7 +208,6 @@ func (c *ClientConnection) handleIHave(args []string) error {
 	c.setIntakePolicy(article, size)
 	if !reconcileMessageID(article, messageID) {
 		log.Printf("IHAVE message-id mismatch: command '%s' article '%s'", messageID, article.MessageID)
-		c.rememberReject(messageID)
 		text := "Rejected (Message-ID mismatch)"
 		c.peerStatsFeed(offer, messageID, 437, size, false, text)
 		return c.sendResponse(437, text)
@@ -275,8 +283,13 @@ func (c *ClientConnection) handleTakeThis(args []string) error {
 	allowed := c.feedAllowed() && len(args) == 1 && common.ValidMessageID(id)
 
 	// Streaming mode: the client sends the article without waiting, so it is always
-	// consumed (bounded) before the reply, also for the early error replies.
-	head, body, err := c.readArticleBlock(c.feedArticleBytes())
+	// consumed (bounded) before the reply, also for the early error replies. An article
+	// that is not allowed is read with limit 1: its lines are discarded, never kept.
+	limit := int64(1)
+	if allowed {
+		limit = c.feedArticleBytes()
+	}
+	head, body, err := c.readArticleBlock(limit)
 	if !allowed {
 		head, body = nil, nil // never keep an article this client may not send
 	}
@@ -363,7 +376,6 @@ func (c *ClientConnection) handleTakeThis(args []string) error {
 	article, err := c.buildIncomingArticle(head, body)
 	if err != nil {
 		log.Printf("Failed to parse TAKETHIS article data: %v", err)
-		c.rememberReject(id)
 		text := "Rejected (invalid article)"
 		c.peerStatsFeed(offer, id, 439, size, false, text)
 		return reply(439, text)
@@ -371,7 +383,6 @@ func (c *ClientConnection) handleTakeThis(args []string) error {
 	c.setIntakePolicy(article, size)
 	if !reconcileMessageID(article, id) {
 		log.Printf("TAKETHIS message-id mismatch: command '%s' article '%s'", id, article.MessageID)
-		c.rememberReject(id)
 		text := "Transfer failed (Message-ID mismatch)"
 		c.peerStatsFeed(offer, id, 439, size, false, text)
 		return reply(439, text)
@@ -525,6 +536,10 @@ func (c *ClientConnection) injectProtoArticle(head []string) ([]string, error) {
 	if present("Injection-Date") && (!hasMsgID || !hasDate) {
 		return nil, rejected("invalid injection date")
 	}
+	// No moderator role exists here: a poster must not approve its own article (H-07).
+	if present("Approved") {
+		return nil, rejected("approved header not allowed")
+	}
 
 	out := make([]string, 0, len(head)+4)
 	out = append(out, head...)
@@ -590,6 +605,15 @@ func (c *ClientConnection) buildIncomingArticle(headLines, bodyLines []string) (
 	article, newsgroups, err := parseIncomingArticleLines(headLines, bodyLines)
 	if err != nil {
 		return nil, err
+	}
+	// Refused before any name is interned by GetNewsgroupPointer (never freed). A database
+	// without its config cache (unit tests) has no settings: the default applies.
+	maxCross := config.DefaultMaxCrossPosts
+	if c.server.DB.ConfigCache != nil {
+		maxCross = c.server.DB.MaxCrossPosts()
+	}
+	if len(newsgroups) > maxCross {
+		return nil, fmt.Errorf("%d newsgroups (max %d)", len(newsgroups), maxCross)
 	}
 	article.ArticleNums = make(map[*string]int64, len(newsgroups))
 	for _, ng := range newsgroups {

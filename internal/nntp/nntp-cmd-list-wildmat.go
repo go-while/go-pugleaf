@@ -56,7 +56,9 @@ func (c *ClientConnection) handleListWildmat(keyword string, args []string) erro
 		return c.sendResponse(501, "Syntax error")
 	}
 	pattern := args[0]
-	if !wildmatValid(pattern) {
+	// split once, not per group (wildmatMatch splits on every call)
+	pats, neg, ok := wildmatSplit(pattern)
+	if pattern == "" || !ok {
 		c.rateLimitOnError()
 		return c.sendResponse(501, "Invalid wildmat")
 	}
@@ -71,7 +73,15 @@ func (c *ClientConnection) handleListWildmat(keyword string, args []string) erro
 	}
 	d := c.newDataBlock()
 	for _, g := range groups {
-		if !wildmatMatch(pattern, g.Name) {
+		// the rightmost matching pattern decides (RFC 3977 §4.2), as in wildmatMatch
+		match := false
+		for i := len(pats) - 1; i >= 0; i-- {
+			if wildmatGlob(pats[i], g.Name) {
+				match = !neg[i]
+				break
+			}
+		}
+		if !match {
 			continue
 		}
 		var line string
