@@ -345,7 +345,7 @@ jobs:
 
           ### NOT included:
           Every other tool in `cmd/`, among them `nntpmgr`, `audit-web-posts`, `fix-references`, `merge-active` and
-          `merge-descriptions`. Build them from source with their `build_<tool>.sh` script (Go 1.27.4 or newer and a C
+          `merge-descriptions`. Build them from source with their `build_<tool>.sh` script (Go 1.27.5 or newer and a C
           compiler for cgo).
 
           ### Platform Support:
