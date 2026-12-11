@@ -97,11 +97,13 @@ func (c *BackendConn) compressed() bool {
 // sends COMPRESS twice: Connect calls this once and it refuses to run on an
 // already compressed connection.
 //
-// The response line cap is disabled around the exchange and re-armed on the
-// inflated stream afterwards: a server may put compressed payload in the same
-// segment as the 206 (compression starts right after its CRLF), and the cap
-// would measure those octets as part of a response line, fail the read and
-// drop the rest of it, which leaves the inflater starting mid-stream.
+// The response line cap stays armed for the 206, raised to at least 4096
+// octets, and is re-armed on the inflated stream afterwards: a server may put
+// compressed payload in the same segment as the 206 (compression starts right
+// after its CRLF), and a cap below one bufio fill (4096) could measure those
+// octets as part of a response line, fail the read and drop the rest of it,
+// which leaves the inflater starting mid-stream. Without any cap a server
+// could send a 206 line without end.
 //
 // The caller holds c.mux (Connect does) and must not have a response in
 // flight.
@@ -114,7 +116,7 @@ func (c *BackendConn) startCompress() error {
 	}
 	label := c.Backend.providerLabel()
 	maxLine := int(c.dconn.maxLine.Load())
-	c.dconn.setMaxLine(0)
+	c.dconn.setMaxLine(max(maxLine, 4096)) // not 0: bounds the 206 line (H-12)
 	// armMaxLine puts the cap back; after the switch it measures the inflated
 	// stream, and swapConn has cleared the state of the plain one.
 	armMaxLine := func() { c.dconn.setMaxLine(maxLine) }

@@ -77,8 +77,9 @@ The webserver has no embedded NNTP server: its `-nntptcpport`, `-nntptlsport`, `
 
 **Step 3: Create admin account**
 
+- Create the admin with `usermgr -create -username <name> -email <mail> -admin` (see below);
+  a registered user is never admin by itself (user ID 1 has no special rights)
 - Open browser: http://localhost:11980
-- Register the first user account: user ID 1 is the admin (`usermgr -create ... -admin` works too)
 - Log in → account menu → Admin → Settings → User Registration → disable (secure your instance)
 
 ### Command Line Tool (usermgr)

@@ -124,6 +124,7 @@ func (db *Database) BuildThreadTree(groupDB *GroupDB, threadRoot int64) (*Thread
 	if err != nil {
 		return nil, err
 	}
+	tree.calculateTreeStats()
 
 	// Cache the tree structure
 	if err := db.CacheTreeStructure(groupDB, tree); err != nil {
@@ -200,10 +201,8 @@ func buildTreeFromOverviews(threadRoot int64, ov map[int64]*models.Overview) (*T
 		if overview := ov[artNum]; overview != nil {
 			if refs := utils.ParseReferences(overview.References); len(refs) > 0 {
 				parentMessageID := refs[len(refs)-1] // Last reference is immediate parent
-				if p, found := byMsgID[parentMessageID]; !found {
-					log.Printf("[TREE:CROSSPOST] Article %d references parent %s not found in current group (cross-post?)",
-						artNum, parentMessageID)
-				} else if p != artNum && !closesCycle(artNum, p) {
+				// a parent not in this group (crosspost, expired) leaves the article at the root
+				if p, found := byMsgID[parentMessageID]; found && p != artNum && !closesCycle(artNum, p) {
 					parent = p
 				}
 			}
@@ -256,8 +255,9 @@ func buildTreeFromOverviews(threadRoot int64, ov map[int64]*models.Overview) (*T
 		setDepth(node, 1)
 	}
 
-	// Calculate tree statistics and paths
-	tree.calculateTreeStats()
+	// Paths and child order; the per-node stats are left to the callers that use them
+	// (BuildThreadTree), the reader pages only need TotalNodes.
+	tree.TotalNodes = len(tree.NodeMap)
 	tree.assignSortOrder()
 	return tree, nil
 }

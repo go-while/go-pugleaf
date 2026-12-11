@@ -263,12 +263,10 @@ func relaySeed(t *testing.T, dataDir string, portA, portB int) (idA, idB int64) 
 		VALUES(?,'',0,0,1,'relay','y',1,0),(?,'',0,0,1,'relay','y',1,0)`, relayGroupA, relayGroupB); err != nil {
 		t.Fatalf("seed the groups: %v", err)
 	}
-	insert := func(name, token, hosts string, port int, flags string) int64 {
-		// max_conns 1 is load-bearing: one connWorker per peer means one claim at a time,
-		// so the order in which the articles are offered is the queue order.
+	insert := func(name, token, hosts string, port int, flags string, maxConns int) int64 {
 		res, err := db.Exec(`INSERT INTO peers(name, path_token, hosts, in_patterns, in_max_size,
 			out_enabled, out_host, out_port, out_patterns, out_flags, max_conns, enabled)
-			VALUES(?, ?, ?, '*', 0, 1, '127.0.0.1', ?, '*', ?, 1, 1)`, name, token, hosts, port, flags)
+			VALUES(?, ?, ?, '*', 0, 1, '127.0.0.1', ?, '*', ?, ?, 1)`, name, token, hosts, port, flags, maxConns)
 		if err != nil {
 			t.Fatalf("seed peer %s: %v", name, err)
 		}
@@ -280,8 +278,13 @@ func relaySeed(t *testing.T, dataDir string, portA, portB int) (idA, idB int64) 
 	}
 	// Peer A may feed us from 127.0.0.1 (the test's own connections); peer B has no hosts
 	// entry, so it is never matched inbound and only ever receives.
-	idA = insert("e2e-relay-a", relayTokenA, "127.0.0.1", portA, "")
-	idB = insert("e2e-relay-b", relayTokenB, "", portB, relayOutFlags)
+	// Peer A's max_conns is also its inbound limit, and every connection from 127.0.0.1
+	// counts: the runner's readiness probe, the feed session and the reader, plus room for a
+	// closed one whose slot is not released yet. A is never fed (its token is in the Path).
+	// Peer B's max_conns 1 is load-bearing: one connWorker per peer means one claim at a
+	// time, so the order in which the articles are offered is the queue order.
+	idA = insert("e2e-relay-a", relayTokenA, "127.0.0.1", portA, "", 8)
+	idB = insert("e2e-relay-b", relayTokenB, "", portB, relayOutFlags, 1)
 	return idA, idB
 }
 

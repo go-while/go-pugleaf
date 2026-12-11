@@ -133,8 +133,9 @@ type NNTPServer struct {
 	// Open client connections: Stop closes them and waits for their handlers.
 	connsMu   sync.Mutex
 	conns     map[net.Conn]struct{}
-	userConns map[int]int // authenticated connections per NNTP user id (EnforceUserMaxConns)
-	stopping  bool        // set by Stop under connsMu; trackConn refuses connections from then on
+	userConns map[int]int   // authenticated connections per NNTP user id (EnforceUserMaxConns)
+	peerConns map[int64]int // inbound connections per peer id (peers.max_conns, takePeerSlot)
+	stopping  bool          // set by Stop under connsMu; trackConn refuses connections from then on
 	handlers  sync.WaitGroup
 	rejectSem chan struct{} // bounds the goroutines sending the MaxConns 400 greeting
 

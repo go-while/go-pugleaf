@@ -8,9 +8,9 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/go-while/go-pugleaf/internal/common"
 	"github.com/go-while/go-pugleaf/internal/config"
 	"github.com/go-while/go-pugleaf/internal/models"
-	"golang.org/x/crypto/bcrypt"
 )
 
 // Peers (table peers, migration 0034, plan nntp-peering). Only a peer may feed us with IHAVE,
@@ -285,7 +285,7 @@ func hashPeerPassword(password string) (string, error) {
 	if password == "" {
 		return "", nil
 	}
-	h, err := bcrypt.GenerateFromPassword([]byte(password), bcrypt.DefaultCost)
+	h, err := common.BcryptHash([]byte(password))
 	if err != nil {
 		return "", fmt.Errorf("failed to hash peer password: %w", err)
 	}
@@ -301,10 +301,10 @@ func (db *Database) AuthenticatePeer(username, password string) (*models.Peer, e
 	}
 	p, err := db.getPeer("in_username = ? AND enabled = 1", username)
 	if err != nil || p.InPasswordHash == "" {
-		_ = bcrypt.CompareHashAndPassword(nntpDummyHash(), []byte(password))
+		_ = common.BcryptCompare(nntpDummyHash(), []byte(password))
 		return nil, ErrPeerAuth
 	}
-	if bcrypt.CompareHashAndPassword([]byte(p.InPasswordHash), []byte(password)) != nil {
+	if common.BcryptCompare([]byte(p.InPasswordHash), []byte(password)) != nil {
 		return nil, ErrPeerAuth
 	}
 	return p, nil

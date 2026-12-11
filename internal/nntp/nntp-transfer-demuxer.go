@@ -245,7 +245,7 @@ loop:
 		if time.Since(start) > time.Second {
 			log.Printf("LongWait ResponseDemuxer: received response cmdID=%d: code=%d line='%s' err='%v' respType=%d (waited %v)", cmdInfo.CmdID, code, line, err, cmdInfo.RespType, time.Since(start))
 		}
-		if err != nil && code == 0 {
+		if err != nil { // with ReadCodeLine(0) a coded error is a multi-line reply: out of step
 			common.SignalErrChan(d.errChan)
 			log.Printf("ResponseDemuxer: error reading response for cmdID=%d: %v", cmdInfo.CmdID, err)
 			return

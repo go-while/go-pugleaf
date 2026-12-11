@@ -1268,6 +1268,7 @@ func LoadNewsgroupListFromFile(filename string) ([]string, error) {
 		return nil, nil
 	}
 	scanner := bufio.NewScanner(file)
+	scanner.Buffer(nil, 1<<20) // LIST lines are up to 1 MiB (DefaultClientMaxLineBytes), not 64 KiB
 	for scanner.Scan() {
 		line := scanner.Text()
 		if line == "" {

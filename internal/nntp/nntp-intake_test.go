@@ -286,6 +286,8 @@ func TestIntkInjectProtoArticle(t *testing.T) {
 			{"garbage-date", intkHead(id, "garbage"), "invalid date"},
 			{"future-date", intkHead(id, date(25*time.Hour)), "date in the future"},
 			{"old-date", intkHead(id, date(-73*time.Hour)), "date too old"},
+			// H-07: no moderator role, so a poster cannot approve its own article
+			{"approved", intkHead(id, date(0), "Approved: mod@test.invalid"), "approved header not allowed"},
 		} {
 			out, err := c.injectProtoArticle(tc.head)
 			if err == nil {
