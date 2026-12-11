@@ -13,97 +13,9 @@ import (
 	"github.com/go-while/go-pugleaf/internal/models"
 )
 
-// This file should contain the thread tree view related functions from server.go:
-//
-// Functions to be moved from server.go:
-//   - func (s *WebServer) threadTreePage(c *Context) (line ~1596)
-//     Handles "/groups/:group/tree/:threadRoot" route for thread tree view
-//   - func (s *WebServer) sectionThreadTreePage(c *Context) (line ~1670)
-//     Handles "/:section/:group/tree/:threadRoot" route for section thread tree view
-//   - func (s *WebServer) handleThreadTreeAPI(c *Context) (line ~1532)
-//     Handles "/api/thread-tree" API endpoint for thread tree data
-//
-// This file will handle all thread tree view functionality, including tree rendering
-// and tree API endpoints.
-// handleThreadTreeAPI handles the tree view API endpoint
-func (s *WebServer) handleThreadTreeAPI(c *Context) {
-	groupName := c.Query("group")
-	threadRootStr := c.Query("thread_root")
-
-	if groupName == "" || threadRootStr == "" {
-		c.JSON(http.StatusBadRequest, H{
-			"error": "Missing required parameters: group, thread_root",
-		})
-		return
-	}
-
-	threadRoot, err := strconv.ParseInt(threadRootStr, 10, 64)
-	if err != nil {
-		c.JSON(http.StatusBadRequest, H{
-			"error": "Invalid thread_root parameter",
-		})
-		return
-	}
-
-	// Check group access (exists + active, admin bypass) before opening any group DB:
-	// GetGroupDB creates the database file for unknown names.
-	if !s.checkGroupAccessAPI(c, groupName) {
-		return // Error response already sent by checkGroupAccessAPI
-	}
-
-	// Get group database
-	groupDB, err := s.DB.GetGroupDB(groupName)
-	if err != nil {
-		log.Printf("[WEB]: thread-tree API: GetGroupDB(%q) failed: %v", groupName, err)
-		c.JSON(http.StatusInternalServerError, H{
-			"error": "Failed to build thread tree",
-		})
-		return
-	}
-	defer groupDB.Return()
-
-	// Parse options
-	options := database.TreeViewOptions{
-		MaxDepth:        0,    // No limit by default
-		CollapseDepth:   3,    // Auto-collapse after depth 3
-		IncludeOverview: true, // Include full overview data
-		PageSize:        50,   // Standard page size
-		SortBy:          "date",
-	}
-
-	// Override with query parameters if provided
-	if maxDepthStr := c.Query("max_depth"); maxDepthStr != "" {
-		if maxDepth, err := strconv.Atoi(maxDepthStr); err == nil {
-			options.MaxDepth = min(max(maxDepth, 0), 50)
-		}
-	}
-
-	if includeOverviewStr := c.Query("include_overview"); includeOverviewStr == "false" {
-		options.IncludeOverview = false
-	}
-
-	// Get tree view
-	response, err := s.DB.GetThreadTreeView(groupDB, threadRoot, options)
-	if err != nil {
-		log.Printf("[WEB]: thread-tree API: group %q root %d: %v", groupName, threadRoot, err)
-		c.JSON(http.StatusInternalServerError, H{
-			"error": "Failed to build thread tree",
-		})
-		return
-	}
-
-	// Per-viewer copy (defensive: the built tree is left untouched): nodes whose overview
-	// did not load get one from the group DB (treeOverviewFiller), hidden articles (D2) lose their
-	// overview for non-admins, and every remaining From is the display name the HTML tree shows
-	// (models.DisplayFrom), never the raw header with its address.
-	viewer := *response
-	viewer.Tree = treeForViewer(response.Tree, s.treeOverviewFiller(groupDB, options.IncludeOverview), !s.isAdminRequest(c), true)
-	response = &viewer
-
-	// Return JSON response. private: the body depends on the viewer (admin or not).
-	c.Header("Cache-Control", "private, max-age=60")
-	c.JSON(http.StatusOK, response)
-}
+// The legacy tree views /groups/{group}/tree/{threadRoot} and /{section}/{group}/tree/{threadRoot}
+// redirect to the reader's thread view. The unused /api/thread-tree route is gone (Gemini audit
+// H-12, 2026-12-11).
 
 // threadTreePage answers the legacy tree view /groups/{group}/tree/{threadRoot} with a
 // permanent redirect to the reader's thread view /groups/{group}/threads/{threadRoot}. The
@@ -152,16 +64,16 @@ func (s *WebServer) sectionThreadTreePage(c *Context) {
 // but whose overview could not be read.
 const treeOverviewUnavailable = "[overview not available]"
 
-// treeOverviewFiller returns the function treeForViewer uses for a node without an overview
-// (GetThreadTreeView logs and skips an overview it cannot load; the HTML tree then shows
-// "Unknown Subject" and cannot tell a hidden article from a visible one). It reads the overview
+// treeOverviewFiller returns the function the reader uses for a node without an overview
+// (an overview that cannot be loaded would otherwise show "Unknown Subject" and could not tell a
+// hidden article from a visible one). It reads the overview
 // once more; when that fails for another reason than a missing row, it reads the spam and hide
 // counters (GetArticleFlags, as the article routes do) and returns a placeholder that carries
 // them. So a hidden article stays hidden for non-admins even when its overview does not load,
 // and a visible placeholder links to an article page that exists, where an admin can hide it
 // as usual. A missing row (expired or never stored) returns nil: the node keeps "Unknown
 // Subject" and its link answers the article page's "Article #N not found in group" message.
-// With enabled false (the API's include_overview=false) the filler is nil.
+// With enabled false the filler is nil.
 func (s *WebServer) treeOverviewFiller(groupDB *database.GroupDB, enabled bool) func(articleNum int64) *models.Overview {
 	if !enabled || groupDB == nil {
 		return nil
@@ -183,59 +95,4 @@ func (s *WebServer) treeOverviewFiller(groupDB *database.GroupDB, enabled bool) 
 		}
 		return &models.Overview{ArticleNum: articleNum, Subject: treeOverviewUnavailable, Spam: spam, Hide: hide}
 	}
-}
-
-// treeForViewer returns a deep copy of tree (nodes and NodeMap) for one response; tree is never
-// modified (defensive: there is no in-memory ThreadTree cache today, but callers need not care). A node without an overview gets
-// fill(articleNum) when fill is set. With redact, a node whose article is hidden (Hide > 0) has
-// no overview (as ThreadTree.RedactedCopy). With displayFrom, every remaining overview is a copy
-// whose FromHeader is models.DisplayFrom of the raw header: the author name the HTML tree shows,
-// without the address.
-func treeForViewer(tree *database.ThreadTree, fill func(articleNum int64) *models.Overview, redact, displayFrom bool) *database.ThreadTree {
-	if tree == nil {
-		return nil
-	}
-	cp := *tree
-	copies := make(map[*database.TreeNode]*database.TreeNode, len(tree.NodeMap)+1)
-	var copyNode func(node *database.TreeNode) *database.TreeNode
-	copyNode = func(node *database.TreeNode) *database.TreeNode {
-		if node == nil {
-			return nil
-		}
-		if done, ok := copies[node]; ok {
-			return done
-		}
-		n := *node
-		copies[node] = &n
-		if node.ParentArticle != nil {
-			parent := *node.ParentArticle
-			n.ParentArticle = &parent
-		}
-		if n.Overview == nil && fill != nil {
-			n.Overview = fill(node.ArticleNum)
-		}
-		if redact && n.Overview != nil && n.Overview.Hide > 0 {
-			n.Overview = nil
-		}
-		if displayFrom && n.Overview != nil {
-			ov := *n.Overview
-			ov.FromHeader = models.DisplayFrom(ov.FromHeader)
-			n.Overview = &ov
-		}
-		if node.Children != nil {
-			n.Children = make([]*database.TreeNode, len(node.Children))
-			for i, child := range node.Children {
-				n.Children[i] = copyNode(child)
-			}
-		}
-		return &n
-	}
-	cp.RootNode = copyNode(tree.RootNode)
-	if tree.NodeMap != nil {
-		cp.NodeMap = make(map[int64]*database.TreeNode, len(tree.NodeMap))
-		for num, node := range tree.NodeMap {
-			cp.NodeMap[num] = copyNode(node)
-		}
-	}
-	return &cp
 }

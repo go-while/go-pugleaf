@@ -86,7 +86,7 @@ func (s *WebServer) profileUpdate(c *Context) {
 	user, err := s.DB.GetUserByID(int64(session.UserID))
 	if err != nil {
 		session.SetError("Failed to load user")
-		c.Redirect(http.StatusSeeOther, "/logout")
+		c.Redirect(http.StatusSeeOther, "/login") // /logout is POST-only
 		return
 	}
 
@@ -108,8 +108,8 @@ func (s *WebServer) profileUpdate(c *Context) {
 			return
 		}
 
-		// Generate new random 12-character password
-		newNNTPPassword, err := generateRandomHex(12)
+		// Generate new random 32-character password (128 bits)
+		newNNTPPassword, err := generateRandomHex(32)
 		if err != nil {
 			session.SetError("Failed to generate new NNTP password")
 			c.Redirect(http.StatusSeeOther, "/profile")
@@ -136,9 +136,14 @@ func (s *WebServer) profileUpdate(c *Context) {
 	// Validate everything before the first write: a rejection in the middle used to leave
 	// a partial update behind (new password and email stored, display name refused).
 
-	// Validate email
+	// Validate email (a changed one only, like the display name below)
 	if email == "" {
 		session.SetError("Email is required")
+		c.Redirect(http.StatusSeeOther, "/profile")
+		return
+	}
+	if email != user.Email && !validateEmail(email) {
+		session.SetError("Invalid email format")
 		c.Redirect(http.StatusSeeOther, "/profile")
 		return
 	}
@@ -215,6 +220,21 @@ func (s *WebServer) profileUpdate(c *Context) {
 	if err := s.DB.UpdateUserProfile(user.ID, newPasswordHash, &email, newDisplayName); err != nil {
 		log.Printf("[WEB]: profileUpdate: user %d: %v", user.ID, err)
 		session.SetError("Failed to update profile")
+		c.Redirect(http.StatusSeeOther, "/profile")
+		return
+	}
+
+	// A new password gets a new session: whoever held the old session cookie is logged out.
+	if changePassword {
+		sessionID, err := s.DB.CreateUserSession(user.ID, c.ClientIP())
+		if err != nil {
+			log.Printf("[WEB]: profileUpdate: user %d: new session: %v", user.ID, err)
+			c.Redirect(http.StatusSeeOther, "/login")
+			return
+		}
+		s.setSessionCookie(c, sessionID)
+		s.clearRequestSession(c)
+		SetFlashSuccess(sessionID, "Profile updated successfully")
 		c.Redirect(http.StatusSeeOther, "/profile")
 		return
 	}

@@ -31,7 +31,8 @@ func (c *Context) ClientIP() string {
 	}
 	proxies, header := c.router.trust()
 	if header != "" && httpxInNets(peer, proxies) {
-		if ip, ok := httpxForwardedIP(c.Request.Header.Get(header), proxies); ok {
+		// all header lines, in order: a proxy may append its own line instead of extending the first
+		if ip, ok := httpxForwardedIP(strings.Join(c.Request.Header.Values(header), ","), proxies); ok {
 			return ip
 		}
 	}

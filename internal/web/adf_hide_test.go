@@ -1,13 +1,12 @@
 package web
 
 // Tests for slice adf-web-hide (A-web-1, A-web-11, A-web-15; decisions D2, D3): hidden
-// articles are 404 for non-admins on every article route, the tree page and /api/thread-tree
-// redact them, /api/thread-tree follows the API setting and is privately cacheable, and the
-// article page shows the counters from the group DB. Identifiers use the adfHide/TestAdfHide
+// articles are 404 for non-admins on every article route, the tree page redacts them,
+// /api/thread-tree is gone (Gemini audit H-12), and the article page shows the counters from
+// the group DB. Identifiers use the adfHide/TestAdfHide
 // prefixes.
 
 import (
-	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -283,65 +282,16 @@ func TestAdfHideTreePage(t *testing.T) {
 	}
 }
 
-// adfHideTreeJSON is the part of the /api/thread-tree response the tests read.
-type adfHideTreeJSON struct {
-	Tree struct {
-		RootNode struct {
-			ArticleNum int64           `json:"article_num"`
-			Overview   json.RawMessage `json:"overview"`
-			Children   []struct {
-				ArticleNum int64           `json:"article_num"`
-				Overview   json.RawMessage `json:"overview"`
-			} `json:"children"`
-		} `json:"root_node"`
-	} `json:"tree"`
-}
-
-func TestAdfHideThreadTreeAPI(t *testing.T) {
+// TestAdfHideThreadTreeAPIGone: /api/thread-tree is deleted (Gemini audit H-12): with the API
+// enabled it answers no tree and nothing of the hidden root.
+func TestAdfHideThreadTreeAPIGone(t *testing.T) {
 	f := adfHideSeed(t)
-	path := "/api/thread-tree?group=" + url.QueryEscape(f.group) + "&thread_root=1"
-
-	lo1CoreSetAPIEnabled(t, "false")
-	if rec := w0Do(t, w0Req{Path: path}); rec.Code == http.StatusOK {
-		t.Fatalf("API disabled: /api/thread-tree = 200, want refused")
-	}
-
 	lo1CoreSetAPIEnabled(t, "true")
-	rec := w0Do(t, w0Req{Path: path})
-	if rec.Code != http.StatusOK {
-		t.Fatalf("API enabled: /api/thread-tree = %d, want 200: %s", rec.Code, rec.Body.String())
+	rec := w0Do(t, w0Req{Path: "/api/thread-tree?group=" + url.QueryEscape(f.group) + "&thread_root=1"})
+	if rec.Code == http.StatusOK || strings.Contains(rec.Body.String(), "root_node") {
+		t.Fatalf("/api/thread-tree = %d, want no route: %.300s", rec.Code, rec.Body.String())
 	}
-	if cc := rec.Header().Get("Cache-Control"); !strings.HasPrefix(cc, "private") {
-		t.Fatalf("Cache-Control = %q, want private", cc)
-	}
-	adfHideNoSecret(t, "anonymous /api/thread-tree", rec.Body.String())
-	var anon adfHideTreeJSON
-	if err := json.Unmarshal(rec.Body.Bytes(), &anon); err != nil {
-		t.Fatalf("decode %s: %v", rec.Body.String(), err)
-	}
-	root := anon.Tree.RootNode
-	if root.ArticleNum != 1 || len(root.Overview) != 0 {
-		t.Fatalf("anonymous: root node %d has overview %s, want none", root.ArticleNum, root.Overview)
-	}
-	if len(root.Children) != 1 || root.Children[0].ArticleNum != 2 || len(root.Children[0].Overview) == 0 {
-		t.Fatalf("anonymous: visible reply missing or without overview: %s", rec.Body.String())
-	}
-
-	_, adminCookie := w0NewUser(t, true)
-	rec = w0Do(t, w0Req{Path: path, Cookies: []*http.Cookie{adminCookie}})
-	if rec.Code != http.StatusOK {
-		t.Fatalf("admin /api/thread-tree = %d", rec.Code)
-	}
-	if cc := rec.Header().Get("Cache-Control"); !strings.HasPrefix(cc, "private") {
-		t.Fatalf("admin Cache-Control = %q, want private", cc)
-	}
-	var admin adfHideTreeJSON
-	if err := json.Unmarshal(rec.Body.Bytes(), &admin); err != nil {
-		t.Fatalf("decode %s: %v", rec.Body.String(), err)
-	}
-	if len(admin.Tree.RootNode.Overview) == 0 {
-		t.Fatalf("admin: hidden root lost its overview: %s", rec.Body.String())
-	}
+	adfHideNoSecret(t, "/api/thread-tree", rec.Body.String())
 }
 
 func TestAdfHideTokenAPI(t *testing.T) {
@@ -426,22 +376,6 @@ func TestAdfHideVisibleSpamCounter(t *testing.T) {
 	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), adfHideSpamCount(1)) {
 		t.Fatalf("article pane of the visible article = %d, want 200 with Spam 1", rec.Code)
 	}
-}
-
-// TestAdfHideThreadTreeAPIGroupChecks: behind requireAPIEnabled the group checks of
-// /api/thread-tree still hold (unknown and inactive groups are 404, no group DB file is created).
-func TestAdfHideThreadTreeAPIGroupChecks(t *testing.T) {
-	lo1CoreSetAPIEnabled(t, "true")
-	unknown := w0Name("adfhide.unknown")
-	if rec := w0Do(t, w0Req{Path: "/api/thread-tree?group=" + url.QueryEscape(unknown) + "&thread_root=1"}); rec.Code != http.StatusNotFound {
-		t.Fatalf("unknown group: status %d, want 404", rec.Code)
-	}
-	w1APINoGroupFile(t, unknown)
-	inactive := w0NewGroup(t, false)
-	if rec := w0Do(t, w0Req{Path: "/api/thread-tree?group=" + url.QueryEscape(inactive) + "&thread_root=1"}); rec.Code != http.StatusNotFound {
-		t.Fatalf("inactive group: status %d, want 404", rec.Code)
-	}
-	w1APINoGroupFile(t, inactive)
 }
 
 // TestAdfTreePageMissingRoot: a thread root that does not exist (expired, deleted, or an old

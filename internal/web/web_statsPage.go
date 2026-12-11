@@ -15,22 +15,11 @@ import (
 //
 // This file will handle the statistics page functionality, showing server and NNTP statistics.
 func (s *WebServer) statsPage(c *Context) {
-	// Get total count without loading all groups
-	totalCount := int(s.DB.MainDBGetNewsgroupsActiveCount())
+	// Active groups and their articles from the cached snapshot, not a read of every group per GET
+	totalCount, totalArticles := s.groupSearch.activeTotals()
 
 	// Get top 10 most active groups ordered by message count
 	topGroups, _ := s.DB.GetTopGroupsByMessageCount(10)
-
-	// Calculate total articles across all groups
-	allGroups, err := s.DB.GetActiveNewsgroups()
-	var totalArticles int64 = 0
-	if err == nil {
-		for _, group := range allGroups {
-			if group.MessageCount > 0 {
-				totalArticles += group.MessageCount
-			}
-		}
-	}
 
 	// Get API enabled status
 	apiEnabledStr, _ := s.DB.GetConfigValue(config.CFG_KEY_API_ENABLED)
