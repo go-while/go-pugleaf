@@ -200,6 +200,9 @@ func (c *ClientConnection) handleIHave(args []string) error {
 	article, err := c.buildIncomingArticle(head, body)
 	if err != nil {
 		log.Printf("[NNTP] IHAVE %s: invalid article: %v", messageID, err)
+		if errors.Is(err, errTooManyGroups) {
+			c.rememberReject(messageID) // policy refusal, like the processor's (review F1)
+		}
 		c.rateLimitOnError()
 		text := "Rejected (invalid article)"
 		c.peerStatsFeed(offer, messageID, 437, size, false, text)
@@ -275,6 +278,10 @@ func reconcileMessageID(article *models.Article, cmdMessageID string) bool {
 
 // handleTakeThis handles the TAKETHIS command for streaming article transfer (RFC 4644 §2.5).
 // Every reply carries the message-id argument.
+// errTooManyGroups marks an article refused for more Newsgroups than MaxCrossPosts:
+// a policy refusal, so a peer's offer of it is remembered as rejected.
+var errTooManyGroups = errors.New("too many newsgroups")
+
 func (c *ClientConnection) handleTakeThis(args []string) error {
 	id := ""
 	if len(args) > 0 {
@@ -285,8 +292,10 @@ func (c *ClientConnection) handleTakeThis(args []string) error {
 	// Streaming mode: the client sends the article without waiting, so it is always
 	// consumed (bounded) before the reply, also for the early error replies. An article
 	// that is not allowed is read with limit 1: its lines are discarded, never kept.
+	// A peer keeps its normal bound (a refused article from a peer is drained, not a
+	// reason to close the stream; review F2).
 	limit := int64(1)
-	if allowed {
+	if c.feedAllowed() {
 		limit = c.feedArticleBytes()
 	}
 	head, body, err := c.readArticleBlock(limit)
@@ -376,6 +385,9 @@ func (c *ClientConnection) handleTakeThis(args []string) error {
 	article, err := c.buildIncomingArticle(head, body)
 	if err != nil {
 		log.Printf("Failed to parse TAKETHIS article data: %v", err)
+		if errors.Is(err, errTooManyGroups) {
+			c.rememberReject(id) // policy refusal, like the processor's (review F1)
+		}
 		text := "Rejected (invalid article)"
 		c.peerStatsFeed(offer, id, 439, size, false, text)
 		return reply(439, text)
@@ -613,7 +625,7 @@ func (c *ClientConnection) buildIncomingArticle(headLines, bodyLines []string) (
 		maxCross = c.server.DB.MaxCrossPosts()
 	}
 	if len(newsgroups) > maxCross {
-		return nil, fmt.Errorf("%d newsgroups (max %d)", len(newsgroups), maxCross)
+		return nil, fmt.Errorf("%w: %d newsgroups (max %d)", errTooManyGroups, len(newsgroups), maxCross)
 	}
 	article.ArticleNums = make(map[*string]int64, len(newsgroups))
 	for _, ng := range newsgroups {

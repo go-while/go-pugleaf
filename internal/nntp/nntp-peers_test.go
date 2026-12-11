@@ -815,7 +815,21 @@ func TestPeerFeedRememberedRejects(t *testing.T) {
 		t.Fatalf("TAKETHIS of an empty article: code=%d line=%q err=%v, want 439 ... invalid article", code, line, err)
 	}
 
-	want := []string{idBig, idBig2} // idMismatch, idMismatch2 and idEmpty are not remembered
+	// more Newsgroups than MaxCrossPosts is a policy refusal: remembered (review F1)
+	idCross := hMessageID(g, 9)
+	groups := g
+	for i := 0; i < 12; i++ {
+		groups += fmt.Sprintf(",t8.remember.x%d", i)
+	}
+	if err := c.Send("TAKETHIS " + idCross + "\r\n" + peerArticle(idCross, "upstream.invalid!x", groups)); err != nil {
+		t.Fatalf("send: %v", err)
+	}
+	code, line, err = c.ReadStatus()
+	if err != nil || code != 439 {
+		t.Fatalf("TAKETHIS crossposted to 13 groups: code=%d line=%q err=%v, want 439", code, line, err)
+	}
+
+	want := []string{idBig, idBig2, idCross} // idMismatch, idMismatch2 and idEmpty are not remembered
 	if got := proc.rejectedIDs(); strings.Join(got, " ") != strings.Join(want, " ") {
 		t.Errorf("remembered rejects %q, want %q", got, want)
 	}
