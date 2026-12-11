@@ -1516,6 +1516,9 @@ type threadIntakePlan struct {
 	parentCounts map[string]int
 }
 
+// threadIntakeMaxRefs is how many references, nearest first, the intake walk looks up.
+const threadIntakeMaxRefs = 64
+
 // query_threadIntakeLookup answers "which thread of THIS group is the article with this
 // message-id in, and at what depth?". A root's own row is (root, NULL, root, 0), so the join on
 // child_article covers roots and replies alike; idx_threads_child (migration 0001) serves it.
@@ -1673,8 +1676,10 @@ func (sq *SQ3batch) batchThreadPlacements(groupDB *GroupDB, candidates []threadI
 	for i := range candidates {
 		links[i].batchParent = -1
 		candidate := &candidates[i]
-		// Nearest reference first: the last reference is the article this one answers.
-		for r := len(candidate.refs) - 1; r >= 0; r-- {
+		// Nearest reference first: the last reference is the article this one answers. Only the
+		// nearest threadIntakeMaxRefs: a header with thousands of references must not cost a
+		// lookup each.
+		for r := len(candidate.refs) - 1; r >= 0 && r >= len(candidate.refs)-threadIntakeMaxRefs; r-- {
 			ref := candidate.refs[r]
 			if ref == candidate.messageID {
 				continue // a self-reference is no parent (the rebuild makes such an article a root too)

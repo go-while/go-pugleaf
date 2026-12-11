@@ -38,16 +38,22 @@ type ArticleCache struct {
 	misses    int64
 	evictions int64
 	totalSize int64 // Approximate memory usage
+	maxBytes  int64 // Maximum totalSize; <= 0 means no byte limit
 }
+
+// ArticleCacheMaxBytes is the byte limit of a new ArticleCache: maxSize alone lets
+// 10k maximum-size articles take gigabytes.
+const ArticleCacheMaxBytes = 512 << 20
 
 // NewArticleCache creates a new article cache
 func NewArticleCache(maxSize int, ttl time.Duration, db *Database) *ArticleCache {
 	return &ArticleCache{
-		DB:      db,
-		maxSize: maxSize,
-		ttl:     ttl,
-		cache:   make(map[string]*list.Element),
-		lruList: list.New(),
+		DB:       db,
+		maxSize:  maxSize,
+		maxBytes: ArticleCacheMaxBytes,
+		ttl:      ttl,
+		cache:    make(map[string]*list.Element),
+		lruList:  list.New(),
 	}
 }
 
@@ -108,6 +114,7 @@ func (ac *ArticleCache) Put(groupName string, articleNum int64, article *models.
 		entry.CachedAt = time.Now()
 		entry.LastAccess = time.Now()
 		ac.lruList.MoveToFront(elem)
+		ac.evictIfNeeded()
 		return
 	}
 
@@ -133,14 +140,15 @@ func (ac *ArticleCache) Put(groupName string, articleNum int64, article *models.
 	ac.evictIfNeeded()
 }
 
-// evictIfNeeded removes old entries if cache is too large
+// evictIfNeeded removes old entries if cache has too many entries or bytes
 func (ac *ArticleCache) evictIfNeeded() {
-	for ac.lruList.Len() > ac.maxSize {
+	for ac.lruList.Len() > ac.maxSize || (ac.maxBytes > 0 && ac.totalSize > ac.maxBytes) {
 		elem := ac.lruList.Back()
-		if elem != nil {
-			ac.removeElement(elem)
-			ac.evictions++
+		if elem == nil {
+			return
 		}
+		ac.removeElement(elem)
+		ac.evictions++
 	}
 }
 
