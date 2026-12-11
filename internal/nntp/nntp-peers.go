@@ -491,7 +491,7 @@ func (c *ClientConnection) resolvePeer() bool {
 	}
 	if p := c.server.Peers.MatchIP(c.remoteIP()); p != nil {
 		if !c.takePeerSlot(p) {
-			log.Printf("[NNTP-PEER] %s refused: peer %q has %d inbound connections (max_conns)", c.conn.RemoteAddr(), p.Name, p.MaxConns)
+			log.Printf("[NNTP-PEER] %s refused: peer %q is at its inbound connection limit", c.conn.RemoteAddr(), p.Name)
 			return false
 		}
 		c.peer = p
@@ -500,8 +500,17 @@ func (c *ClientConnection) resolvePeer() bool {
 	return true
 }
 
+// SetPeerMaxConnsIn sets how many inbound connections one peer may hold at once (address
+// match or peer login, every established connection counts; 0 = unlimited). It is separate
+// from peers.max_conns, which only limits our outgoing feed (the user, 2026-12-11).
+func (s *NNTPServer) SetPeerMaxConnsIn(n int) {
+	s.connsMu.Lock()
+	s.peerMaxConnsIn = n
+	s.connsMu.Unlock()
+}
+
 // takePeerSlot counts this connection as an inbound connection of peer p and reports false
-// when p already has p.MaxConns of them (<= 0: unlimited). A connection holds at most one
+// when p already has peerMaxConnsIn of them (0: unlimited). A connection holds at most one
 // slot: one of another peer is given back first. releasePeerSlot gives it back at the end.
 func (c *ClientConnection) takePeerSlot(p *models.Peer) bool {
 	if c.peerSlot != nil && c.peerSlot.ID == p.ID {
@@ -514,7 +523,7 @@ func (c *ClientConnection) takePeerSlot(p *models.Peer) bool {
 	if s.peerConns == nil {
 		s.peerConns = make(map[int64]int)
 	}
-	if p.MaxConns > 0 && s.peerConns[p.ID] >= p.MaxConns {
+	if s.peerMaxConnsIn > 0 && s.peerConns[p.ID] >= s.peerMaxConnsIn {
 		return false
 	}
 	s.peerConns[p.ID]++

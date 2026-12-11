@@ -75,7 +75,7 @@ func (c *ClientConnection) handleAuthInfo(args []string, line string) error {
 			return c.sendResponse(481, "Authentication failed")
 		}
 		if !c.takePeerSlot(peer) {
-			log.Printf("[NNTP-PEER] %s refused: peer %q has %d inbound connections (max_conns)", c.conn.RemoteAddr(), peer.Name, peer.MaxConns)
+			log.Printf("[NNTP-PEER] %s refused: peer %q is at its inbound connection limit", c.conn.RemoteAddr(), peer.Name)
 			return c.closeAfterReply(400, "Too many connections for this peer, try again later")
 		}
 		c.peer = peer
