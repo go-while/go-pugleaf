@@ -518,6 +518,32 @@ func TestCliCmdLineCap(t *testing.T) {
 	}
 }
 
+// H-09: a Message-ID XHDR line over 4 KiB fails (default cap 1 MiB); after a good Message-ID
+// XHDR the configured cap is back (a 5000-byte XOVER line passes).
+func TestCliCmdXHdrMsgIDLineCap(t *testing.T) {
+	long := "1\t" + strings.Repeat("s", 5000)
+	s := newCliFakeServer(t, cliFakeOpts{Script: []cliFakeStep{
+		{Expect: "GROUP .*", Reply: []string{"211 3 1 3 g"}},
+		{Expect: "XHDR .*", Reply: []string{"221 ok", "1 <1@x>", "2 <2@x>", "3 <3@x>", "."}},
+		{Expect: "XOVER .*", Reply: []string{"224 overview follows", long, "."}},
+		{Expect: "XHDR .*", Reply: []string{"221 ok", "1 <" + strings.Repeat("m", 5000) + "@x>", "."}},
+	}})
+	c := cliCmdDial(t, s, nil)
+	ch := make(chan HeaderLine, 16)
+	if _, err := cliCmdRun(t, func() error { return c.XHdrStreamed("g", "Message-ID", 1, 3, ch, nil) }); err != nil {
+		t.Fatalf("XHdrStreamed: %v", err)
+	}
+	cliCmdDrain(t, ch)
+	if _, err := cliCmdRun(t, func() error { _, err := c.XOver("g", 1, 3, false); return err }); err != nil {
+		t.Fatalf("XOver with a 5000-byte line after a Message-ID XHDR: %v", err)
+	}
+	ch = make(chan HeaderLine, 16)
+	if _, err := cliCmdRun(t, func() error { return c.XHdrStreamed("g", "Message-ID", 1, 3, ch, nil) }); !errors.Is(err, ErrResponseLineTooLong) {
+		t.Fatalf("XHdrStreamed with a 5000-byte message-id: err = %v, want ErrResponseLineTooLong", err)
+	}
+	cliCmdDrain(t, ch)
+}
+
 // A-nntp-client-1: an XHDR stream may not return more lines than requested.
 func TestCliCmdXHdrStreamedLineCap(t *testing.T) {
 	reply := []string{"221 headers follow"}

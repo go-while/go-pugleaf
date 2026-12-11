@@ -517,7 +517,7 @@ func (c *BackendConn) ConnectContext(ctx context.Context) error {
 
 	// Read welcome message: 200 (posting allowed) or 201 (no posting), RFC 3977 §5.1.1
 	code, message, err := c.TextConn.ReadCodeLine(2)
-	if err != nil && code == 0 {
+	if err != nil { // also a "200-" multi-line greeting: its other lines would shift every reply
 		log.Printf("[NNTP-CONN] Error reading welcome from %s:%d: %v", c.Backend.Host, c.Backend.Port, err)
 		c.abortConnect()
 		return err
