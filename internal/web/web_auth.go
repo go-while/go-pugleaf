@@ -10,8 +10,8 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	"github.com/go-while/go-pugleaf/internal/common"
 	"github.com/go-while/go-pugleaf/internal/database"
-	"golang.org/x/crypto/bcrypt"
 )
 
 // Global flash message map and mutex
@@ -256,19 +256,19 @@ var dummyPasswordHash struct {
 
 // hashPassword creates a bcrypt hash of the password
 func hashPassword(password string) (string, error) {
-	bytes, err := bcrypt.GenerateFromPassword([]byte(password), bcrypt.DefaultCost)
+	bytes, err := common.BcryptHash([]byte(password))
 	return string(bytes), err
 }
 
 // checkPassword checks if password matches hash
 func checkPassword(password, hash string) bool {
-	err := bcrypt.CompareHashAndPassword([]byte(hash), []byte(password))
+	err := common.BcryptCompare([]byte(hash), []byte(password))
 	return err == nil
 }
 
-// validateEmail performs basic email validation
+// validateEmail performs basic email validation (at most 254 bytes, RFC 5321)
 func validateEmail(email string) bool {
-	return strings.Contains(email, "@") && strings.Contains(email, ".")
+	return len(email) <= 254 && strings.Contains(email, "@") && strings.Contains(email, ".")
 }
 
 // validateUsername validates username requirements

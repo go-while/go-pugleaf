@@ -282,14 +282,9 @@ func (s *WebServer) adminDeleteUser(c *Context) {
 	c.Redirect(http.StatusSeeOther, "/admin?tab=users")
 }
 
-// isAdmin checks if user has admin permissions
+// isAdmin checks if user has the admin permission (user ID 1 has no special rights:
+// migration 0041 granted the permission to an existing user 1)
 func (s *WebServer) isAdmin(user *models.User) bool {
-	// Simple check - you can implement more sophisticated permission checking
-	// For now, check if user has admin permission or is user ID 1
-	if user.ID == 1 {
-		return true
-	}
-
 	permissions, err := s.DB.GetUserPermissions(user.ID)
 	if err != nil {
 		return false

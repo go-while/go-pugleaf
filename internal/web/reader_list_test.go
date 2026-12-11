@@ -808,7 +808,7 @@ func TestReaderListTwistyNoJS(t *testing.T) {
 }
 
 // TestReaderListNoWritesDuringGET: no reader URL writes to the group database: the
-// cached_trees and tree_stats rows the old tree page stored stay as they are (the API's tree
+// cached_trees and tree_stats rows the old tree page stored stay as they are (the tree
 // builder, which does store them, shows the check would see a write).
 func TestReaderListNoWritesDuringGET(t *testing.T) {
 	group := rlGroup(t, "rlnowrite", []rlArt{{num: 1}, {num: 2, parent: 1}, {num: 3, parent: 2}, {num: 4}}, true)
@@ -842,10 +842,18 @@ func TestReaderListNoWritesDuringGET(t *testing.T) {
 	if trees, stats := counts(); trees != trees0 || stats != stats0 {
 		t.Fatalf("reader GETs wrote tree rows: cached_trees %d -> %d, tree_stats %d -> %d", trees0, trees, stats0, stats)
 	}
-	lo1CoreSetAPIEnabled(t, "true")
-	flWebTreeAPI(t, group, 1, nil)
+	// Positive control: the tree builder of the former /api/thread-tree stores rows.
+	groupDB, err := w0DB(t).GetGroupDB(group)
+	if err != nil {
+		t.Fatalf("GetGroupDB: %v", err)
+	}
+	_, err = w0DB(t).GetThreadTreeView(groupDB, 1, database.TreeViewOptions{IncludeOverview: true, SortBy: "date"})
+	groupDB.Return()
+	if err != nil {
+		t.Fatalf("GetThreadTreeView: %v", err)
+	}
 	if trees, stats := counts(); trees == trees0 && stats == stats0 {
-		t.Errorf("the API's tree build stored no row either: the check cannot see a write")
+		t.Errorf("the tree builder stored no row either: the check cannot see a write")
 	}
 }
 

@@ -174,6 +174,7 @@ func (s *WebServer) adminCreateNewsgroup(c *Context) {
 		return
 	}
 
+	s.groupSearch.invalidate() // /groups?q= shows the change at once, not after the snapshot TTL
 	session.SetSuccess("Newsgroup created successfully")
 	c.Redirect(http.StatusSeeOther, "/admin?tab=newsgroups")
 }
@@ -317,6 +318,7 @@ func (s *WebServer) adminUpdateNewsgroup(c *Context) {
 		}
 	}
 
+	s.groupSearch.invalidate() // /groups?q= shows the change at once, not after the snapshot TTL
 	session.SetSuccess("Newsgroup updated successfully")
 	c.Redirect(http.StatusSeeOther, buildNewsgroupAdminRedirectURL(c))
 }
@@ -363,6 +365,7 @@ func (s *WebServer) adminDeleteNewsgroup(c *Context) {
 		return
 	}
 
+	s.groupSearch.invalidate() // /groups?q= shows the change at once, not after the snapshot TTL
 	session.SetSuccess("Newsgroup deleted successfully")
 	c.Redirect(http.StatusSeeOther, buildNewsgroupAdminRedirectURL(c))
 }
@@ -502,6 +505,7 @@ func (s *WebServer) adminToggleNewsgroup(c *Context) {
 	if !newActiveStatus {
 		statusText = "deactivated"
 	}
+	s.groupSearch.invalidate() // /groups?q= shows the change at once, not after the snapshot TTL
 	session.SetSuccess("Newsgroup '" + name + "' has been " + statusText)
 	c.Redirect(http.StatusSeeOther, buildNewsgroupAdminRedirectURL(c))
 }
@@ -544,6 +548,7 @@ func (s *WebServer) adminBulkDeleteNewsgroups(c *Context) {
 	if rowsAffected == 0 {
 		session.SetError("No newsgroups were deleted. Only inactive newsgroups can be deleted.")
 	} else {
+		s.groupSearch.invalidate()
 		session.SetSuccess(fmt.Sprintf("Successfully deleted %d newsgroups", rowsAffected))
 	}
 	c.Redirect(http.StatusSeeOther, buildNewsgroupAdminRedirectURL(c))
@@ -578,6 +583,7 @@ func (s *WebServer) handleBulkNewsgroupAction(c *Context, activeStatus bool, act
 	if !activeStatus {
 		actionPastTense = "disabled"
 	}
+	s.groupSearch.invalidate() // /groups?q= shows the change at once, not after the snapshot TTL
 	session.SetSuccess(fmt.Sprintf("Successfully %s %d newsgroups", actionPastTense, rowsAffected))
 	c.Redirect(http.StatusSeeOther, buildNewsgroupAdminRedirectURL(c))
 }

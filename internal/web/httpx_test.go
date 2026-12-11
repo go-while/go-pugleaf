@@ -840,6 +840,19 @@ func TestHttpxClientIPReverseProxy(t *testing.T) {
 	}
 }
 
+// A proxy that appends its own X-Forwarded-For line (HAProxy option forwardfor) must not let the
+// client's first line win (Gemini audit H-05).
+func TestHttpxClientIPMultipleHeaderLines(t *testing.T) {
+	got := httpxServe(httpxTrustRouter("", ""), http.MethodGet, "/", func(req *http.Request) {
+		req.RemoteAddr = "127.0.0.1:1"
+		req.Header.Add("X-Forwarded-For", "198.51.100.66") // spoofed by the client
+		req.Header.Add("X-Forwarded-For", "203.0.113.9")   // appended by the proxy
+	}).Body.String()
+	if got != "203.0.113.9" {
+		t.Errorf("ClientIP = %q, want the proxy's line 203.0.113.9", got)
+	}
+}
+
 // The cases of TestLo2ServerTrustedHeader and TestLo2ServerDefaultProxies.
 func TestHttpxClientIPTrustedHeader(t *testing.T) {
 	both := map[string]string{"X-Forwarded-For": "198.51.100.7", "X-Real-IP": "203.0.113.7"}
@@ -936,7 +949,7 @@ var httpxMainRoutes = []string{
 	"POST /login",
 	"GET /register",
 	"POST /register",
-	"GET /logout",
+	"POST /logout",
 	"GET /profile",
 	"POST /profile",
 	"GET /aichat",
@@ -1052,7 +1065,6 @@ var httpxMainRoutes = []string{
 	"POST /SitePostSubmit",
 	"GET /sections",
 	"GET /sections/{$}",
-	"GET /api/thread-tree",
 	// setupReaderRoutes (web_readerRoutes.go)
 	"GET /groups/{group}/threads/{threadRoot}",
 	"GET /nav/tree",
@@ -1071,10 +1083,10 @@ var httpxFallbackRoutes = []string{
 // TestHttpxProductionRouteTable registers the converted production table (no conflict panic)
 // and checks that representative requests reach the intended pattern.
 func TestHttpxProductionRouteTable(t *testing.T) {
-	// 150 registrations (setupRoutes also has one commented-out api.GET): 148 of setupRoutes
+	// 149 registrations (setupRoutes also has one commented-out api.GET): 147 of setupRoutes
 	// itself plus the two of setupReaderRoutes.
-	if n := len(httpxMainRoutes) + len(httpxFallbackRoutes); n != 150 {
-		t.Errorf("route table has %d registrations, want 150", n)
+	if n := len(httpxMainRoutes) + len(httpxFallbackRoutes); n != 149 {
+		t.Errorf("route table has %d registrations, want 149", n)
 	}
 	r := NewRouter()
 	r.Use(SecureHeaders(SecureConfig{}))
