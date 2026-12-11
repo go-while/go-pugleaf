@@ -26,8 +26,9 @@ const (
 // Values of peers.header_check (migration 0037, plan e2e-gap-tests D1/D4): the header rules
 // intake applies to the articles this peer feeds us (IHAVE/TAKETHIS).
 const (
-	// PeerHeaderCheckRelay is the innd behaviour and the column default: no header line
-	// length limit, a bare CR or LF inside a header line is stored verbatim and logged.
+	// PeerHeaderCheckRelay is the innd behaviour and the column default: a bare CR or LF
+	// inside a header line is stored verbatim and logged (lines over 998 octets are refused
+	// in every mode since 2026-12-11).
 	PeerHeaderCheckRelay = "relay"
 	// PeerHeaderCheckStrict is the nnrpd behaviour nntp-server always uses for POST:
 	// at most 998 octets per header line, exactly ": " and a non-empty value.
