@@ -73,6 +73,12 @@ func TestBulkCheckSameReasonsAsProcessArticle(t *testing.T) {
 	}{
 		{name: "good"},
 		{name: "nul in body", body: "a\x00b", reason: "article contains NUL"},
+		// RFC 5322 §2.1.1 in fetch mode too: a line over 998 octets refuses, Path excepted
+		{name: "body line 998", body: strings.Repeat("b", 998)},
+		{name: "body line 999", body: strings.Repeat("b", 999), reason: "line longer than 998 octets"},
+		{name: "header line 998", extra: []string{"X-Long: " + strings.Repeat("h", 990)}},
+		{name: "header line 999", extra: []string{"X-Long: " + strings.Repeat("h", 991)}, reason: "line longer than 998 octets"},
+		{name: "path line 1200", replace: map[string]string{"Path": strings.Repeat("p", 1200)}},
 		{name: "duplicate subject", extra: []string{"Subject: second subject"}, reason: "invalid header block"},
 		{name: "message-id header differs", replace: map[string]string{"Message-ID": "<other@test.invalid>"}, reason: "invalid message-id"},
 		{name: "control", extra: []string{"Control: cancel <victim@test.invalid>"}, reason: "control messages not accepted"},

@@ -174,6 +174,12 @@ func (proc *Processor) processArticle(article *models.Article, legacyNewsgroup s
 			proc.setCaseDupes(msgIdItem, bulkmode)
 			return history.CaseError, rejected("article contains NUL")
 		}
+		// RFC 5322 §2.1.1: a body line over 998 octets refuses the article (441/437/439)
+		if common.HasLongBodyLine(article.NNTPbody, article.BodyText) {
+			log.Printf("[INTAKE] article %s rejected: body line longer than 998 octets", article.MessageID)
+			proc.setCaseDupes(msgIdItem, bulkmode)
+			return history.CaseError, common.ErrLineTooLong
+		}
 		// only now is the article accepted far enough for "accepted but includes ..."
 		logHeaderDefects(article.MessageID, defects)
 		names, err := common.ParseNewsgroups(common.HeaderValue(lines, "Newsgroups"))

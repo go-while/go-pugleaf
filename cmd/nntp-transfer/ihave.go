@@ -303,6 +303,12 @@ func ihaveArticle(conn *nntp.BackendConn, rs *ReturnSignal, send ihaveSender, jo
 		job.NGTProgress.AddNGTP(0, 1, uint64(txBytes))
 	}
 	if err != nil {
+		if errors.Is(err, common.ErrRelayHeadersInvalid) || errors.Is(err, nntp.ErrInvalidCommandArg) {
+			// unsendable (IHave logged it, nothing was written): skip it like the TAKETHIS
+			// path does, never retry it
+			job.NGTProgress.Increment(nntp.IncrFLAG_SKIPPED, 1)
+			return false, false, nil
+		}
 		if errors.Is(err, nntp.ErrIHaveUnsupported) || errors.Is(err, nntp.ErrAuthRequired) {
 			noteIHaveRefused()
 			job.NGTProgress.Increment(nntp.IncrFLAG_TX_ERRORS, 1)

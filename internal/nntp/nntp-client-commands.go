@@ -1612,7 +1612,8 @@ func (c *BackendConn) SendCheckMultiple(messageIDs []*string, readCHECKResponses
 // complete (RFC 5537 §3.6), rebuild it with ReconstructHeaders where it is
 // incomplete (web posts, rows without headers_json). An error means the
 // article must not be transferred; common.ErrRelayHeadersInvalid marks the
-// unsafe stored blocks the caller skips (the connection stays healthy).
+// unsafe stored blocks and the articles with a header (Path excepted) or body
+// line over 998 octets, which the caller skips (the connection stays healthy).
 func transferHeaders(article *models.Article, nntphostname *string, newsgroup string) ([]string, error) {
 	host := ""
 	if nntphostname != nil {
@@ -1628,6 +1629,11 @@ func transferHeaders(article *models.Article, nntphostname *string, newsgroup st
 	}
 	if err != nil {
 		return nil, err
+	}
+	// RFC 5322 §2.1.1: never send a line over 998 octets (the Path line excepted: it grows
+	// by our own identity); such an article is skipped like an unsafe stored block
+	if common.HasLongHeaderLine(headers) || common.HasLongBodyLine(nil, article.BodyText) {
+		return nil, fmt.Errorf("%w: line longer than %d octets", common.ErrRelayHeadersInvalid, common.MaxLineOctets)
 	}
 	return headers, nil
 }

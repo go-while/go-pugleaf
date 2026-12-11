@@ -292,8 +292,8 @@ func ReconstructHeaders(article *models.Article, withPath bool, nntphostname *st
 		refs := strings.Fields(article.References)
 		for i, ref := range refs {
 			if i > 0 {
-				if len(refline)+1+len(ref) > 1000 {
-					// line would exceed 1000 chars, start a new line
+				if len(refline)+1+len(ref) > MaxLineOctets {
+					// line would exceed 998 octets, start a new line
 					headers = append(headers, refline)
 					refline = " " + ref // continuation line starts with space
 				} else {

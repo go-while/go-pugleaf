@@ -238,6 +238,7 @@ func TestIntakeCommonCheckHeaderBlock(t *testing.T) {
 		in        []string
 		want      []string // nil with wantErr false: same as in
 		wantErr   bool
+		wantLong  bool // wantErr with ErrLineTooLong (rule 5)
 		wantSame  bool // output must be the input slice itself
 		wantFresh bool // output must not share the input backing array
 		wantCR    int  // expected HeaderDefects.BareCR of a kept block
@@ -332,12 +333,16 @@ func TestIntakeCommonCheckHeaderBlock(t *testing.T) {
 		{name: "fetch-audit-repro", mode: HeaderBlockFetch, in: auditRepro, wantErr: true},
 		// rule 5
 		{name: "strict-998", mode: HeaderBlockStrict, in: with("X-Long: " + strings.Repeat("a", 990)), wantSame: true},
-		{name: "strict-999", mode: HeaderBlockStrict, in: with("X-Long: " + strings.Repeat("a", 991)), wantErr: true},
-		{name: "fetch-999", mode: HeaderBlockFetch, in: with("X-Long: " + strings.Repeat("a", 991)), wantSame: true},
-		// D1: a relaying agent has no line length limit (INN artparse-t.c: "Not an error
-		// for a relaying agent")
-		{name: "relay-999", mode: HeaderBlockRelay, in: with("X-Long: " + strings.Repeat("a", 991)), wantSame: true},
-		{name: "relay-very-long", mode: HeaderBlockRelay, in: with("X-Long: " + strings.Repeat("a", 20000)), wantSame: true},
+		{name: "strict-999", mode: HeaderBlockStrict, in: with("X-Long: " + strings.Repeat("a", 991)), wantErr: true, wantLong: true},
+		// the 998-octet limit holds in every mode (go-while, 2026-12-11): no line over 998
+		// octets is taken in or sent on, whatever INN's relaying agent accepts
+		{name: "fetch-998", mode: HeaderBlockFetch, in: with("X-Long: " + strings.Repeat("a", 990)), wantSame: true},
+		{name: "fetch-999", mode: HeaderBlockFetch, in: with("X-Long: " + strings.Repeat("a", 991)), wantErr: true, wantLong: true},
+		{name: "fetch-999-dropped-line", mode: HeaderBlockFetch, in: with("junk " + strings.Repeat("a", 994)), wantErr: true, wantLong: true},
+		{name: "relay-998", mode: HeaderBlockRelay, in: with("X-Long: " + strings.Repeat("a", 990)), wantSame: true},
+		{name: "relay-999", mode: HeaderBlockRelay, in: with("X-Long: " + strings.Repeat("a", 991)), wantErr: true, wantLong: true},
+		{name: "relay-very-long", mode: HeaderBlockRelay, in: with("X-Long: " + strings.Repeat("a", 20000)), wantErr: true, wantLong: true},
+		{name: "relay-fold-999", mode: HeaderBlockRelay, in: with("X-Other: v", " "+strings.Repeat("a", 998)), wantErr: true, wantLong: true},
 		// rule 5: the Path line carries the identity the server prepended, so it is exempt
 		// from the 998-octet limit (review item 8), its continuation lines too
 		{name: "strict-path-1200", mode: HeaderBlockStrict,
@@ -347,15 +352,19 @@ func TestIntakeCommonCheckHeaderBlock(t *testing.T) {
 			in: []string{"Path: short!path", " " + strings.Repeat("a", 1200), "From: x@example.org",
 				"Newsgroups: a.b", "Subject: s", "Date: d", "Message-ID: <t@example.org>"}, wantSame: true},
 		{name: "strict-other-1200", mode: HeaderBlockStrict,
-			in: with("X-Long: " + strings.Repeat("a", 1200)), wantErr: true},
+			in: with("X-Long: " + strings.Repeat("a", 1200)), wantErr: true, wantLong: true},
 		{name: "strict-fold-after-path-1200", mode: HeaderBlockStrict,
-			in: with("X-Other: v", " "+strings.Repeat("a", 1200)), wantErr: true},
+			in: with("X-Other: v", " "+strings.Repeat("a", 1200)), wantErr: true, wantLong: true},
 		{name: "relay-path-1200", mode: HeaderBlockRelay,
-			in: with("X-Long: " + strings.Repeat("a", 1200)), wantSame: true},
+			in: []string{"Path: " + strings.Repeat("a", 1200), " " + strings.Repeat("b", 1200), "From: x@example.org",
+				"Newsgroups: a.b", "Subject: s", "Date: d", "Message-ID: <t@example.org>"}, wantSame: true},
+		{name: "fetch-path-1200", mode: HeaderBlockFetch,
+			in: []string{"Path: " + strings.Repeat("a", 1200), " " + strings.Repeat("b", 1200), "From: x@example.org",
+				"Newsgroups: a.b", "Subject: s", "Date: d", "Message-ID: <t@example.org>"}, wantSame: true},
 		// an unknown mode value is strict (the safe default)
 		{name: "unknown-mode-colonless", mode: HeaderBlockMode(42), in: with("no colon"), wantErr: true},
 		{name: "unknown-mode-999", mode: HeaderBlockMode(42),
-			in: with("X-Long: " + strings.Repeat("a", 991)), wantErr: true},
+			in: with("X-Long: " + strings.Repeat("a", 991)), wantErr: true, wantLong: true},
 		{name: "unknown-mode-cr", mode: HeaderBlockMode(42), in: with("X-A: a\rb"), wantErr: true},
 		{name: "unknown-mode-no-colon-space", mode: HeaderBlockMode(42), in: with("X-A:value"), wantErr: true},
 		{name: "unknown-mode-valid", mode: HeaderBlockMode(42), in: base, wantSame: true},
@@ -371,7 +380,11 @@ func TestIntakeCommonCheckHeaderBlock(t *testing.T) {
 				t.Fatalf("CheckHeaderBlock = %q, %v; CheckHeaderBlockDefects = %q, %v", plain, perr, got, err)
 			}
 			if c.wantErr {
-				if !icTestIsRejected(err, "invalid header block") {
+				if c.wantLong {
+					if !errors.Is(err, ErrLineTooLong) || !icTestIsRejected(err, "line longer than 998 octets") {
+						t.Fatalf("err = %v, want ErrLineTooLong", err)
+					}
+				} else if !icTestIsRejected(err, "invalid header block") {
 					t.Fatalf("err = %v, want ErrIntakeRejected invalid header block", err)
 				}
 				if got != nil {
@@ -577,6 +590,49 @@ func TestIntakeCommonErrors(t *testing.T) {
 	}
 }
 
+// TestIntakeCommonLongLines: the 998-octet line helpers of the intake and output checks.
+func TestIntakeCommonLongLines(t *testing.T) {
+	l998, l999 := strings.Repeat("a", 998), strings.Repeat("a", 999)
+	for _, c := range []struct {
+		name  string
+		lines []string
+		want  bool
+	}{
+		{"short", []string{"Subject: s", " folded"}, false},
+		{"field-998", []string{"X: " + l998[3:]}, false},
+		{"field-999", []string{"X: " + l999[3:]}, true},
+		{"fold-999", []string{"X: v", " " + l999[1:]}, true},
+		{"path-999", []string{"Path: " + l999, "\t" + l999}, false},
+		{"after-path-999", []string{"Path: a!b", "X: " + l999}, true},
+		{"path-case", []string{"PATH: " + l999}, false},
+	} {
+		if got := HasLongHeaderLine(c.lines); got != c.want {
+			t.Errorf("HasLongHeaderLine %s = %v, want %v", c.name, got, c.want)
+		}
+	}
+	for _, c := range []struct {
+		name  string
+		lines []string
+		text  string
+		want  bool
+	}{
+		{"empty", nil, "", false},
+		{"lines-998", []string{"x", l998}, "", false},
+		{"lines-999", []string{"x", l999}, "", true},
+		{"text-998", nil, "x\n" + l998 + "\ny", false},
+		{"text-998-cr", nil, "x\r\n" + l998 + "\r\n", false},
+		{"text-999", nil, "x\n" + l999, true},
+		{"text-999-middle", nil, "x\n" + l999 + "\ny", true},
+	} {
+		if got := HasLongBodyLine(c.lines, c.text); got != c.want {
+			t.Errorf("HasLongBodyLine %s = %v, want %v", c.name, got, c.want)
+		}
+	}
+	if !errors.Is(ErrLineTooLong, ErrIntakeRejected) || ErrLineTooLong.Error() != "article rejected: line longer than 998 octets" {
+		t.Fatalf("ErrLineTooLong = %v", ErrLineTooLong)
+	}
+}
+
 func FuzzIntakeCommonCheckHeaderBlock(f *testing.F) {
 	// lines are separated by CRLF so that a lone CR or LF can appear inside a line
 	seeds := []string{
@@ -615,6 +671,9 @@ func FuzzIntakeCommonCheckHeaderBlock(f *testing.F) {
 		}
 		if !icTestDupFree(got, icTestFetchUnique) {
 			t.Fatalf("duplicate core header in %q", got)
+		}
+		if HasLongHeaderLine(got) {
+			t.Fatalf("success with a line over %d octets outside Path in %q", MaxLineOctets, got)
 		}
 		for _, l := range got {
 			if l != "" && strings.Trim(l, " \t") == "" {
