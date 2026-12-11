@@ -697,10 +697,13 @@ func resetLateMsgID(messageID *string) {
 // range is skipped: the progress moves to end.
 func (proc *Processor) DownloadArticles(newsgroup string, DLParChan chan struct{}, progressDB *database.ProgressDB, start int64, end int64, shutdownChan <-chan struct{}) error {
 	for pause := 10 * time.Second; ; pause *= 2 {
+		var longLine atomic.Bool // the listing itself hit the line cap (not an ARTICLE)
 		err := proc.DownloadListed(newsgroup, DLParChan, progressDB, start, end, shutdownChan, func(listIn chan<- nntp.HeaderLine, listing *nntp.XHdrRangeStats) error {
-			return proc.Pool.XHdrFetchRangeStats(newsgroup, start, end, listIn, shutdownChan, listing)
+			xerr := proc.Pool.XHdrFetchRangeStats(newsgroup, start, end, listIn, shutdownChan, listing)
+			longLine.Store(errors.Is(xerr, nntp.ErrResponseLineTooLong))
+			return xerr
 		})
-		if !errors.Is(err, nntp.ErrResponseLineTooLong) {
+		if err == nil || !longLine.Load() {
 			return err
 		}
 		if pause > 5*time.Minute {
