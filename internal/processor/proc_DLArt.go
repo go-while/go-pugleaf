@@ -690,11 +690,33 @@ func resetLateMsgID(messageID *string) {
 	}
 }
 
-// DownloadArticles fetches full articles and stores them in the articles DB.
+// DownloadArticles fetches full articles and stores them in the articles DB. A Message-ID
+// XHDR reply line over 4 KiB (nntp.ErrResponseLineTooLong: the pool closed the connection)
+// fails the run without progress; the range is tried again after 10 s, the pause doubling
+// on every new hit (10, 20, 40, 80, 160 s). When the next pause would pass 5 minutes the
+// range is skipped: the progress moves to end.
 func (proc *Processor) DownloadArticles(newsgroup string, DLParChan chan struct{}, progressDB *database.ProgressDB, start int64, end int64, shutdownChan <-chan struct{}) error {
-	return proc.DownloadListed(newsgroup, DLParChan, progressDB, start, end, shutdownChan, func(listIn chan<- nntp.HeaderLine, listing *nntp.XHdrRangeStats) error {
-		return proc.Pool.XHdrFetchRangeStats(newsgroup, start, end, listIn, shutdownChan, listing)
-	})
+	for pause := 10 * time.Second; ; pause *= 2 {
+		err := proc.DownloadListed(newsgroup, DLParChan, progressDB, start, end, shutdownChan, func(listIn chan<- nntp.HeaderLine, listing *nntp.XHdrRangeStats) error {
+			return proc.Pool.XHdrFetchRangeStats(newsgroup, start, end, listIn, shutdownChan, listing)
+		})
+		if !errors.Is(err, nntp.ErrResponseLineTooLong) {
+			return err
+		}
+		if pause > 5*time.Minute {
+			log.Printf("[FETCHER] %s: XHDR %d-%d still sends a line over 4 KiB, range skipped: %v", newsgroup, start, end, err)
+			if progressDB == nil || proc.Pool.Backend.Provider == nil {
+				return err
+			}
+			return progressDB.UpdateProgress(proc.Pool.Backend.Provider.Name, newsgroup, end)
+		}
+		log.Printf("[FETCHER] %s: XHDR %d-%d sent a line over 4 KiB, reply dropped, trying again in %v", newsgroup, start, end, pause)
+		select {
+		case <-time.After(pause):
+		case <-shutdownChan:
+			return err
+		}
+	}
 }
 
 // DownloadListed is DownloadArticles with the XHDR listing of start-end from list: it streams
@@ -835,12 +857,11 @@ func (proc *Processor) DownloadListed(newsgroup string, DLParChan chan struct{},
 			return downloadLookupMsgIds(groupDB, msgids)
 		}
 		prepareItem := func(messageID string, stored bool) *BatchItem {
-			/*
-				if !CheckMessageIdFormat(messageID) {
-					log.Printf("[FETCHER]: Invalid message ID format: '%s'", messageID)
-					return &BatchItem{Error: errIsDuplicateError}
-				}
-			*/
+			if !common.ValidMessageID(messageID) {
+				// never cached or requested (ARTICLE refuses it anyway): skipped like a duplicate
+				log.Printf("[FETCHER]: Invalid message ID format (%d bytes): %.80q", len(messageID), messageID)
+				return &BatchItem{Error: errIsDuplicateError}
+			}
 			if stored {
 				return &BatchItem{Error: errIsDuplicateError}
 			}
