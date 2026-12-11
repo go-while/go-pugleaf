@@ -9,6 +9,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/go-while/go-pugleaf/internal/common"
 	"github.com/go-while/go-pugleaf/internal/models"
 	"golang.org/x/crypto/bcrypt"
 )
@@ -18,7 +19,7 @@ import (
 // InsertNNTPUser creates a new NNTP user with bcrypt password hashing
 func (db *Database) InsertNNTPUser(u *models.NNTPUser) error {
 	// Hash the password using bcrypt
-	hashedPassword, err := bcrypt.GenerateFromPassword([]byte(u.Password), bcrypt.DefaultCost)
+	hashedPassword, err := common.BcryptHash([]byte(u.Password))
 	if err != nil {
 		return fmt.Errorf("failed to hash password: %w", err)
 	}
@@ -134,7 +135,7 @@ func (db *Database) VerifyNNTPUserPassword(username, password string) (*models.N
 	}
 
 	// Verify the password against the stored hash
-	err = bcrypt.CompareHashAndPassword([]byte(user.Password), []byte(password))
+	err = common.BcryptCompare([]byte(user.Password), []byte(password))
 	if err != nil {
 		return nil, fmt.Errorf("invalid password")
 	}
@@ -145,7 +146,7 @@ func (db *Database) VerifyNNTPUserPassword(username, password string) (*models.N
 // UpdateNNTPUserPassword updates an NNTP user's password with bcrypt hashing
 func (db *Database) UpdateNNTPUserPassword(userID int, password string) error {
 	// Hash the new password using bcrypt
-	hashedPassword, err := bcrypt.GenerateFromPassword([]byte(password), bcrypt.DefaultCost)
+	hashedPassword, err := common.BcryptHash([]byte(password))
 	if err != nil {
 		return fmt.Errorf("failed to hash password: %w", err)
 	}
@@ -319,12 +320,12 @@ func (db *Database) AuthenticateNNTPUser(username, password string) (*models.NNT
 	user, err := db.GetNNTPUserByUsername(username)
 	if err != nil {
 		// Spend the same bcrypt time as for an existing user (A-nntp-sec-6).
-		_ = bcrypt.CompareHashAndPassword(nntpDummyHash(), []byte(password))
+		_ = common.BcryptCompare(nntpDummyHash(), []byte(password))
 		return nil, fmt.Errorf("user not found: %w", err)
 	}
 
 	// Verify password against stored bcrypt hash
-	err = bcrypt.CompareHashAndPassword([]byte(user.Password), []byte(password))
+	err = common.BcryptCompare([]byte(user.Password), []byte(password))
 	if err != nil {
 		return nil, fmt.Errorf("invalid password")
 	}

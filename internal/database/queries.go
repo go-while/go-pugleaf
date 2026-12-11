@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"database/sql"
+	"errors"
 	"fmt"
 	"log"
 	"path/filepath"
@@ -3077,7 +3078,7 @@ func (db *Database) RestoreHierarchyDescriptions() error {
 }
 
 // GetNewsgroupsByHierarchy returns newsgroups belonging to a specific hierarchy with sorting
-const query_GetNewsgroupsByHierarchy1 = `SELECT COUNT(*) FROM newsgroups WHERE name LIKE ? AND active = 1`
+const query_GetNewsgroupsByHierarchy1 = `SELECT COUNT(*) FROM newsgroups WHERE name LIKE ? ESCAPE '\' AND active = 1`
 const query_GetNewsgroupsByHierarchy2 = `SELECT COUNT(*) FROM newsgroups WHERE hierarchy = ? AND active = 1`
 
 func (db *Database) GetNewsgroupsByHierarchy(hierarchy string, page, pageSize int, sortBy string) ([]*models.Newsgroup, int, error) {
@@ -3087,7 +3088,7 @@ func (db *Database) GetNewsgroupsByHierarchy(hierarchy string, page, pageSize in
 
 	if strings.Contains(hierarchy, ".") {
 		// For sub-hierarchies like "gmane.comp", find groups that start with "gmane.comp."
-		pattern := hierarchy + ".%"
+		pattern := escapeLike(hierarchy) + ".%"
 		countQuery = query_GetNewsgroupsByHierarchy1
 		queryArgs = append(queryArgs, pattern)
 	} else {
@@ -3122,8 +3123,8 @@ func (db *Database) GetNewsgroupsByHierarchy(hierarchy string, page, pageSize in
 
 	if strings.Contains(hierarchy, ".") {
 		// For sub-hierarchies, use LIKE pattern
-		pattern := hierarchy + ".%"
-		whereClause = "WHERE name LIKE ? AND active = 1"
+		pattern := escapeLike(hierarchy) + ".%"
+		whereClause = `WHERE name LIKE ? ESCAPE '\' AND active = 1`
 		mainQueryArgs = append(mainQueryArgs, pattern)
 	} else {
 		// For top-level hierarchies, use hierarchy column
@@ -3765,6 +3766,36 @@ func (db *Database) SearchUserByComputedHash(targetHash string, nonce string) (*
 		if len(users) < batchSize {
 			break
 		}
+	}
+
+	// NNTP posts hash the nntp_users username (nntp-cmd-posting.go): return the linked web user
+	rows, err := RetryableQuery(db.mainDB, `SELECT username, web_user_id FROM nntp_users WHERE web_user_id IS NOT NULL`)
+	if err != nil {
+		return nil, fmt.Errorf("failed to query nntp users: %v", err)
+	}
+	defer rows.Close()
+	var webUserID int64
+	for rows.Next() {
+		var username string
+		var id int64
+		if err := rows.Scan(&username, &id); err != nil {
+			return nil, fmt.Errorf("failed to scan nntp user: %v", err)
+		}
+		if fmt.Sprintf("%x", sha256.Sum256([]byte(usersalt+username+nonce))) == targetHash {
+			webUserID = id
+			break
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("failed to iterate nntp users: %v", err)
+	}
+	if webUserID > 0 {
+		rows.Close()
+		user, err := db.GetUserByID(webUserID)
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, nil
+		}
+		return user, err
 	}
 
 	// No matching user found
