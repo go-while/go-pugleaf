@@ -23,6 +23,10 @@ const (
 	MaxPeerInMaxSize int64 = 16 << 20
 )
 
+// DefaultPeerMaxConnsIn is the column default of peers.max_conns_in (migration 0042): how many
+// inbound connections one peer may hold at once (0 = unlimited, at most 64).
+const DefaultPeerMaxConnsIn = 8
+
 // Values of peers.header_check (migration 0037, plan e2e-gap-tests D1/D4): the header rules
 // intake applies to the articles this peer feeds us (IHAVE/TAKETHIS).
 const (
@@ -41,13 +45,13 @@ var ErrPeerAuth = errors.New("peer authentication failed")
 
 const peerColumns = `id, name, path_token, hosts, in_username, in_password_hash, in_patterns, in_max_size, header_check,
 	out_enabled, out_host, out_port, out_tls, out_username, out_password, out_patterns, out_flags,
-	max_conns, enabled, notes, created_at, updated_at`
+	max_conns, max_conns_in, enabled, notes, created_at, updated_at`
 
 func scanPeer(scan func(dest ...interface{}) error) (*models.Peer, error) {
 	var p models.Peer
 	err := scan(&p.ID, &p.Name, &p.PathToken, &p.Hosts, &p.InUsername, &p.InPasswordHash, &p.InPatterns, &p.InMaxSize, &p.HeaderCheck,
 		&p.OutEnabled, &p.OutHost, &p.OutPort, &p.OutTLS, &p.OutUsername, &p.OutPassword, &p.OutPatterns, &p.OutFlags,
-		&p.MaxConns, &p.Enabled, &p.Notes, &p.CreatedAt, &p.UpdatedAt)
+		&p.MaxConns, &p.MaxConnsIn, &p.Enabled, &p.Notes, &p.CreatedAt, &p.UpdatedAt)
 	if err != nil {
 		return nil, err
 	}
@@ -98,7 +102,8 @@ func (db *Database) getPeer(where string, arg interface{}) (*models.Peer, error)
 }
 
 // ValidatePeer checks a peer before it is written: a name, a Path token without '!' or white
-// space, hosts entries that are IPs, CIDRs or host names, ports and max_conns in range, and an
+// space, hosts entries that are IPs, CIDRs or host names, ports, max_conns (outgoing) and
+// max_conns_in (inbound, 0 = unlimited) in range, and an
 // out_host when the outgoing feed is enabled, and hosts or an in_username (a peer with neither
 // can never be matched). It also fills empty pattern fields with the
 // table defaults.
@@ -139,6 +144,9 @@ func ValidatePeer(p *models.Peer) error {
 	}
 	if p.MaxConns < 1 || p.MaxConns > 64 {
 		return fmt.Errorf("peer %q: max_conns %d out of range 1..64", p.Name, p.MaxConns)
+	}
+	if p.MaxConnsIn < 0 || p.MaxConnsIn > 64 {
+		return fmt.Errorf("peer %q: max_conns_in %d out of range 0..64 (0 = unlimited)", p.Name, p.MaxConnsIn)
 	}
 	if p.InMaxSize != 0 && (p.InMaxSize < MinPeerInMaxSize || p.InMaxSize > MaxPeerInMaxSize) {
 		return fmt.Errorf("peer %q: in_max_size %d out of range (0 = server limit, or %d..%d bytes)",
@@ -206,11 +214,11 @@ func (db *Database) InsertPeer(p *models.Peer, inPassword string) (int64, error)
 		return 0, err
 	}
 	res, err := RetryableExec(db.mainDB, `INSERT INTO peers (name, path_token, hosts, in_username, in_password_hash, in_patterns, in_max_size, header_check,
-		out_enabled, out_host, out_port, out_tls, out_username, out_password, out_patterns, out_flags, max_conns, enabled, notes)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		out_enabled, out_host, out_port, out_tls, out_username, out_password, out_patterns, out_flags, max_conns, max_conns_in, enabled, notes)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		p.Name, p.PathToken, p.Hosts, p.InUsername, hash, p.InPatterns, p.InMaxSize, p.HeaderCheck,
 		p.OutEnabled, p.OutHost, p.OutPort, p.OutTLS, p.OutUsername, p.OutPassword, p.OutPatterns, p.OutFlags,
-		p.MaxConns, p.Enabled, p.Notes)
+		p.MaxConns, p.MaxConnsIn, p.Enabled, p.Notes)
 	if err != nil {
 		return 0, err
 	}
@@ -230,10 +238,10 @@ func (db *Database) UpdatePeer(p *models.Peer) error {
 	}
 	res, err := RetryableExec(db.mainDB, `UPDATE peers SET name = ?, path_token = ?, hosts = ?, in_username = ?, in_patterns = ?, in_max_size = ?, header_check = ?,
 		out_enabled = ?, out_host = ?, out_port = ?, out_tls = ?, out_username = ?, out_patterns = ?, out_flags = ?,
-		max_conns = ?, enabled = ?, notes = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?`,
+		max_conns = ?, max_conns_in = ?, enabled = ?, notes = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?`,
 		p.Name, p.PathToken, p.Hosts, p.InUsername, p.InPatterns, p.InMaxSize, p.HeaderCheck,
 		p.OutEnabled, p.OutHost, p.OutPort, p.OutTLS, p.OutUsername, p.OutPatterns, p.OutFlags,
-		p.MaxConns, p.Enabled, p.Notes, p.ID)
+		p.MaxConns, p.MaxConnsIn, p.Enabled, p.Notes, p.ID)
 	if err != nil {
 		return err
 	}

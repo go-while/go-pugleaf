@@ -484,7 +484,7 @@ func (c *ClientConnection) remoteIP() net.IP {
 // resolvePeer looks the connection up in the peer registry before the greeting: an enabled
 // peer without a login whose hosts hold this address may feed at once. Peers with a login
 // become peer connections in handleAuthInfo. It returns false when the matched peer already
-// has -peer-maxconns-in inbound connections: the caller refuses the connection.
+// has max_conns_in inbound connections: the caller refuses the connection.
 func (c *ClientConnection) resolvePeer() bool {
 	if c.server == nil || c.peer != nil {
 		return true
@@ -500,18 +500,11 @@ func (c *ClientConnection) resolvePeer() bool {
 	return true
 }
 
-// SetPeerMaxConnsIn sets how many inbound connections one peer may hold at once (address
-// match or peer login, every established connection counts; 0 = unlimited). It is separate
-// from peers.max_conns, which only limits our outgoing feed (the user, 2026-12-11).
-func (s *NNTPServer) SetPeerMaxConnsIn(n int) {
-	s.connsMu.Lock()
-	s.peerMaxConnsIn = n
-	s.connsMu.Unlock()
-}
-
 // takePeerSlot counts this connection as an inbound connection of peer p and reports false
-// when p already has peerMaxConnsIn of them (0: unlimited). A connection holds at most one
-// slot: one of another peer is given back first. releasePeerSlot gives it back at the end.
+// when p already has p.MaxConnsIn of them (peers.max_conns_in, 0: unlimited; every
+// established connection counts, address match or peer login). peers.max_conns only limits
+// our outgoing feed. A connection holds at most one slot: one of another peer is given back
+// first. releasePeerSlot gives it back at the end.
 func (c *ClientConnection) takePeerSlot(p *models.Peer) bool {
 	if c.peerSlot != nil && c.peerSlot.ID == p.ID {
 		return true
@@ -523,7 +516,7 @@ func (c *ClientConnection) takePeerSlot(p *models.Peer) bool {
 	if s.peerConns == nil {
 		s.peerConns = make(map[int64]int)
 	}
-	if s.peerMaxConnsIn > 0 && s.peerConns[p.ID] >= s.peerMaxConnsIn {
+	if p.MaxConnsIn > 0 && s.peerConns[p.ID] >= p.MaxConnsIn {
 		return false
 	}
 	s.peerConns[p.ID]++

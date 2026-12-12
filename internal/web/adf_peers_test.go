@@ -10,6 +10,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/go-while/go-pugleaf/internal/database"
 	"github.com/go-while/go-pugleaf/internal/feed"
 	"github.com/go-while/go-pugleaf/internal/models"
 )
@@ -50,6 +51,7 @@ func adfPeersForm(name string) url.Values {
 		"out_patterns":  {"*,!control*,!junk"},
 		"out_flags":     {"Nm"},
 		"max_conns":     {"3"},
+		"max_conns_in":  {"5"},
 		"enabled":       {"off", "on"},
 		"notes":         {"created by the peers-admin test"},
 		"unknown_field": {"ignored"}, // a field no handler reads must not matter
@@ -110,8 +112,8 @@ func TestAdfPeersCreate(t *testing.T) {
 	if !p.OutEnabled || p.OutHost != "news.example.org" || p.OutPort != 1119 || !p.OutTLS {
 		t.Errorf("stored out_enabled=%v out_host=%q out_port=%d out_tls=%v", p.OutEnabled, p.OutHost, p.OutPort, p.OutTLS)
 	}
-	if p.MaxConns != 3 || !p.Enabled || p.Notes == "" {
-		t.Errorf("stored max_conns=%d enabled=%v notes=%q", p.MaxConns, p.Enabled, p.Notes)
+	if p.MaxConns != 3 || p.MaxConnsIn != 5 || !p.Enabled || p.Notes == "" {
+		t.Errorf("stored max_conns=%d max_conns_in=%d enabled=%v notes=%q", p.MaxConns, p.MaxConnsIn, p.Enabled, p.Notes)
 	}
 	if p.InPasswordHash == "" || p.InPasswordHash == "in-password-0123" {
 		t.Errorf("in_password_hash = %q, want a bcrypt hash", p.InPasswordHash)
@@ -148,8 +150,8 @@ func TestAdfPeersCreate(t *testing.T) {
 	}
 }
 
-// TestAdfPeersCreateDefaults: the empty pattern, port and max_conns fields fall back to the
-// column defaults of ValidatePeer, and empty hosts with a login mean "AUTHINFO only".
+// TestAdfPeersCreateDefaults: the empty pattern, port, max_conns and max_conns_in fields fall
+// back to the column defaults, and empty hosts with a login mean "AUTHINFO only".
 func TestAdfPeersCreateDefaults(t *testing.T) {
 	_, cookie := w0NewUser(t, true)
 	name := w0Name("adfpeer")
@@ -161,8 +163,8 @@ func TestAdfPeersCreateDefaults(t *testing.T) {
 	if p.InPatterns != "*" || p.OutPatterns != "*,!control*,!junk" {
 		t.Errorf("in_patterns=%q out_patterns=%q, want the defaults", p.InPatterns, p.OutPatterns)
 	}
-	if p.OutPort != 119 || p.MaxConns != 4 {
-		t.Errorf("out_port=%d max_conns=%d, want 119/4", p.OutPort, p.MaxConns)
+	if p.OutPort != 119 || p.MaxConns != 4 || p.MaxConnsIn != database.DefaultPeerMaxConnsIn {
+		t.Errorf("out_port=%d max_conns=%d max_conns_in=%d, want 119/4/%d", p.OutPort, p.MaxConns, p.MaxConnsIn, database.DefaultPeerMaxConnsIn)
 	}
 	if p.OutEnabled || p.InPasswordHash != "" || p.OutPassword != "" {
 		t.Errorf("out_enabled=%v, in hash %q, out password %q: want off and no passwords", p.OutEnabled, p.InPasswordHash, p.OutPassword)
@@ -214,8 +216,8 @@ func TestAdfPeersUpdateKeepsNumbers(t *testing.T) {
 	_, cookie := w0NewUser(t, true)
 	name := w0Name("adfpeer")
 	p := adfPeersCreate(t, cookie, adfPeersForm(name))
-	if p.OutPort != 1119 || p.MaxConns != 3 {
-		t.Fatalf("created peer has out_port=%d max_conns=%d, want 1119/3", p.OutPort, p.MaxConns)
+	if p.OutPort != 1119 || p.MaxConns != 3 || p.MaxConnsIn != 5 {
+		t.Fatalf("created peer has out_port=%d max_conns=%d max_conns_in=%d, want 1119/3/5", p.OutPort, p.MaxConns, p.MaxConnsIn)
 	}
 
 	form := adfPeersForm(name)
@@ -223,21 +225,23 @@ func TestAdfPeersUpdateKeepsNumbers(t *testing.T) {
 	form.Set("out_password", "")
 	form.Set("out_port", "")
 	form.Set("max_conns", "")
+	form.Set("max_conns_in", "")
 	if _, failure := adfPeersUpdate(t, cookie, p.ID, form); failure != "" {
 		t.Fatalf("update without the numbers: refused: %q", failure)
 	}
-	if got := adfPeersGet(t, p.ID); got.OutPort != 1119 || got.MaxConns != 3 {
-		t.Errorf("after an update without the numbers: out_port=%d max_conns=%d, want 1119/3", got.OutPort, got.MaxConns)
+	if got := adfPeersGet(t, p.ID); got.OutPort != 1119 || got.MaxConns != 3 || got.MaxConnsIn != 5 {
+		t.Errorf("after an update without the numbers: out_port=%d max_conns=%d max_conns_in=%d, want 1119/3/5", got.OutPort, got.MaxConns, got.MaxConnsIn)
 	}
 
-	// A submitted number still wins.
+	// A submitted number still wins; max_conns_in 0 (unlimited) is stored as 0.
 	form.Set("out_port", "563")
 	form.Set("max_conns", "8")
+	form.Set("max_conns_in", "0")
 	if _, failure := adfPeersUpdate(t, cookie, p.ID, form); failure != "" {
 		t.Fatalf("update with new numbers: refused: %q", failure)
 	}
-	if got := adfPeersGet(t, p.ID); got.OutPort != 563 || got.MaxConns != 8 {
-		t.Errorf("after the update: out_port=%d max_conns=%d, want 563/8", got.OutPort, got.MaxConns)
+	if got := adfPeersGet(t, p.ID); got.OutPort != 563 || got.MaxConns != 8 || got.MaxConnsIn != 0 {
+		t.Errorf("after the update: out_port=%d max_conns=%d max_conns_in=%d, want 563/8/0", got.OutPort, got.MaxConns, got.MaxConnsIn)
 	}
 }
 
@@ -330,6 +334,7 @@ func TestAdfPeersInvalidInput(t *testing.T) {
 		{"port out of range", map[string]string{"out_port": "70000"}, "out_port"},
 		{"port not a number", map[string]string{"out_port": "x"}, "must be a number"},
 		{"max_conns out of range", map[string]string{"max_conns": "65"}, "max_conns"},
+		{"max_conns_in out of range", map[string]string{"max_conns_in": "65"}, "max_conns_in"},
 		{"outgoing feed without a host", map[string]string{"out_host": ""}, "without out_host"},
 		{"unknown out flag", map[string]string{"out_flags": "Ap"}, "out_flags"},
 		{"out flag without a number", map[string]string{"out_flags": "<"}, "out_flags"},

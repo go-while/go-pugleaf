@@ -80,6 +80,8 @@ func TestPeersValidate(t *testing.T) {
 		{Name: "x", PathToken: "a", Hosts: "bad_host!"},
 		{Name: "x", PathToken: "a", Hosts: "h", OutPort: 70000},
 		{Name: "x", PathToken: "a", Hosts: "h", MaxConns: 65},
+		{Name: "x", PathToken: "a", Hosts: "h", MaxConnsIn: 65},
+		{Name: "x", PathToken: "a", Hosts: "h", MaxConnsIn: -1},
 		{Name: "x", PathToken: "a", Hosts: "h", OutEnabled: true},
 		{Name: "x", PathToken: "a", Hosts: "h", InMaxSize: 512},
 		{Name: "x", PathToken: "a", Hosts: "h", InMaxSize: MaxPeerInMaxSize + 1},
@@ -246,6 +248,36 @@ func TestPeersInMaxSize(t *testing.T) {
 	}
 	if again, err := db.GetPeerByID(id); err != nil || again.InMaxSize != 0 {
 		t.Fatalf("after the update: %+v err=%v, want InMaxSize 0", again, err)
+	}
+}
+
+// TestPeersMaxConnsIn: max_conns_in (migration 0042) is stored, read back and updated
+// (0 = unlimited), and a row written without it gets the column default.
+func TestPeersMaxConnsIn(t *testing.T) {
+	db := w0DB(t)
+	p := &models.Peer{Name: w0Name("maxin"), PathToken: "a", Hosts: "127.0.0.1", MaxConnsIn: 64}
+	id, err := db.InsertPeer(p, "")
+	if err != nil {
+		t.Fatalf("InsertPeer: %v", err)
+	}
+	got, err := db.GetPeerByID(id)
+	if err != nil || got.MaxConnsIn != 64 {
+		t.Fatalf("GetPeerByID: %+v err=%v, want MaxConnsIn 64", got, err)
+	}
+	got.MaxConnsIn = 0
+	if err := db.UpdatePeer(got); err != nil {
+		t.Fatalf("UpdatePeer: %v", err)
+	}
+	if again, err := db.GetPeerByID(id); err != nil || again.MaxConnsIn != 0 {
+		t.Fatalf("after the update: %+v err=%v, want MaxConnsIn 0", again, err)
+	}
+
+	name := w0Name("maxindef")
+	if _, err := RetryableExec(db.mainDB, `INSERT INTO peers (name, path_token, hosts) VALUES (?, 'a', '127.0.0.1')`, name); err != nil {
+		t.Fatalf("raw insert: %v", err)
+	}
+	if def, err := db.GetPeerByName(name); err != nil || def.MaxConnsIn != DefaultPeerMaxConnsIn {
+		t.Fatalf("row without max_conns_in: %+v err=%v, want MaxConnsIn %d", def, err, DefaultPeerMaxConnsIn)
 	}
 }
 
