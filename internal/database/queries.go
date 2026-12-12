@@ -1670,7 +1670,7 @@ func (db *Database) GetSectionGroupsByName(newsgroupName string) ([]*models.Sect
 	return out, nil
 }
 
-const query_GetProviderByName = `SELECT id, name, grp, host, port, ssl, username, password, max_conns, enabled, priority, max_art_size, posting, compress, COALESCE(routing,''), proxy_enabled, proxy_type, proxy_host, proxy_port, proxy_username, proxy_password
+const query_GetProviderByName = `SELECT id, COALESCE(name,''), COALESCE(grp,''), COALESCE(host,''), port, ssl, COALESCE(username,''), COALESCE(password,''), max_conns, enabled, priority, max_art_size, posting, compress, COALESCE(routing,''), proxy_enabled, COALESCE(proxy_type,''), COALESCE(proxy_host,''), proxy_port, COALESCE(proxy_username,''), COALESCE(proxy_password,'')
 	          FROM providers WHERE name = ? ORDER by id ASC LIMIT 1`
 
 func (db *Database) GetProviderByName(name string) (*models.Provider, error) {
@@ -1688,7 +1688,7 @@ func (db *Database) GetProviderByName(name string) (*models.Provider, error) {
 	return &provider, nil
 }
 
-const query_GetProviderByID = `SELECT id, name, grp, host, port, ssl, username, password, max_conns, enabled, priority, max_art_size, posting, compress, COALESCE(routing,''), proxy_enabled, proxy_type, proxy_host, proxy_port, proxy_username, proxy_password
+const query_GetProviderByID = `SELECT id, COALESCE(name,''), COALESCE(grp,''), COALESCE(host,''), port, ssl, COALESCE(username,''), COALESCE(password,''), max_conns, enabled, priority, max_art_size, posting, compress, COALESCE(routing,''), proxy_enabled, COALESCE(proxy_type,''), COALESCE(proxy_host,''), proxy_port, COALESCE(proxy_username,''), COALESCE(proxy_password,'')
 	          FROM providers WHERE id = ? LIMIT 1`
 
 func (db *Database) GetProviderByID(id int64) (*models.Provider, error) {
