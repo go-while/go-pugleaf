@@ -83,13 +83,15 @@ func TestProviderDefaultsMigration0035(t *testing.T) {
 // existing provider" on such a row.
 func TestProviderNullCredentials(t *testing.T) {
 	db := w0DB(t)
-	if _, err := db.mainDB.Exec(`INSERT INTO providers (name, grp, host, port, ssl, username, password, max_conns, enabled, priority) VALUES ('nullcreds', 'Backup', 'news.example', 563, 1, NULL, NULL, 2, 1, 1)`); err != nil {
+	name := w0Name("nullcreds") // providers.name is UNIQUE: a fixed literal makes -count=2 fail
+	if _, err := db.mainDB.Exec(`INSERT INTO providers (name, grp, host, port, ssl, username, password, max_conns, enabled, priority) VALUES (?, 'Backup', 'news.example', 563, 1, NULL, NULL, 2, 0, 1)`, name); err != nil {
 		t.Fatal(err)
 	}
-	p, err := db.GetProviderByName("nullcreds")
+	p, err := db.GetProviderByName(name)
 	if err != nil || p == nil {
 		t.Fatalf("GetProviderByName: %v %v", p, err)
 	}
+	t.Cleanup(func() { _ = db.DeleteProvider(int(p.ID)) })
 	q, err := db.GetProviderByID(int64(p.ID))
 	if err != nil || q == nil {
 		t.Fatalf("GetProviderByID(%d): %v %v", p.ID, q, err)
