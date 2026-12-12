@@ -493,8 +493,8 @@ func hPeers(peers ...*models.Peer) *PeerRegistry {
 }
 
 // hPeerSpec returns an enabled peer row (not inserted) named hpeer<seq> with its own Path
-// token, the given hosts and in_patterns ("" means "*"). MaxConns 0 sets no inbound limit,
-// so a test may hold any number of connections (InsertPeer stores 0 as 4).
+// token, the given hosts and in_patterns ("" means "*"). MaxConnsIn 0 sets no inbound limit,
+// so a test may hold any number of connections (InsertPeer stores it as 0 too).
 func hPeerSpec(hosts, patterns string) *models.Peer {
 	n := hSeq.Add(1)
 	if patterns == "" {
