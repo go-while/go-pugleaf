@@ -199,8 +199,8 @@ func e2eMain(m *testing.M) int {
 	// Only a peer may feed (plan nntp-peering): one peer that may feed from 127.0.0.1
 	// without a login, with the Path token the test articles write, so the IHAVE,
 	// TAKETHIS, CHECK and MODE STREAM tests below run as a real peer would. Every connection
-	// of these tests counts against the peer's max_conns: 64 (the largest valid value), so a
-	// closed connection whose slot the server has not released yet never refuses the next.
+	// of these tests counts against the server's per-peer inbound limit (-peer-maxconns-in,
+	// default 8); MaxConns below limits outgoing connections only.
 	if _, err := db.InsertPeer(&models.Peer{
 		Name: "e2e-peer", PathToken: e2ePeerPathToken, Hosts: "127.0.0.1",
 		InPatterns: "*", MaxConns: 64, Enabled: true,

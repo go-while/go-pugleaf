@@ -278,7 +278,7 @@ func relaySeed(t *testing.T, dataDir string, portA, portB int) (idA, idB int64) 
 	}
 	// Peer A may feed us from 127.0.0.1 (the test's own connections); peer B has no hosts
 	// entry, so it is never matched inbound and only ever receives.
-	// Peer A's max_conns is also its inbound limit, and every connection from 127.0.0.1
+	// The server's inbound per-peer limit applies to peer A, and every connection from 127.0.0.1
 	// counts: the runner's readiness probe, the feed session and the reader, plus room for a
 	// closed one whose slot is not released yet. A is never fed (its token is in the Path).
 	// Peer B's max_conns 1 is load-bearing: one connWorker per peer means one claim at a

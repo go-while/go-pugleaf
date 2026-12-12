@@ -484,7 +484,7 @@ func (c *ClientConnection) remoteIP() net.IP {
 // resolvePeer looks the connection up in the peer registry before the greeting: an enabled
 // peer without a login whose hosts hold this address may feed at once. Peers with a login
 // become peer connections in handleAuthInfo. It returns false when the matched peer already
-// has max_conns inbound connections: the caller refuses the connection.
+// has -peer-maxconns-in inbound connections: the caller refuses the connection.
 func (c *ClientConnection) resolvePeer() bool {
 	if c.server == nil || c.peer != nil {
 		return true
