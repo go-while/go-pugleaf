@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
 # WorktreeRemove hook: remove a worktree created by worktree-create.sh only if the agent
 # left no work in it (no uncommitted changes, no new commits). Otherwise exit 1 so
-# Claude Code keeps it on disk; the user cleans up /tank0/claude/trees.
+# Claude Code keeps it on disk; the user cleans up /claude/trees.
 # Input (stdin JSON): {"worktree_path": "...", ...}
 set -euo pipefail
 
 input=$(cat)
 path=$(jq -r '.worktree_path // empty' <<<"$input")
-root=${CLAUDE_TREES_ROOT:-/tank0/claude/trees}
+root=${CLAUDE_TREES_ROOT:-/claude/trees}
 
 case "$path" in
 	"$root"/*) ;;

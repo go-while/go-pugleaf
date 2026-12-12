@@ -547,7 +547,12 @@ func mountDisc(image string, opts *runOptions) (fs.FS, func(), error) {
 			log.Printf("[MBOX-IMPORT] file=%q: removing the mount point %q: %v", image, dir, err)
 		}
 	}
-	cmd := exec.Command(prog, image, dir)
+	abs, err := filepath.Abs(image) // an image named "-x.iso" is no option to the mount tool
+	if err != nil {
+		release()
+		return nil, nil, err
+	}
+	cmd := exec.Command(prog, abs, dir)
 	var out bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &out, &out
 	cmd.WaitDelay = discMountTimeout

@@ -47,6 +47,7 @@ var (
 	plaintextAuth       string
 	readAuth            bool
 	enforceUserMaxConns bool
+	peerMaxConnsIn      int
 	maxArtSize          int
 	local430TTL         time.Duration
 	xrefMode            string
@@ -77,6 +78,7 @@ func main() {
 	flag.StringVar(&plaintextAuth, "plaintextauth", "accept", "AUTHINFO on connections without TLS: accept (not advertised), advertise or refuse (483)")
 	flag.BoolVar(&readAuth, "readauth", false, "require AUTHINFO before reader commands (GROUP, ARTICLE, XOVER, ...)")
 	flag.BoolVar(&enforceUserMaxConns, "enforce-user-maxconns", false, "limit authenticated connections per NNTP user to its maxconns value")
+	flag.IntVar(&peerMaxConnsIn, "peer-maxconns-in", 8, "inbound connections allowed per peer, every established connection counts (0 = unlimited)")
 	flag.IntVar(&maxArtSize, "maxartsize", 0, "maximum article size in bytes; 0 = the admin setting \"Article Size Limit\" (web CFG, read live), else 262144; a peer's own limit (in_max_size) wins for its feed")
 	flag.DurationVar(&local430TTL, "local430ttl", nntp.DefaultLocal430TTL, "how long a message-id that answered 430 is answered from the negative cache without a new lookup")
 	flag.StringVar(&xrefMode, "xref", "partial", "Xref: header: off (none), partial (serving group only, no lookups) or full (all groups from the history index, one lookup per served article or per range chunk, see -xref-batched-lookup)")
@@ -231,6 +233,7 @@ func main() {
 	nntpServer.PlaintextAuth = plaintextPolicy
 	nntpServer.ReadRequiresAuth = readAuth
 	nntpServer.EnforceUserMaxConns = enforceUserMaxConns
+	nntpServer.SetPeerMaxConnsIn(peerMaxConnsIn)
 	nntpServer.SetLocal430TTL(local430TTL)
 	nntpServer.SetXrefMode(xref)
 	nntpServer.SetXrefBatchedLookup(xrefBatchedLookup)

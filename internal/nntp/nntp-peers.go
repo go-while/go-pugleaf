@@ -483,15 +483,68 @@ func (c *ClientConnection) remoteIP() net.IP {
 
 // resolvePeer looks the connection up in the peer registry before the greeting: an enabled
 // peer without a login whose hosts hold this address may feed at once. Peers with a login
-// become peer connections in handleAuthInfo.
-func (c *ClientConnection) resolvePeer() {
+// become peer connections in handleAuthInfo. It returns false when the matched peer already
+// has -peer-maxconns-in inbound connections: the caller refuses the connection.
+func (c *ClientConnection) resolvePeer() bool {
 	if c.server == nil || c.peer != nil {
-		return
+		return true
 	}
 	if p := c.server.Peers.MatchIP(c.remoteIP()); p != nil {
+		if !c.takePeerSlot(p) {
+			log.Printf("[NNTP-PEER] %s refused: peer %q is at its inbound connection limit", c.conn.RemoteAddr(), p.Name)
+			return false
+		}
 		c.peer = p
 		log.Printf("[NNTP-PEER] %s may feed as peer %q (matched by address)", c.conn.RemoteAddr(), p.Name)
 	}
+	return true
+}
+
+// SetPeerMaxConnsIn sets how many inbound connections one peer may hold at once (address
+// match or peer login, every established connection counts; 0 = unlimited). It is separate
+// from peers.max_conns, which only limits our outgoing feed (the user, 2026-12-11).
+func (s *NNTPServer) SetPeerMaxConnsIn(n int) {
+	s.connsMu.Lock()
+	s.peerMaxConnsIn = n
+	s.connsMu.Unlock()
+}
+
+// takePeerSlot counts this connection as an inbound connection of peer p and reports false
+// when p already has peerMaxConnsIn of them (0: unlimited). A connection holds at most one
+// slot: one of another peer is given back first. releasePeerSlot gives it back at the end.
+func (c *ClientConnection) takePeerSlot(p *models.Peer) bool {
+	if c.peerSlot != nil && c.peerSlot.ID == p.ID {
+		return true
+	}
+	c.releasePeerSlot()
+	s := c.server
+	s.connsMu.Lock()
+	defer s.connsMu.Unlock()
+	if s.peerConns == nil {
+		s.peerConns = make(map[int64]int)
+	}
+	if s.peerMaxConnsIn > 0 && s.peerConns[p.ID] >= s.peerMaxConnsIn {
+		return false
+	}
+	s.peerConns[p.ID]++
+	c.peerSlot = p
+	return true
+}
+
+// releasePeerSlot gives back the slot taken by takePeerSlot, if any.
+func (c *ClientConnection) releasePeerSlot() {
+	if c.peerSlot == nil || c.server == nil {
+		return
+	}
+	s := c.server
+	s.connsMu.Lock()
+	if n := s.peerConns[c.peerSlot.ID]; n > 1 {
+		s.peerConns[c.peerSlot.ID] = n - 1
+	} else {
+		delete(s.peerConns, c.peerSlot.ID)
+	}
+	s.connsMu.Unlock()
+	c.peerSlot = nil
 }
 
 // peerName is the matched peer's name, "" on a connection that is no peer (for log lines).
@@ -819,10 +872,11 @@ func pathKeyword(component string) bool {
 // rememberReject records messageID as permanently refused by this layer, so the peer stops
 // offering it (plan nntp-peering; the history index keeps it for HistoryRejectDays). It is
 // called for the refusals the NNTP layer decides on its own: the Path loop, the peer's
-// in_patterns, an article over MaxArticleBytes, an unparsable article and a Message-ID that
-// does not match the command. Not for the refusals the processor decides (it remembers
-// those itself), not for temporary failures (436/431/400) and not for a duplicate (history
-// already knows the id). messageID is always a valid message-id at the call sites.
+// in_patterns and an article over MaxArticleBytes. Not for an unparsable article or a
+// Message-ID that does not match the command (the id may belong to a good article the peer
+// did not send), not for the refusals the processor decides (it remembers those itself),
+// not for temporary failures (436/431/400) and not for a duplicate (history already knows
+// the id). messageID is always a valid message-id at the call sites.
 func (c *ClientConnection) rememberReject(messageID string) {
 	if c.server == nil || c.server.Processor == nil || messageID == "" {
 		return

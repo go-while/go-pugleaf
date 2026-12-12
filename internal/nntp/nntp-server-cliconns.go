@@ -28,6 +28,7 @@ type ClientConnection struct {
 	authUsername   string           // Username from AUTHINFO USER command
 	peer           *models.Peer     // the peer of a peer connection (plan nntp-peering), else nil
 	peerLoggedIn   bool             // a peer login succeeded on this connection (AUTHINFO is done)
+	peerSlot       *models.Peer     // the peer whose inbound connection slot this connection holds (takePeerSlot)
 	currentGroup   string
 	currentFirst   int64
 	currentLast    int64
@@ -68,10 +69,15 @@ func (c *ClientConnection) Handle() error {
 	// The peer statistics of this connection end with it (plan peering-stats): Closed
 	// reports the totals of this one connection, or nothing when it never counted.
 	defer c.peerStatsClose()
+	defer c.releasePeerSlot()
 
 	// A peer without a login is recognised by its address before the greeting (plan
-	// nntp-peering); peers with a login follow in handleAuthInfo.
-	c.resolvePeer()
+	// nntp-peering); peers with a login follow in handleAuthInfo. A peer over its
+	// inbound limit (-peer-maxconns-in) gets a 400 greeting and the close, like the server's connection limit.
+	if !c.resolvePeer() {
+		_ = c.sendResponse(400, "Too many connections for this peer, try again later")
+		return nil
+	}
 	c.peerStatsPeer()
 
 	// Send welcome message

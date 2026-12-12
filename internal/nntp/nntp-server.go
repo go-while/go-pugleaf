@@ -131,12 +131,14 @@ type NNTPServer struct {
 	recentArrivals *RecentArrivals
 
 	// Open client connections: Stop closes them and waits for their handlers.
-	connsMu   sync.Mutex
-	conns     map[net.Conn]struct{}
-	userConns map[int]int // authenticated connections per NNTP user id (EnforceUserMaxConns)
-	stopping  bool        // set by Stop under connsMu; trackConn refuses connections from then on
-	handlers  sync.WaitGroup
-	rejectSem chan struct{} // bounds the goroutines sending the MaxConns 400 greeting
+	connsMu        sync.Mutex
+	conns          map[net.Conn]struct{}
+	userConns      map[int]int   // authenticated connections per NNTP user id (EnforceUserMaxConns)
+	peerConns      map[int64]int // inbound connections per peer id (peerMaxConnsIn, takePeerSlot)
+	peerMaxConnsIn int           // inbound connections allowed per peer (0 = unlimited; SetPeerMaxConnsIn)
+	stopping       bool          // set by Stop under connsMu; trackConn refuses connections from then on
+	handlers       sync.WaitGroup
+	rejectSem      chan struct{} // bounds the goroutines sending the MaxConns 400 greeting
 
 	// Per-server timing. Zero delay means no sleep; IdleTimeout <= 0 falls back
 	// to DefaultNNTPcliconnTimeout. Per-server (not package vars) so tests don't race.

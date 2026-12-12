@@ -34,7 +34,7 @@ import (
 	9. **`helpPage.go`** - Help page handler
 	10. **`sectionsPage.go`** - All section-related page handlers
 	11. **`threadPage.go`** - Single thread flat view handler
-	12. **`threadTreePage.go`** - Thread tree view handlers and API
+	12. **`threadTreePage.go`** - Thread tree view redirects
 
 	### **API File:**
 	13. **`apiHandlers.go`** - All REST API endpoints that return JSON

@@ -4,6 +4,7 @@ package web
 import (
 	"log"
 	"net/http"
+	"net/url"
 	"sort"
 	"strconv"
 	"strings"
@@ -131,6 +132,14 @@ func (s *WebServer) adminUpdateHierarchies(c *Context) {
 	c.Redirect(http.StatusSeeOther, "/admin?tab=settings")
 }
 
+// hierarchyURL returns /hierarchy/ plus the path-escaped segments (breadcrumb and "Up" links).
+func hierarchyURL(segs ...string) string {
+	for i, seg := range segs {
+		segs[i] = url.PathEscape(seg)
+	}
+	return "/hierarchy/" + strings.Join(segs, "/")
+}
+
 // hierarchyTreePage displays a hierarchical tree view for browsing newsgroups
 func (s *WebServer) hierarchyTreePage(c *Context) {
 	hierarchyName := c.Param("hierarchy")
@@ -160,7 +169,7 @@ func (s *WebServer) hierarchyTreePage(c *Context) {
 
 	// Build breadcrumbs
 	breadcrumbs := []HierarchyBreadcrumb{
-		{Name: hierarchyName, Path: "/hierarchy/" + hierarchyName, IsLast: path == ""},
+		{Name: hierarchyName, Path: hierarchyURL(hierarchyName), IsLast: path == ""},
 	}
 
 	if path != "" {
@@ -172,7 +181,7 @@ func (s *WebServer) hierarchyTreePage(c *Context) {
 			isLast := i == len(parts)-1
 			breadcrumbs = append(breadcrumbs, HierarchyBreadcrumb{
 				Name:   part,
-				Path:   "/hierarchy/" + hierarchyName + "/" + strings.Join(pathParts, "/"),
+				Path:   hierarchyURL(append([]string{hierarchyName}, pathParts...)...),
 				IsLast: isLast,
 			})
 		}
@@ -183,9 +192,9 @@ func (s *WebServer) hierarchyTreePage(c *Context) {
 	if path != "" {
 		parts := strings.Split(path, "/")
 		if len(parts) > 1 {
-			parentPath = "/hierarchy/" + hierarchyName + "/" + strings.Join(parts[:len(parts)-1], "/")
+			parentPath = hierarchyURL(append([]string{hierarchyName}, parts[:len(parts)-1]...)...)
 		} else {
-			parentPath = "/hierarchy/" + hierarchyName
+			parentPath = hierarchyURL(hierarchyName)
 		}
 	} else if hierarchyName != "" {
 		parentPath = "/hierarchies"

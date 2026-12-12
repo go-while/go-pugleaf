@@ -198,10 +198,12 @@ func e2eMain(m *testing.M) int {
 
 	// Only a peer may feed (plan nntp-peering): one peer that may feed from 127.0.0.1
 	// without a login, with the Path token the test articles write, so the IHAVE,
-	// TAKETHIS, CHECK and MODE STREAM tests below run as a real peer would.
+	// TAKETHIS, CHECK and MODE STREAM tests below run as a real peer would. Every connection
+	// of these tests counts against the server's per-peer inbound limit (-peer-maxconns-in,
+	// default 8); MaxConns below limits outgoing connections only.
 	if _, err := db.InsertPeer(&models.Peer{
 		Name: "e2e-peer", PathToken: e2ePeerPathToken, Hosts: "127.0.0.1",
-		InPatterns: "*", MaxConns: 4, Enabled: true,
+		InPatterns: "*", MaxConns: 64, Enabled: true,
 	}, ""); err != nil {
 		fmt.Fprintln(os.Stderr, "[E2E] InsertPeer:", err)
 		return e2eTeardown(2, keep, nil, nil)
@@ -1520,11 +1522,10 @@ func TestE2EGroupPolicy(t *testing.T) {
 		if code, line := post(t, newID(), g); code != 441 {
 			t.Fatalf("POST to moderated %s without Approved: %q, want 441", g, line)
 		}
-		id := newID()
-		if code, line := post(t, id, g, "Approved: x"); code != 240 {
-			t.Fatalf("POST to moderated %s with Approved: %q, want 240", g, line)
+		// no moderator role: a poster cannot approve its own article (H-07)
+		if code, line := post(t, newID(), g, "Approved: x"); code != 441 {
+			t.Fatalf("POST to moderated %s with Approved: %q, want 441", g, line)
 		}
-		e2eWaitStored(t, id, g)
 	})
 	t.Run("ihave-status-n", func(t *testing.T) {
 		g := e2eGroupWith(t, "policy", true, "n", 0)

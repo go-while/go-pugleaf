@@ -57,7 +57,7 @@
                     {{- if .IsAdmin}}
                     <li><a href="/admin"><i class="bi bi-tools" aria-hidden="true"></i>Admin</a></li>
                     {{- end}}
-                    <li><a href="/logout"><i class="bi bi-box-arrow-right" aria-hidden="true"></i>Log out</a></li>
+                    <li><form method="post" action="/logout"><button type="submit"><i class="bi bi-box-arrow-right" aria-hidden="true"></i>Log out</button></form></li>
                 </ul>
             </details>
             {{- else}}

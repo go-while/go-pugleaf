@@ -499,6 +499,10 @@ func (c *BackendConn) selectGroupLocked(groupName string) (gi *GroupInfo, code i
 	if err != nil {
 		return nil, code, fmt.Errorf("failed to parse last in GROUP '%s' response: %w", groupName, err)
 	}
+	if first < 0 || last < 0 || last > 1<<53 {
+		// Far above any real article number: range ends near MaxInt64 would wrap (batchEnd+1).
+		return nil, code, fmt.Errorf("GROUP '%s' response out of range: first=%d last=%d", groupName, first, last)
+	}
 
 	//log.Printf("Selected group '%s' with %d articles (range: %d-%d)", groupName, count, first, last)
 
@@ -965,6 +969,9 @@ func (c *BackendConn) checkAfterEmptyEnd(groupName string, start, end int64) err
 // request). Past it the batch ends where it would have ended without the continuations.
 var MaxXHdrReasks = 16
 
+// xhdrMsgIDMaxLine caps one reply line of a Message-ID XHDR (xhdrStreamedBatch).
+const xhdrMsgIDMaxLine = 4096
+
 // XHdrStreamedBatch performs XHDR command and streams results line by line through a channel
 func (c *BackendConn) XHdrStreamedBatch(groupName, field string, start, end int64, xhdrChan chan<- HeaderLine, shutdownChan <-chan struct{}) error {
 	_, err := c.xhdrStreamedBatch(groupName, field, start, end, xhdrChan, shutdownChan, false, nil)
@@ -1023,6 +1030,20 @@ func (c *BackendConn) xhdrStreamedBatch(groupName, field string, start, end int6
 		return highest, ErrOutOfRange
 	}
 	defer c.settleGroup(&err)
+	if c.dconn != nil && strings.EqualFold(field, "message-id") {
+		// A message-id has at most 250 octets: a reply line over 4 KiB fails with
+		// ErrResponseLineTooLong and the pool closes the connection. The cap stays on a
+		// failed connection; otherwise the configured one comes back.
+		prev := int(c.dconn.maxLine.Load())
+		if prev <= 0 || prev > xhdrMsgIDMaxLine {
+			c.dconn.setMaxLine(xhdrMsgIDMaxLine)
+		}
+		defer func() {
+			if !errors.Is(err, ErrResponseLineTooLong) {
+				c.dconn.setMaxLine(prev)
+			}
+		}()
+	}
 	c.lastUsed = time.Now()
 	//log.Printf("XHdrStreamed group '%s' field '%s' start=%d end=%d", groupName, field, start, end)
 
@@ -1591,7 +1612,8 @@ func (c *BackendConn) SendCheckMultiple(messageIDs []*string, readCHECKResponses
 // complete (RFC 5537 §3.6), rebuild it with ReconstructHeaders where it is
 // incomplete (web posts, rows without headers_json). An error means the
 // article must not be transferred; common.ErrRelayHeadersInvalid marks the
-// unsafe stored blocks the caller skips (the connection stays healthy).
+// unsafe stored blocks and the articles with a header (Path excepted) or body
+// line over 998 octets, which the caller skips (the connection stays healthy).
 func transferHeaders(article *models.Article, nntphostname *string, newsgroup string) ([]string, error) {
 	host := ""
 	if nntphostname != nil {
@@ -1607,6 +1629,11 @@ func transferHeaders(article *models.Article, nntphostname *string, newsgroup st
 	}
 	if err != nil {
 		return nil, err
+	}
+	// RFC 5322 §2.1.1: never send a line over 998 octets (the Path line excepted: it grows
+	// by our own identity); such an article is skipped like an unsafe stored block
+	if common.HasLongHeaderLine(headers) || common.HasLongBodyLine(nil, article.BodyText) {
+		return nil, fmt.Errorf("%w: line longer than %d octets", common.ErrRelayHeadersInvalid, common.MaxLineOctets)
 	}
 	return headers, nil
 }

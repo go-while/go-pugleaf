@@ -35,6 +35,9 @@
                   </label>
               </div>
               <button type="submit" class="pl-btn pl-btn-sm pl-btn-primary"><i class="bi bi-search" aria-hidden="true"></i>Search</button>
+              <select class="form-select form-select-sm w-auto" name="ng_size" onchange="this.form.submit()" aria-label="Newsgroups per page">
+                  {{range $n := ngPageSizes}}<option value="{{$n}}" {{if eq $n $.NewsgroupPagination.PageSize}}selected{{end}}>{{$n}} per page</option>{{end}}
+              </select>
               {{if .NewsgroupSearch}}
               <a href="/admin?tab=newsgroups" class="pl-btn pl-btn-sm">Clear</a>
               {{end}}
@@ -132,7 +135,7 @@
           </form>
       </div>
 
-      <div class="pl-table-wrap adm-scroll">
+      <div class="pl-table-wrap">
           <table class="pl-table">
               <thead>
                   <tr>

@@ -6,6 +6,7 @@ import (
 	"html/template"
 	"log"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -78,7 +79,7 @@ func (s *WebServer) adminPage(c *Context) {
 
 	// Get newsgroups with pagination and search
 	page := 1
-	pageSize := 50 // Static page size for newsgroups (cache efficiency)
+	pageSize := adminNewsgroupPageSize(c)
 	searchTerm := c.Query("search")
 	searchDescription := c.Query("search_description") == "on"
 
@@ -93,7 +94,7 @@ func (s *WebServer) adminPage(c *Context) {
 
 	if searchTerm != "" {
 		// Use search function with description option if search term provided
-		newsgroups, err = s.DB.SearchNewsgroupsWithOptions(searchTerm, 1000, 0, true, searchDescription) // High limit for admin
+		newsgroups, err = s.DB.SearchNewsgroupsWithOptions(searchTerm, pageSize, (page-1)*pageSize, true, searchDescription)
 		if errors.Is(err, database.ErrTooManyWildcards) {
 			s.renderError(c, http.StatusBadRequest, "Search Error", fmt.Sprintf("Use at most %d wildcards (* or %%) in a search.", database.MaxNewsgroupSearchWildcards))
 			return
@@ -107,18 +108,6 @@ func (s *WebServer) adminPage(c *Context) {
 		if err != nil {
 			s.renderError(c, http.StatusInternalServerError, "Database Error", "Failed to count search results")
 			return
-		}
-
-		// Apply manual pagination to search results
-		start := (page - 1) * pageSize
-		end := start + pageSize
-		if start >= len(newsgroups) {
-			newsgroups = []*models.Newsgroup{}
-		} else {
-			if end > len(newsgroups) {
-				end = len(newsgroups)
-			}
-			newsgroups = newsgroups[start:end]
 		}
 	} else {
 		// Use paginated function for normal listing
@@ -624,6 +613,7 @@ func (s *WebServer) adminPage(c *Context) {
 // adminTemplateFuncs are the template functions of the admin page. They hold no request state,
 // so the parsed set can be cached.
 var adminTemplateFuncs = template.FuncMap{
+	"ngPageSizes": func() []int { return adminNewsgroupPageSizes },
 	"since": func(t time.Time) int64 {
 		return int64(time.Since(t).Seconds())
 	},
@@ -653,4 +643,25 @@ var adminTemplateFiles = []string{
 	"admin_settings.html",
 	"admin_crons.html",
 	"admin_postqueue.html",
+}
+
+// adminNewsgroupPageSizes are the page sizes the admin newsgroups list offers.
+var adminNewsgroupPageSizes = []int{50, 100, 250, 500, 1000, 2500, 5000}
+
+// adminNewsgroupPageSize is the ng_size of the request, else the one remembered in the ng_size
+// cookie, else 50; a size from the request is remembered for the forms that redirect back.
+func adminNewsgroupPageSize(c *Context) int {
+	v, fromQuery := c.Query("ng_size"), true
+	if v == "" {
+		v, _ = c.Cookie("ng_size")
+		fromQuery = false
+	}
+	n, _ := strconv.Atoi(v)
+	if !slices.Contains(adminNewsgroupPageSizes, n) {
+		return 50
+	}
+	if fromQuery {
+		http.SetCookie(c.Writer, &http.Cookie{Name: "ng_size", Value: v, Path: "/admin", MaxAge: 365 * 24 * 3600, HttpOnly: true, SameSite: http.SameSiteLaxMode})
+	}
+	return n
 }

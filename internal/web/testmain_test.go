@@ -127,7 +127,7 @@ func w0Main(m *testing.M) int {
 	}
 	w0TestDB = db
 
-	// isAdmin treats user ID 1 as admin: give that ID to a plain user before any test runs.
+	// User ID 1 is a plain user (isAdmin once treated ID 1 as admin; TestGafWebUserOneNotAdmin).
 	if _, err := w0CreateUser("w0root", false); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		return 2

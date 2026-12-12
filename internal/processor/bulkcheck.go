@@ -21,10 +21,11 @@ type bulkChecked struct {
 
 // bulkArticleChecks runs the checks of ProcessArticle's bulk (fetcher, importer, post queue)
 // path that depend on the article alone, in ProcessArticle's order: a NUL octet in the body,
-// the header block in fetch mode, the Message-ID header, a Control header, the Newsgroups
-// header and its group count, Subject and From, and the date (unusable, or too far in the
-// future). Every error wraps common.ErrIntakeRejected with ProcessArticle's fixed reason, and
-// every one is a refusal ProcessArticle remembers (rememberBulkReject).
+// a body line over 998 octets, the header block in fetch mode, the Message-ID header, a
+// Control header, the Newsgroups header and its group count, Subject and From, and the date
+// (unusable, or too far in the future). Every error wraps common.ErrIntakeRejected with
+// ProcessArticle's fixed reason, and every one is a refusal ProcessArticle remembers
+// (rememberBulkReject).
 //
 // It changes neither the article nor the history, the message-id cache or a database: it
 // reads the MaxCrossPosts setting (which logs when that read fails; a processor without a
@@ -52,6 +53,12 @@ func (proc *Processor) bulkArticleChecks(article *models.Article, legacyNewsgrou
 	if intakeBodyHasNUL(article) {
 		logf("[INTAKE] article '%s' (bulk) rejected: article contains NUL", article.MessageID)
 		return res, rejected("article contains NUL")
+	}
+	// RFC 5322 §2.1.1: a body line over 998 octets refuses the article on every path (the
+	// header lines are checked by CheckHeaderBlockDefects below)
+	if common.HasLongBodyLine(article.NNTPbody, article.BodyText) {
+		logf("[INTAKE] article '%s' (bulk) rejected: body line longer than 998 octets", article.MessageID)
+		return res, common.ErrLineTooLong
 	}
 
 	// D12: fetch-mode header block check; malformed lines are dropped from the stored

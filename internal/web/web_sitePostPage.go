@@ -241,6 +241,10 @@ func (s *WebServer) sitePostSubmit(c *Context) {
 	if strings.ContainsRune(body, 0) {
 		errors = append(errors, "Message body contains invalid characters")
 	}
+	// the post queue's intake refuses a line over 998 octets (RFC 5322 §2.1.1): say so here
+	if common.HasLongBodyLine(nil, body) {
+		errors = append(errors, fmt.Sprintf("Message body has a line longer than %d bytes: please break it into shorter lines", common.MaxLineOctets))
+	}
 
 	abuseMail, err := s.DB.GetConfigValue(config.CFG_KEY_ABUSEMAIL)
 	if err != nil {
@@ -328,6 +332,10 @@ func (s *WebServer) sitePostSubmit(c *Context) {
 		// Validate that all newsgroups exist and are active
 		var validNewsgroups []string
 		for _, newsgroup := range newsgroups {
+			if common.IsReservedGroupName(newsgroup) {
+				errors = append(errors, fmt.Sprintf("Newsgroup '%s' does not allow posting.", newsgroup))
+				continue
+			}
 			ng, err := s.DB.GetNewsgroupByName(newsgroup)
 			if err != nil {
 				errors = append(errors, fmt.Sprintf("Newsgroup '%s' does not exist.", newsgroup))
@@ -343,6 +351,10 @@ func (s *WebServer) sitePostSubmit(c *Context) {
 			}
 			if ng.Status == "n" || ng.Status == "x" {
 				errors = append(errors, fmt.Sprintf("Newsgroup '%s' does not allow posting.", newsgroup))
+				continue
+			}
+			if ng.MaxArtSize > 0 && len(body) > ng.MaxArtSize {
+				errors = append(errors, fmt.Sprintf("Newsgroup '%s' takes messages of at most %d bytes.", newsgroup, ng.MaxArtSize))
 				continue
 			}
 			validNewsgroups = append(validNewsgroups, newsgroup)
@@ -556,7 +568,7 @@ var postMessageIDRe = regexp.MustCompile(`^<[\x21-\x3B\x3D\x3F-\x7E]{1,248}>$`)
 
 // validatePostHeaders rejects subject and reply message-id values that could inject header lines.
 func validatePostHeaders(subject, messageID string, isReply bool) error {
-	if strings.ContainsAny(subject, "\r\n\x00") {
+	if strings.ContainsFunc(subject, unicode.IsControl) { // CR, LF, NUL, TAB and every other control
 		return errors.New("Subject contains invalid characters")
 	}
 	if isReply && (len(messageID) > 250 || !postMessageIDRe.MatchString(messageID)) {

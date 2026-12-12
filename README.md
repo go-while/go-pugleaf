@@ -2,7 +2,7 @@
 
 **A modern NNTP server and web gateway for Usenet/NetNews built in Go**
 
-[![Go Version](https://img.shields.io/badge/Go-1.27.4+-blue.svg)](https://golang.org)
+[![Go Version](https://img.shields.io/badge/Go-1.27.5+-blue.svg)](https://golang.org)
 [![Development Status](https://img.shields.io/badge/Status-Testing-green.svg)](#development-status)
 [![License](https://img.shields.io/badge/License-GPL%20v2-blue.svg)](LICENSE)
 
@@ -19,7 +19,7 @@ go-pugleaf provides a complete newsgroup platform with:
 Read [BUGS.md](BUGS.md) first!
 
 ### Prerequisites
-- Go 1.27.4+ (for building from source; `go.mod` requires go 1.27.4, downloaded automatically with GOTOOLCHAIN=auto)
+- Go 1.27.5+ (for building from source; `go.mod` requires go 1.27.5, downloaded automatically with GOTOOLCHAIN=auto)
 - A C compiler (gcc): the SQLite driver uses cgo
 - Linux/Unix system (Windows support not tested)
 - At least 1-256GB RAM, 1-10000GB+ disk space
@@ -77,8 +77,9 @@ The webserver has no embedded NNTP server: its `-nntptcpport`, `-nntptlsport`, `
 
 **Step 3: Create admin account**
 
+- Create the admin with `usermgr -create -username <name> -email <mail> -admin` (see below);
+  a registered user is never admin by itself (user ID 1 has no special rights)
 - Open browser: http://localhost:11980
-- Register the first user account: user ID 1 is the admin (`usermgr -create ... -admin` works too)
 - Log in → account menu → Admin → Settings → User Registration → disable (secure your instance)
 
 ### Command Line Tool (usermgr)

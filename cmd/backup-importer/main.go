@@ -22,6 +22,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/go-while/go-pugleaf/internal/common"
 	"github.com/go-while/go-pugleaf/internal/database"
 	"github.com/go-while/go-pugleaf/internal/processor"
 )
@@ -240,9 +241,13 @@ func selected(name, groupsFlag string) bool {
 }
 
 // copyGroup copies the articles of one backup group the installed group does not have and
-// returns how many were copied (also into installed overview-only rows). A group without a backup database or without rows is skipped;
+// returns how many were copied (also into installed overview-only rows). A group with an invalid name, without a backup database or without rows is skipped;
 // a group the installed main database does not have is created.
 func copyGroup(db *database.Database, backupDir, name, desc string) (n int64, err error) {
+	if !common.IsValidGroupName(name) {
+		log.Printf("[BACKUP-IMPORT] '%s' skipped: invalid group name", name)
+		return 0, nil
+	}
 	file := database.GroupDBFile(backupDir, name)
 	if _, err := os.Stat(file); err != nil {
 		log.Printf("[BACKUP-IMPORT] '%s' skipped: no group database in the backup", name)
@@ -336,7 +341,12 @@ func readBatches(bdb *sql.DB, out chan<- [][]any, stop <-chan struct{}) error {
 			if err = rows.Scan(p...); err != nil {
 				break
 			}
-			last = v[0].(int64)
+			n, ok := v[0].(int64)
+			if !ok {
+				err = fmt.Errorf("article_num %v is not an integer", v[0])
+				break
+			}
+			last = n
 			batch = append(batch, v[1:])
 		}
 		if err == nil {

@@ -58,3 +58,4 @@ CLAUDE.local.md
 
 # backend credentials (user:pass per file)
 creds/
+/reports/

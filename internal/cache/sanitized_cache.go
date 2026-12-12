@@ -33,6 +33,7 @@ type SanitizedCache struct {
 	cache       map[string]*SanitizedArticle
 	mutex       sync.RWMutex
 	maxEntries  int           // Maximum number of articles (not fields!)
+	maxBytes    int64         // Maximum cachedSize; <= 0 means no byte limit
 	maxAge      time.Duration // Maximum age of entries
 	cleanupTick time.Duration // How often to run cleanup
 	stopCleanup chan bool
@@ -61,11 +62,16 @@ func (sc *SanitizedCache) GetCachedSizeHuman() string {
 	return fmt.Sprintf("%.2f MB", float64(size)/(1024.0*1024.0))
 }
 
+// SanitizedCacheMaxBytes is the byte limit of a new SanitizedCache: escaping can make a
+// cached article several times its stored size, so the entry count alone does not bound it.
+const SanitizedCacheMaxBytes = 512 << 20
+
 // NewSanitizedCache creates a new cache with specified limits
 func NewSanitizedCache(maxEntries int, maxAge time.Duration) *SanitizedCache {
 	sc := &SanitizedCache{
 		cache:       make(map[string]*SanitizedArticle),
 		maxEntries:  maxEntries,
+		maxBytes:    SanitizedCacheMaxBytes,
 		maxAge:      maxAge,
 		cleanupTick: 1 * time.Minute, // Cleanup every minute
 		stopCleanup: make(chan bool),
@@ -261,9 +267,7 @@ func (sc *SanitizedCache) SetArticle(messageID string, sanitizedFields map[strin
 	sc.cachedSize += sizeDiff
 	sc.countermux.Unlock()
 
-	if !exists {
-		sc.enforceLimitLocked()
-	}
+	sc.enforceLimitLocked() // also for an update: a new field can pass the byte limit
 	sc.mutex.Unlock()
 }
 
@@ -281,7 +285,6 @@ func (sc *SanitizedCache) BatchSetArticles(articles map[string]map[string]templa
 	var totalSizeDiff int64
 
 	// Process all articles in one lock cycle
-	added := false
 	sc.mutex.Lock()
 	for messageID, fields := range articles {
 		if !hasKnownField(fields) {
@@ -296,7 +299,6 @@ func (sc *SanitizedCache) BatchSetArticles(articles map[string]map[string]templa
 				LastUsed:  now,
 			}
 			sc.cache[messageID] = article
-			added = true
 		}
 
 		// Set fields for this article
@@ -309,9 +311,7 @@ func (sc *SanitizedCache) BatchSetArticles(articles map[string]map[string]templa
 	sc.countermux.Lock()
 	sc.cachedSize += totalSizeDiff
 	sc.countermux.Unlock()
-	if added {
-		sc.enforceLimitLocked()
-	}
+	sc.enforceLimitLocked()
 	sc.mutex.Unlock()
 }
 
@@ -371,25 +371,30 @@ func (sc *SanitizedCache) xxxhashMessageID(messageID string) string {
 	return messageID
 }
 
-// enforceLimitLocked bounds the cache to maxEntries articles (A-web-2).
-// Caller must hold sc.mutex (write lock). When the cache is over its limit,
-// the least recently used entries are evicted down to 90% of maxEntries so the
-// sort is not repeated on every insert. maxEntries <= 0 means unbounded.
+// enforceLimitLocked bounds the cache to maxEntries articles (A-web-2) and to
+// maxBytes. Caller must hold sc.mutex (write lock). When the cache is over a limit,
+// the least recently used entries are evicted down to 90% of that limit so the
+// sort is not repeated on every insert. maxEntries <= 0 means no entry limit,
+// maxBytes <= 0 no byte limit.
 func (sc *SanitizedCache) enforceLimitLocked() {
-	if sc.maxEntries <= 0 || len(sc.cache) <= sc.maxEntries {
-		return
+	n := 0
+	if sc.maxEntries > 0 && len(sc.cache) > sc.maxEntries {
+		n = len(sc.cache) - max(sc.maxEntries*9/10, 1)
 	}
-	target := sc.maxEntries * 9 / 10
-	if target < 1 {
-		target = 1
+	var freeBytes int64
+	sc.countermux.RLock()
+	if sc.maxBytes > 0 && sc.cachedSize > sc.maxBytes {
+		freeBytes = sc.cachedSize - sc.maxBytes*9/10
 	}
-	sc.evictOldest(len(sc.cache) - target)
+	sc.countermux.RUnlock()
+	sc.evictOldest(n, freeBytes)
 }
 
-// evictOldest removes the n least recently used entries in one pass over a
-// slice sorted by LastUsed. Caller must hold sc.mutex (write lock).
-func (sc *SanitizedCache) evictOldest(n int) {
-	if n <= 0 || len(sc.cache) == 0 {
+// evictOldest removes the least recently used entries, at least n of them and
+// at least freeBytes in size, in one pass over a slice sorted by LastUsed.
+// Caller must hold sc.mutex (write lock).
+func (sc *SanitizedCache) evictOldest(n int, freeBytes int64) {
+	if (n <= 0 && freeBytes <= 0) || len(sc.cache) == 0 {
 		return
 	}
 	type lruEntry struct {
@@ -406,11 +411,11 @@ func (sc *SanitizedCache) evictOldest(n int) {
 	sort.Slice(entries, func(i, j int) bool {
 		return entries[i].lastUsed.Before(entries[j].lastUsed)
 	})
-	if n > len(entries) {
-		n = len(entries)
-	}
 	var delsize int64
-	for _, e := range entries[:n] {
+	for i, e := range entries {
+		if i >= n && delsize >= freeBytes {
+			break
+		}
 		delete(sc.cache, e.key)
 		delsize += e.size
 	}
