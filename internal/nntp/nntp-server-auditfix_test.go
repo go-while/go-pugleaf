@@ -2,7 +2,7 @@ package nntp
 
 // Tests of the server fixes from the Gemini audit (2026-12-11): the crosspost cap before
 // any group name is interned (H-06) and the per-peer inbound connection limit
-// (peerMaxConnsIn). Identifiers use the afx / TestAfx prefix.
+// (peers.max_conns_in). Identifiers use the afx / TestAfx prefix.
 
 import (
 	"fmt"
@@ -50,14 +50,14 @@ func afxAccepted(c *client.Conn) bool {
 	return err == nil && (code == 200 || code == 201)
 }
 
-// TestAfxPeerMaxConnsByAddress: a peer matched by its address gets at most peerMaxConnsIn
+// TestAfxPeerMaxConnsByAddress: a peer matched by its address gets at most max_conns_in
 // inbound connections; the next one gets a 400 greeting, and a slot is free again once a
 // connection ends.
 func TestAfxPeerMaxConnsByAddress(t *testing.T) {
 	p := hPeerSpec("127.0.0.1", "")
 	p.MaxConns = 1 // outgoing only: must not limit inbound
+	p.MaxConnsIn = 2
 	hs := newTestServer(t, hServerOpts{Peers: hPeers(p)})
-	hs.S.SetPeerMaxConnsIn(2)
 	c1 := hs.dial(t)
 	c2 := hs.dial(t)
 	if !afxAccepted(c1) || !afxAccepted(c2) {
@@ -68,7 +68,7 @@ func TestAfxPeerMaxConnsByAddress(t *testing.T) {
 		t.Fatalf("third connection closed without a status line: %v", err)
 	}
 	if code, perr := client.ParseCode(c3.Greeting); perr != nil || code != 400 {
-		t.Fatalf("third connection of a peer with peerMaxConnsIn 2: greeting %q, want 400", c3.Greeting)
+		t.Fatalf("third connection of a peer with max_conns_in 2: greeting %q, want 400", c3.Greeting)
 	}
 	c3.Close()
 
@@ -91,12 +91,25 @@ func TestAfxPeerMaxConnsByAddress(t *testing.T) {
 	}
 }
 
-// TestAfxPeerMaxConnsByLogin: a peer login over peerMaxConnsIn is answered with 400
-// and the connection is closed.
+// TestAfxPeerMaxConnsInZero: max_conns_in 0 sets no inbound limit.
+func TestAfxPeerMaxConnsInZero(t *testing.T) {
+	p := hPeerSpec("127.0.0.1", "")
+	p.MaxConnsIn = 0
+	hs := newTestServer(t, hServerOpts{Peers: hPeers(p)})
+	for i := 0; i < 3; i++ {
+		if c := hs.dial(t); !afxAccepted(c) {
+			t.Fatalf("connection %d of a peer with max_conns_in 0: greeting %q, want 200/201", i+1, c.Greeting)
+		}
+	}
+}
+
+// TestAfxPeerMaxConnsByLogin: a peer login over the peer's stored max_conns_in (read by
+// AuthenticatePeer) is answered with 400 and the connection is closed.
 func TestAfxPeerMaxConnsByLogin(t *testing.T) {
 	db := hTestDB(t)
 	p := hPeerSpec("", "")
 	p.InUsername = p.Name + "in"
+	p.MaxConnsIn = 1
 	pass := "pw-" + p.Name
 	id, err := db.InsertPeer(p, pass)
 	if err != nil {
@@ -104,7 +117,6 @@ func TestAfxPeerMaxConnsByLogin(t *testing.T) {
 	}
 	p.ID = id
 	hs := newTestServer(t, hServerOpts{Peers: NewPeerRegistry(&hPeerStore{peers: []*models.Peer{p}, db: db})})
-	hs.S.SetPeerMaxConnsIn(1)
 
 	login := func(c *client.Conn) (int, string) {
 		code, line := c.Cmd("AUTHINFO USER %s", p.InUsername)
@@ -119,7 +131,7 @@ func TestAfxPeerMaxConnsByLogin(t *testing.T) {
 	}
 	c2 := hs.dial(t)
 	if code, line := login(c2); code != 400 {
-		t.Fatalf("second peer login with peerMaxConnsIn 1: %q, want 400", line)
+		t.Fatalf("second peer login with max_conns_in 1: %q, want 400", line)
 	}
 	if code, line, err := c2.TryCmd("MODE READER"); err == nil {
 		t.Fatalf("connection still open after the 400: %d %q", code, line)

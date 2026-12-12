@@ -618,6 +618,7 @@ type Peer struct {
 	OutPatterns    string    `json:"out_patterns" db:"out_patterns"` // wildmat list we send
 	OutFlags       string    `json:"out_flags" db:"out_flags"`       // INN newsfeeds flag subset
 	MaxConns       int       `json:"max_conns" db:"max_conns"`       // outgoing connections
+	MaxConnsIn     int       `json:"max_conns_in" db:"max_conns_in"` // inbound connections (0 = unlimited)
 	Enabled        bool      `json:"enabled" db:"enabled"`
 	Notes          string    `json:"notes" db:"notes"`
 	CreatedAt      time.Time `json:"created_at" db:"created_at"`

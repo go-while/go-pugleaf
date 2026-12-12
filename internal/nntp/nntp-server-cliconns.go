@@ -73,7 +73,7 @@ func (c *ClientConnection) Handle() error {
 
 	// A peer without a login is recognised by its address before the greeting (plan
 	// nntp-peering); peers with a login follow in handleAuthInfo. A peer over its
-	// inbound limit (-peer-maxconns-in) gets a 400 greeting and the close, like the server's connection limit.
+	// inbound limit (peers.max_conns_in) gets a 400 greeting and the close, like the server's connection limit.
 	if !c.resolvePeer() {
 		_ = c.sendResponse(400, "Too many connections for this peer, try again later")
 		return nil

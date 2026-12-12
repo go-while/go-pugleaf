@@ -272,6 +272,11 @@
                         </select>
                         <div class="form-text">Both: any header or body line over 998 octets refuses the article (Path excepted). relay: a bare CR/LF in a header is stored verbatim and logged. strict: exactly &ldquo;: &rdquo; and a non-empty value. NUL, missing or duplicate core headers, a bad Message-ID and an unparseable Date are refused either way.</div>
                       </div>
+                      <div>
+                        <label class="form-label" for="pe{{.ID}}-connsin">Max connections in (0..64)</label>
+                        <input type="number" class="form-control form-control-sm" id="pe{{.ID}}-connsin" name="max_conns_in" value="{{.MaxConnsIn}}" min="0" max="64">
+                        <div class="form-text">Inbound connections from this peer, every open connection counts, 0 = unlimited.</div>
+                      </div>
                     </div>
                     <h4 class="h6 border-bottom pb-1 mb-0">Outgoing (we feed the peer)</h4>
                     <div class="adm-form-grid">
@@ -294,7 +299,7 @@
                         <label class="form-check-label" for="pe{{.ID}}-outtls">TLS</label>
                       </div>
                       <div>
-                        <label class="form-label" for="pe{{.ID}}-conns">Max connections (1..64)</label>
+                        <label class="form-label" for="pe{{.ID}}-conns">Max connections out (1..64)</label>
                         <input type="number" class="form-control form-control-sm" id="pe{{.ID}}-conns" name="max_conns" value="{{.MaxConns}}" min="1" max="64">
                       </div>
                       <div>
@@ -409,6 +414,11 @@
             </select>
             <div class="form-text">relay keeps what another server accepted (no 998 limit, bare CR/LF stored verbatim); strict applies the POST rules.</div>
           </div>
+          <div>
+            <label class="form-label" for="new_peer_connsin">Max connections in (0..64)</label>
+            <input type="number" class="form-control form-control-sm" id="new_peer_connsin" name="max_conns_in" value="{{.DefaultMaxConnsIn}}" min="0" max="64">
+            <div class="form-text">Inbound connections from this peer, every open connection counts, 0 = unlimited.</div>
+          </div>
         </div>
         <h3 class="h6 border-bottom pb-1 mb-0">Outgoing (we feed the peer)</h3>
         <div class="adm-form-grid">
@@ -431,7 +441,7 @@
             <label class="form-check-label" for="new_peer_outtls">TLS</label>
           </div>
           <div>
-            <label class="form-label" for="new_peer_conns">Max connections (1..64)</label>
+            <label class="form-label" for="new_peer_conns">Max connections out (1..64)</label>
             <input type="number" class="form-control form-control-sm" id="new_peer_conns" name="max_conns" value="{{.DefaultMaxConns}}" min="1" max="64">
           </div>
           <div>
