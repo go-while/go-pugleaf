@@ -116,8 +116,8 @@ func NewPeerRegistry(store PeerStore) *PeerRegistry {
 	}
 }
 
-// Invalidate drops the cached peer list, so the next match reads the table again. The admin
-// UI calls it after an edit; without it the edit applies within peerListTTL anyway.
+// Invalidate drops the cached peer list, so the next match reads the table again. Nothing
+// calls it yet (the web admin runs in another process); an edit applies within peerListTTL.
 func (r *PeerRegistry) Invalidate() {
 	if r == nil {
 		return
