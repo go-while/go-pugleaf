@@ -241,7 +241,8 @@ func (s *WebServer) sitePostSubmit(c *Context) {
 	if strings.ContainsRune(body, 0) {
 		errors = append(errors, "Message body contains invalid characters")
 	}
-	// the post queue's intake refuses a line over 998 octets (RFC 5322 §2.1.1): say so here
+	// a line over 998 octets (RFC 5322 §2.1.1) is refused here: the post queue's bulk intake
+	// no longer checks it, and the feed to peers would skip the article
 	if common.HasLongBodyLine(nil, body) {
 		errors = append(errors, fmt.Sprintf("Message body has a line longer than %d bytes: please break it into shorter lines", common.MaxLineOctets))
 	}

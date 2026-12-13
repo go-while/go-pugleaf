@@ -412,7 +412,7 @@
               <option value="relay" selected>relay (innd, default)</option>
               <option value="strict">strict (nnrpd, like POST)</option>
             </select>
-            <div class="form-text">relay keeps what another server accepted (no 998 limit, bare CR/LF stored verbatim); strict applies the POST rules.</div>
+            <div class="form-text">relay keeps what another server accepted (bare CR/LF stored verbatim); strict applies the POST rules. Both refuse a line over 998 octets.</div>
           </div>
           <div>
             <label class="form-label" for="new_peer_connsin">Max connections in (0..64)</label>

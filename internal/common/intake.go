@@ -55,8 +55,9 @@ const (
 
 // MaxLineOctets is the longest article line RFC 5322 §2.1.1 allows, without CRLF. A header
 // line (the Path field and its continuation lines excepted: the Path grows by our own
-// identity) or a body line longer than this refuses the article on every intake path and
-// makes a stored article unsendable; it is never truncated or split.
+// identity) or a body line longer than this refuses the article on POST and peer intake
+// (the bulk path of the fetcher and the importers takes it, go-while 2026-12-13) and makes a
+// stored article unsendable to peers; it is never truncated or split.
 const MaxLineOctets = 998
 
 // ErrLineTooLong is the intake refusal of an article with a line longer than MaxLineOctets.
@@ -301,8 +302,9 @@ func ParseNewsgroups(value string) ([]string, error) {
 	return names, nil
 }
 
-// HeaderBlockMode selects the rules of CheckHeaderBlock. Every mode refuses a line longer
-// than MaxLineOctets, the Path field excepted (rule 5 of CheckHeaderBlockDefects).
+// HeaderBlockMode selects the rules of CheckHeaderBlock. Strict and relay mode refuse a line
+// longer than MaxLineOctets, the Path field excepted; fetch mode has no line limit (rule 5 of
+// CheckHeaderBlockDefects).
 type HeaderBlockMode int
 
 const (
@@ -314,7 +316,7 @@ const (
 	// HeaderBlockFetch is used for fetched and imported articles (the bulk path): NUL and
 	// duplicate core headers reject, malformed lines are dropped (normalized), and a bare
 	// CR or LF is kept verbatim and counted (decision 2026-11-11, "Fetch = relay rules";
-	// the NUL of a fetched body is refused by the caller).
+	// the NUL of a fetched body is refused by the caller). No line length limit.
 	HeaderBlockFetch
 	// HeaderBlockRelay mirrors innd (INN): a peer whose header_check is "relay" (the
 	// default), so a relaying agent does not lose articles another server accepted. A bare
