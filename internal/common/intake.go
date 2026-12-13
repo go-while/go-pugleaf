@@ -369,8 +369,10 @@ func CheckHeaderBlock(lines []string, mode HeaderBlockMode) ([]string, error) {
 //  4. a second copy (case-insensitive name) of Date, From, Message-ID, Newsgroups, Path,
 //     Subject rejects in every mode; strict and relay mode also reject a second References,
 //     Injection-Date, Injection-Info, Xref, Control, Supersedes or Approved.
-//  5. every mode: a line longer than MaxLineOctets (998) rejects with ErrLineTooLong, except
-//     the Path field line and its continuation lines. The server prepends its own Path
+//  5. strict and relay mode: a line longer than MaxLineOctets (998) rejects with
+//     ErrLineTooLong, except the Path field line and its continuation lines. Fetch mode has
+//     no length limit (go-while 2026-12-13: old archives hold long lines; the feed to peers
+//     skips such articles). The server prepends its own Path
 //     identity (feedPath on the feed path, injectProtoArticle on POST) before intake sees
 //     the block, so that length is not the sender's doing.
 //
@@ -387,6 +389,7 @@ func CheckHeaderBlockDefects(lines []string, mode HeaderBlockMode) ([]string, He
 	}
 	strict := mode == HeaderBlockStrict
 	dropsBadLines := mode == HeaderBlockFetch
+	lengthLimit := mode != HeaderBlockFetch // rule 5
 	unique := intakeStrictUniqueHeaders
 	if mode == HeaderBlockFetch {
 		unique = intakeFetchUniqueHeaders
@@ -440,7 +443,7 @@ func CheckHeaderBlockDefects(lines []string, mode HeaderBlockMode) ([]string, He
 		// rule 2
 		if line != "" && (line[0] == ' ' || line[0] == '\t') {
 			// rule 5 (a continuation of the Path field is exempt, see below)
-			if !inPathField && len(line) > MaxLineOctets {
+			if lengthLimit && !inPathField && len(line) > MaxLineOctets {
 				return nil, HeaderDefects{}, ErrLineTooLong
 			}
 			if !havePrevField || strings.Trim(line, " \t") == "" {
@@ -457,7 +460,7 @@ func CheckHeaderBlockDefects(lines []string, mode HeaderBlockMode) ([]string, He
 		colon := strings.IndexByte(line, ':')
 		if colon <= 0 || !validFieldName(line[:colon]) || !validColonSpacing(line, colon, mode) {
 			// rule 5 for a line that is no field line at all
-			if len(line) > MaxLineOctets {
+			if lengthLimit && len(line) > MaxLineOctets {
 				return nil, HeaderDefects{}, ErrLineTooLong
 			}
 			if !dropsBadLines {
@@ -473,7 +476,7 @@ func CheckHeaderBlockDefects(lines []string, mode HeaderBlockMode) ([]string, He
 		// rule 5: the Path line carries the identity this server prepended, so its length
 		// is never the sender's doing (plan e2e-gap-tests, review item 8)
 		inPathField = lname == "path"
-		if !inPathField && len(line) > MaxLineOctets {
+		if lengthLimit && !inPathField && len(line) > MaxLineOctets {
 			return nil, HeaderDefects{}, ErrLineTooLong
 		}
 		if _, ok := unique[lname]; ok {
