@@ -201,6 +201,26 @@
                         </td>
                     </tr>
 
+                    <!-- Path cluster (INN pathcluster) -->
+                    <tr>
+                        <td>
+                            <strong><i class="bi bi-diagram-3 me-1" aria-hidden="true"></i>Path cluster:</strong>
+                            <code>{{if .PathCluster}}{{.PathCluster}}{{else}}off{{end}}</code>
+                            <div class="adm-help">A Path identity written left of ours on intake ("&lt;cluster&gt;!&lt;hostname&gt;!"), once, like INN's pathcluster (empty = off; the NNTP server and the fetcher pick a change up within 5 minutes)</div>
+                        </td>
+                        <td>
+                            <form action="/admin/settings" method="post" class="adm-inline">
+                                <input type="hidden" name="setting" value="{{.FormFieldPathCluster}}">
+                                <input type="text" class="form-control form-control-sm" name="{{.FormFieldPathCluster}}"
+                                        placeholder="off"
+                                        value="{{.PathCluster}}" aria-label="Path cluster">
+                                <button type="submit" class="pl-btn pl-btn-sm" title="Save" aria-label="Save Path cluster">
+                                    <i class="bi bi-check-lg" aria-hidden="true"></i>
+                                </button>
+                            </form>
+                        </td>
+                    </tr>
+
                     <!-- Reverse Proxy Setting -->
                     <tr>
                         <td>
