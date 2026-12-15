@@ -4,8 +4,6 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
-	"os"
-	"path/filepath"
 	"strings"
 	"time"
 
@@ -63,16 +61,8 @@ type historyRemover interface {
 }
 
 func trimGroupHistory(db *database.Database, groupName string, hist historyRemover, stop <-chan struct{}) error {
-	// GetGroupDB would create a database for an unused group.
-	path := filepath.Join(db.GetDataDir(), "db", database.MD5Hash(groupName), database.SanitizeGroupName(groupName)+".db")
-	if _, err := os.Stat(path); err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return nil
-		}
-		return err
-	}
-	groupDB, err := db.GetGroupDB(groupName)
-	if err != nil {
+	groupDB, err := existingGroupDB(db, groupName)
+	if err != nil || groupDB == nil {
 		return err
 	}
 	defer groupDB.Return()
