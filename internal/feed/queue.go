@@ -138,6 +138,9 @@ func Open(path string) (*SQLiteQueue, error) {
 			return nil, queueCloseErr(db, fmt.Errorf("feed queue %s schema: %w", path, err))
 		}
 	}
+	if err := queueMigrate(db); err != nil {
+		return nil, queueCloseErr(db, fmt.Errorf("feed queue %s migrate: %w", path, err))
+	}
 	log.Printf("[FEED] queue db=%q", path)
 	q := &SQLiteQueue{path: path, giveUp: DefaultGiveUpAge, now: time.Now}
 	q.db.Store(db)
@@ -166,6 +169,27 @@ func OpenReadOnly(path string) (*SQLiteQueue, error) {
 	q := &SQLiteQueue{path: path, giveUp: DefaultGiveUpAge, now: time.Now}
 	q.db.Store(db)
 	return q, nil
+}
+
+// queueMigrate brings the schema to PRAGMA user_version 1: feed_queue.released (plan
+// peer-fallback-feed) marks a row that a failed connection put back without offering it, so a
+// standby may take it before its backoff runs out (ClaimAny). One immediate transaction, so two
+// processes opening the file at once do not both add the column.
+func queueMigrate(db *sql.DB) error {
+	return database.RetryableTransactionExec(db, func(tx *sql.Tx) error {
+		var ver int
+		if err := tx.QueryRow("PRAGMA user_version").Scan(&ver); err != nil {
+			return err
+		}
+		if ver >= 1 {
+			return nil
+		}
+		if _, err := tx.Exec("ALTER TABLE feed_queue ADD COLUMN released INTEGER NOT NULL DEFAULT 0"); err != nil {
+			return err
+		}
+		_, err := tx.Exec("PRAGMA user_version = 1")
+		return err
+	})
 }
 
 // queueCloseErr closes db on an open that failed and keeps the original error.
@@ -237,6 +261,17 @@ func (q *SQLiteQueue) Enqueue(items []Item) error {
 // transaction: their next attempt moves to now+lease, so a sender that dies with items in
 // flight does not keep them from being sent again (they come back when the lease runs out).
 func (q *SQLiteQueue) Claim(peerID int64, max int, now time.Time, lease time.Duration) ([]Item, error) {
+	return q.claim(peerID, max, now, lease, false)
+}
+
+// ClaimAny is Claim for a standby (plan peer-fallback-feed): it also takes the rows a failed
+// connection released before their backoff ran out, but never a row under a claim's lease or the
+// backoff of a deferral.
+func (q *SQLiteQueue) ClaimAny(peerID int64, max int, now time.Time, lease time.Duration) ([]Item, error) {
+	return q.claim(peerID, max, now, lease, true)
+}
+
+func (q *SQLiteQueue) claim(peerID int64, max int, now time.Time, lease time.Duration, released bool) ([]Item, error) {
 	db := q.handle()
 	if db == nil {
 		return nil, ErrQueueClosed
@@ -248,7 +283,7 @@ func (q *SQLiteQueue) Claim(peerID int64, max int, now time.Time, lease time.Dur
 	err := database.RetryableTransactionExec(db, func(tx *sql.Tx) error {
 		// A retried transaction starts over: never return rows of an aborted attempt.
 		items = nil
-		due, err := queueSelectDue(tx, peerID, now.Unix(), max)
+		due, err := queueSelectDue(tx, peerID, now.Unix(), max, released)
 		if err != nil {
 			return err
 		}
@@ -262,7 +297,7 @@ func (q *SQLiteQueue) Claim(peerID int64, max int, now time.Time, lease time.Dur
 			for _, it := range chunk {
 				args = append(args, it.MessageID)
 			}
-			query := "UPDATE feed_queue SET next_attempt = ? WHERE peer_id = ? AND message_id IN (" +
+			query := "UPDATE feed_queue SET next_attempt = ?, released = 0 WHERE peer_id = ? AND message_id IN (" +
 				queuePlaceholders(len(chunk)) + ")"
 			if _, err := tx.Exec(query, args...); err != nil {
 				return err
@@ -277,11 +312,16 @@ func (q *SQLiteQueue) Claim(peerID int64, max int, now time.Time, lease time.Dur
 	return items, nil
 }
 
-// queueSelectDue reads the due items of one peer inside tx. It is its own function so the
-// rows are closed before the caller writes on the same connection.
-func queueSelectDue(tx *sql.Tx, peerID, now int64, max int) ([]Item, error) {
+// queueSelectDue reads the due items of one peer inside tx, with released also the released
+// ones. It is its own function so the rows are closed before the caller writes on the same
+// connection.
+func queueSelectDue(tx *sql.Tx, peerID, now int64, max int, released bool) ([]Item, error) {
+	due := "next_attempt <= ?" // Claim keeps the range scan of idx_feed_queue_due
+	if released {
+		due = "(next_attempt <= ? OR released = 1)"
+	}
 	rows, err := tx.Query(`SELECT message_id, newsgroup, attempts, last_error FROM feed_queue
-		WHERE peer_id = ? AND next_attempt <= ? ORDER BY enqueued_at, message_id LIMIT ?`,
+		WHERE peer_id = ? AND `+due+` ORDER BY enqueued_at, message_id LIMIT ?`,
 		peerID, now, max)
 	if err != nil {
 		return nil, err
@@ -332,6 +372,16 @@ func (q *SQLiteQueue) Done(peerID int64, messageIDs []string) error {
 // Defer records a failed attempt: attempts+1, last_error and the next attempt at next. An
 // item that is no longer queued (another sender settled it) is silently not updated.
 func (q *SQLiteQueue) Defer(peerID int64, messageID string, lastErr string, next time.Time) error {
+	return q.deferRow(peerID, messageID, lastErr, next, false)
+}
+
+// Release is Defer for an item that was not offered because the connection failed: a standby's
+// ClaimAny may take it at once.
+func (q *SQLiteQueue) Release(peerID int64, messageID string, lastErr string, next time.Time) error {
+	return q.deferRow(peerID, messageID, lastErr, next, true)
+}
+
+func (q *SQLiteQueue) deferRow(peerID int64, messageID string, lastErr string, next time.Time, released bool) error {
 	db := q.handle()
 	if db == nil {
 		return ErrQueueClosed
@@ -340,9 +390,9 @@ func (q *SQLiteQueue) Defer(peerID int64, messageID string, lastErr string, next
 		return nil
 	}
 	if _, err := database.RetryableExec(db,
-		`UPDATE feed_queue SET attempts = attempts + 1, last_error = ?, next_attempt = ?
+		`UPDATE feed_queue SET attempts = attempts + 1, last_error = ?, next_attempt = ?, released = ?
 			WHERE peer_id = ? AND message_id = ?`,
-		queueTrimError(lastErr), next.Unix(), peerID, messageID); err != nil {
+		queueTrimError(lastErr), next.Unix(), released, peerID, messageID); err != nil {
 		return fmt.Errorf("feed queue defer peer %d %s: %w", peerID, messageID, err)
 	}
 	return nil

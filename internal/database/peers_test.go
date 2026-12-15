@@ -155,6 +155,46 @@ func TestPeersHeaderCheck(t *testing.T) {
 	}
 }
 
+// TestPeersStandbyFor: standby_for (migration 0043, plan peer-fallback-feed) round-trips, and
+// only 0 or another existing peer is accepted, never the peer itself.
+func TestPeersStandbyFor(t *testing.T) {
+	db := w0DB(t)
+	primary := &models.Peer{Name: w0Name("sbprim"), PathToken: "sbp.example.org", Hosts: "127.0.0.4"}
+	pid, err := db.InsertPeer(primary, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	standby := &models.Peer{Name: w0Name("sbstand"), PathToken: "sbs.example.org", Hosts: "127.0.0.5", StandbyFor: pid}
+	sid, err := db.InsertPeer(standby, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.DeletePeer(sid); _ = db.DeletePeer(pid) })
+	got, err := db.GetPeerByID(sid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.StandbyFor != pid {
+		t.Fatalf("stored standby_for = %d, want %d", got.StandbyFor, pid)
+	}
+	for _, bad := range []int64{sid, -1, pid + sid + 1000000} {
+		got.StandbyFor = bad
+		if err := db.UpdatePeer(got); err == nil {
+			t.Errorf("UpdatePeer with standby_for %d: want an error", bad)
+		}
+	}
+	if _, err := db.InsertPeer(&models.Peer{Name: w0Name("sbbad"), PathToken: "x", Hosts: "127.0.0.6", StandbyFor: pid + sid + 1000000}, ""); err == nil {
+		t.Error("InsertPeer with a standby_for that names no peer: want an error")
+	}
+	got.StandbyFor = 0
+	if err := db.UpdatePeer(got); err != nil {
+		t.Fatalf("UpdatePeer with standby_for 0: %v", err)
+	}
+	if again, err := db.GetPeerByID(sid); err != nil || again.StandbyFor != 0 {
+		t.Fatalf("after clearing: standby_for = %v (%v), want 0", again, err)
+	}
+}
+
 // TestPeersDateLimits: the two peer Date limits (migration 0037) default to 240 h (INN's
 // artcutoff default of 10 days) and 24 h,
 // follow the config value and read 0 as "limit off"; invalid and out-of-range values read as

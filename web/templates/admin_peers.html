@@ -330,6 +330,15 @@
                         <input type="text" class="form-control form-control-sm" id="pe{{.ID}}-outflags" name="out_flags" value="{{.OutFlags}}">
                         <div class="form-text">INN newsfeeds subset: &lt;N &gt;N Hcount Gcount Nm Nu</div>
                       </div>
+                      <div>
+                        <label class="form-label" for="pe{{.ID}}-standby">Standby for</label>
+                        {{$me := .ID}}{{$sb := .StandbyFor}}
+                        <select class="form-select form-select-sm" id="pe{{.ID}}-standby" name="standby_for">
+                          <option value="0">(none)</option>
+                          {{range $.Peers}}{{if ne .ID $me}}<option value="{{.ID}}" {{if eq .ID $sb}}selected{{end}}>{{.Name}}</option>{{end}}{{end}}
+                        </select>
+                        <div class="form-text">While that peer's feed cannot connect, this peer sends its queue.</div>
+                      </div>
                       <div class="adm-span">
                         <label class="form-label" for="pe{{.ID}}-notes">Notes</label>
                         <input type="text" class="form-control form-control-sm" id="pe{{.ID}}-notes" name="notes" value="{{.Notes}}">
@@ -464,6 +473,14 @@
             <label class="form-label" for="new_peer_outflags">Out flags</label>
             <input type="text" class="form-control form-control-sm" id="new_peer_outflags" name="out_flags">
             <div class="form-text">INN newsfeeds subset: &lt;N &gt;N Hcount Gcount Nm Nu</div>
+          </div>
+          <div>
+            <label class="form-label" for="new_peer_standby">Standby for</label>
+            <select class="form-select form-select-sm" id="new_peer_standby" name="standby_for">
+              <option value="0">(none)</option>
+              {{range $.Peers}}<option value="{{.ID}}">{{.Name}}</option>{{end}}
+            </select>
+            <div class="form-text">While that peer's feed cannot connect, this peer sends its queue.</div>
           </div>
           <div class="adm-span">
             <label class="form-label" for="new_peer_notes">Notes</label>

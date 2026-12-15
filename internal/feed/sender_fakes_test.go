@@ -68,11 +68,13 @@ type sndDefer struct {
 	MessageID string
 	Err       string
 	Next      time.Time
+	Released  bool // Queue.Release (not offered) instead of Queue.Defer
 }
 
 type sndRow struct {
-	item Item
-	next time.Time
+	item     Item
+	next     time.Time
+	released bool // ClaimAny may take it before next
 }
 
 // sndQueue is an in-memory Queue.
@@ -106,6 +108,14 @@ func (q *sndQueue) Enqueue(items []Item) error {
 }
 
 func (q *sndQueue) Claim(peerID int64, max int, now time.Time, lease time.Duration) ([]Item, error) {
+	return q.claim(peerID, max, now, lease, false)
+}
+
+func (q *sndQueue) ClaimAny(peerID int64, max int, now time.Time, lease time.Duration) ([]Item, error) {
+	return q.claim(peerID, max, now, lease, true)
+}
+
+func (q *sndQueue) claim(peerID int64, max int, now time.Time, lease time.Duration, withReleased bool) ([]Item, error) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	q.claims++
@@ -117,10 +127,10 @@ func (q *sndQueue) Claim(peerID int64, max int, now time.Time, lease time.Durati
 		if len(out) >= max {
 			break
 		}
-		if r.next.After(now) {
+		if r.next.After(now) && !(withReleased && r.released) {
 			continue
 		}
-		r.next = now.Add(lease)
+		r.next, r.released = now.Add(lease), false
 		out = append(out, r.item)
 	}
 	return out, nil
@@ -148,14 +158,22 @@ func (q *sndQueue) Done(peerID int64, messageIDs []string) error {
 }
 
 func (q *sndQueue) Defer(peerID int64, messageID string, lastErr string, next time.Time) error {
+	return q.deferRow(peerID, messageID, lastErr, next, false)
+}
+
+func (q *sndQueue) Release(peerID int64, messageID string, lastErr string, next time.Time) error {
+	return q.deferRow(peerID, messageID, lastErr, next, true)
+}
+
+func (q *sndQueue) deferRow(peerID int64, messageID string, lastErr string, next time.Time, released bool) error {
 	q.mu.Lock()
 	defer q.mu.Unlock()
-	q.defers = append(q.defers, sndDefer{PeerID: peerID, MessageID: messageID, Err: lastErr, Next: next})
+	q.defers = append(q.defers, sndDefer{PeerID: peerID, MessageID: messageID, Err: lastErr, Next: next, Released: released})
 	for _, r := range q.rows[peerID] {
 		if r.item.MessageID == messageID {
 			r.item.Attempts++
 			r.item.LastError = lastErr
-			r.next = next
+			r.next, r.released = next, released
 		}
 	}
 	return nil

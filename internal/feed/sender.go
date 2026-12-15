@@ -481,8 +481,8 @@ func (s *Sender) dropQueue(id int64, name string) {
 
 // peerFingerprint is the part of a peer the running feed depends on: a change restarts it.
 func peerFingerprint(p *models.Peer) string {
-	return fmt.Sprintf("%s\x00%s\x00%d\x00%t\x00%s\x00%s\x00%d",
-		p.Name, p.OutHost, p.OutPort, p.OutTLS, p.OutUsername, p.OutPassword, p.MaxConns)
+	return fmt.Sprintf("%s\x00%s\x00%d\x00%t\x00%s\x00%s\x00%d\x00%d",
+		p.Name, p.OutHost, p.OutPort, p.OutTLS, p.OutUsername, p.OutPassword, p.MaxConns, p.StandbyFor)
 }
 
 // peerFeed is the feed of one peer: max_conns connection workers and the counter writer.
@@ -501,6 +501,10 @@ type peerFeed struct {
 	badGroups map[string]bool // newsgroups whose read failure was logged already
 	closed    bool            // no new connection is opened
 	stopOnce  sync.Once
+	// downSince is set by a failed connect or an unusable connection and cleared by the next
+	// connect that works; while it is set a standby sends our queue (plan peer-fallback-feed).
+	downSince time.Time
+	standbyOn bool // this feed is sending its primary's queue (for the log lines)
 }
 
 // maxPeerConns bounds the connections of one peer whatever its row says (ValidatePeer keeps
@@ -701,6 +705,13 @@ func (pf *peerFeed) connWorker(idx int) {
 			return
 		}
 		items, err := pf.s.cfg.Queue.Claim(pf.peer.ID, pf.s.cfg.Batch, pf.s.now(), pf.s.cfg.Lease)
+		owner := pf.peer.ID // the peer whose queue rows the batch is: a standby's primary
+		if err == nil && len(items) == 0 {
+			if primary := pf.standbyTarget(); primary != 0 {
+				owner = primary
+				items, err = pf.s.cfg.Queue.ClaimAny(primary, pf.s.cfg.Batch, pf.s.now(), pf.s.cfg.Lease)
+			}
+		}
 		if err != nil {
 			pf.setLastError("claim: " + err.Error())
 			log.Printf("[FEED] peer %s: claim failed: %v", pf.peer.Name, err)
@@ -738,7 +749,7 @@ func (pf *peerFeed) connWorker(idx int) {
 			attempts[it.MessageID] = it.Attempts
 		}
 		out, done, deferred := pf.load(items, cs)
-		pf.finish(done, deferred, attempts)
+		pf.finish(owner, done, deferred, attempts)
 		if pf.stopping() {
 			return // the rest of the batch stays claimed
 		}
@@ -755,8 +766,9 @@ func (pf *peerFeed) connWorker(idx int) {
 				// A connect that fails is never a counted refusal: DialPeer reports the
 				// peer's status without it (plan peering-stats, Denied comes from the
 				// answers to CHECK, IHAVE and TAKETHIS in sendBatch).
-				pf.deferAll(out, attempts, err.Error())
+				pf.deferAll(owner, out, attempts, err.Error())
 				pf.setLastError(err.Error())
+				pf.setDown(true)
 				connFails++
 				log.Printf("[FEED] peer %s: connect to %s:%d failed: %v (retry in %v)",
 					pf.peer.Name, pf.peer.OutHost, pf.port(), err, pf.backoff(connFails-1))
@@ -766,13 +778,15 @@ func (pf *peerFeed) connWorker(idx int) {
 				continue
 			}
 			connFails = 0
+			pf.setDown(false)
 			cs = pf.statsConnected()
 		}
 
-		if pf.sendBatch(t, out, attempts, cs) {
+		if pf.sendBatch(t, owner, out, attempts, cs) {
 			continue
 		}
 		// The connection is unusable: close it and wait before the next connect.
+		pf.setDown(true)
 		pf.dropConn(idx, t)
 		pf.statsClosed(cs)
 		t, cs = nil, nil
@@ -781,6 +795,51 @@ func (pf *peerFeed) connWorker(idx int) {
 			return
 		}
 	}
+}
+
+// setDown records whether this feed's connections fail (downSince).
+func (pf *peerFeed) setDown(down bool) {
+	pf.mu.Lock()
+	defer pf.mu.Unlock()
+	if !down {
+		pf.downSince = time.Time{}
+	} else if pf.downSince.IsZero() {
+		pf.downSince = pf.s.now()
+	}
+}
+
+// standbyTarget returns the id of the peer this feed stands in for when that peer's feed is
+// down (plan peer-fallback-feed), else 0, and logs when the standby starts and stops. A primary
+// that is not fed at all (disabled, no out_host) is not down: its queue is kept for it.
+func (pf *peerFeed) standbyTarget() int64 {
+	id := pf.peer.StandbyFor
+	if id <= 0 || id == pf.peer.ID {
+		return 0
+	}
+	pf.s.mu.Lock()
+	primary := pf.s.peers[id]
+	pf.s.mu.Unlock()
+	var since time.Time
+	if primary != nil {
+		primary.mu.Lock()
+		since = primary.downSince
+		primary.mu.Unlock()
+	}
+	on := !since.IsZero()
+	pf.mu.Lock()
+	changed := pf.standbyOn != on
+	pf.standbyOn = on
+	pf.mu.Unlock()
+	if changed && on {
+		log.Printf("[FEED] peer %s: standby for %s (down since %s): sending its queue",
+			pf.peer.Name, primary.peer.Name, since.Format(time.RFC3339))
+	} else if changed {
+		log.Printf("[FEED] peer %s: standby for peer #%d stopped, it is back", pf.peer.Name, id)
+	}
+	if !on {
+		return 0
+	}
+	return id
 }
 
 // errStopping is dial's answer when the feed is on its way out: the caller returns without
@@ -837,10 +896,10 @@ func backoffDelay(n int, base, max time.Duration) time.Duration {
 // runs of at most BatchBytes octets (one article always goes alone when it is larger), so a
 // batch of large articles does not sit in one pipeline. It returns false when the connection
 // must be closed; the articles of the runs that were not sent are deferred with that reason.
-func (pf *peerFeed) sendBatch(t Transport, out []Outgoing, attempts map[string]int, cs *connStats) bool {
+func (pf *peerFeed) sendBatch(t Transport, owner int64, out []Outgoing, attempts map[string]int, cs *connStats) bool {
 	for len(out) > 0 {
 		run := pf.byteRun(out)
-		ok, err := pf.sendRun(t, out[:run], attempts, cs)
+		ok, err := pf.sendRun(t, owner, out[:run], attempts, cs)
 		if ok {
 			out = out[run:]
 			continue
@@ -851,7 +910,7 @@ func (pf *peerFeed) sendBatch(t Transport, out []Outgoing, attempts map[string]i
 		pf.setLastError(err.Error())
 		log.Printf("[FEED] peer %s: %s connection lost: %v", pf.peer.Name, t.Mode(), err)
 		if rest := out[run:]; len(rest) > 0 {
-			pf.deferAll(rest, attempts, err.Error())
+			pf.deferAll(owner, rest, attempts, err.Error())
 		}
 		return false
 	}
@@ -877,7 +936,7 @@ func (pf *peerFeed) byteRun(out []Outgoing) int {
 }
 
 // sendRun offers one run of articles and acknowledges every one of them.
-func (pf *peerFeed) sendRun(t Transport, out []Outgoing, attempts map[string]int, cs *connStats) (bool, error) {
+func (pf *peerFeed) sendRun(t Transport, owner int64, out []Outgoing, attempts map[string]int, cs *connStats) (bool, error) {
 	res, offered, err := t.Send(out)
 	pf.record(out, res, offered, err == nil, cs)
 	var (
@@ -904,24 +963,29 @@ func (pf *peerFeed) sendRun(t Transport, out []Outgoing, attempts map[string]int
 			}
 		}
 	}
-	pf.finish(done, deferred, attempts)
+	pf.finish(owner, done, deferred, attempts)
 	if len(delivered) > 0 && pf.s.cfg.Delivered != nil {
 		pf.s.cfg.Delivered(delivered)
 	}
 	return err == nil, err
 }
 
-// finish acknowledges the items of one batch: the finished ones are deleted, the deferred ones
-// get one more attempt and a next_attempt from their own attempt count.
-func (pf *peerFeed) finish(done []string, deferred []deferItem, attempts map[string]int) {
+// finish acknowledges the items of one batch in the queue of owner (this peer, or the primary a
+// standby sends for): the finished ones are deleted, the deferred ones get one more attempt and
+// a next_attempt from their own attempt count.
+func (pf *peerFeed) finish(owner int64, done []string, deferred []deferItem, attempts map[string]int) {
 	if len(done) > 0 {
-		if err := pf.s.cfg.Queue.Done(pf.peer.ID, done); err != nil {
+		if err := pf.s.cfg.Queue.Done(owner, done); err != nil {
 			log.Printf("[FEED] peer %s: marking %d item(s) done failed: %v", pf.peer.Name, len(done), err)
 		}
 	}
 	for _, d := range deferred {
 		next := pf.s.now().Add(backoffDelay(attempts[d.id], pf.s.cfg.BackoffBase, pf.s.cfg.BackoffMax))
-		if err := pf.s.cfg.Queue.Defer(pf.peer.ID, d.id, d.err, next); err != nil {
+		put := pf.s.cfg.Queue.Defer
+		if d.release {
+			put = pf.s.cfg.Queue.Release
+		}
+		if err := put(owner, d.id, d.err, next); err != nil {
 			log.Printf("[FEED] peer %s: deferring %s failed: %v", pf.peer.Name, d.id, err)
 		}
 	}
@@ -929,18 +993,19 @@ func (pf *peerFeed) finish(done []string, deferred []deferItem, attempts map[str
 
 // deferItem is one item to put back with its reason.
 type deferItem struct {
-	id  string
-	err string
+	id      string
+	err     string
+	release bool // not offered: Queue.Release, so a standby may take it at once
 }
 
 // deferAll puts every article of a batch back with the same reason (the connect failed, so
 // nothing was offered).
-func (pf *peerFeed) deferAll(out []Outgoing, attempts map[string]int, reason string) {
+func (pf *peerFeed) deferAll(owner int64, out []Outgoing, attempts map[string]int, reason string) {
 	deferred := make([]deferItem, 0, len(out))
 	for _, o := range out {
-		deferred = append(deferred, deferItem{id: o.Article.MessageID, err: reason})
+		deferred = append(deferred, deferItem{id: o.Article.MessageID, err: reason, release: true})
 	}
-	pf.finish(nil, deferred, attempts)
+	pf.finish(owner, nil, deferred, attempts)
 	pf.mu.Lock()
 	pf.stats.Deferred += int64(len(deferred))
 	pf.mu.Unlock()
