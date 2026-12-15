@@ -383,7 +383,10 @@ func TestCliHdrEnsureLocalPathPrefix(t *testing.T) {
 		{"h.example", "h.example", "h.example"},
 		{"h.example!x!not-for-mail", "h.example", "h.example!x!not-for-mail"},
 		{"h.examplex!y", "h.example", "h.example!h.examplex!y"},
-		{"x!h.example!y", "h.example", "h.example!x!h.example!y"},
+		// a stored "<cluster>!<identity>!" Path (PathCluster setting) already has our prefix
+		{"x!h.example!y", "h.example", "x!h.example!y"},
+		{"cl.example!h.example", "h.example", "cl.example!h.example"},
+		{"x!h.examplex!y", "h.example", "h.example!x!h.examplex!y"},
 		{"example.org!.POSTED!poster!not-for-mail", "example.org", "example.org!.POSTED!poster!not-for-mail"},
 	}
 	for _, tc := range cases {

@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/go-while/go-pugleaf/internal/common"
 	"github.com/go-while/go-pugleaf/internal/config"
 )
 
@@ -133,6 +134,25 @@ func (db *Database) peerDateLimit(key string, def int) time.Duration {
 		return time.Duration(def) * time.Hour
 	}
 	return time.Duration(n) * time.Hour
+}
+
+// PathCluster returns the admin setting PathCluster (INN inn.conf pathcluster): the Path
+// identity intake writes left of ours ("<cluster>!<identity>!"), "" = off. A value that is
+// not one Path element reads as off. A nil database or one without a main DB (tests) reads
+// as "". The read goes through the config cache, so it is cheap enough for every article.
+func (db *Database) PathCluster() string {
+	if db == nil || (db.ConfigCache == nil && db.mainDB == nil) {
+		return ""
+	}
+	v, err := db.GetConfigValue(config.CFG_KEY_PATHCLUSTER)
+	if err != nil {
+		log.Printf("Database: Failed to read %s, using none: %v", config.CFG_KEY_PATHCLUSTER, err)
+		return ""
+	}
+	if v = strings.TrimSpace(v); !common.ValidPathIdentity(v) {
+		return ""
+	}
+	return v
 }
 
 // Bounds of the admin setting "Article Size Limit" (config WebPostMaxArticleSize), the range

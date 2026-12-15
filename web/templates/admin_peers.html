@@ -339,6 +339,11 @@
                         </select>
                         <div class="form-text">While that peer's feed cannot connect, this peer sends its queue.</div>
                       </div>
+                      <div>
+                        <label class="form-label" for="pe{{.ID}}-outexcl">Path excludes</label>
+                        <input type="text" class="form-control form-control-sm" id="pe{{.ID}}-outexcl" name="out_excludes" value="{{.OutExcludes}}">
+                        <div class="form-text">Comma list of Path identities: a Path naming one is not fed (INN newsfeeds exclude)</div>
+                      </div>
                       <div class="adm-span">
                         <label class="form-label" for="pe{{.ID}}-notes">Notes</label>
                         <input type="text" class="form-control form-control-sm" id="pe{{.ID}}-notes" name="notes" value="{{.Notes}}">
@@ -481,6 +486,11 @@
               {{range $.Peers}}<option value="{{.ID}}">{{.Name}}</option>{{end}}
             </select>
             <div class="form-text">While that peer's feed cannot connect, this peer sends its queue.</div>
+          </div>
+          <div>
+            <label class="form-label" for="new_peer_outexcl">Path excludes</label>
+            <input type="text" class="form-control form-control-sm" id="new_peer_outexcl" name="out_excludes">
+            <div class="form-text">Comma list of Path identities: a Path naming one is not fed (INN newsfeeds exclude)</div>
           </div>
           <div class="adm-span">
             <label class="form-label" for="new_peer_notes">Notes</label>

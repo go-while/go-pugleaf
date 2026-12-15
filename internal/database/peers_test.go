@@ -87,6 +87,8 @@ func TestPeersValidate(t *testing.T) {
 		{Name: "x", PathToken: "a", Hosts: "h", InMaxSize: MaxPeerInMaxSize + 1},
 		{Name: "x", PathToken: "a", Hosts: "h", InMaxSize: -1},
 		{Name: "x", PathToken: "a"},
+		{Name: "x", PathToken: "a", Hosts: "h", OutExcludes: "b!c"},
+		{Name: "x", PathToken: "a", Hosts: "h", OutExcludes: "b c"},
 	} {
 		if err := ValidatePeer(&p); err == nil {
 			t.Errorf("ValidatePeer(%+v) = nil, want an error", p)
@@ -337,5 +339,57 @@ func TestArticleSizeLimit(t *testing.T) {
 		if n, ok := db.ArticleSizeLimit(); n != tc.want || ok != tc.ok {
 			t.Errorf("ArticleSizeLimit with %q = %d, %v; want %d, %v", tc.v, n, ok, tc.want, tc.ok)
 		}
+	}
+}
+
+// TestPeersOutExcludes: out_excludes (migration 0044) is normalized to a comma list and
+// round-trips through insert and update.
+func TestPeersOutExcludes(t *testing.T) {
+	db := w0DB(t)
+	p := &models.Peer{Name: w0Name("peerex"), PathToken: "ex.example.org", Hosts: "127.0.0.3", OutExcludes: " cl.example , b.example,"}
+	id, err := db.InsertPeer(p, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.DeletePeer(id) })
+	got, err := db.GetPeerByID(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.OutExcludes != "cl.example,b.example" {
+		t.Errorf("stored out_excludes = %q", got.OutExcludes)
+	}
+	got.OutExcludes = ""
+	if err := db.UpdatePeer(got); err != nil {
+		t.Fatal(err)
+	}
+	if again, err := db.GetPeerByID(id); err != nil || again.OutExcludes != "" {
+		t.Errorf("after clearing: %q, %v", again.OutExcludes, err)
+	}
+}
+
+// TestPathClusterSetting: the PathCluster config key reads trimmed; empty, missing or not one
+// Path element reads as off.
+func TestPathClusterSetting(t *testing.T) {
+	db := w0DB(t)
+	old, err := db.GetConfigValue(config.CFG_KEY_PATHCLUSTER)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := db.SetConfigValue(config.CFG_KEY_PATHCLUSTER, old); err != nil {
+			t.Errorf("restoring %s: %v", config.CFG_KEY_PATHCLUSTER, err)
+		}
+	})
+	for v, want := range map[string]string{"cl.example": "cl.example", " cl.example ": "cl.example", "": "", "a!b": "", "a b": ""} {
+		if err := db.SetConfigValue(config.CFG_KEY_PATHCLUSTER, v); err != nil {
+			t.Fatal(err)
+		}
+		if got := db.PathCluster(); got != want {
+			t.Errorf("PathCluster with %q = %q, want %q", v, got, want)
+		}
+	}
+	if got := (*Database)(nil).PathCluster(); got != "" {
+		t.Errorf("nil database: %q", got)
 	}
 }

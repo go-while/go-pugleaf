@@ -606,7 +606,9 @@ func (c *ClientConnection) injectProtoArticle(head []string) ([]string, error) {
 	if old == "" {
 		old = "not-for-mail"
 	}
-	return common.ReplaceHeader(out, "Path", identity+"!.POSTED!"+old), nil
+	// "<identity>!.POSTED!", with "<PathCluster>!" in front when set (the processor's
+	// path column gets the same prefix, so the stored header matches it)
+	return common.ReplaceHeader(out, "Path", common.PrependPathIdentity(".POSTED!"+old, c.pathCluster(), identity)), nil
 }
 
 // buildIncomingArticle parses raw head/body lines and maps the newsgroups to pointers.

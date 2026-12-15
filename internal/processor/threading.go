@@ -285,13 +285,12 @@ func (proc *Processor) processArticle(article *models.Article, legacyNewsgroup s
 		article.IsReply = true
 	}
 
+	// Ensure the path is prefixed with "<PathCluster>!<hostname>!" (the cluster only when set)
 	if article.Path == "" {
 		//log.Printf("[WARN:OLD] Article '%s' empty path... ?! headers='%#v'", article.MessageID, article.Headers)
-		article.Path = LocalNNTPHostname + "!unknown!not-for-mail"
+		article.Path = common.PrependPathIdentity("unknown!not-for-mail", proc.DB.PathCluster(), LocalNNTPHostname)
 	} else {
-		if !strings.HasPrefix(article.Path, LocalNNTPHostname+"!") {
-			article.Path = LocalNNTPHostname + "!" + article.Path // Ensure path is prefixed with hostname
-		}
+		article.Path = common.PrependPathIdentity(article.Path, proc.DB.PathCluster(), LocalNNTPHostname)
 	}
 
 	// Store the checked header block without a foreign Xref (INT-4, A-intake-6). Non-bulk

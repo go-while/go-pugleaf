@@ -569,6 +569,7 @@ func peerFromForm(c *Context, peer *models.Peer) error {
 	peer.OutUsername = strings.TrimSpace(c.PostForm("out_username"))
 	peer.OutPatterns = strings.TrimSpace(c.PostForm("out_patterns"))
 	peer.OutFlags = strings.TrimSpace(c.PostForm("out_flags"))
+	peer.OutExcludes = strings.TrimSpace(c.PostForm("out_excludes"))
 	if maxConnsGiven {
 		peer.MaxConns = maxConns
 	}

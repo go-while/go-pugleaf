@@ -50,6 +50,7 @@ func adfPeersForm(name string) url.Values {
 		"out_password":  {"out-password-0123"},
 		"out_patterns":  {"*,!control*,!junk"},
 		"out_flags":     {"Nm"},
+		"out_excludes":  {" cl.example.org , x.example.org"},
 		"max_conns":     {"3"},
 		"max_conns_in":  {"5"},
 		"enabled":       {"off", "on"},
@@ -108,6 +109,9 @@ func TestAdfPeersCreate(t *testing.T) {
 	}
 	if p.InPatterns != "*,!control*" || p.OutPatterns != "*,!control*,!junk" || p.OutFlags != "Nm" {
 		t.Errorf("stored in_patterns=%q out_patterns=%q out_flags=%q", p.InPatterns, p.OutPatterns, p.OutFlags)
+	}
+	if p.OutExcludes != "cl.example.org,x.example.org" {
+		t.Errorf("stored out_excludes=%q", p.OutExcludes)
 	}
 	if !p.OutEnabled || p.OutHost != "news.example.org" || p.OutPort != 1119 || !p.OutTLS {
 		t.Errorf("stored out_enabled=%v out_host=%q out_port=%d out_tls=%v", p.OutEnabled, p.OutHost, p.OutPort, p.OutTLS)
@@ -338,6 +342,7 @@ func TestAdfPeersInvalidInput(t *testing.T) {
 		{"outgoing feed without a host", map[string]string{"out_host": ""}, "without out_host"},
 		{"unknown out flag", map[string]string{"out_flags": "Ap"}, "out_flags"},
 		{"out flag without a number", map[string]string{"out_flags": "<"}, "out_flags"},
+		{"Path exclude with !", map[string]string{"out_excludes": "a!b"}, "out_excludes"},
 	}
 	for _, tc := range cases {
 		form := adfPeersForm(w0Name("adfpeer"))
