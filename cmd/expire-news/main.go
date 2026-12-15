@@ -473,12 +473,28 @@ func peerCutoffDefaultNote(db *database.Database, age time.Duration) string {
 	return ""
 }
 
+// existingGroupDB returns (nil, nil) for a catalog entry with no group file.
+// GetGroupDB would create one. The catalog count can lag committed articles.
+func existingGroupDB(db *database.Database, groupName string) (*database.GroupDB, error) {
+	path := database.GroupDBFile(db.GetDataDir(), groupName)
+	info, err := os.Stat(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	if !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("group database %s is not a regular file", path)
+	}
+	return db.GetGroupDB(groupName)
+}
+
 // expireArticlesInGroup expires articles older than cutoffDate in the specified group
 func expireArticlesInGroup(db *database.Database, groupName string, cutoffDate time.Time, batchSize int, dryRun, peerCutoff bool, trimGroupID int64) (int, int, error) {
-	// Get group database
-	groupDB, err := db.GetGroupDB(groupName)
-	if err != nil {
-		return 0, 0, fmt.Errorf("failed to get group database: %v", err)
+	groupDB, err := existingGroupDB(db, groupName)
+	if err != nil || groupDB == nil {
+		return 0, 0, err
 	}
 	defer groupDB.Return()
 
@@ -786,10 +802,9 @@ func getPlaceholders(count int) string {
 
 // pruneArticlesInGroup removes oldest articles to keep the group under maxArticles limit
 func pruneArticlesInGroup(db *database.Database, groupName string, maxArticles int, batchSize int, dryRun bool, ageExpired int, trimGroupID int64) (int, int, error) {
-	// Get group database
-	groupDB, err := db.GetGroupDB(groupName)
-	if err != nil {
-		return 0, 0, fmt.Errorf("failed to get group database: %v", err)
+	groupDB, err := existingGroupDB(db, groupName)
+	if err != nil || groupDB == nil {
+		return 0, 0, err
 	}
 	defer groupDB.Return()
 
