@@ -86,8 +86,10 @@ type sndQueue struct {
 	defers  []sndDefer
 	dropped []int64
 	claims  int
-	writes  int
-	prunes  int
+	// claimsBy counts Claim and ClaimAny calls per peer id argument.
+	claimsBy map[int64]int
+	writes   int
+	prunes   int
 
 	claimErr error
 	doneErr  error
@@ -119,6 +121,10 @@ func (q *sndQueue) claim(peerID int64, max int, now time.Time, lease time.Durati
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	q.claims++
+	if q.claimsBy == nil {
+		q.claimsBy = make(map[int64]int)
+	}
+	q.claimsBy[peerID]++
 	if q.claimErr != nil {
 		return nil, q.claimErr
 	}
@@ -256,6 +262,12 @@ func (q *sndQueue) claimCount() int {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	return q.claims
+}
+
+func (q *sndQueue) claimsOf(peerID int64) int {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	return q.claimsBy[peerID]
 }
 
 func (q *sndQueue) pruneCalls() int {

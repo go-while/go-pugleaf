@@ -783,6 +783,9 @@ func (pf *peerFeed) connWorker(idx int) {
 		}
 
 		if pf.sendBatch(t, owner, out, attempts, cs) {
+			// A working connection clears what another worker's failure set: with
+			// max_conns > 1 this worker may never dial again.
+			pf.setDown(false)
 			continue
 		}
 		// The connection is unusable: close it and wait before the next connect.

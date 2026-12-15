@@ -19,15 +19,20 @@ import (
 // sbDialer wraps the fixture's dialer: the primary's connects fail while down is set, and every
 // connection is remembered with the peer it was opened to.
 type sbDialer struct {
-	inner Dialer
-	down  atomic.Bool
-	mu    sync.Mutex
-	conns map[int64][]*sndTransport
+	inner     Dialer
+	down      atomic.Bool
+	onlyFirst bool         // the primary's first connect works, every later one is refused
+	dials     atomic.Int32 // the primary's connects
+	mu        sync.Mutex
+	conns     map[int64][]*sndTransport
 }
 
 func (d *sbDialer) dial(p *models.Peer) (Transport, error) {
-	if p.ID == 1 && d.down.Load() {
-		return nil, errors.New("connection refused")
+	if p.ID == 1 {
+		n := d.dials.Add(1)
+		if d.down.Load() || (d.onlyFirst && n > 1) {
+			return nil, errors.New("connection refused")
+		}
 	}
 	t, err := d.inner(p)
 	if err != nil {
@@ -59,6 +64,21 @@ func sbFeed(s *Sender, id int64) *peerFeed {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.peers[id]
+}
+
+func sbDown(s *Sender) bool {
+	pf := sbFeed(s, 1)
+	pf.mu.Lock()
+	defer pf.mu.Unlock()
+	return !pf.downSince.IsZero()
+}
+
+// sbSettle waits until the standby (peer 2, one connection) has started two own claims after
+// the call: every ClaimAny it began while the primary was still down has finished by then.
+func sbSettle(t *testing.T, f *sndFixture) {
+	t.Helper()
+	c := f.q.claimsOf(2)
+	testkit.WaitFor(t, sndWait, "two more claims of the standby", func() bool { return f.q.claimsOf(2) >= c+2 })
 }
 
 // TestSenderStandbySendsPrimaryQueue: primary down -> the standby sends the backlog and the
@@ -109,15 +129,8 @@ func TestSenderStandbySendsPrimaryQueue(t *testing.T) {
 	// wait until the standby has seen that it is back.
 	sb.down.Store(false)
 	next := 0
-	testkit.WaitFor(t, sndWait, "the primary back and the standby stopped", func() bool {
-		pf, st := sbFeed(f.s, 1), sbFeed(f.s, 2)
-		pf.mu.Lock()
-		down := !pf.downSince.IsZero()
-		pf.mu.Unlock()
-		st.mu.Lock()
-		on := st.standbyOn
-		st.mu.Unlock()
-		if !down && !on {
+	testkit.WaitFor(t, sndWait, "the primary back", func() bool {
+		if !sbDown(f.s) {
 			return true
 		}
 		if n, _ := f.q.Depth(1); n == 0 {
@@ -130,6 +143,7 @@ func TestSenderStandbySendsPrimaryQueue(t *testing.T) {
 		}
 		return false
 	})
+	sbSettle(t, f)
 	standbyBefore := sb.sent(2)
 	var fresh []Item
 	for i := 0; i < 3; i++ {
@@ -170,5 +184,72 @@ func TestSenderStandbySendsPrimaryQueue(t *testing.T) {
 		if n+standbyAfter[id] != 1 {
 			t.Errorf("%s sent %d times by the primary and %d by the standby, want once", id, n, standbyAfter[id])
 		}
+	}
+}
+
+// TestSenderStandbyStopsWhileOneConnectionWorks: with two primary connections, one refused
+// and one working, a send on the working one clears "down" (it never dials again), so the
+// standby takes none of the primary's new rows.
+func TestSenderStandbyStopsWhileOneConnectionWorks(t *testing.T) {
+	sb := &sbDialer{conns: make(map[int64][]*sndTransport), onlyFirst: true}
+	f := newSndFixture(t, func(c *Config) {
+		c.Batch = 1               // each primary worker claims its own row
+		c.BackoffBase = time.Hour // the refused worker sleeps until Stop
+		sb.inner = c.Dial
+		c.Dial = sb.dial
+	})
+	// The first send (the working connection's) waits until the other worker's refused
+	// connect has set "down", so the send that follows must clear it.
+	// It runs on a worker goroutine, so it only waits (bounded by the hang guard) and never
+	// fails the test itself.
+	var gated, passed atomic.Bool
+	f.dial.newT = func() *sndTransport {
+		return &sndTransport{reply: func(_ int, arts []Outgoing) ([]Result, int, error) {
+			if gated.CompareAndSwap(false, true) {
+				limit := time.Now().Add(sndWait)
+				for !sbDown(f.s) && time.Now().Before(limit) {
+					time.Sleep(time.Millisecond)
+				}
+				passed.Store(sbDown(f.s))
+			}
+			return sndAcceptAll(arts), len(arts), nil
+		}}
+	}
+	const group = "feed.test"
+	add := func(ids ...string) {
+		for _, id := range ids {
+			f.arts.add(group, sndArticle(id, group))
+			if err := f.q.Enqueue([]Item{{PeerID: 1, MessageID: id, Newsgroup: group}}); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	add("<r0@test.invalid>", "<r1@test.invalid>")
+	primary := sndPeer(1, "primary")
+	primary.MaxConns = 2
+	standby := sndPeer(2, "standby")
+	standby.StandbyFor = 1
+	f.peers.set(primary, standby)
+	if err := f.s.Start(); err != nil {
+		t.Fatal(err)
+	}
+	testkit.WaitFor(t, sndWait, "a send on the working connection after the refused one", func() bool {
+		return passed.Load() && !sbDown(f.s)
+	})
+	sbSettle(t, f)
+	before := len(sb.sent(2))
+	fresh := []string{"<f0@test.invalid>", "<f1@test.invalid>", "<f2@test.invalid>"}
+	add(fresh...)
+	testkit.WaitFor(t, sndWait, "the fresh rows sent by the primary", func() bool {
+		got := sb.sent(1)
+		for _, id := range fresh {
+			if got[id] == 0 {
+				return false
+			}
+		}
+		return true
+	})
+	if after := sb.sent(2); len(after) != before {
+		t.Errorf("the standby sent %v while the primary had a working connection", after)
 	}
 }
