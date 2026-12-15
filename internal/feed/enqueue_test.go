@@ -141,6 +141,29 @@ func TestEnqueueSelectSkipsPeersNamedInThePath(t *testing.T) {
 	}
 }
 
+// TestEnqueueSelectOutExcludes: a peer is not fed when one of its out_excludes (INN newsfeeds
+// "sitename/exclude") is an element of the Path, with the same keyword and case rules as the
+// path_token; a peer without excludes is fed as before.
+func TestEnqueueSelectOutExcludes(t *testing.T) {
+	ex := enqPeer(1, "ex", "ex.invalid", "*", "")
+	ex.OutExcludes = "cl.invalid, other.invalid"
+	store := &enqStore{peers: []*models.Peer{ex, enqPeer(2, "plain", "plain.invalid", "*", "")}}
+	e, _ := enqNew(t, nil, store, EnqueuerConfig{})
+
+	snap := enqSnap("<a@x>", []string{"alt.test"})
+	for path, want := range map[string][]int64{
+		"cl.invalid!ours.invalid!up.invalid!not-for-mail":  {2},
+		"ours.invalid!OTHER.INVALID.MISMATCH!up.invalid":   {2},
+		"ours.invalid!up.invalid!not-for-mail":             {1, 2},
+		"ours.invalid!cl.invalidx!up.invalid!not-for-mail": {1, 2},
+	} {
+		snap.Path = path
+		if got := enqPeerIDs(e.Select(snap)); !enqSameIDs(got, want) {
+			t.Errorf("Path %q queued for peers %v, want %v", path, got, want)
+		}
+	}
+}
+
 // TestEnqueueSelectOutPatterns: INN newsfeeds(5) semantics, "!" excludes one group and "@"
 // poisons the whole article.
 func TestEnqueueSelectOutPatterns(t *testing.T) {

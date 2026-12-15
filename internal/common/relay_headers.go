@@ -27,8 +27,10 @@ var ErrRelayHeadersIncomplete = errors.New("stored header block incomplete")
 
 // EnsureLocalPathPrefix returns path with the local identity localHost as its
 // first element: unchanged when it already starts with it (the intake prefixes
-// stored paths), else "<localHost>!" is prepended once. An empty path becomes
-// "<localHost>!not-for-mail"; an empty localHost leaves path unchanged.
+// stored paths), else "<localHost>!" is prepended once. A path whose second element
+// is localHost is unchanged too: an intake with the PathCluster setting stored
+// "<cluster>!<localHost>!...", and the cluster may have changed since. An empty path
+// becomes "<localHost>!not-for-mail"; an empty localHost leaves path unchanged.
 func EnsureLocalPathPrefix(path, localHost string) string {
 	if localHost == "" {
 		return path
@@ -36,10 +38,13 @@ func EnsureLocalPathPrefix(path, localHost string) string {
 	if path == "" {
 		return localHost + "!not-for-mail"
 	}
-	if path == localHost || strings.HasPrefix(path, localHost+"!") {
+	if path == localHost {
 		return path
 	}
-	return localHost + "!" + path
+	if _, rest, ok := strings.Cut(path, "!"); ok && (rest == localHost || strings.HasPrefix(rest, localHost+"!")) {
+		return path
+	}
+	return PrependPathIdentity(path, "", localHost)
 }
 
 // RelayHeaders returns the stored header block of article (HeadersJSON) for

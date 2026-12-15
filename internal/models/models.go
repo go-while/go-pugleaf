@@ -617,6 +617,7 @@ type Peer struct {
 	OutPassword    string    `json:"-" db:"out_password"`
 	OutPatterns    string    `json:"out_patterns" db:"out_patterns"` // wildmat list we send
 	OutFlags       string    `json:"out_flags" db:"out_flags"`       // INN newsfeeds flag subset
+	OutExcludes    string    `json:"out_excludes" db:"out_excludes"` // comma list of Path identities: a Path naming one is not fed (INN newsfeeds exclude)
 	MaxConns       int       `json:"max_conns" db:"max_conns"`       // outgoing connections
 	MaxConnsIn     int       `json:"max_conns_in" db:"max_conns_in"` // inbound connections (0 = unlimited)
 	Enabled        bool      `json:"enabled" db:"enabled"`

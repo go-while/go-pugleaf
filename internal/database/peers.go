@@ -44,13 +44,13 @@ const (
 var ErrPeerAuth = errors.New("peer authentication failed")
 
 const peerColumns = `id, name, path_token, hosts, in_username, in_password_hash, in_patterns, in_max_size, header_check,
-	out_enabled, out_host, out_port, out_tls, out_username, out_password, out_patterns, out_flags,
+	out_enabled, out_host, out_port, out_tls, out_username, out_password, out_patterns, out_flags, out_excludes,
 	max_conns, max_conns_in, enabled, notes, created_at, updated_at`
 
 func scanPeer(scan func(dest ...interface{}) error) (*models.Peer, error) {
 	var p models.Peer
 	err := scan(&p.ID, &p.Name, &p.PathToken, &p.Hosts, &p.InUsername, &p.InPasswordHash, &p.InPatterns, &p.InMaxSize, &p.HeaderCheck,
-		&p.OutEnabled, &p.OutHost, &p.OutPort, &p.OutTLS, &p.OutUsername, &p.OutPassword, &p.OutPatterns, &p.OutFlags,
+		&p.OutEnabled, &p.OutHost, &p.OutPort, &p.OutTLS, &p.OutUsername, &p.OutPassword, &p.OutPatterns, &p.OutFlags, &p.OutExcludes,
 		&p.MaxConns, &p.MaxConnsIn, &p.Enabled, &p.Notes, &p.CreatedAt, &p.UpdatedAt)
 	if err != nil {
 		return nil, err
@@ -163,6 +163,13 @@ func ValidatePeer(p *models.Peer) error {
 	if p.OutEnabled && p.OutHost == "" {
 		return fmt.Errorf("peer %q: outgoing feed enabled without out_host", p.Name)
 	}
+	excludes := common.ParsePathExcludes(p.OutExcludes)
+	for _, e := range excludes {
+		if !common.ValidPathIdentity(e) {
+			return fmt.Errorf("peer %q: out_excludes entry %q must be one Path element (no '!' or spaces)", p.Name, e)
+		}
+	}
+	p.OutExcludes = strings.Join(excludes, ",")
 	return nil
 }
 
@@ -214,10 +221,10 @@ func (db *Database) InsertPeer(p *models.Peer, inPassword string) (int64, error)
 		return 0, err
 	}
 	res, err := RetryableExec(db.mainDB, `INSERT INTO peers (name, path_token, hosts, in_username, in_password_hash, in_patterns, in_max_size, header_check,
-		out_enabled, out_host, out_port, out_tls, out_username, out_password, out_patterns, out_flags, max_conns, max_conns_in, enabled, notes)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		out_enabled, out_host, out_port, out_tls, out_username, out_password, out_patterns, out_flags, out_excludes, max_conns, max_conns_in, enabled, notes)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		p.Name, p.PathToken, p.Hosts, p.InUsername, hash, p.InPatterns, p.InMaxSize, p.HeaderCheck,
-		p.OutEnabled, p.OutHost, p.OutPort, p.OutTLS, p.OutUsername, p.OutPassword, p.OutPatterns, p.OutFlags,
+		p.OutEnabled, p.OutHost, p.OutPort, p.OutTLS, p.OutUsername, p.OutPassword, p.OutPatterns, p.OutFlags, p.OutExcludes,
 		p.MaxConns, p.MaxConnsIn, p.Enabled, p.Notes)
 	if err != nil {
 		return 0, err
@@ -237,10 +244,10 @@ func (db *Database) UpdatePeer(p *models.Peer) error {
 		return err
 	}
 	res, err := RetryableExec(db.mainDB, `UPDATE peers SET name = ?, path_token = ?, hosts = ?, in_username = ?, in_patterns = ?, in_max_size = ?, header_check = ?,
-		out_enabled = ?, out_host = ?, out_port = ?, out_tls = ?, out_username = ?, out_patterns = ?, out_flags = ?,
+		out_enabled = ?, out_host = ?, out_port = ?, out_tls = ?, out_username = ?, out_patterns = ?, out_flags = ?, out_excludes = ?,
 		max_conns = ?, max_conns_in = ?, enabled = ?, notes = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?`,
 		p.Name, p.PathToken, p.Hosts, p.InUsername, p.InPatterns, p.InMaxSize, p.HeaderCheck,
-		p.OutEnabled, p.OutHost, p.OutPort, p.OutTLS, p.OutUsername, p.OutPatterns, p.OutFlags,
+		p.OutEnabled, p.OutHost, p.OutPort, p.OutTLS, p.OutUsername, p.OutPatterns, p.OutFlags, p.OutExcludes,
 		p.MaxConns, p.MaxConnsIn, p.Enabled, p.Notes, p.ID)
 	if err != nil {
 		return err
