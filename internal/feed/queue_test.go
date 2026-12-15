@@ -661,3 +661,58 @@ func TestQueueOpenReadOnly(t *testing.T) {
 		t.Error(err)
 	}
 }
+
+// TestQueueClaimAnyTakesReleasedRows: ClaimAny (plan peer-fallback-feed) takes the due rows and
+// the rows Release put back before their next attempt, but never a row under a lease or under
+// the backoff of a Defer; a released row Claim takes is no longer released.
+func TestQueueClaimAnyTakesReleasedRows(t *testing.T) {
+	q, _ := qOpen(t)
+	if err := q.Enqueue([]Item{qItem(1, "<a@x>", "g"), qItem(1, "<b@x>", "g"), qItem(1, "<c@x>", "g"), qItem(1, "<d@x>", "g")}); err != nil {
+		t.Fatal(err)
+	}
+	lease := 10 * time.Minute
+	got, err := q.Claim(1, 3, qEpoch, lease) // a, b, c leased
+	if err != nil || len(got) != 3 {
+		t.Fatalf("Claim = %v, %v", qIDs(got), err)
+	}
+	later := qEpoch.Add(time.Hour)
+	if err := q.Release(1, "<a@x>", "connect failed", later); err != nil {
+		t.Fatal(err)
+	}
+	if err := q.Defer(1, "<b@x>", "431 later", later); err != nil {
+		t.Fatal(err)
+	}
+	// c is still leased, d is due: ClaimAny takes a (released) and d, not b (deferred) or c.
+	got, err = q.ClaimAny(1, 10, qEpoch, lease)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ids := qIDs(got); !qEqual(ids, []string{"<a@x>", "<d@x>"}) {
+		t.Fatalf("ClaimAny = %v, want [<a@x> <d@x>]", ids)
+	}
+	// Both are leased now: neither Claim nor ClaimAny hands them out again.
+	if got, err = q.ClaimAny(1, 10, qEpoch, lease); err != nil || len(got) != 0 {
+		t.Fatalf("second ClaimAny = %v, %v, want nothing", qIDs(got), err)
+	}
+	if got, err = q.Claim(1, 10, qEpoch.Add(lease-time.Second), lease); err != nil || len(got) != 0 {
+		t.Fatalf("Claim within the lease = %v, %v, want nothing", qIDs(got), err)
+	}
+	// A released row that Claim leases is not released any more.
+	if err := q.Release(1, "<a@x>", "connect failed", qEpoch); err != nil {
+		t.Fatal(err)
+	}
+	if got, err = q.Claim(1, 10, qEpoch, lease); err != nil || !qEqual(qIDs(got), []string{"<a@x>"}) {
+		t.Fatalf("Claim of the due released row = %v, %v", qIDs(got), err)
+	}
+	if got, err = q.ClaimAny(1, 10, qEpoch, lease); err != nil || len(got) != 0 {
+		t.Fatalf("ClaimAny after Claim leased it = %v, %v, want nothing", qIDs(got), err)
+	}
+	// Opening the file again keeps the migrated schema (user_version 1, no second ALTER).
+	again, err := Open(q.Path())
+	if err != nil {
+		t.Fatalf("second Open: %v", err)
+	}
+	if err := again.Close(); err != nil {
+		t.Fatal(err)
+	}
+}

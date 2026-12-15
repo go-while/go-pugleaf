@@ -655,3 +655,7 @@ func (q *enqStuckQueue) DropPeer(int64) error                                   
 func (q *enqStuckQueue) WriteStats(Stats) error                                     { return nil }
 func (q *enqStuckQueue) ReadStats() (map[int64]Stats, error)                        { return nil, nil }
 func (q *enqStuckQueue) Close() error                                               { return nil }
+func (q *enqStuckQueue) ClaimAny(int64, int, time.Time, time.Duration) ([]Item, error) {
+	return nil, nil
+}
+func (q *enqStuckQueue) Release(int64, string, string, time.Time) error { return nil }

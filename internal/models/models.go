@@ -619,6 +619,7 @@ type Peer struct {
 	OutFlags       string    `json:"out_flags" db:"out_flags"`       // INN newsfeeds flag subset
 	MaxConns       int       `json:"max_conns" db:"max_conns"`       // outgoing connections
 	MaxConnsIn     int       `json:"max_conns_in" db:"max_conns_in"` // inbound connections (0 = unlimited)
+	StandbyFor     int64     `json:"standby_for" db:"standby_for"`   // id of the peer whose queue we send while it is down (0 = none)
 	Enabled        bool      `json:"enabled" db:"enabled"`
 	Notes          string    `json:"notes" db:"notes"`
 	CreatedAt      time.Time `json:"created_at" db:"created_at"`
