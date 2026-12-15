@@ -35,10 +35,10 @@ const spoolMaxHeaderBytes = 1 << 20
 // spoolReadBufferSize is the read buffer over an mbox file inside a spool.
 const spoolReadBufferSize = 64 * 1024
 
-// spoolSizeSlack is how much of a one-article file is read past -max-article-size, so that
-// handleMessage sees the article is over the cap and counts it as too-big: one byte for the
-// empty line between the header block and the body, which its accounting of the cap leaves
-// out, and one more byte to be over it.
+// spoolSizeSlack is how much of a one-article file is read past twice -max-article-size
+// (readArticleFile), so that handleMessage sees the article is over the cap and counts it as
+// too-big: one byte for the empty line between the header block and the body, which its
+// accounting of the cap leaves out, and one more byte to be over it.
 const spoolSizeSlack = 2
 
 // spoolArtPrefix starts the name of an article file in the textusenet and gmane spools
@@ -302,14 +302,17 @@ func (w *spoolWalker) readOpened(name string, f io.Reader) error {
 
 // readArticleFile reads a file holding one article whole, then hands its header block and
 // body over: an article is never stored from a file a read error cut short. With
-// -max-article-size the file is read spoolSizeSlack bytes past the cap and the rest is
-// drained, so handleMessage counts the article as too-big; without the flag the file is
-// read whole (the articles of the discs are small).
+// -max-article-size the file is read up to twice the cap plus spoolSizeSlack bytes and the
+// rest is drained, so handleMessage counts the article as too-big. It budgets each header
+// line without its CR, and a CRLF file (the DOS-side copies) holds at most twice the bytes
+// of its LF form: cut at only the cap plus the slack, a CRLF article could stay under the
+// budget and be stored cut off. Without the flag the file is read whole (the articles of
+// the discs are small).
 func (w *spoolWalker) readArticleFile(name string, peek []byte, f io.Reader) {
 	w.art.Reset()
 	_, _ = w.art.Write(peek) // bytes.Buffer.Write never fails
 	if limit := w.opts.maxArticleSize; limit > 0 {
-		if left := limit + spoolSizeSlack - len(peek); left > 0 {
+		if left := 2*limit + spoolSizeSlack - len(peek); left > 0 {
 			if _, err := w.art.ReadFrom(io.LimitReader(f, int64(left))); err != nil {
 				w.fileError(name, "read", err)
 				return

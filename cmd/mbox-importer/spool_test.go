@@ -536,8 +536,8 @@ func TestMboxSpoolReadErrorANews(t *testing.T) {
 	}
 }
 
-// TestMboxSpoolTooBigArticle: with -max-article-size the file is read spoolSizeSlack bytes
-// past the cap and counted as too-big, not stored.
+// TestMboxSpoolTooBigArticle: with -max-article-size the file is read up to twice the cap
+// plus spoolSizeSlack bytes and counted as too-big, not stored.
 func TestMboxSpoolTooBigArticle(t *testing.T) {
 	root := t.TempDir()
 	spoolWrite(t, root, "net/games/1", spoolArticleText("<small@example.invalid>", "net.games", "small"))
@@ -554,6 +554,23 @@ func TestMboxSpoolTooBigArticle(t *testing.T) {
 	}
 	if len(sink.ids) != 1 || sink.ids[0] != "<small@example.invalid>" {
 		t.Errorf("stored %q, want only the small article", sink.ids)
+	}
+}
+
+// TestMboxSpoolTooBigCRLFArticle: a CRLF article over -max-article-size is counted as
+// too-big too, not stored cut off at the cap (its header lines lose their CRs in the budget).
+func TestMboxSpoolTooBigCRLFArticle(t *testing.T) {
+	root := t.TempDir()
+	spoolWrite(t, root, "net/games/1", strings.ReplaceAll(spoolArticleText("<big@example.invalid>", "net.games", "big")+
+		strings.Repeat("filler line of the body\n", 512), "\n", "\r\n"))
+	sink := newSpoolSink()
+	c, err := readSpool(os.DirFS(root), root, &runOptions{maxArticleSize: 4096}, sink, nil)
+	if err != nil {
+		t.Fatalf("readSpool: %v", err)
+	}
+	if c.Read != 1 || c.Stored != 0 || c.Skipped[skipTooBig] != 1 || c.FileErrors != 0 || len(sink.ids) != 0 {
+		t.Errorf("read=%d stored=%d too-big=%d file-errors=%d ids=%q, want 1 0 1 0 none",
+			c.Read, c.Stored, c.Skipped[skipTooBig], c.FileErrors, sink.ids)
 	}
 }
 
