@@ -491,6 +491,34 @@ var downloadLookupMsgIds = func(groupDB *database.GroupDB, msgids []string) (map
 	return groupDB.LookupMsgIdsInArticlesDB(msgids)
 }
 
+// oversizedInRange returns the article numbers of start-end whose overview :bytes (one XOVER
+// of the range) is over the provider's max_art_size: DownloadListed does not request them with
+// ARTICLE. nil when the provider has no limit (0 or less) or the XOVER fails: then every article
+// is fetched; a missing or unparsable bytes field (0) is fetched too.
+func (proc *Processor) oversizedInRange(newsgroup string, start, end int64) map[int64]bool {
+	p := proc.Pool.Backend.Provider
+	if p == nil || p.MaxArtSize <= 0 {
+		return nil
+	}
+	overviews, err := proc.Pool.XOver(newsgroup, start, end, false)
+	if err != nil {
+		if !errors.Is(err, nntp.ErrNoArticlesInRange) {
+			log.Printf("[FETCHER] %s: XOVER %d-%d for max_art_size failed, fetching every article: %v", newsgroup, start, end, err)
+		}
+		return nil
+	}
+	var oversized map[int64]bool
+	for _, ov := range overviews {
+		if ov.Bytes > int64(p.MaxArtSize) {
+			if oversized == nil {
+				oversized = make(map[int64]bool)
+			}
+			oversized[ov.ArticleNum] = true
+		}
+	}
+	return oversized
+}
+
 // feedDownloadRun is the feeder of one DownloadArticles run. It works on chunks of the
 // listing in three steps: collect (collectListing: the lines received from xhdrChan until the
 // channel closes or maxLines lines are held; the listing of one fetcher range is at most
@@ -818,6 +846,10 @@ func (proc *Processor) DownloadListed(newsgroup string, DLParChan chan struct{},
 	// record mode: this range start was stopped downloadStallRunsForRecord times for ARTICLE
 	// timeouts in a row; this run records timeouts as retries instead of stopping again
 	recordMode := proc.downloadRecordMode(progressDB, providerName, newsgroup, start, end)
+	// articles over the provider's max_art_size (overview bytes): never requested, they pass
+	// like duplicates; read only by the feeder after this
+	oversized := proc.oversizedInRange(newsgroup, start, end)
+	var tooBig atomic.Int64 // oversized articles skipped by the feeder
 	// the listed article numbers and the ones with an outcome: kept for record mode only
 	outcomes := newRunOutcomes(recordMode)
 	// The listing passes a tee that records every listed number (runOutcomes.listed) before
@@ -894,7 +926,13 @@ func (proc *Processor) DownloadListed(newsgroup string, DLParChan chan struct{},
 			}
 		}
 		prepare := func(hdr nntp.HeaderLine, stored bool) *BatchItem {
-			item := prepareItem(hdr.Value, stored)
+			var item *BatchItem
+			if !stored && oversized[hdr.ArticleNum] {
+				tooBig.Add(1)
+				item = &BatchItem{Error: errIsDuplicateError} // handled: the progress moves past it
+			} else {
+				item = prepareItem(hdr.Value, stored)
+			}
 			item.ArticleNum = hdr.ArticleNum
 			return item
 		}
@@ -1259,6 +1297,9 @@ forProcessing:
 		return err
 	}
 	// logged once the progress is written
+	if n := tooBig.Load(); n > 0 {
+		log.Printf("[FETCHER] %s: %d-%d skipped %d articles over max_art_size %d bytes (overview bytes), not fetched", newsgroup, start, end, n, proc.Pool.Backend.Provider.MaxArtSize)
+	}
 	if gotQueued <= 0 && dups <= 0 {
 		if listedAll {
 			log.Printf("[FETCHER] %s: %d-%d listed without new articles (no article there or all stored), progress moved past it", newsgroup, start, end)
