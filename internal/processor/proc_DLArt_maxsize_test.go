@@ -59,3 +59,29 @@ func TestDLArtMaxArtSizeSkipsOversized(t *testing.T) {
 		t.Errorf("%d max_art_size log lines, want 1\n%s", n, logs.String())
 	}
 }
+
+// A provider that answers XOVER with 500 is asked once: the next range sends no XOVER, and
+// every article is fetched as without a limit.
+func TestDLArtMaxArtSizeNoXover(t *testing.T) {
+	const high = 4
+	group := dlFakeNewGroup()
+	e := dlFakeSetup(t, group, &dlFake{high: high}, func(cfg *nntp.BackendConfig) { cfg.Provider.MaxArtSize = 1000 })
+	logs := postCommitCaptureLog(t)
+
+	for _, r := range [][2]int64{{1, 2}, {3, 4}} {
+		if err := e.run(r[0], r[1]); err != nil {
+			t.Fatalf("DownloadArticles %d-%d: %v", r[0], r[1], err)
+		}
+	}
+	e.wantStoredRange(1, high)
+	e.wantProgress(high)
+	if n := e.srv.Count("XOVER"); n != 1 {
+		t.Errorf("XOVER commands = %d, want 1", n)
+	}
+	if n := e.srv.Count("ARTICLE"); n != high {
+		t.Errorf("ARTICLE commands = %d, want %d", n, high)
+	}
+	if n := strings.Count(logs.String(), "XOVER not supported (500)"); n != 1 {
+		t.Errorf("%d 'XOVER not supported' log lines, want 1\n%s", n, logs.String())
+	}
+}

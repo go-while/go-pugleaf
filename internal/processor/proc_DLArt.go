@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"log"
 	"math"
+	"net/textproto"
 	"runtime"
 	"sort"
 	"strings"
@@ -494,15 +495,21 @@ var downloadLookupMsgIds = func(groupDB *database.GroupDB, msgids []string) (map
 // oversizedInRange returns the article numbers of start-end whose overview :bytes (one XOVER
 // of the range) is over the provider's max_art_size: DownloadListed does not request them with
 // ARTICLE. nil when the provider has no limit (0 or less) or the XOVER fails: then every article
-// is fetched; a missing or unparsable bytes field (0) is fetched too.
+// is fetched; a missing or unparsable bytes field (0) is fetched too. A provider that answers
+// XOVER with 500 or 501 gets no further XOVER (Pool.NoXover).
 func (proc *Processor) oversizedInRange(newsgroup string, start, end int64) map[int64]bool {
 	p := proc.Pool.Backend.Provider
-	if p == nil || p.MaxArtSize <= 0 {
+	if p == nil || p.MaxArtSize <= 0 || proc.Pool.NoXover.Load() {
 		return nil
 	}
 	overviews, err := proc.Pool.XOver(newsgroup, start, end, false)
 	if err != nil {
-		if !errors.Is(err, nntp.ErrNoArticlesInRange) {
+		var te *textproto.Error
+		if errors.As(err, &te) && (te.Code == 500 || te.Code == 501) {
+			if proc.Pool.NoXover.CompareAndSwap(false, true) {
+				log.Printf("[FETCHER] %s: XOVER not supported (%d), max_art_size not checked for this provider", p.Name, te.Code)
+			}
+		} else if !errors.Is(err, nntp.ErrNoArticlesInRange) {
 			log.Printf("[FETCHER] %s: XOVER %d-%d for max_art_size failed, fetching every article: %v", newsgroup, start, end, err)
 		}
 		return nil
@@ -891,7 +898,7 @@ func (proc *Processor) DownloadListed(newsgroup string, DLParChan chan struct{},
 			lookups.Add(1)
 			return downloadLookupMsgIds(groupDB, msgids)
 		}
-		prepareItem := func(messageID string, stored bool) *BatchItem {
+		prepareItem := func(messageID string, stored, tooLarge bool) *BatchItem {
 			if !common.ValidMessageID(messageID) {
 				// never cached or requested (ARTICLE refuses it anyway): skipped like a duplicate
 				log.Printf("[FETCHER]: Invalid message ID format (%d bytes): %.80q", len(messageID), messageID)
@@ -903,6 +910,12 @@ func (proc *Processor) DownloadListed(newsgroup string, DLParChan chan struct{},
 			var art *models.Article
 			if reuseEnabled {
 				art = proc.reuseStoredArticle(messageID, currentGroupID, newsgroup)
+			}
+			if art == nil && tooLarge {
+				// over max_art_size and not reusable: never requested, handled like a
+				// duplicate so the progress moves past it
+				tooBig.Add(1)
+				return &BatchItem{Error: errIsDuplicateError}
 			}
 			msgIdItem := history.MsgIdCache.GetORCreate(messageID)
 			msgIdItem.Mux.Lock()
@@ -926,13 +939,7 @@ func (proc *Processor) DownloadListed(newsgroup string, DLParChan chan struct{},
 			}
 		}
 		prepare := func(hdr nntp.HeaderLine, stored bool) *BatchItem {
-			var item *BatchItem
-			if !stored && oversized[hdr.ArticleNum] {
-				tooBig.Add(1)
-				item = &BatchItem{Error: errIsDuplicateError} // handled: the progress moves past it
-			} else {
-				item = prepareItem(hdr.Value, stored)
-			}
+			item := prepareItem(hdr.Value, stored, oversized[hdr.ArticleNum])
 			item.ArticleNum = hdr.ArticleNum
 			return item
 		}
