@@ -52,6 +52,10 @@ type Pool struct {
 	strayClosed atomic.Int64
 	strayLogged atomic.Int64
 
+	// NoXover is set once the provider answered XOVER with 500 or 501 (not supported): the
+	// fetcher's max_art_size check sends no further XOVER to it.
+	NoXover atomic.Bool
+
 	// Byte totals of the connections this pool has closed; the current
 	// counters of the live connections are added in Stats. Guarded by mux.
 	txBytesRaw  int64
