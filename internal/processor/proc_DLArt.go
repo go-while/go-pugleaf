@@ -496,7 +496,7 @@ var downloadLookupMsgIds = func(groupDB *database.GroupDB, msgids []string) (map
 // of the range) is over the provider's max_art_size: DownloadListed does not request them with
 // ARTICLE. nil when the provider has no limit (0 or less) or the XOVER fails: then every article
 // is fetched; a missing or unparsable bytes field (0) is fetched too. A provider that answers
-// XOVER with 500 or 501 gets no further XOVER (Pool.NoXover).
+// XOVER (the command, not its GROUP) with 500 or 501 gets no further XOVER (Pool.NoXover).
 func (proc *Processor) oversizedInRange(newsgroup string, start, end int64) map[int64]bool {
 	p := proc.Pool.Backend.Provider
 	if p == nil || p.MaxArtSize <= 0 || proc.Pool.NoXover.Load() {
@@ -504,10 +504,13 @@ func (proc *Processor) oversizedInRange(newsgroup string, start, end int64) map[
 	}
 	overviews, err := proc.Pool.XOver(newsgroup, start, end, false)
 	if err != nil {
-		var te *textproto.Error
-		if errors.As(err, &te) && (te.Code == 500 || te.Code == 501) {
+		if errors.Is(err, nntp.ErrXoverUnsupported) {
 			if proc.Pool.NoXover.CompareAndSwap(false, true) {
-				log.Printf("[FETCHER] %s: XOVER not supported (%d), max_art_size not checked for this provider", p.Name, te.Code)
+				code := 0
+				if te := (*textproto.Error)(nil); errors.As(err, &te) {
+					code = te.Code
+				}
+				log.Printf("[FETCHER] %s: XOVER not supported (%d), max_art_size not checked for this provider", p.Name, code)
 			}
 		} else if !errors.Is(err, nntp.ErrNoArticlesInRange) {
 			log.Printf("[FETCHER] %s: XOVER %d-%d for max_art_size failed, fetching every article: %v", newsgroup, start, end, err)

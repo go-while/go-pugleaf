@@ -82,6 +82,10 @@ func (c *BackendConn) selectedIs(groupName string) bool {
 // completely; callers may treat the range as empty.
 var ErrNoArticlesInRange = errors.New("no articles in range")
 
+// ErrXoverUnsupported is wrapped into the XOver error when the server answers the XOVER
+// command itself with 500 or 501 (not the GROUP before it).
+var ErrXoverUnsupported = errors.New("XOVER not supported")
+
 // StatArticle checks if an article exists on the server
 func (c *BackendConn) StatArticle(messageID string) (bool, error) {
 	if err := validMessageIDArg(messageID); err != nil {
@@ -611,6 +615,9 @@ func (c *BackendConn) XOver(groupName string, start, end int64, enforceLimit boo
 		}
 		if code == AuthRequired {
 			return nil, authRequiredErr("XOVER", code, message)
+		}
+		if code == 500 || code == 501 {
+			return nil, fmt.Errorf("failed to read XOVER response: %w: %w", err, ErrXoverUnsupported)
 		}
 		return nil, fmt.Errorf("failed to read XOVER response: %w", err)
 	}
