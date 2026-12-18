@@ -5,10 +5,14 @@ package web
 //     deleted or given a new command during the wait never starts its old command.
 //   - issues.md #18: a multi-megabyte output line no longer stops the reader of its stream: the
 //     child does not block on a full pipe, the lines after it are logged, the retained text of
-//     the long line is bounded, and the next scheduled run works as well.
+//     the long line is bounded, and the next scheduled run works as well. A background child
+//     that keeps the output open does not hold up the run (WaitDelay).
 
 import (
+	"os"
+	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -129,20 +133,9 @@ func TestR1215CronLongOutputLine(t *testing.T) {
 	if job == nil {
 		t.Fatalf("job %d not registered", row.ID)
 	}
-	completed := func() int {
-		job.mutex.RLock()
-		defer job.mutex.RUnlock()
-		n := 0
-		for _, l := range job.Output {
-			if strings.Contains(l, "Job completed successfully") {
-				n++
-			}
-		}
-		return n
-	}
 	for run := 1; run <= 2; run++ { // the second run is the next scheduled one
 		r1215CronNextTimer(t, waits) <- time.Now()
-		if !adfCronWait(func() bool { return completed() >= run }) {
+		if !adfCronWait(func() bool { return r1215CronCount(job, "Job completed successfully") >= run }) {
 			t.Fatalf("run %d did not complete: the child blocked on a full pipe? (issues.md #18)", run)
 		}
 	}
@@ -158,4 +151,60 @@ func TestR1215CronLongOutputLine(t *testing.T) {
 			t.Errorf("a log line keeps %d bytes, want at most about %d (of a %d byte line)", len(l), maxCronLogLineBytes, long)
 		}
 	}
+}
+
+func TestR1215CronBackgroundChildHoldsOutput(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("uses sh -c commands")
+	}
+	cm := NewCronJobManager(w0DB(t)) // not started: no reload loop
+	waits := r1215CronTimers(cm)
+	row := adfCronInsert(t, true, 1440)
+	t.Cleanup(func() { adfCronStopManager(t, cm) }) // runs before adfCronInsert's row delete
+	t.Cleanup(func() { adfCronSetEnabled(t, row, false) })
+	// The command exits at once, but its background child keeps stdout open for 10 minutes.
+	pidFile := filepath.Join(t.TempDir(), "bg.pids")
+	t.Cleanup(func() { // runs first: end the children so nothing waits on them
+		data, _ := os.ReadFile(pidFile)
+		for _, f := range strings.Fields(string(data)) {
+			if pid, err := strconv.Atoi(f); err == nil {
+				if p, err := os.FindProcess(pid); err == nil {
+					_ = p.Kill()
+				}
+			}
+		}
+	})
+	cmd := "echo r1215-bg; sleep 600 & echo $! >> '" + pidFile + "'"
+	r1215CronSetCommand(t, row, cmd)
+	row.Command = cmd
+
+	if err := cm.startJob(row); err != nil {
+		t.Fatalf("startJob = %v", err)
+	}
+	job := adfCronRegistered(cm, row.ID)
+	if job == nil {
+		t.Fatalf("job %d not registered", row.ID)
+	}
+	for run := 1; run <= 2; run++ { // the second run is the next scheduled one
+		r1215CronNextTimer(t, waits) <- time.Now()
+		if !adfCronWait(func() bool { return r1215CronCount(job, "Job completed") >= run }) {
+			t.Fatalf("run %d did not complete while its background child held the output open", run)
+		}
+	}
+	if !adfCronHasLog(job, "STDOUT: r1215-bg") {
+		t.Errorf("log lacks the command's output line")
+	}
+}
+
+// r1215CronCount counts the log lines of job that contain s.
+func r1215CronCount(job *CronJob, s string) int {
+	job.mutex.RLock()
+	defer job.mutex.RUnlock()
+	n := 0
+	for _, l := range job.Output {
+		if strings.Contains(l, s) {
+			n++
+		}
+	}
+	return n
 }

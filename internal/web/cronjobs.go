@@ -1,11 +1,10 @@
 package web
 
 import (
-	"bufio"
+	"bytes"
 	"database/sql"
 	"errors"
 	"fmt"
-	"io"
 	"log"
 	"os"
 	"os/exec"
@@ -63,6 +62,10 @@ var maxLogLines int = 25000
 // maxCronLogLineBytes bounds the text kept of one output line of a cron command; the rest of
 // a longer line is read and dropped (issues.md #18).
 const maxCronLogLineBytes = 4096
+
+// cronOutputWaitDelay bounds how long a finished cron command's output is still read while a
+// background child it started keeps stdout or stderr open (exec.Cmd.WaitDelay).
+const cronOutputWaitDelay = 5 * time.Second
 
 // getShellCommand returns the appropriate shell command for the current OS
 func getShellCommand(command string) *exec.Cmd {
@@ -580,19 +583,13 @@ func (cm *CronJobManager) executeJob(job *CronJob, execWG *sync.WaitGroup) {
 	// Execute command without timeout
 	cmd := getShellCommand(job.Command)
 
-	// Create pipes for stdout and stderr
-	stdout, err := cmd.StdoutPipe()
-	if err != nil {
-		job.addLogLine(fmt.Sprintf("[%s] Failed to create stdout pipe: %v", time.Now().Format("2006-01-02 15:04:05"), err))
-		log.Printf("executeJob failed to create stdout pipe: %v", err)
-		return
-	}
-
-	stderr, err := cmd.StderrPipe()
-	if err != nil {
-		job.addLogLine(fmt.Sprintf("[%s] Failed to create stderr pipe: %v", time.Now().Format("2006-01-02 15:04:05"), err))
-		return
-	}
+	// Output goes through line writers that keep at most maxCronLogLineBytes of a line. Wait
+	// returns once both streams are read to the end, or cronOutputWaitDelay after the command
+	// exited while a background child still holds them open (issues.md #18).
+	stdout := &cronLogWriter{job: job, stream: "STDOUT"}
+	stderr := &cronLogWriter{job: job, stream: "STDERR"}
+	cmd.Stdout, cmd.Stderr = stdout, stderr
+	cmd.WaitDelay = cronOutputWaitDelay
 
 	// Start command
 	if err := cmd.Start(); err != nil {
@@ -611,24 +608,9 @@ func (cm *CronJobManager) executeJob(job *CronJob, execWG *sync.WaitGroup) {
 		job.PID = 0
 		job.mutex.Unlock()
 	}()
-	// Read output in goroutines
-	var wg sync.WaitGroup
-	wg.Add(2)
-
-	go func() {
-		defer wg.Done()
-		job.drainOutput(stdout, "STDOUT")
-	}()
-
-	go func() {
-		defer wg.Done()
-		job.drainOutput(stderr, "STDERR")
-	}()
-
-	// Finish reading before Wait closes the pipes (os/exec: Wait must not run before the reads
-	// are done), then wait for the command to complete.
-	wg.Wait()
-	err = cmd.Wait()
+	err := cmd.Wait()  // the writers are done when it returns
+	stdout.flush(true) // a last line without a newline
+	stderr.flush(true)
 
 	duration := time.Since(startTime)
 	if err != nil {
@@ -643,35 +625,45 @@ func (cm *CronJobManager) executeJob(job *CronJob, execWG *sync.WaitGroup) {
 	}
 }
 
-// drainOutput logs each line read from r until EOF, keeping at most maxCronLogLineBytes of a
-// line. It reads to the end even after an overlong line: a reader that stopped there (as
-// bufio.Scanner does at its token limit) left the child blocked on a full pipe and the scheduler
-// waiting for it forever (issues.md #18).
-func (job *CronJob) drainOutput(r io.Reader, stream string) {
-	br := bufio.NewReader(r)
-	var line []byte
-	dropped := 0
-	for {
-		chunk, isPrefix, err := br.ReadLine() // returns a line (part) or an error, never both
-		if err != nil {
-			if !errors.Is(err, io.EOF) {
-				job.addLogLine(fmt.Sprintf("[%s] %s: read error: %v", time.Now().Format("2006-01-02 15:04:05"), stream, err))
-			}
-			return
+// cronLogWriter logs each line written to it, keeping at most maxCronLogLineBytes of a line and
+// counting the rest. It never fails a write, so the copy from the child's pipe goes on to the
+// end after an overlong line: bufio.Scanner stopped at its token limit and left the child
+// blocked on a full pipe and the scheduler waiting for it forever (issues.md #18). One writer
+// per stream; os/exec calls it from one goroutine.
+type cronLogWriter struct {
+	job     *CronJob
+	stream  string
+	line    []byte
+	dropped int
+}
+
+func (w *cronLogWriter) Write(p []byte) (int, error) {
+	n := len(p)
+	for len(p) > 0 {
+		part, rest, found := bytes.Cut(p, []byte("\n"))
+		keep := min(len(part), maxCronLogLineBytes-len(w.line))
+		w.line = append(w.line, part[:keep]...)
+		w.dropped += len(part) - keep
+		if !found {
+			break
 		}
-		keep := min(len(chunk), maxCronLogLineBytes-len(line))
-		line = append(line, chunk[:keep]...)
-		dropped += len(chunk) - keep
-		if isPrefix {
-			continue
-		}
-		text := string(line)
-		if dropped > 0 {
-			text += fmt.Sprintf(" [... %d more bytes not logged]", dropped)
-		}
-		job.addLogLine(fmt.Sprintf("[%s] %s: %s", time.Now().Format("2006-01-02 15:04:05"), stream, text))
-		line, dropped = line[:0], 0
+		w.flush(false)
+		p = rest
 	}
+	return n, nil
+}
+
+// flush logs the pending line; at the end of the output (final) only if it is not empty.
+func (w *cronLogWriter) flush(final bool) {
+	if final && len(w.line) == 0 && w.dropped == 0 {
+		return
+	}
+	text := string(bytes.TrimSuffix(w.line, []byte("\r")))
+	if w.dropped > 0 {
+		text += fmt.Sprintf(" [... %d more bytes not logged]", w.dropped)
+	}
+	w.job.addLogLine(fmt.Sprintf("[%s] %s: %s", time.Now().Format("2006-01-02 15:04:05"), w.stream, text))
+	w.line, w.dropped = w.line[:0], 0
 }
 
 // addLogLine adds a line to the job's output log
