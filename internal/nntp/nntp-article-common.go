@@ -352,9 +352,14 @@ func articleHeaderLines(a *models.Article, mode XrefMode, xref string) []string 
 }
 
 // articleBodyLines returns the body lines of a: nil for an empty body, else the body split
-// on LF (a trailing LF gives a last empty line). Dot-stuffing is done by dataBlockWriter.Line.
+// on LF (a trailing LF gives a last empty line). An empty body with a stored line count of 1
+// is one blank line: its join is empty too (issues.md #25). Dot-stuffing is done by
+// dataBlockWriter.Line.
 func articleBodyLines(a *models.Article) []string {
 	if a.BodyText == "" {
+		if a.Lines == 1 {
+			return []string{""}
+		}
 		return nil
 	}
 	return strings.Split(a.BodyText, "\n")

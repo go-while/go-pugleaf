@@ -1758,7 +1758,7 @@ func (c *BackendConn) IHave(article *models.Article, nntphostname *string, newsg
 
 	// Send headers, separator, body (dot-stuffed, byte-exact) and terminator
 	writer := bufio.NewWriter(c.conn)
-	tx, werr := writeArticleLines(writer, headers, article.BodyText)
+	tx, werr := writeArticleLines(writer, headers, article.BodyText, article.Lines)
 	txBytes += tx
 	if werr != nil {
 		c.ForceCloseConn()
@@ -1855,7 +1855,7 @@ func (c *BackendConn) SendTakeThisArticleStreaming(article *models.Article, nntp
 	}
 
 	// Send headers, separator, body (dot-stuffed, byte-exact) and terminator
-	tx, err := writeArticleLines(writer, headers, article.BodyText)
+	tx, err := writeArticleLines(writer, headers, article.BodyText, article.Lines)
 	txBytes += tx
 	if err != nil {
 		c.ForceCloseConn()
@@ -1981,7 +1981,7 @@ func (c *BackendConn) PostArticleContext(ctx context.Context, article *models.Ar
 
 	// Send headers, separator, body (dot-stuffed, byte-exact) and terminator
 	writer := bufio.NewWriter(c.conn)
-	if _, err := writeArticleLines(writer, headers, article.BodyText); err != nil {
+	if _, err := writeArticleLines(writer, headers, article.BodyText, article.Lines); err != nil {
 		return 0, fmt.Errorf("failed to write article: %w", err)
 	}
 
@@ -2014,9 +2014,13 @@ func dotStuff(line string) string {
 // wireBodyLines splits a stored body into its wire lines: the exact inverse of
 // the parser's strings.Join(lines, "\n"), so a final empty line is kept. One
 // trailing "\r" per line is removed (CRLF is added on the wire). An empty body
-// has no lines.
-func wireBodyLines(body string) []string {
+// has no lines, unless the stored line count is 1: the join of one blank line
+// is empty too (issues.md #25).
+func wireBodyLines(body string, count int) []string {
 	if body == "" {
+		if count == 1 {
+			return []string{""}
+		}
 		return nil
 	}
 	lines := strings.Split(body, "\n")
@@ -2027,10 +2031,10 @@ func wireBodyLines(body string) []string {
 }
 
 // writeArticleLines writes an article in the POST/TAKETHIS wire format: every
-// header line dot-stuffed + CRLF, an empty line, every wireBodyLines(body)
+// header line dot-stuffed + CRLF, an empty line, every wireBodyLines(body, lines)
 // line dot-stuffed + CRLF, then "." CRLF. It returns the bytes written into w
 // (the caller flushes).
-func writeArticleLines(w *bufio.Writer, headers []string, body string) (int, error) {
+func writeArticleLines(w *bufio.Writer, headers []string, body string, lines int) (int, error) {
 	total := 0
 	for _, h := range headers {
 		n, err := w.WriteString(dotStuff(h) + CRLF)
@@ -2044,7 +2048,7 @@ func writeArticleLines(w *bufio.Writer, headers []string, body string) (int, err
 	if err != nil {
 		return total, fmt.Errorf("write header/body separator: %w", err)
 	}
-	for _, l := range wireBodyLines(body) {
+	for _, l := range wireBodyLines(body, lines) {
 		n, err := w.WriteString(dotStuff(l) + CRLF)
 		total += n
 		if err != nil {
