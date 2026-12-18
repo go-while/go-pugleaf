@@ -103,3 +103,21 @@ func TestFixRefsMissingGroupFiles(t *testing.T) {
 		t.Errorf("missing report or stale group not scanned\n%s", out)
 	}
 }
+
+// issues.md #14: a NULL references field with a raw References header is fixed; a failed
+// update makes the exit nonzero and its fix is not counted.
+func TestFixRefsNullAndFailedUpdate(t *testing.T) {
+	dir := fixRefsSetup(t, map[string]int64{"fixrefs.null": 1, "fixrefs.fail": 1}, map[string][]string{
+		"fixrefs.null": {fixRefsArticle("NULL", "<a@test>")},
+		"fixrefs.fail": {fixRefsArticle("'old'", "<b@test>"),
+			`CREATE TRIGGER fixrefs_fail BEFORE UPDATE ON articles BEGIN SELECT RAISE(ABORT, 'forced'); END`},
+	})
+	out, code := fixRefsRun(dir, "-dry-run=false")
+	if code != 1 || !strings.Contains(out, "Total references fixed: 1\n") {
+		t.Errorf("exit %d, want 1 and exactly the committed fix counted\n%s", code, out)
+	}
+	// a dry rerun scans both articles and finds only the failed group's one still to fix
+	if out, _ := fixRefsRun(dir); !strings.Contains(out, "processed: 2\nTotal references fixed: 1\n") {
+		t.Errorf("NULL references not fixed\n%s", out)
+	}
+}

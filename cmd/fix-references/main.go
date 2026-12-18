@@ -276,7 +276,7 @@ func main() {
 	}
 	fmt.Printf("\n")
 
-	var totalProcessed, totalFixed, missingGroups int
+	var totalProcessed, totalFixed, missingGroups, failures int
 	stopped := false
 
 	for i, newsgroup := range newsgroups {
@@ -289,6 +289,7 @@ func main() {
 		exists, err := groupDBExists(db, newsgroup.Name)
 		if err != nil {
 			fmt.Printf("❌ [%d/%d] %s: %v\n", i+1, len(newsgroups), newsgroup.Name, err)
+			failures++
 			continue
 		}
 		if !exists {
@@ -303,18 +304,20 @@ func main() {
 		groupDB, err := db.GetGroupDB(newsgroup.Name)
 		if err != nil {
 			fmt.Printf("   ❌ Failed to get group database: %v\n", err)
+			failures++
 			continue
 		}
 
+		// on an error, processed and fixed hold the batches committed before it
 		processed, fixed, err := fixReferencesInNewsgroup(groupDB, *dryRun, *verbose, *limit, *batchSize)
+		totalProcessed += processed
+		totalFixed += fixed
 		if err != nil {
 			fmt.Printf("   ❌ Failed to fix references: %v\n", err)
+			failures++
 			groupDB.Return()
 			continue
 		}
-
-		totalProcessed += processed
-		totalFixed += fixed
 
 		// Rebuild threads if requested
 		if *rebuildThreads && !*dryRun {
@@ -322,6 +325,7 @@ func main() {
 			report, err := db.RebuildThreadsFromScratch(newsgroup.Name, *verbose, groupDB)
 			if err != nil {
 				fmt.Printf("   ❌ Failed to rebuild threads: %v\n", err)
+				failures++
 			} else {
 				fmt.Printf("   ✅ Rebuilt %d thread relationships\n", report.ThreadsRebuilt)
 			}
@@ -349,19 +353,22 @@ func main() {
 	if missingGroups > 0 {
 		fmt.Printf("Skipped %d groups without a database file\n", missingGroups)
 	}
+	if failures > 0 {
+		fmt.Printf("\n❌ %d newsgroups failed, see above\n", failures)
+	}
 	if *dryRun {
 		fmt.Printf("\n🔍 DRY RUN - No changes were made\n")
 		fmt.Print(dryRunHint())
 	} else if totalFixed > 0 {
 		fmt.Printf("\n✅ References headers have been fixed\n")
 		fmt.Printf("💡 Consider rebuilding thread indexes for better performance\n")
-	} else {
+	} else if failures == 0 {
 		fmt.Printf("\n✅ No broken references found - all headers are correct\n")
 	}
 	if stopped {
 		fixRefsExit(db, fixRefsExitSignaled)
 	}
-	fixRefsExit(db, 0)
+	fixRefsExit(db, min(failures, 1))
 }
 
 func fixReferencesInNewsgroup(groupDB *database.GroupDB, dryRun, verbose bool, limit, batchSize int) (int, int, error) {
@@ -441,14 +448,11 @@ func processBatch(groupDB *database.GroupDB, dryRun, verbose bool, offset, batch
 
 	for rows.Next() {
 		var articleNum int64
-		var messageID, storedReferences, headersJSON string
+		var messageID, headersJSON string
+		var storedReferences sql.NullString // NULL is legal: it compares as ""
 
-		err := rows.Scan(&articleNum, &messageID, &storedReferences, &headersJSON)
-		if err != nil {
-			if verbose {
-				fmt.Printf("   ⚠️  Error scanning article %d: %v\n", articleNum, err)
-			}
-			continue
+		if err := rows.Scan(&articleNum, &messageID, &storedReferences, &headersJSON); err != nil {
+			return processed, fixed, fmt.Errorf("failed to scan article after %d: %w", articleNum, err)
 		}
 		log.Printf("processing: ng:'%s' msgId='%s' (%d)", groupDB.Newsgroup, messageID, articleNum)
 		processed++
@@ -459,28 +463,23 @@ func processBatch(groupDB *database.GroupDB, dryRun, verbose bool, offset, batch
 		// Extract the correct references using our fixed function
 		correctReferences := common.GetHeaderFirst(headers, "references")
 		if messageID == "<106kmd6$vnsl$1@dont-email.me>" {
-			log.Printf("DEBUG storedReferences:  '%s'", storedReferences)
+			log.Printf("DEBUG storedReferences:  '%s'", storedReferences.String)
 			log.Printf("DEBUG correctReferences: '%s'", correctReferences)
 		}
 		// Check if the stored references differ from the correct ones
-		if storedReferences != correctReferences {
-			fixed++
-
+		if storedReferences.String != correctReferences {
 			if verbose {
 				fmt.Printf("   🔧 Article %d (%s):\n", articleNum, messageID)
-				fmt.Printf("      Old: %q\n", storedReferences)
+				fmt.Printf("      Old: %q\n", storedReferences.String)
 				fmt.Printf("      New: %q\n", correctReferences)
 			}
 
 			if !dryRun {
-				_, err := tx.Exec("UPDATE articles SET \"references\" = ? WHERE article_num = ?", correctReferences, articleNum)
-				if err != nil {
-					if verbose {
-						fmt.Printf("   ❌ Failed to update article %d: %v\n", articleNum, err)
-					}
-					continue
+				if _, err := tx.Exec("UPDATE articles SET \"references\" = ? WHERE article_num = ?", correctReferences, articleNum); err != nil {
+					return processed, fixed, fmt.Errorf("failed to update article %d: %w", articleNum, err)
 				}
 			}
+			fixed++
 		}
 	}
 
