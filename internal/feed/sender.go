@@ -766,9 +766,15 @@ func (pf *peerFeed) connWorker(idx int) {
 
 		// The articles are read before a connection is opened: a batch whose articles are all
 		// gone is finished without dialing the peer.
-		attempts := make(map[string]int, len(items))
+		// A fresh delivery has zero attempts. Only retries need an index.
+		var attempts map[string]int
 		for _, it := range items {
-			attempts[it.MessageID] = it.Attempts
+			if it.Attempts > 0 {
+				if attempts == nil {
+					attempts = make(map[string]int)
+				}
+				attempts[it.MessageID] = it.Attempts
+			}
 		}
 		out, done, deferred := pf.load(items, cs, queue)
 		pf.finish(owner, done, deferred, attempts)
@@ -984,7 +990,9 @@ func (pf *peerFeed) sendRun(t Transport, owner batchOwner, out []Outgoing, attem
 			done = append(done, id)
 			switch r.Code {
 			case 235, 239, 435, 438: // the peer has the article now
-				delivered = append(delivered, id)
+				if pf.s.cfg.Delivered != nil {
+					delivered = append(delivered, id)
+				}
 			}
 		}
 	}

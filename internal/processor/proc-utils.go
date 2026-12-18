@@ -551,6 +551,14 @@ func ParseNNTPDateStrict(dateStr string) (time.Time, bool) {
 	if dateStr == "" {
 		return time.Time{}, false
 	}
+	// A standard four-digit year with numeric offset needs none of
+	// the legacy date and time zone rewrites. Keep all other formats
+	// (including comments and obsolete years) on the normal path.
+	if len(dateStr) == len(time.RFC1123Z) && dateStr[3] == ',' {
+		if t, err := time.Parse(time.RFC1123Z, dateStr); err == nil {
+			return t, true
+		}
+	}
 	// Remove trailing parenthesized timezone, e.g., " (NZDT)"
 	dateStr = parenRe.ReplaceAllString(dateStr, "")
 	dateStr = strings.TrimSpace(dateStr)

@@ -13,8 +13,57 @@ type TransitBody struct {
 	lines, unstuffed, longest int
 }
 
+// Bound idle storage independently of traffic and GC frequency. A text
+// stream should never borrow a binary buffer and exhaust its queue budget.
+// 2 MiB of small buffers, 2 MiB of medium buffers and 16 MiB of large ones.
+var (
+	smallBodies  = make(chan []byte, 256)
+	mediumBodies = make(chan []byte, 16)
+	largeBodies  = make(chan []byte, 16)
+)
+
+func bodyBuffers(size int) chan []byte {
+	switch {
+	case size < 1024:
+		return nil
+	case size <= 8<<10:
+		return smallBodies
+	case size <= 128<<10:
+		return mediumBodies
+	case size <= 1<<20:
+		return largeBodies
+	default:
+		return nil
+	}
+}
+
 func NewTransitBody(hint int) *TransitBody {
+	select {
+	case buf := <-bodyBuffers(hint):
+		// Only reuse a matching allocation. An oversized buffer changes
+		// admission at the byte limit, an undersized one grows and copies.
+		if cap(buf) == hint {
+			return &TransitBody{data: buf}
+		}
+	default:
+	}
 	return &TransitBody{data: make([]byte, 0, hint)}
+}
+
+// Recycle is called only after the final sender has stopped reading. Clear
+// the payload outside the queue lock. Buffers above the cap go to the GC.
+func (b *TransitBody) Recycle() {
+	pool := bodyBuffers(cap(b.data))
+	if pool == nil || len(pool) == cap(pool) {
+		b.data = nil
+		return
+	}
+	clear(b.data)
+	select {
+	case pool <- b.data[:0]:
+	default:
+	}
+	b.data = nil
 }
 
 // AppendWireLine consumes one ReadSlice result ending in LF, excluding the

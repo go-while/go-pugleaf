@@ -28,6 +28,10 @@ same buffer to every interested peer. Header rewriting remains separate.
 Queue byte limits charge the allocated body buffer and the stored header bytes.
 The queue shares one payload across interested peers. Each acceptance, refusal
 or rejection settles that peer. The last settlement releases the payload.
+The relay clears reusable body buffers before caching them. The idle buffer
+cache holds at most 20 MiB per process, outside the queue byte limits. It
+does not retain articles or Message-IDs. A buffer still referenced by an
+in-flight sender after peer removal is left to the garbage collector.
 Temporary failures retry in RAM. An article with no interested peers leaves only
 its Message-ID. No article, backlog, outgoing queue or Message-ID history is
 written to disk by this path. The configuration database, aggregate peer stats
