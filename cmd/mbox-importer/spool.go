@@ -13,7 +13,6 @@ import (
 	"io/fs"
 	"log"
 	"path"
-	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -44,9 +43,6 @@ const spoolSizeSlack = 2
 // spoolArtPrefix starts the name of an article file in the textusenet and gmane spools
 // (".art1", ".art10124"); the digits after it are the article number (spoolArticleNumber).
 const spoolArtPrefix = ".art"
-
-// spoolANewsID matches the first line of an A-news batch, "A<site>.<n>" (utzoo 1981-83).
-var spoolANewsID = regexp.MustCompile(`^A[A-Za-z0-9_.-]+\.[0-9]+$`)
 
 // spoolCtimeLayouts are the date forms line 4 of an A-news header may have:
 // "Mon Nov 23 23:44:52 1981", with or without a zone name.
@@ -609,10 +605,11 @@ func spoolIsMboxStart(peek []byte) bool {
 }
 
 // spoolIsANewsStart reports whether peek starts an A-news batch: "A<site>.<n>",
-// newsgroups, path, and a ctime date as the fourth line.
+// newsgroups, path, and a ctime date as the fourth line. The id is matched as the A-news
+// parser matches it (anewsHeader): with the blanks around it trimmed.
 func spoolIsANewsStart(peek []byte) bool {
 	line, rest := spoolLine(peek)
-	if !spoolANewsID.Match(line) {
+	if !anewsIDRe.Match(bytes.TrimSpace(line)) {
 		return false
 	}
 	for i := 0; i < 2; i++ { // the newsgroups and the path line

@@ -363,6 +363,31 @@ func TestMboxSpoolANewsBatch(t *testing.T) {
 	}
 }
 
+// TestMboxSpoolANewsIDTrailingBlank: a batch whose first id line ends in a blank is an
+// A-news batch, as the A-news parser reads it (issues.md #11), and both articles arrive.
+func TestMboxSpoolANewsIDTrailingBlank(t *testing.T) {
+	batch := "Aalice.184 \n" +
+		"net.columbia\n" +
+		"utzoo!decvax!ucbvax!mhtsa!research!alice!sjb\n" +
+		"Mon Nov 30 18:11:37 1981\n" +
+		"Columbia launch\n" +
+		"The launch is set for tomorrow morning.\n" + anewsWatmath
+	if got := classifySpoolFile([]byte(batch), false); got != spoolANewsBatch {
+		t.Fatalf("class %d, want %d (A-news batch)", got, spoolANewsBatch)
+	}
+	root := t.TempDir()
+	spoolWrite(t, root, "news001f1/a14", batch)
+	sink := newSpoolSink()
+	c, err := readSpool(os.DirFS(root), root, &runOptions{}, sink, nil)
+	if err != nil {
+		t.Fatalf("readSpool: %v", err)
+	}
+	if c.ANewsBatches != 1 || c.NotArticle != 0 || c.Read != 2 || len(sink.ids) != 2 {
+		t.Errorf("anews-batches=%d not-article=%d read=%d stored=%q, want 1 0 2 and two articles",
+			c.ANewsBatches, c.NotArticle, c.Read, sink.ids)
+	}
+}
+
 // TestMboxSpoolStopBetweenFiles closes the stop channel from the sink, after the article
 // of the first file: the walk ends between two files.
 func TestMboxSpoolStopBetweenFiles(t *testing.T) {
