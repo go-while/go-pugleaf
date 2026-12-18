@@ -56,7 +56,7 @@ func authRequiredErr(cmd string, code int, message string) error {
 // and the pool closes it.
 var ErrStrayReply = errors.New("nntp: stray reply lines on the connection")
 
-// ErrWrongGroup: in SelectGroup (the fetcher's check of a group) or the fetcher's listing
+// ErrWrongGroup: in SelectGroup, XOver or the fetcher's listing
 // (Pool.XHdrFetchRangeStats) the 211 to GROUP named another group than the one asked for (a
 // name that differs only in case is accepted). An
 // XHDR under that selection would list the other group, and an empty answer would let the
@@ -584,14 +584,21 @@ func (c *BackendConn) XOver(groupName string, start, end int64, enforceLimit boo
 	if end <= 0 {
 		need = start
 	}
-	groupInfo, code, err := c.selectGroupFor(groupName, need)
+	_, code, err := c.selectGroupFor(groupName, need)
 	if err != nil {
 		if code == 411 {
 			return nil, fmt.Errorf("XOVER group '%s': %w", groupName, ErrNewsgroupNotFound)
 		}
 		return nil, fmt.Errorf("failed to select group '%s': code=%d err=%w", groupName, code, err)
 	}
-	_ = groupInfo // groupInfo is not used further, but we keep it for clarity
+	// A fresh GROUP on a pooled connection can disagree with the initial
+	// selection. Never use another group's dates or sizes for this range.
+	c.mux.Lock()
+	ok, as := c.selectedIs(groupName), c.selectedAs
+	c.mux.Unlock()
+	if !ok {
+		return nil, fmt.Errorf("%w: GROUP %s answered for %q, XOVER %d-%d not sent", ErrWrongGroup, groupName, as, start, end)
+	}
 	defer c.settleGroup(&err)
 	c.lastUsed = time.Now()
 
