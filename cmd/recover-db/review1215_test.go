@@ -62,3 +62,46 @@ func TestReorderRefusesFlaggedGroup(t *testing.T) {
 		t.Fatalf("reorder without flags: %d articles, %v", n, err)
 	}
 }
+
+// issues.md #8: a pending history trim of a variant refuses the merge before any change; once
+// the trim is done the merge runs.
+func TestCaseMergeRefusesPendingHistoryTrims(t *testing.T) {
+	db := adfOptOpenDB(t)
+	dir := db.GetDataDir()
+	ids := cmGroups(t, db, map[string]bool{"net.trim": true, "NET.trim": true})
+	cmInsert(t, db, "net.trim", 1, "<t1@rs>", "", "t1")
+	cmInsert(t, db, "NET.trim", 1, "<t2@rs>", "", "t2")
+	gdb, err := db.GetGroupDB("NET.trim")
+	if err != nil {
+		t.Fatalf("GetGroupDB: %v", err)
+	}
+	if _, err := gdb.DB.Exec(`CREATE TABLE expire_history_pending (group_id INTEGER NOT NULL, article_num INTEGER NOT NULL,
+		message_id TEXT NOT NULL, trim_at INTEGER NOT NULL, PRIMARY KEY (message_id, group_id));
+		INSERT INTO expire_history_pending VALUES (?, 7, '<gone@rs>', 1)`, ids["NET.trim"]); err != nil {
+		t.Fatalf("pending trim: %v", err)
+	}
+	if err := db.ForceCloseGroupDB(gdb); err != nil {
+		t.Fatalf("ForceCloseGroupDB: %v", err)
+	}
+	if code := runCaseMergeMode(db, dir, "$all", true, false); code != 1 {
+		t.Fatalf("merge with a pending trim: exit code %d, want 1", code)
+	}
+	if nums, _ := cmArticles(t, db, "net.trim"); len(nums) != 1 {
+		t.Fatalf("refused merge changed net.trim: %v", nums)
+	}
+	if _, err := db.MainDBGetNewsgroup("NET.trim"); err != nil {
+		t.Fatalf("refused merge removed NET.trim: %v", err)
+	}
+	if gdb, err = db.GetGroupDB("NET.trim"); err != nil {
+		t.Fatalf("GetGroupDB: %v", err)
+	}
+	if _, err := gdb.DB.Exec(`DELETE FROM expire_history_pending`); err != nil {
+		t.Fatalf("clear pending: %v", err)
+	}
+	if err := db.ForceCloseGroupDB(gdb); err != nil {
+		t.Fatalf("ForceCloseGroupDB: %v", err)
+	}
+	if code := runCaseMergeMode(db, dir, "$all", true, false); code != 0 {
+		t.Fatalf("merge without pending trims: exit code %d", code)
+	}
+}

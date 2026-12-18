@@ -35,4 +35,6 @@ There is no backup and no failsafe: take a snapshot first. Every step can run ag
 crash or an error run it again. Nothing is removed unless the history committed every write.
 Stop every writer first: importers, the fetcher, the web server and the NNTP server. A post or
 feed article that reaches a variant after its copy is deleted with it. Do not run expire-news
-during the merge. Start them again afterwards.
+during the merge. Start them again afterwards. The merge refuses, before any change, while a
+variant has history trims of `expire-news -trim-history` pending: run that again after their
+24-hour hold, then merge.
