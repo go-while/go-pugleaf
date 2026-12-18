@@ -43,7 +43,8 @@ func main() {
   Copies the articles of the backup's groups (its newsgroups table) that the installed data directory
   does not have (by message-id); a group it does not have is created (active, posting allowed). Each
   copied backup group database is listed in DATA/backup-import.db and skipped by later runs (delete its
-  row to copy it again). The backup must not change meanwhile. No threads and no history are written: run recover-db
+  row to copy it again). Each committed batch adds the articles it inserted to the group's message_count.
+  The backup must not change meanwhile. No threads and no history are written: run recover-db
   -group G -rebuild-threads for each group afterwards, and history-rebuild if the history index is used.
 `)
 		flag.PrintDefaults()
@@ -297,26 +298,24 @@ func copyGroup(db *database.Database, backupDir, name, desc string) (n int64, er
 		}
 	}()
 	for batch := range batches {
-		c, f, err := writeBatch(ctx, conn, batch)
+		c, f, last, err := writeBatch(ctx, conn, batch)
 		if err != nil {
 			return n, err
 		}
 		logState(name, int64(len(batch)), c+f)
 		n += c + f
+		if c == 0 {
+			continue
+		}
+		// add only the rows this batch inserted: a count of the group's rows would overwrite what
+		// live writers and expiry add or subtract meanwhile
+		if _, err := database.RetryableExec(db.GetMainDB(), `UPDATE newsgroups SET message_count = COALESCE(message_count, 0) + ?,
+			last_article = MAX(COALESCE(last_article, 0), ?), high_water = MAX(COALESCE(high_water, 0), ?) WHERE name = ?`,
+			c, last, last, name); err != nil {
+			return n, err
+		}
 	}
-	if readErr != nil {
-		return n, readErr
-	}
-	// the counters of the main database from the group database as it is now (also right after
-	// a run that stopped between the copy and this update)
-	var count, last int64
-	if err := conn.QueryRowContext(ctx, "SELECT COUNT(*), COALESCE(MAX(article_num), 0) FROM main.articles").Scan(&count, &last); err != nil {
-		return n, err
-	}
-	_, err = database.RetryableExec(db.GetMainDB(), `UPDATE newsgroups SET message_count = ?,
-		last_article = MAX(COALESCE(last_article, 0), ?), high_water = MAX(COALESCE(high_water, 0), ?) WHERE name = ?`,
-		count, last, last, name)
-	return n, err
+	return n, readErr
 }
 
 // backupColumns are articleColumns as read from the backup: the DATETIME columns as their stored
@@ -371,15 +370,15 @@ func readBatches(bdb *sql.DB, out chan<- [][]any, stop <-chan struct{}) error {
 // as the batch writer does; its trigger follows); an installed overview-only row (no body;
 // downloaded=0 alone does not say so: recover-db -reorder-by-datesent writes complete rows with
 // it) gets the article of the backup row with its message-id if that has a body, and keeps its
-// number. It returns how many rows it inserted (c) and filled (f).
-func writeBatch(ctx context.Context, conn *sql.Conn, batch [][]any) (c, f int64, err error) {
+// number. It returns how many rows it inserted (c) and filled (f) and the highest number it gave (last).
+func writeBatch(ctx context.Context, conn *sql.Conn, batch [][]any) (c, f, last int64, err error) {
 	if _, err := conn.ExecContext(ctx, "BEGIN IMMEDIATE"); err != nil {
-		return 0, 0, err
+		return 0, 0, 0, err
 	}
 	defer func() {
 		if err != nil {
 			_, rerr := conn.ExecContext(ctx, "ROLLBACK")
-			c, f, err = 0, 0, errors.Join(err, rerr)
+			c, f, last, err = 0, 0, 0, errors.Join(err, rerr)
 		}
 	}()
 	var num int64
@@ -426,5 +425,5 @@ func writeBatch(ctx context.Context, conn *sql.Conn, batch [][]any) (c, f int64,
 		}
 	}
 	_, err = conn.ExecContext(ctx, "COMMIT")
-	return
+	return c, f, num, err
 }

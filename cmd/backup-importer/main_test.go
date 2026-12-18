@@ -221,6 +221,7 @@ func TestCopy(t *testing.T) {
 	execAll(t, database.GroupDBFile(data, group),
 		"INSERT INTO articles (article_num, message_id, subject, downloaded) VALUES (12, '<a5@x>', 's5', 0)",
 		"INSERT INTO articles (article_num, message_id, subject, body_text, downloaded) VALUES (13, '<a6@x>', 's6', 'mine', 0)")
+	execAll(t, filepath.Join(data, "cfg", "pugleaf.sq3"), "UPDATE newsgroups SET message_count = message_count + 2, last_article = 13, high_water = 13")
 	five := filepath.Join(root, "five")
 	makeBackup(t, five, 1, 2, 3, 4, 5, 6)
 	if err := run(five, data, ""); err != nil {
@@ -322,5 +323,45 @@ func TestChunkBoundary(t *testing.T) {
 		if got := state(t, data); got != want {
 			t.Errorf("run %d: %s, want %s", i, got, want)
 		}
+	}
+}
+
+// TestLiveWriters (issues.md #5): a writer that committed its row to the group database but has
+// not yet added it to message_count, and an expiry that deleted a row but has not yet subtracted
+// it, while a backup is copied: after both finish message_count matches the stored rows.
+func TestLiveWriters(t *testing.T) {
+	if os.Geteuid() < 1000 {
+		t.Skip("OpenDatabase refuses to run with euid < 1000")
+	}
+	database.NO_CACHE_BOOT = true
+	root := t.TempDir()
+	data := filepath.Join(root, "data")
+	install(t, data)
+	gfile, cfg := database.GroupDBFile(data, group), filepath.Join(data, "cfg", "pugleaf.sq3")
+	b1, b2 := filepath.Join(root, "b1"), filepath.Join(root, "b2")
+	makeBackup(t, b1, 1)
+	makeBackup(t, b2, 2)
+	if err := run(b1, data, ""); err != nil {
+		t.Fatal(err)
+	}
+	// the writer: its row is committed, its increment follows the copy
+	execAll(t, gfile, "INSERT INTO articles (article_num, message_id, subject, body_text, downloaded) VALUES (2, '<w@x>', 'w', 'live', 1)")
+	if err := run(b2, data, ""); err != nil {
+		t.Fatal(err)
+	}
+	execAll(t, cfg, "UPDATE newsgroups SET message_count = message_count + 1, last_article = MAX(last_article, 2), high_water = MAX(high_water, 2)")
+	if got, want := state(t, data), "1=<a1@x>(body 1) 2=<w@x>(live) 3=<a2@x>(body 2) count=3 last=3 high=3"; got != want {
+		t.Errorf("writer: %s, want %s", got, want)
+	}
+	// the expiry: its row is deleted, its decrement follows the copy
+	execAll(t, gfile, "DELETE FROM articles WHERE message_id = '<w@x>'")
+	b3 := filepath.Join(root, "b3")
+	makeBackup(t, b3, 3)
+	if err := run(b3, data, ""); err != nil {
+		t.Fatal(err)
+	}
+	execAll(t, cfg, "UPDATE newsgroups SET message_count = message_count - 1")
+	if got, want := state(t, data), "1=<a1@x>(body 1) 3=<a2@x>(body 2) 4=<a3@x>(body 3) count=3 last=4 high=4"; got != want {
+		t.Errorf("expiry: %s, want %s", got, want)
 	}
 }
