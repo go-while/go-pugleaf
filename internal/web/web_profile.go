@@ -177,6 +177,14 @@ func (s *WebServer) profileUpdate(c *Context) {
 		}
 	}
 
+	// Both new-password fields or neither: one filled field used to count as "no password
+	// change" and the other edits were saved with the old password kept (issues.md #21).
+	if (newPassword == "") != (confirmPassword == "") {
+		session.SetError("Fill in both new password fields, or leave both empty to keep your password")
+		c.Redirect(http.StatusSeeOther, "/profile")
+		return
+	}
+
 	// If a password change is requested, validate and hash it (still no write)
 	changePassword := currentPassword != "" && newPassword != "" && confirmPassword != ""
 	var hashedPassword string
