@@ -46,6 +46,16 @@ func TestReorderRefusesFlaggedGroup(t *testing.T) {
 	ids := cmGroups(t, db, map[string]bool{"re.group": true})
 	cmInsert(t, db, "re.group", 1, "<r1@rs>", "", "r1")
 	cmInsert(t, db, "re.group", 2, "<r2@rs>", "", "r2")
+	gdb, err := db.GetGroupDB("re.group")
+	if err != nil {
+		t.Fatalf("GetGroupDB: %v", err)
+	}
+	if _, err := gdb.DB.Exec(`UPDATE articles SET bytes = 2, lines = 1`); err != nil { // the reorder scans them as int
+		t.Fatalf("set bytes: %v", err)
+	}
+	if err := db.ForceCloseGroupDB(gdb); err != nil {
+		t.Fatalf("ForceCloseGroupDB: %v", err)
+	}
 	if _, err := db.GetMainDB().Exec(`INSERT INTO spam (newsgroup_id, article_num) VALUES (?, 1)`, ids["re.group"]); err != nil {
 		t.Fatalf("insert spam: %v", err)
 	}
