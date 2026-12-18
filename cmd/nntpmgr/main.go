@@ -151,6 +151,12 @@ func createNNTPUser(db *database.Database, username, password string, generatedP
 	if len(username) < 10 || len(username) > 20 {
 		return fmt.Errorf("username must be 10-20 characters")
 	}
+	if err := checkAuthinfoValue("username", username); err != nil {
+		return err
+	}
+	if err := checkAuthinfoValue("password", password); err != nil {
+		return err
+	}
 	if maxConns < 1 || maxConns > 25 {
 		return fmt.Errorf("maxconns must be between 1 and 25")
 	}
@@ -327,6 +333,9 @@ func setNNTPUserActive(db *database.Database, username string, active bool) erro
 
 // setNNTPUserPassword stores a new password; it is printed only when it was generated.
 func setNNTPUserPassword(db *database.Database, username, password string, generatedPassword bool) error {
+	if err := checkAuthinfoValue("password", password); err != nil {
+		return err
+	}
 	user, err := db.GetNNTPUserByUsernameAnyState(username)
 	if err != nil {
 		return fmt.Errorf("NNTP user '%s' not found: %w", username, err)
@@ -343,6 +352,16 @@ func setNNTPUserPassword(db *database.Database, username, password string, gener
 	}
 	if !user.IsActive {
 		fmt.Printf("   Note: the user is inactive (use -activate)\n")
+	}
+	return nil
+}
+
+// checkAuthinfoValue refuses a username or password that AUTHINFO USER/PASS cannot carry:
+// the server takes leading SP/TAB as the separator and clients may trim trailing ones.
+// Inner blanks are kept (issues.md #24).
+func checkAuthinfoValue(what, v string) error {
+	if strings.Trim(v, " \t") != v {
+		return fmt.Errorf("%s must not start or end with a space or tab", what)
 	}
 	return nil
 }
