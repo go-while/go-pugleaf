@@ -10,9 +10,22 @@ import (
 	"strings"
 	"time"
 
+	"github.com/go-while/go-pugleaf/internal/common"
 	"github.com/go-while/go-pugleaf/internal/database"
 	"github.com/go-while/go-pugleaf/internal/models"
 )
+
+// ValidActiveStatus reports whether status is a valid active-file status: y, m, n, j, x
+// or an alias "=<group>" with a syntactically valid group name. The active-file import,
+// cmd/web -write-active-file and cmd/merge-active share it, so an alias survives a round trip.
+func ValidActiveStatus(status string) bool {
+	switch status {
+	case "y", "m", "n", "j", "x":
+		return true
+	}
+	alias, ok := strings.CutPrefix(status, "=")
+	return ok && common.ValidGroupNameSyntax(alias)
+}
 
 // LoadNewsgroupsFromActive loads newsgroups from an NNTP active file
 // File format: <groupname> <highwater> <lowwater> <status>
@@ -54,6 +67,10 @@ func LoadNewsgroupsFromActive(ctx context.Context, db *database.Database, filePa
 		// Skip if group name is empty
 		if groupName == "" {
 			log.Printf("PreLoader: Warning: Empty group name at line %d", lineNum)
+			continue
+		}
+		if !ValidActiveStatus(status) {
+			log.Printf("PreLoader: Warning: Invalid status '%s' for group '%s' at line %d", status, groupName, lineNum)
 			continue
 		}
 		/*

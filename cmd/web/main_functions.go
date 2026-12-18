@@ -291,8 +291,8 @@ func writeActiveFileFromDB(db *database.Database, filePath string, activeOnly bo
 			continue
 		}
 
-		// Validate status field (should be single character)
-		if len(status) != 1 {
+		// Validate status field (y, m, n, j, x or an alias =group, as the import accepts)
+		if !preloader.ValidActiveStatus(status) {
 			log.Printf("[WEB]: Warning: Invalid status '%s' for group '%s', using 'y'", status, name)
 			status = "y"
 		}
