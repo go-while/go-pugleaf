@@ -150,12 +150,6 @@ type tracker struct {
 	runID    int64
 	reimport bool // -reimport: import a done input again
 
-	// live and foreign are the unfinished runs seen at open (liveRuns): the ones whose
-	// process is still running on this host, and the ones of another host. Both are
-	// written once, before the first worker starts, and only read after that.
-	live    map[int64]bool
-	foreign map[int64]string
-
 	mu  sync.Mutex       // ids
 	ids map[string]int64 // input path -> inputs.id, for the log tee
 
@@ -281,8 +275,6 @@ func (t *tracker) sweepInterrupted() error {
 	if err != nil {
 		return err
 	}
-	t.live = live
-	t.foreign = foreign
 	keep := make([]int64, 0, len(live)+len(foreign))
 	for id := range live {
 		keep = append(keep, id)
@@ -312,7 +304,7 @@ func (t *tracker) sweepInterrupted() error {
 
 // liveRuns reads the unfinished run rows: live are the ones whose process is still running
 // on this host (this run included), foreign maps the id of every unfinished run of another
-// host to that host name. Both are written once, at open, and only read afterwards.
+// host to that host name. The sweep at open uses them; claims read the holder's run again.
 func (t *tracker) liveRuns() (live map[int64]bool, foreign map[int64]string, err error) {
 	self := trackSelf()
 	rows, err := database.RetryableQuery(t.db,
@@ -629,9 +621,15 @@ func (t *tracker) claimInputRow(in plannedInput) (int64, claimState, claimPrev, 
 			return err
 		case err != nil:
 			return err
-		case status == trackImporting && !t.takeHeld(in.Path, lastRun):
-			id, state = rowID, claimHeld
-			return nil
+		case status == trackImporting:
+			take, err := t.takeHeld(tx, in.Path, lastRun)
+			if err != nil {
+				return err
+			}
+			if !take {
+				id, state = rowID, claimHeld
+				return nil
+			}
 		case status == trackDone && !t.reimport && trackSameFile(in, size, mtime, md5):
 			id, state = rowID, claimDone
 			return nil
@@ -672,8 +670,8 @@ func (t *tracker) releaseInput(id int64, reason, md5Seen string) {
 		return
 	}
 	if _, err := database.RetryableExec(t.db,
-		`UPDATE inputs SET status = ?, reason = ?, md5_seen = ?, started = NULL, finished = ? WHERE id = ?`,
-		trackPending, reason, md5Seen, trackNow(), id); err != nil {
+		`UPDATE inputs SET status = ?, reason = ?, md5_seen = ?, started = NULL, finished = ? WHERE id = ? AND last_run = ?`,
+		trackPending, reason, md5Seen, trackNow(), id, t.runID); err != nil {
 		t.trackErr(fmt.Sprintf("release input %d", id), err)
 	}
 }
@@ -682,26 +680,38 @@ func (t *tracker) releaseInput(id int64, reason, md5Seen string) {
 // from the run that holds it. Only -reimport does that, and only when the holder is not a
 // live run of this host: that leaves a row of an unfinished run of another host (which this
 // host cannot check) and a row whose run is gone from the table, the two cases the sweep at
-// start cannot clear. It logs one line per row it takes.
-func (t *tracker) takeHeld(path string, lastRun sql.NullInt64) bool {
+// start cannot clear. The holder's run row is read in the claim transaction tx, not taken
+// from the snapshot of open, so a run of this host that started after this one is seen as
+// live too. It logs one line per row it takes.
+func (t *tracker) takeHeld(tx *sql.Tx, path string, lastRun sql.NullInt64) (bool, error) {
 	if !t.reimport {
-		return false
+		return false, nil
 	}
-	if lastRun.Valid && t.live[lastRun.Int64] {
-		return false // that importer is running right now: leave its input alone
-	}
-	switch {
-	case !lastRun.Valid:
+	if !lastRun.Valid {
 		log.Printf("[MBOX-IMPORT] tracking: -reimport takes input %q: it is marked %s without a run", path, trackImporting)
-	default:
-		host := t.foreign[lastRun.Int64]
-		if host == "" {
-			host = "(unknown)"
-		}
-		log.Printf("[MBOX-IMPORT] tracking: -reimport takes input %q from run %d on host %q",
-			path, lastRun.Int64, host)
+		return true, nil
 	}
-	return true
+	if lastRun.Int64 == t.runID {
+		return false, nil // this run holds it
+	}
+	var holder trackProc
+	var finished bool
+	err := tx.QueryRow(`SELECT COALESCE(host, ''), COALESCE(pid, 0), COALESCE(boot_id, ''), COALESCE(pstart, 0),
+			finished IS NOT NULL FROM runs WHERE id = ?`, lastRun.Int64).
+		Scan(&holder.host, &holder.pid, &holder.bootID, &holder.pstart, &finished)
+	switch {
+	case errors.Is(err, sql.ErrNoRows): // the run is gone from the table
+	case err != nil:
+		return false, fmt.Errorf("read run %d: %w", lastRun.Int64, err)
+	case !finished && trackProcAlive(holder, trackSelf()):
+		return false, nil // that importer is running right now: leave its input alone
+	}
+	if holder.host == "" {
+		holder.host = "(unknown)"
+	}
+	log.Printf("[MBOX-IMPORT] tracking: -reimport takes input %q from run %d on host %q",
+		path, lastRun.Int64, holder.host)
+	return true, nil
 }
 
 // trackSameFile reports whether the file of in is the one the row was written for: the same
@@ -758,13 +768,19 @@ func (t *tracker) finishInput(id int64, c *counters, inputErr, stopped bool) {
 	if c.Group != "" {
 		group = c.Group
 	}
-	if _, err := database.RetryableExec(t.db,
+	// last_run: a -reimport run that took the input over owns the row now, keep its result
+	res, err := database.RetryableExec(t.db,
 		`UPDATE inputs SET status = ?, reason = ?, group_name = ?, read = ?, stored = ?, present = ?,
 			skipped = ?, skipped_detail = ?, rejected = ?, errors = ?, parser_skipped = ?,
-			near_misses = ?, finished = ? WHERE id = ?`,
+			near_misses = ?, finished = ? WHERE id = ? AND last_run = ?`,
 		status, reason, group, c.Read, c.Stored, c.Present, c.skippedTotal(), c.skippedDetail(),
-		c.Rejected, c.Errors, c.ParserSkipped, c.NearMisses, trackNow(), id); err != nil {
+		c.Rejected, c.Errors, c.ParserSkipped, c.NearMisses, trackNow(), id, t.runID)
+	if err != nil {
 		t.trackErr(fmt.Sprintf("input %d", id), err)
+		return
+	}
+	if n, err := res.RowsAffected(); err == nil && n == 0 {
+		log.Printf("[MBOX-IMPORT] tracking: input %d belongs to another run now: result %s not written", id, status)
 	}
 }
 
