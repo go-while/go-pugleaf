@@ -298,15 +298,6 @@ func readMbox(src *source, opts *runOptions, sink inputSink, stop <-chan struct{
 	if src.Stream == nil {
 		return c, nil // empty input
 	}
-	// the parser reads through a lineReader from here on, so the input can go on after a
-	// line the parser refuses (resyncMbox); what it buffered so far is no line that long
-	var lr *lineReader
-	if src.eof != nil {
-		if b, ok := src.eof.r.(*bufio.Reader); ok {
-			lr = &lineReader{r: b}
-			src.eof.r = lr
-		}
-	}
 	lastErr := ""
 	for {
 		select {
@@ -333,8 +324,8 @@ func readMbox(src *source, opts *runOptions, sink inputSink, stop <-chan struct{
 			c.noteUnknown(1, opts)
 			unlock()
 			log.Printf("[MBOX-IMPORT] file=%q parser skipped a message: %v", src.Path, err)
-			if lr != nil && errors.Is(err, mbox.ErrLineTooLong) {
-				next, rerr := resyncMbox(src.eof, lr)
+			if errors.Is(err, mbox.ErrLineTooLong) {
+				next, rerr := resyncMbox(src.eof, src.lines)
 				if next == nil || rerr != nil {
 					if rerr != nil {
 						log.Printf("[MBOX-IMPORT] file=%q no next message after the long line: %v", src.Path, rerr)
