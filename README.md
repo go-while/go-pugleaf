@@ -55,6 +55,11 @@ then close the console with Ctrl+C and start Transit. `--web-port` selects anoth
 ~/.local/share/go-pugleaf/setup.sh --start
 ```
 
+For an ephemeral, peer-only relay, start the NNTP server with
+[`-pure-transit`](docs/pure-transit.md). Both text and binary articles stay in RAM
+during delivery. The flag is off by default. With a supporting release and
+installer, select **3) Pure Transit** during setup to enable it.
+
 New Transit installs set `PeerArticleMaxAgeHours` to 168. Intake measures age from a valid
 `Injection-Date` and falls back to `Date`. Upgrades preserve the configured limit. The installer
 offers hourly expiry only when the selected bundle advertises both `-peer-cutoff` and delayed

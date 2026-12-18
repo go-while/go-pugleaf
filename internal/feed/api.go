@@ -39,8 +39,15 @@ type Stats struct {
 // Queue is the durable per-peer outgoing queue (implemented in queue.go).
 // All methods are safe for concurrent use.
 type Queue interface {
+	SenderQueue
 	// Enqueue adds items; an item already queued for that peer is left as it is.
 	Enqueue(items []Item) error
+	// Close closes the queue file.
+	Close() error
+}
+
+// SenderQueue is the delivery side shared by the reader queue and pure transit.
+type SenderQueue interface {
 	// Claim returns up to max items of peerID that are due (next attempt <= now) and leases
 	// them: their next attempt moves to now+lease, so a crashed sender's rows come back by
 	// themselves. Oldest first.
@@ -63,6 +70,4 @@ type Queue interface {
 	WriteStats(s Stats) error
 	// ReadStats returns the stored counters of every peer that has any, with QueueDepth filled.
 	ReadStats() (map[int64]Stats, error)
-	// Close closes the queue file.
-	Close() error
 }

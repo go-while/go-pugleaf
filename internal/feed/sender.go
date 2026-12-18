@@ -95,7 +95,7 @@ type queuePrunerCount interface {
 // Config configures a Sender. Queue, Peers and Articles are required; every duration and count
 // takes its default when zero.
 type Config struct {
-	Queue    Queue         // the durable per-peer queue (queue.go)
+	Queue    SenderQueue   // per-peer deliveries
 	Peers    PeerSource    // the peer list, re-read every ReloadInterval
 	Articles ArticleSource // where the queued articles are read from
 	Hostname string        // our Path identity, prepended to the relayed Path exactly once
@@ -646,7 +646,9 @@ func (pf *peerFeed) stopping() bool {
 }
 
 // sleep waits for d; it returns false when the feed stopped meanwhile.
-func (pf *peerFeed) sleep(d time.Duration) bool {
+func (pf *peerFeed) sleep(d time.Duration) bool { return pf.wait(d, nil) }
+
+func (pf *peerFeed) wait(d time.Duration, ready <-chan struct{}) bool {
 	if d <= 0 {
 		return !pf.stopping()
 	}
@@ -657,6 +659,8 @@ func (pf *peerFeed) sleep(d time.Duration) bool {
 		return false
 	case <-pf.s.done:
 		return false
+	case <-ready:
+		return true
 	case <-t.C:
 		return true
 	}
@@ -688,6 +692,10 @@ func (pf *peerFeed) dropConn(idx int, t Transport) {
 
 // connWorker is one of the peer's connections: claim, send, acknowledge, repeat.
 func (pf *peerFeed) connWorker(idx int) {
+	var ready <-chan struct{}
+	if q, ok := pf.s.cfg.Queue.(*TransitMemory); ok {
+		ready = q.ready(pf.peer.ID)
+	}
 	var (
 		t         Transport
 		connFails int
@@ -715,7 +723,7 @@ func (pf *peerFeed) connWorker(idx int) {
 		if err != nil {
 			pf.setLastError("claim: " + err.Error())
 			log.Printf("[FEED] peer %s: claim failed: %v", pf.peer.Name, err)
-			if !pf.sleep(pf.s.cfg.PollInterval) {
+			if !pf.wait(pf.s.cfg.PollInterval, ready) {
 				return
 			}
 			continue
@@ -730,7 +738,7 @@ func (pf *peerFeed) connWorker(idx int) {
 				pf.statsClosed(cs)
 				t, cs = nil, nil
 			}
-			if !pf.sleep(pf.s.cfg.PollInterval) {
+			if !pf.wait(pf.s.cfg.PollInterval, ready) {
 				return
 			}
 			continue
@@ -1019,6 +1027,11 @@ func (pf *peerFeed) deferAll(owner int64, out []Outgoing, attempts map[string]in
 // article that is not stored any more (expired or deleted) is finished with a log line; a
 // newsgroup that cannot be read is temporary, so its items are deferred.
 func (pf *peerFeed) load(items []Item, cs *connStats) (out []Outgoing, done []string, deferred []deferItem) {
+	if q, ok := pf.s.cfg.Articles.(*TransitMemory); ok {
+		out, done = q.loadBatch(items)
+		pf.addStats(cs, peerstats.Counters{Missing: int64(len(done))})
+		return out, done, nil
+	}
 	var missing int64
 	byGroup := make(map[string][]int, 4)
 	for i, it := range items {
@@ -1155,7 +1168,7 @@ func statsArticleBytes(o Outgoing) int64 {
 	if o.Article.Bytes > 0 {
 		return int64(o.Article.Bytes)
 	}
-	return int64(len(o.Article.HeadersJSON) + len(o.Article.BodyText))
+	return int64(len(o.Article.HeadersJSON) + len(o.Article.BodyText) + o.Article.TransitBody.Size())
 }
 
 // markBadGroup records that this newsgroup could not be read and reports whether this is the

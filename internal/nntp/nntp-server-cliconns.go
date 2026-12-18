@@ -34,19 +34,22 @@ type ClientConnection struct {
 	currentLast    int64
 	currentArticle int64
 
-	// pstats are the peer statistics of this connection (plan peering-stats), nil until it
-	// counts for a peer.
+	// Hint only. Each body owns its buffer until all senders let it go.
+	transitHint int
+	// pstats are the peer statistics of this connection, nil until it counts for a peer.
 	pstats *connPeerStats
 }
 
 // NewClientConnection creates a new client connection
 func NewClientConnection(conn net.Conn, server *NNTPServer, isTLS bool) *ClientConnection {
-	return &ClientConnection{
+	c := &ClientConnection{
 		conn:     conn,
 		textConn: textproto.NewConn(conn),
 		server:   server,
 		isTLS:    isTLS,
 	}
+	c.setupTransitReader()
+	return c
 }
 
 // UpdateDeadlines refreshes the read (idle) deadline before the next command.
@@ -161,6 +164,22 @@ func (c *ClientConnection) handleCommand(line string) error {
 		c.rateLimitOnError()
 		return c.sendResponse(501, "Syntax error: too many arguments")
 	}
+	if c.server.PureTransit {
+		switch command {
+		case "POST":
+			return c.sendResponse(440, "Posting not permitted")
+		case "ARTICLE", "BODY", "HEAD", "STAT":
+			return c.sendResponse(430, "Article not stored")
+		case "MODE":
+			if len(args) == 1 && strings.EqualFold(args[0], "READER") {
+				return c.sendResponse(502, "Reader service unavailable")
+			}
+		default:
+			if readerCommands[command] {
+				return c.sendResponse(502, "Reader service unavailable")
+			}
+		}
+	}
 	if !c.readGateOK(command) {
 		return c.sendResponse(480, "Authentication required")
 	}
@@ -258,10 +277,15 @@ func implementationCapability() string {
 
 func (c *ClientConnection) getServerCapabilities() []string {
 	capabilities := []string{"VERSION 2", "READER", implementationCapability()}
+	if c.server.PureTransit {
+		capabilities = []string{"VERSION 2", implementationCapability()}
+	}
 	if c.authinfoAdvertised() {
 		capabilities = append(capabilities, "AUTHINFO USER")
 	}
-	capabilities = append(capabilities, "LIST ACTIVE NEWSGROUPS OVERVIEW.FMT HEADERS", "XOVER", "XHDR", "OVER MSGID", "HDR")
+	if !c.server.PureTransit {
+		capabilities = append(capabilities, "LIST ACTIVE NEWSGROUPS OVERVIEW.FMT HEADERS", "XOVER", "XHDR", "OVER MSGID", "HDR")
+	}
 	if c.postingAllowed() {
 		capabilities = append(capabilities, "POST")
 	}

@@ -88,7 +88,15 @@ func main() {
 	flag.IntVar(&peerStatsDays, "peer-stats-days", 90, "keep the hourly peer statistics (data/cfg/peer-stats.sq3, web /admin/peers/stats) this many days")
 	flag.DurationVar(&postCommitWait, "post-commit-wait", nntp.DefaultPostCommitWait, "wait for the batch writer to commit a POSTed article before answering 240 (0 = answer at once, the article is still stored)")
 	flag.BoolVar(&laxMsgID, "laxmid", false, "accept RFC 3977 message-ids without '@' (like INN's laxmid) in IHAVE, CHECK, TAKETHIS and the outgoing feed (POST stays strict; without it queued such articles wait); default: RFC 5536 msg-id only")
+	var transit transitOptions
+	transit.flags()
 	flag.Parse()
+	if err := transit.validate(feedOut); err != nil {
+		log.Fatal(err)
+	}
+	if transit.enabled {
+		useHistory = false
+	}
 	history.ENABLE_HISTORY = useHistory
 	common.SetLaxMessageID(laxMsgID)
 	if laxMsgID {
@@ -224,6 +232,7 @@ func main() {
 	if err != nil {
 		log.Fatalf("Failed to create NNTP server: %v", err)
 	}
+	nntpServer.PureTransit = transit.enabled
 	nntpServer.IdleTimeout = idleTimeout
 	nntpServer.ArticleCmdDelay = articleDelay
 	nntpServer.GroupCmdDelay = groupDelay
@@ -284,7 +293,19 @@ func main() {
 	var feedQueue *feed.SQLiteQueue
 	var feedEnq *feed.Enqueuer
 	var feedSender *feed.Sender
-	if feedOut {
+	var memory *feed.TransitMemory
+	if transit.enabled {
+		memory = feed.NewTransitMemory(transit.total, transit.peer, time.Duration(transit.minutes)*time.Minute, transit.maxIDs)
+		proc.Transit = &transitRelay{q: memory, peers: feed.NewTransitSelector(db)}
+		feedSender, err = feed.NewSender(feed.Config{Queue: memory, Peers: db, Articles: memory, Hostname: processor.LocalNNTPHostname, Stats: peerStats, PollInterval: 100 * time.Millisecond})
+		if err != nil {
+			log.Fatal(err)
+		}
+		if err := feedSender.Start(); err != nil {
+			log.Fatal(err)
+		}
+		log.Printf("[FEED] pure transit: RAM only, IDs %d minutes, max %d IDs, total %+v, peer %+v", transit.minutes, transit.maxIDs, transit.total, transit.peer)
+	} else if feedOut {
 		q, err := feed.Open(feed.QueuePath(dataDir))
 		if err != nil {
 			log.Fatalf("[FEED] %v", err)
@@ -325,13 +346,22 @@ func main() {
 	<-sigChan
 
 	log.Println("Shutting down NNTP server...")
+	if memory != nil {
+		memory.Drain()
+	}
 	if err := nntpServer.Stop(); err != nil {
 		log.Printf("Error shutting down NNTP server: %v", err)
 	}
 	wg.Wait()
 	// The sender reads articles from the group DBs: stop it before the database goes.
+	if memory != nil {
+		drainTransit(memory, transit.drain)
+	}
 	if feedSender != nil {
 		feedSender.Stop()
+		if memory != nil {
+			logTransitRemainder(memory)
+		}
 	}
 	// Every connection that counts has ended: write the last counters and close the store.
 	peerStats.Stop()

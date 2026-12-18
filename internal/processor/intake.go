@@ -57,7 +57,7 @@ func (proc *Processor) resolveIntakeGroups(names []string, posted, approved bool
 			log.Printf("[INTAKE] newsgroup '%s' dropped: reserved name", name)
 			continue
 		}
-		g, err := proc.DB.GetIntakeGroup(name)
+		g, err := proc.intakeGroup(name)
 		if err != nil {
 			if errors.Is(err, sql.ErrNoRows) {
 				log.Printf("[INTAKE] newsgroup '%s' dropped: no such newsgroup", name)
@@ -195,6 +195,9 @@ func logHeaderDefects(messageID string, d common.HeaderDefects) {
 // intakeBodyHasNUL reports whether the article body holds a NUL octet (decision D2: refused
 // on POST, IHAVE, TAKETHIS and on the fetch path, like INN).
 func intakeBodyHasNUL(article *models.Article) bool {
+	if article.TransitBody != nil && article.TransitBody.HasNUL() {
+		return true
+	}
 	if common.BodyHasNUL(article.NNTPbody) {
 		return true
 	}
@@ -377,4 +380,34 @@ func captureLimit() *captureLimiter {
 // CaptureInFlight returns the number of capture slots currently taken (A-tools-1).
 func CaptureInFlight() int {
 	return len(captureLimit().slots)
+}
+
+// Cache only successful policy lookups for the pure relay. A miss or DB
+// failure is never cached. Keep the reader's immediate setting changes.
+type transitGroupCache struct {
+	sync.Mutex
+	until  time.Time
+	groups map[string]*database.IntakeGroup
+}
+
+func (proc *Processor) intakeGroup(name string) (*database.IntakeGroup, error) {
+	if proc.Transit == nil {
+		return proc.DB.GetIntakeGroup(name)
+	}
+	c := &proc.transitGroups
+	c.Lock()
+	defer c.Unlock()
+	now := time.Now()
+	if !now.Before(c.until) {
+		c.groups = make(map[string]*database.IntakeGroup)
+		c.until = now.Add(30 * time.Second)
+	}
+	if g := c.groups[name]; g != nil {
+		return g, nil
+	}
+	g, err := proc.DB.GetIntakeGroup(name)
+	if err == nil && len(c.groups) < 16384 {
+		c.groups[name] = g
+	}
+	return g, err
 }

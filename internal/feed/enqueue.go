@@ -149,6 +149,7 @@ type Enqueuer struct {
 	peersAt      time.Time
 	peersFailed  bool
 	peersLoading bool
+	peersReady   bool
 	// peerGen is bumped by InvalidatePeers: a read that was already in flight when it
 	// ran may have seen the table before the edit, so its result is dropped instead of
 	// restarting the TTL with stale peers.
@@ -370,7 +371,35 @@ func (e *Enqueuer) write(batch []Item) []Item {
 // (innd/art.c ARTpost). A crosspost into a moderated and an unmoderated group therefore
 // still reaches an Nm peer, for the moderated group.
 func (e *Enqueuer) Select(a Snapshot) []Item {
+	return e.selectPeers(a, e.outPeers())
+}
+
+// NewTransitSelector warms the initial peer list before the listener opens.
+// Otherwise the first connection can be loading it while other first offers
+// see "not ready" and have to disconnect and retry. No submit worker runs.
+func NewTransitSelector(store Store) *Enqueuer {
+	e := NewEnqueuer(nil, store, EnqueuerConfig{QueueSize: 1})
+	e.outPeers()
+	return e
+}
+
+// SelectTransit distinguishes a successfully loaded empty peer list from
+// an initial list that failed or is still loading on another connection.
+func (e *Enqueuer) SelectTransit(a Snapshot) ([]Item, bool) {
 	peers := e.outPeers()
+	if len(peers) == 0 {
+		e.peerMu.Lock()
+		ready := e.peersReady
+		peers = e.peers
+		e.peerMu.Unlock()
+		if !ready {
+			return nil, false
+		}
+	}
+	return e.selectPeers(a, peers), true
+}
+
+func (e *Enqueuer) selectPeers(a Snapshot, peers []*outPeer) []Item {
 	if len(peers) == 0 || a.MessageID == "" {
 		return nil
 	}
@@ -503,6 +532,7 @@ func (e *Enqueuer) outPeers() []*outPeer {
 	}
 	e.peersFailed = false
 	usable, skipped := parseOutPeers(loaded)
+	e.peersReady = true
 	e.peers = usable
 	if names := outPeerNames(usable); names != e.peerNames {
 		e.peerNames = names

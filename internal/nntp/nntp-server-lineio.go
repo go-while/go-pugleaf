@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"strings"
 	"time"
+
+	"github.com/go-while/go-pugleaf/internal/models"
 )
 
 const (
@@ -87,11 +89,60 @@ func (c *ClientConnection) feedArticleBytes() int64 {
 	return c.server.MaxArticleBytes()
 }
 
+// Refresh the idle deadline on each socket read, including for a line
+// split over multiple reads. Do not touch the socket for a buffered line.
+type transitReader struct{ c *ClientConnection }
+
+func (r transitReader) Read(p []byte) (int, error) {
+	r.c.UpdateDeadlines()
+	return r.c.conn.Read(p)
+}
+
+// Called only on a fresh connection, including immediately after STARTTLS.
+func (c *ClientConnection) setupTransitReader() {
+	if c.server != nil && c.server.PureTransit {
+		c.textConn.R = bufio.NewReaderSize(transitReader{c}, 128<<10)
+	}
+}
+
+// A large article buffer must not increase the command limit or wait
+// beyond 4096 unbroken bytes before closing the session.
+func readBoundedCommand(r *bufio.Reader) ([]byte, error) {
+	if r.Size() <= commandLineHardLimit {
+		return r.ReadSlice('\n')
+	}
+	var prefix []byte
+	for {
+		n := min(r.Buffered(), commandLineHardLimit-len(prefix))
+		if n == 0 {
+			n = 1
+		}
+		data, err := r.Peek(n)
+		if err != nil {
+			return nil, err
+		}
+		i := bytes.IndexByte(data, '\n')
+		if i >= 0 {
+			data = data[:i+1]
+		}
+		prefix = append(prefix, data...)
+		if _, err = r.Discard(len(data)); err != nil {
+			return nil, err
+		}
+		if i >= 0 {
+			return prefix, nil
+		}
+		if len(prefix) >= commandLineHardLimit {
+			return nil, errCommandOverflow
+		}
+	}
+}
+
 // readCommandLine reads one command line without its CR/LF. It returns
 // errCommandTooLong for a line over DefaultMaxCommandLineBytes (the line is
 // consumed) and errCommandOverflow when no LF arrives within the read buffer.
 func (c *ClientConnection) readCommandLine() (string, error) {
-	raw, err := c.textConn.R.ReadSlice('\n')
+	raw, err := readBoundedCommand(c.textConn.R)
 	if err != nil {
 		if errors.Is(err, bufio.ErrBufferFull) {
 			return "", errCommandOverflow
@@ -122,6 +173,16 @@ func (c *ClientConnection) readCommandLine() (string, error) {
 // The read deadline is refreshed before every line, so a slow but steady upload is
 // not cut off.
 func (c *ClientConnection) readArticleBlock(maxBytes int64) (headLines, bodyLines []string, err error) {
+	return c.readBlock(maxBytes, nil)
+}
+
+// A pure relay retains one normalized wire buffer. Other intake paths
+// continue to receive separate, unstuffed body lines.
+func (c *ClientConnection) readBlock(maxBytes int64, wire **models.TransitBody) (headLines, bodyLines []string, err error) {
+	if c.server == nil || !c.server.PureTransit {
+		wire = nil
+	}
+	var packed *models.TransitBody
 	const maxHead, maxLines = 1024, 16384
 	if maxBytes <= 0 {
 		maxBytes = DefaultMaxArticleBytes
@@ -133,7 +194,7 @@ func (c *ClientConnection) readArticleBlock(maxBytes int64) (headLines, bodyLine
 	headCount, lineCount := 0, 0
 
 	for {
-		if c.conn != nil {
+		if c.conn != nil && (wire == nil || c.textConn.R.Size() <= commandLineHardLimit) {
 			_ = c.conn.SetReadDeadline(time.Now().Add(c.ioTimeout()))
 		}
 		var raw, last []byte
@@ -183,20 +244,33 @@ func (c *ClientConnection) readArticleBlock(maxBytes int64) (headLines, bodyLine
 			continue
 		}
 
-		raw = append(raw, last...)
-		line := strings.TrimSuffix(strings.TrimSuffix(string(raw), "\n"), "\r")
-		if strings.HasPrefix(line, "..") {
-			line = line[1:]
-		}
-		if inHeaders {
-			if line == "" {
-				inHeaders = false
-			} else {
-				headLines = append(headLines, line)
-				headCount++
-			}
+		// ReadSlice already holds the complete line in the common case.
+		// Copy it once into the retained string before the next read.
+		if long {
+			raw = append(raw, last...)
 		} else {
-			bodyLines = append(bodyLines, line)
+			raw = last
+		}
+		if wire != nil && !inHeaders {
+			if packed == nil {
+				packed = models.NewTransitBody(min(c.transitHint, int(min(maxBytes, 1<<20))))
+			}
+			packed.AppendWireLine(raw)
+		} else {
+			line := strings.TrimSuffix(strings.TrimSuffix(string(raw), "\n"), "\r")
+			if strings.HasPrefix(line, "..") {
+				line = line[1:]
+			}
+			if inHeaders {
+				if line == "" {
+					inHeaders = false
+				} else {
+					headLines = append(headLines, line)
+					headCount++
+				}
+			} else {
+				bodyLines = append(bodyLines, line)
+			}
 		}
 		lineCount++
 		if headCount > maxHead || lineCount > maxLines {
@@ -206,6 +280,10 @@ func (c *ClientConnection) readArticleBlock(maxBytes int64) (headLines, bodyLine
 	}
 	if tooLarge {
 		return nil, nil, ErrArticleTooLarge
+	}
+	if wire != nil {
+		*wire = packed
+		c.transitHint = min(packed.Size(), 1<<20)
 	}
 	return headLines, bodyLines, nil
 }

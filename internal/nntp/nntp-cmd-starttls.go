@@ -108,6 +108,7 @@ func (c *ClientConnection) handleStartTLS(args []string) error {
 	_ = raw.SetDeadline(time.Time{})
 	c.conn = tc
 	c.textConn = textproto.NewConn(tc)
+	c.setupTransitReader()
 	c.isTLS = true
 	c.resetSessionState()
 	c.UpdateDeadlines()
