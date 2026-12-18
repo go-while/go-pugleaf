@@ -145,16 +145,25 @@ func TestBulkCheckPassingArticleStored(t *testing.T) {
 		replace  map[string]string
 		extra    []string
 		headers  map[string]string // put into the parsed header map (the parser keeps only a few)
+		wire     bool              // split the article from wire text as the rslight importer does
 		wantDate string            // date_sent as stored (UTC)
 	}{
 		{name: "date header", wantDate: "2026-10-11 12:00:00"},
 		{name: "date fallback", replace: map[string]string{"Date": "garbage"},
 			headers: map[string]string{"nntp-posting-date": "Mon, 12 Oct 2026 08:30:00 +0000"}, wantDate: "2026-10-12 08:30:00"},
 		{name: "dropped junk line", extra: []string{"junk line without a colon"}, wantDate: "2026-10-11 12:00:00"},
+		// issues.md #9: the parser keeps the fallback date headers of the raw article
+		{name: "future date, parsed date-received", replace: map[string]string{"Date": "Thu, 01 Jan 2099 00:00:00 +0000"},
+			extra: []string{"Date-Received: Mon, 12 Oct 2026 08:30:00 +0000"}, wantDate: "2026-10-12 08:30:00"},
+		{name: "1969 date, parsed injection-date", replace: map[string]string{"Date": "Wed, 31 Dec 1969 18:59:59 -0500"},
+			extra: []string{"Injection-Date: Tue, 13 Oct 2026 09:00:00 +0000"}, wire: true, wantDate: "2026-10-13 09:00:00"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			msgid := fmt.Sprintf("<bc-pass-%d@test.invalid>", time.Now().UnixNano())
 			lines := bcLines(msgid, group, tc.replace, tc.extra, "stored body")
+			if tc.wire {
+				lines, _ = parseArticleTextToSlice(strings.Join(lines, "\r\n") + "\r\n.\r\n")
+			}
 			build := func() *models.Article {
 				art := bcArticle(t, msgid, lines)
 				for k, v := range tc.headers {

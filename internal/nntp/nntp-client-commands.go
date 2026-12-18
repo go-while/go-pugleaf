@@ -1445,7 +1445,9 @@ func ParseHeaders(article *models.Article, headerLines []string) error {
 			continue
 		}
 		switch strings.ToLower(headerName) {
-		case "newsgroups", "date", "references", "subject", "from", "path":
+		case "newsgroups", "date", "references", "subject", "from", "path",
+			// the bulk paths' fallback dates (processor fallbackDateHeaders: issues.md #9)
+			"posted", "date-received", "nntp-posting-date", "injection-date", "x-original-date":
 			//pass
 		default:
 			// not needed
