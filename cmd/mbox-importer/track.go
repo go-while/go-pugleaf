@@ -271,9 +271,30 @@ func (t *tracker) insertRun(args []string) error {
 // by an unfinished run of another host, which cannot be checked from here (claimInput hands
 // that one to -reimport instead).
 func (t *tracker) sweepInterrupted() error {
-	live, foreign, err := t.liveRuns()
-	if err != nil {
+	// trackDSN uses BEGIN IMMEDIATE. No other importer can register and
+	// claim work between the live-run snapshot and the update.
+	var n int64
+	err := database.RetryableTransactionExec(t.db, func(tx *sql.Tx) error {
+		res, err := t.sweepInterruptedTx(tx)
+		if err != nil {
+			return err
+		}
+		n, err = res.RowsAffected()
 		return err
+	})
+	if err != nil {
+		return fmt.Errorf("sweep interrupted inputs: %w", err)
+	}
+	if n > 0 {
+		log.Printf("[MBOX-IMPORT] tracking: %d input(s) left importing by an earlier run marked %s/interrupted", n, trackFailed)
+	}
+	return nil
+}
+
+func (t *tracker) sweepInterruptedTx(tx *sql.Tx) (sql.Result, error) {
+	live, foreign, err := t.liveRuns(tx)
+	if err != nil {
+		return nil, err
 	}
 	keep := make([]int64, 0, len(live)+len(foreign))
 	for id := range live {
@@ -292,22 +313,15 @@ func (t *tracker) sweepInterrupted() error {
 		}
 		query += " AND (last_run IS NULL OR last_run NOT IN (" + strings.Join(marks, ",") + "))"
 	}
-	res, err := database.RetryableExec(t.db, query, args...)
-	if err != nil {
-		return fmt.Errorf("sweep interrupted inputs: %w", err)
-	}
-	if n, err := res.RowsAffected(); err == nil && n > 0 {
-		log.Printf("[MBOX-IMPORT] tracking: %d input(s) left importing by an earlier run marked %s/interrupted", n, trackFailed)
-	}
-	return nil
+	return tx.Exec(query, args...)
 }
 
 // liveRuns reads the unfinished run rows: live are the ones whose process is still running
 // on this host (this run included), foreign maps the id of every unfinished run of another
 // host to that host name. The sweep at open uses them; claims read the holder's run again.
-func (t *tracker) liveRuns() (live map[int64]bool, foreign map[int64]string, err error) {
+func (t *tracker) liveRuns(tx *sql.Tx) (live map[int64]bool, foreign map[int64]string, err error) {
 	self := trackSelf()
-	rows, err := database.RetryableQuery(t.db,
+	rows, err := tx.Query(
 		`SELECT id, COALESCE(host, ''), COALESCE(pid, 0), COALESCE(boot_id, ''), COALESCE(pstart, 0)
 			FROM runs WHERE finished IS NULL`)
 	if err != nil {
