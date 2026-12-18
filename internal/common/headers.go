@@ -193,6 +193,11 @@ func firstHeaderLine(v string) string {
 // without mutating an article shared by concurrent peer senders. Used by ReconstructHeaders and
 // RelayHeaders (a non-RFC stored Date is replaced by this value).
 func outboundDate(article *models.Article) (string, error) {
+	return selectOutboundDate(article, false)
+}
+
+// Only the archive repair command owns a private article to correct.
+func selectOutboundDate(article *models.Article, repair bool) (string, error) {
 	// Check if DateString is RFC Usenet compliant, use DateSent if not
 	var dateHeader string
 	if article.DateString != "" {
@@ -213,6 +218,9 @@ func outboundDate(article *models.Article) (string, error) {
 					parsedTime := parseDateReceivedHeader(dateReceivedStr)
 					if !parsedTime.IsZero() && parsedTime.Year() >= 1979 {
 						dateHeader = parsedTime.UTC().Format(time.RFC1123Z)
+						if repair {
+							article.DateSent, article.DateString = parsedTime, dateHeader
+						}
 						//if VERBOSE_HEADERS {
 						log.Printf("Using Date-Received '%s' (parsed as '%s') instead of invalid DateString '%s' and invalid DateSent (year %d) for article %s", dateReceivedStr, dateHeader, article.DateString, article.DateSent.Year(), article.MessageID)
 						//}
@@ -238,6 +246,9 @@ func outboundDate(article *models.Article) (string, error) {
 				parsedTime := parseDateReceivedHeader(dateReceivedStr)
 				if !parsedTime.IsZero() && parsedTime.Year() >= 1979 {
 					dateHeader = parsedTime.UTC().Format(time.RFC1123Z)
+					if repair {
+						article.DateSent, article.DateString = parsedTime, dateHeader
+					}
 					if VERBOSE_HEADERS {
 						log.Printf("Using Date-Received '%s' (parsed as '%s') when DateString is empty and DateSent is invalid (year %d) for article %s", dateReceivedStr, dateHeader, article.DateSent.Year(), article.MessageID)
 					}
@@ -254,6 +265,16 @@ func outboundDate(article *models.Article) (string, error) {
 
 // ReconstructHeaders reconstructs the header lines from an article for transmission
 func ReconstructHeaders(article *models.Article, withPath bool, nntphostname *string, newsgroup string) ([]string, error) {
+	return reconstructHeaders(article, withPath, nntphostname, newsgroup, false)
+}
+
+// ReconstructHeadersForRepair also updates the caller's private article
+// when Date-Received supplies a recovered date for nntp-transfer.
+func ReconstructHeadersForRepair(article *models.Article, withPath bool, nntphostname *string, newsgroup string) ([]string, error) {
+	return reconstructHeaders(article, withPath, nntphostname, newsgroup, true)
+}
+
+func reconstructHeaders(article *models.Article, withPath bool, nntphostname *string, newsgroup string, repair bool) ([]string, error) {
 	var headers []string
 
 	// Add basic headers that we know about
@@ -275,7 +296,7 @@ func ReconstructHeaders(article *models.Article, withPath bool, nntphostname *st
 		return nil, fmt.Errorf("article missing From header")
 	}
 
-	dateHeader, err := outboundDate(article)
+	dateHeader, err := selectOutboundDate(article, repair)
 	if err != nil {
 		return nil, err
 	}

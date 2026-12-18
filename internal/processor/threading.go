@@ -246,6 +246,12 @@ func (proc *Processor) processArticle(article *models.Article, legacyNewsgroup s
 			}
 			// feedPath already prepended our identity. Keep the complete group list
 			// for outgoing poison patterns and strip the upstream Xref as on disk.
+			// The archive formatter treats pre-1979 timestamps as missing.
+			// Here the original Date already passed intake (possibly on the
+			// strength of Injection-Date). Give the formatter an RFC fallback.
+			if dateSent.Year() < 1979 {
+				article.DateString = dateSent.UTC().Format(time.RFC1123Z)
+			}
 			article.HeadersJSON = strings.Join(stripXrefLines(lines), "\n")
 			return proc.Transit.Accept(article, names, groups)
 		}
