@@ -452,6 +452,7 @@ func TestCliGroupSelReplyNamesOtherGroup(t *testing.T) {
 			{Expect: "GROUP asked.group", Reply: []string{"211 11 90 100 other.group"}},
 			{Expect: "GROUP asked.group", Reply: []string{"211 3 1 3 ASKED.GROUP"}},
 			{Expect: "GROUP asked.group", Reply: []string{"211 3 1 3 other.group"}},
+			{Expect: "GROUP asked.group", Reply: []string{"211 3 1 3 ASKED.GROUP"}},
 			{Expect: "XOVER 1-3", Reply: []string{"224 overview follows", "."}},
 			{Expect: "GROUP asked.group", Reply: []string{"211 3 1 3 asked.group"}},
 			{Expect: "XOVER 1-3", Reply: []string{"224 overview follows", "."}},
@@ -480,7 +481,13 @@ func TestCliGroupSelReplyNamesOtherGroup(t *testing.T) {
 				t.Fatalf("XOver: %v", err)
 			}
 		}
-		xover() // GROUP again (other.group again: not remembered), XOVER
+		if err := cliQuirkRun(t, "XOver mismatch", func() error {
+			_, err := c.XOver("asked.group", 1, 3, false)
+			return err
+		}); !errors.Is(err, ErrWrongGroup) {
+			t.Fatalf("XOver on a 211 for other.group: %v, want ErrWrongGroup", err)
+		}
+		xover() // case-only echo accepted, selection not cached
 		xover() // GROUP again, now the asked group: remembered
 		xover() // no GROUP
 		if m := s.Mismatches(); len(m) != 0 {
