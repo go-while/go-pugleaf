@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"os"
 	"os/exec"
@@ -58,6 +59,10 @@ type CronJob struct {
 }
 
 var maxLogLines int = 25000
+
+// maxCronLogLineBytes bounds the text kept of one output line of a cron command; the rest of
+// a longer line is read and dropped (issues.md #18).
+const maxCronLogLineBytes = 4096
 
 // getShellCommand returns the appropriate shell command for the current OS
 func getShellCommand(command string) *exec.Cmd {
@@ -608,23 +613,18 @@ func (cm *CronJobManager) executeJob(job *CronJob, execWG *sync.WaitGroup) {
 
 	go func() {
 		defer wg.Done()
-		scanner := bufio.NewScanner(stdout)
-		for scanner.Scan() {
-			job.addLogLine(fmt.Sprintf("[%s] STDOUT: %s", time.Now().Format("2006-01-02 15:04:05"), scanner.Text()))
-		}
+		job.drainOutput(stdout, "STDOUT")
 	}()
 
 	go func() {
 		defer wg.Done()
-		scanner := bufio.NewScanner(stderr)
-		for scanner.Scan() {
-			job.addLogLine(fmt.Sprintf("[%s] STDERR: %s", time.Now().Format("2006-01-02 15:04:05"), scanner.Text()))
-		}
+		job.drainOutput(stderr, "STDERR")
 	}()
 
-	// Wait for command to complete
+	// Finish reading before Wait closes the pipes (os/exec: Wait must not run before the reads
+	// are done), then wait for the command to complete.
+	wg.Wait()
 	err = cmd.Wait()
-	wg.Wait() // Wait for output readers to finish
 
 	duration := time.Since(startTime)
 	if err != nil {
@@ -636,6 +636,37 @@ func (cm *CronJobManager) executeJob(job *CronJob, execWG *sync.WaitGroup) {
 	// Update database with last run time and increment run count
 	if err := cm.db.UpdateCronJobRunStats(job.ID); err != nil {
 		job.addLogLine(fmt.Sprintf("[%s] Failed to update run stats in database: %v", time.Now().Format("2006-01-02 15:04:05"), err))
+	}
+}
+
+// drainOutput logs each line read from r until EOF, keeping at most maxCronLogLineBytes of a
+// line. It reads to the end even after an overlong line: a reader that stopped there (as
+// bufio.Scanner does at its token limit) left the child blocked on a full pipe and the scheduler
+// waiting for it forever (issues.md #18).
+func (job *CronJob) drainOutput(r io.Reader, stream string) {
+	br := bufio.NewReader(r)
+	var line []byte
+	dropped := 0
+	for {
+		chunk, isPrefix, err := br.ReadLine() // returns a line (part) or an error, never both
+		if err != nil {
+			if !errors.Is(err, io.EOF) {
+				job.addLogLine(fmt.Sprintf("[%s] %s: read error: %v", time.Now().Format("2006-01-02 15:04:05"), stream, err))
+			}
+			return
+		}
+		keep := min(len(chunk), maxCronLogLineBytes-len(line))
+		line = append(line, chunk[:keep]...)
+		dropped += len(chunk) - keep
+		if isPrefix {
+			continue
+		}
+		text := string(line)
+		if dropped > 0 {
+			text += fmt.Sprintf(" [... %d more bytes not logged]", dropped)
+		}
+		job.addLogLine(fmt.Sprintf("[%s] %s: %s", time.Now().Format("2006-01-02 15:04:05"), stream, text))
+		line, dropped = line[:0], 0
 	}
 }
 

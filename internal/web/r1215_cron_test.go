@@ -3,9 +3,13 @@ package web
 // Tests for slice cron of plan review-1215-fixes:
 //   - issues.md #2: the scheduler reads the job again when its timer fires; a job disabled,
 //     deleted or given a new command during the wait never starts its old command.
+//   - issues.md #18: a multi-megabyte output line no longer stops the reader of its stream: the
+//     child does not block on a full pipe, the lines after it are logged, the retained text of
+//     the long line is bounded, and the next scheduled run works as well.
 
 import (
 	"runtime"
+	"strings"
 	"testing"
 	"time"
 
@@ -99,5 +103,59 @@ func TestR1215CronReloadBeforeLaunch(t *testing.T) {
 				t.Fatalf("the old command started after the job was %sd during the wait (issues.md #2)", change)
 			}
 		})
+	}
+}
+
+func TestR1215CronLongOutputLine(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("uses sh -c commands")
+	}
+	cm := NewCronJobManager(w0DB(t)) // not started: no reload loop
+	waits := r1215CronTimers(cm)
+	row := adfCronInsert(t, true, 1440)
+	t.Cleanup(func() { adfCronStopManager(t, cm) }) // runs before adfCronInsert's row delete
+	t.Cleanup(func() { adfCronSetEnabled(t, row, false) })
+	// A 3 MB line, then a short one, on stdout and on stderr; the command exits 0.
+	const long = 3 << 20
+	cmd := "head -c 3145728 /dev/zero | tr '\\0' x; echo; echo r1215-short-out; " +
+		"(head -c 3145728 /dev/zero | tr '\\0' y; echo; echo r1215-short-err) >&2"
+	r1215CronSetCommand(t, row, cmd)
+	row.Command = cmd
+
+	if err := cm.startJob(row); err != nil {
+		t.Fatalf("startJob = %v", err)
+	}
+	job := adfCronRegistered(cm, row.ID)
+	if job == nil {
+		t.Fatalf("job %d not registered", row.ID)
+	}
+	completed := func() int {
+		job.mutex.RLock()
+		defer job.mutex.RUnlock()
+		n := 0
+		for _, l := range job.Output {
+			if strings.Contains(l, "Job completed successfully") {
+				n++
+			}
+		}
+		return n
+	}
+	for run := 1; run <= 2; run++ { // the second run is the next scheduled one
+		r1215CronNextTimer(t, waits) <- time.Now()
+		if !adfCronWait(func() bool { return completed() >= run }) {
+			t.Fatalf("run %d did not complete: the child blocked on a full pipe? (issues.md #18)", run)
+		}
+	}
+	for _, want := range []string{"STDOUT: r1215-short-out", "STDERR: r1215-short-err", "STDOUT: xxxx", "STDERR: yyyy"} {
+		if !adfCronHasLog(job, want) {
+			t.Errorf("log lacks %q", want)
+		}
+	}
+	job.mutex.RLock()
+	defer job.mutex.RUnlock()
+	for _, l := range job.Output {
+		if len(l) > maxCronLogLineBytes+200 {
+			t.Errorf("a log line keeps %d bytes, want at most about %d (of a %d byte line)", len(l), maxCronLogLineBytes, long)
+		}
 	}
 }
