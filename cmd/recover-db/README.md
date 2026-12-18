@@ -6,6 +6,10 @@ and merges case-variant newsgroups (`-merge-case-variants`). Run `recover-db -h`
 flag. The write modes need `-force` and an explicit `-data`: always pass a scratch root such as
 `-data ./data-test-<name>` when testing, the default `-data ./data` is the live data directory.
 
+`-reorder-by-datesent` writes a renumbered copy (`DIR/db.new/...`) for swapping in by hand with
+the services stopped. It refuses a group that has `spam` or `user_spam_flags` rows: they are keyed
+by article number and would mark other articles after the swap.
+
 ## Merging case-variant newsgroups (`-merge-case-variants`)
 
 ```bash
