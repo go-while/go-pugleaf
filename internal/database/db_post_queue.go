@@ -32,7 +32,7 @@ type PostQueueEntry struct {
 	Created        time.Time `db:"created"`
 	PostedToRemote bool      `db:"posted_to_remote"`
 	InProcessing   bool      `db:"in_processing"` // Added in migration 0017
-	Attempts       int       `db:"attempts"`      // Added in migration 0030: 441 rejections so far
+	Attempts       int       `db:"attempts"`      // Provider rejections and missing local articles
 	LastError      string    `db:"last_error"`    // Added in migration 0030: last failure ("" = none)
 }
 
@@ -179,7 +179,7 @@ func (d *Database) MarkPostQueueDelivered(messageIDs []string) (int64, error) {
 }
 
 // RecordPostQueueFailure returns entry id to pending after a failed posting attempt and stores
-// errText as its last_error. countAttempt (every provider rejected the article with 441) also
+// errText as its last_error. countAttempt (all providers rejected or the local article is missing)
 // increments attempts; a row reaching PostQueueMaxAttempts is parked. Connection and pool
 // errors pass countAttempt=false: they say nothing about the article.
 func (d *Database) RecordPostQueueFailure(id int64, errText string, countAttempt bool) error {
