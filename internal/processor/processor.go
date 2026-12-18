@@ -13,6 +13,7 @@ import (
 	"regexp"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/go-while/go-pugleaf/internal/common"
@@ -245,6 +246,10 @@ func (proc *Processor) Close() error {
 	return nil
 }
 
+// testBatchPoll, when set (tests only), gets every result of the idle check of
+// WaitForBatchCompletion.
+var testBatchPoll atomic.Pointer[func(idle bool)]
+
 // WaitForBatchCompletion waits for all pending batch operations to complete
 // This should be called before closing the processor to ensure all articles are processed
 func (proc *Processor) WaitForBatchCompletion() {
@@ -259,7 +264,11 @@ func (proc *Processor) WaitForBatchCompletion() {
 	startTime := time.Now()
 
 	for {
-		if proc.DB.Batch.CheckNoMoreWorkInMaps() {
+		idle := proc.DB.Batch.CheckNoMoreWorkInMaps()
+		if hook := testBatchPoll.Load(); hook != nil {
+			(*hook)(idle) // tests only
+		}
+		if idle {
 			log.Printf("[PROCESSOR] All batch processing completed")
 			return
 		}
