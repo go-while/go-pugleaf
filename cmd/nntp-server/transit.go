@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/go-while/go-pugleaf/internal/common"
+	"github.com/go-while/go-pugleaf/internal/database"
 	"github.com/go-while/go-pugleaf/internal/feed"
 	"github.com/go-while/go-pugleaf/internal/history"
 	"github.com/go-while/go-pugleaf/internal/models"
@@ -61,9 +62,9 @@ func (r *transitRelay) CheckMessageID(id string) int {
 
 func (r *transitRelay) RememberReject(id string) { r.q.RememberReject(id, time.Now()) }
 
-func (r *transitRelay) Accept(a *models.Article, groups []string, group string) (int, error) {
+func (r *transitRelay) Accept(a *models.Article, groups []string, policy []*database.IntakeGroup) (int, error) {
 	items, ready := r.peers.SelectTransit(feed.Snapshot{MessageID: a.MessageID, Path: a.Path,
-		Newsgroups: groups, Newsgroup: group, Bytes: a.Bytes, Lines: a.Lines})
+		Newsgroups: groups, Newsgroup: policy[0].Name, Bytes: a.Bytes, Lines: a.Lines}, policy...)
 	if !ready {
 		return history.CaseRetry, common.ErrIntakeTemporary
 	}

@@ -190,7 +190,7 @@ func firstHeaderLine(v string) string {
 
 // outboundDate selects the Date value sent for article: DateString when it is
 // an RFC date, else DateSent, else the Date-Received header of HeadersJSON
-// (which also updates DateSent/DateString). Shared by ReconstructHeaders and
+// without mutating an article shared by concurrent peer senders. Used by ReconstructHeaders and
 // RelayHeaders (a non-RFC stored Date is replaced by this value).
 func outboundDate(article *models.Article) (string, error) {
 	// Check if DateString is RFC Usenet compliant, use DateSent if not
@@ -216,8 +216,6 @@ func outboundDate(article *models.Article) (string, error) {
 						//if VERBOSE_HEADERS {
 						log.Printf("Using Date-Received '%s' (parsed as '%s') instead of invalid DateString '%s' and invalid DateSent (year %d) for article %s", dateReceivedStr, dateHeader, article.DateString, article.DateSent.Year(), article.MessageID)
 						//}
-						article.DateSent = parsedTime   // Update article DateSent with corrected time
-						article.DateString = dateHeader // Update DateString with corrected value
 					} else {
 						log.Printf("ERROR common.ReconstructHeaders: Non-compliant DateString '%s', invalid DateSent (year %d), and invalid Date-Received '%s' for article %s", article.DateString, article.DateSent.Year(), dateReceivedStr, article.MessageID)
 						return "", fmt.Errorf("article has non-compliant DateString, invalid DateSent (year %d), and invalid Date-Received msgId='%s'", article.DateSent.Year(), article.MessageID)
@@ -243,8 +241,6 @@ func outboundDate(article *models.Article) (string, error) {
 					if VERBOSE_HEADERS {
 						log.Printf("Using Date-Received '%s' (parsed as '%s') when DateString is empty and DateSent is invalid (year %d) for article %s", dateReceivedStr, dateHeader, article.DateSent.Year(), article.MessageID)
 					}
-					article.DateSent = parsedTime   // Update article DateSent with corrected time
-					article.DateString = dateHeader // Update DateString with corrected value
 				} else {
 					return "", fmt.Errorf("article missing Date header (DateString empty, DateSent invalid year %d, and invalid Date-Received '%s') msgId='%s'", article.DateSent.Year(), dateReceivedStr, article.MessageID)
 				}

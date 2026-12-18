@@ -40,17 +40,19 @@ type Stats struct {
 // All methods are safe for concurrent use.
 type Queue interface {
 	SenderQueue
+	deliveryQueue
 	// Enqueue adds items; an item already queued for that peer is left as it is.
 	Enqueue(items []Item) error
 	// Close closes the queue file.
 	Close() error
 }
 
-// SenderQueue is the delivery side shared by the reader queue and pure transit.
-type SenderQueue interface {
-	// Claim returns up to max items of peerID that are due (next attempt <= now) and leases
-	// them: their next attempt moves to now+lease, so a crashed sender's rows come back by
-	// themselves. Oldest first.
+// deliveryQueue belongs to one worker in pure transit. The SQLite implementation
+// is shared and uses persisted lease deadlines instead.
+type deliveryQueue interface {
+	// Claim returns up to max due items, oldest first. Disk leases expire
+	// after lease. Transit claims last until the worker releases them.
+	// The returned slice is valid until the worker claims again.
 	Claim(peerID int64, max int, now time.Time, lease time.Duration) ([]Item, error)
 	// ClaimAny is Claim for a standby feed (plan peer-fallback-feed): it also takes the items
 	// Release put back before their next attempt; a lease or a Defer backoff still holds.
@@ -62,6 +64,11 @@ type SenderQueue interface {
 	// Release is Defer for an item that was not offered (the connection failed): ClaimAny of a
 	// standby may take it before next.
 	Release(peerID int64, messageID string, lastErr string, next time.Time) error
+}
+
+// SenderQueue holds the shared per-peer state. A worker uses a deliveryQueue
+// for the lifetime of its connection loop.
+type SenderQueue interface {
 	// Depth returns how many items are queued for peerID.
 	Depth(peerID int64) (int64, error)
 	// DropPeer deletes every item and the stats of a peer (peer deleted or out feed disabled).

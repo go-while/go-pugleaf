@@ -94,7 +94,9 @@ func (c *ClientConnection) feedArticleBytes() int64 {
 type transitReader struct{ c *ClientConnection }
 
 func (r transitReader) Read(p []byte) (int, error) {
-	r.c.UpdateDeadlines()
+	if !r.c.drainingReply {
+		r.c.UpdateDeadlines()
+	}
 	return r.c.conn.Read(p)
 }
 

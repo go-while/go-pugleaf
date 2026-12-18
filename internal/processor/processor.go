@@ -30,7 +30,7 @@ const DebugProcessorHeaders bool = false // flag for legacy header processing
 type Transit interface {
 	CheckMessageID(string) int
 	RememberReject(string)
-	Accept(*models.Article, []string, string) (int, error)
+	Accept(*models.Article, []string, []*database.IntakeGroup) (int, error)
 }
 
 type Processor struct {

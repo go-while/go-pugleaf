@@ -371,7 +371,8 @@ func (e *Enqueuer) write(batch []Item) []Item {
 // (innd/art.c ARTpost). A crosspost into a moderated and an unmoderated group therefore
 // still reaches an Nm peer, for the moderated group.
 func (e *Enqueuer) Select(a Snapshot) []Item {
-	return e.selectPeers(a, e.outPeers())
+	peers := e.outPeers()
+	return e.selectPeers(e.withModeration(peers, a), peers)
 }
 
 // NewTransitSelector warms the initial peer list before the listener opens.
@@ -385,7 +386,7 @@ func NewTransitSelector(store Store) *Enqueuer {
 
 // SelectTransit distinguishes a successfully loaded empty peer list from
 // an initial list that failed or is still loading on another connection.
-func (e *Enqueuer) SelectTransit(a Snapshot) ([]Item, bool) {
+func (e *Enqueuer) SelectTransit(a Snapshot, policy ...*database.IntakeGroup) ([]Item, bool) {
 	peers := e.outPeers()
 	if len(peers) == 0 {
 		e.peerMu.Lock()
@@ -396,6 +397,23 @@ func (e *Enqueuer) SelectTransit(a Snapshot) ([]Item, bool) {
 			return nil, false
 		}
 	}
+	// Intake already read each group, and failed lookups stop admission.
+	// Use that same decision for Nm/Nu, never the disk enqueuer's cache.
+	if a.Moderated == nil {
+		for _, p := range peers {
+			if !p.flags.NeedsModeration() {
+				continue
+			}
+			if len(policy) == 0 {
+				return nil, false
+			}
+			a.Moderated = make(map[string]bool, len(policy))
+			for _, g := range policy {
+				a.Moderated[g.Name] = g.Status == "m"
+			}
+			break
+		}
+	}
 	return e.selectPeers(a, peers), true
 }
 
@@ -403,7 +421,6 @@ func (e *Enqueuer) selectPeers(a Snapshot, peers []*outPeer) []Item {
 	if len(peers) == 0 || a.MessageID == "" {
 		return nil
 	}
-	a = e.withModeration(peers, a)
 	var items []Item
 	for _, p := range peers {
 		if nntp.PathHasElement(a.Path, p.token) || pathHasAny(a.Path, p.excludes) {

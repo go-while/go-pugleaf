@@ -247,7 +247,7 @@ func (proc *Processor) processArticle(article *models.Article, legacyNewsgroup s
 			// feedPath already prepended our identity. Keep the complete group list
 			// for outgoing poison patterns and strip the upstream Xref as on disk.
 			article.HeadersJSON = strings.Join(stripXrefLines(lines), "\n")
-			return proc.Transit.Accept(article, names, groups[0].Name)
+			return proc.Transit.Accept(article, names, groups)
 		}
 		intakeGroups = groups
 		for _, g := range groups {

@@ -3,6 +3,7 @@ package feed
 import (
 	"container/list"
 	"errors"
+	"strings"
 	"sync"
 	"time"
 
@@ -33,6 +34,7 @@ type transitArticle struct {
 
 type transitDelivery struct {
 	item     Item
+	owner    *transitWorker
 	next     time.Time
 	released bool
 }
@@ -105,6 +107,8 @@ func (q *TransitMemory) remember(id string, now time.Time) {
 		tail = make([]transitID, 0, min(512, q.maxIDs))
 		q.expiry = append(q.expiry, tail)
 	}
+	// A trimmed ID can share storage with an entire rejected header.
+	id = strings.Clone(id)
 	q.seen[id] = struct{}{}
 	q.expiry[len(q.expiry)-1] = append(tail, transitID{id, until})
 }
@@ -162,7 +166,7 @@ func (q *TransitMemory) Offer(a *models.Article, items []Item, now time.Time) er
 	}
 	stored := &transitArticle{size: size, article: models.Article{
 		MessageID: id, HeadersJSON: a.HeadersJSON, BodyText: a.BodyText, TransitBody: a.TransitBody, Path: a.Path,
-		Bytes: a.Bytes, Lines: a.Lines, ImportedAt: now,
+		Bytes: a.Bytes, Lines: a.Lines, ImportedAt: now, DateSent: a.DateSent, DateString: a.DateString,
 	}}
 	q.articles[id] = stored
 	q.used.Articles++
@@ -205,32 +209,71 @@ func (q *TransitMemory) Drain() {
 	q.mu.Unlock()
 }
 
-func (q *TransitMemory) Claim(peer int64, max int, now time.Time, lease time.Duration) ([]Item, error) {
-	return q.claim(peer, max, now, lease, false), nil
+// A worker processes one batch synchronously. A slow socket must never
+// let a second connection reclaim a live batch, even on a standby feed.
+// The claim is released on settlement, retry or worker exit. A process
+// restart discards the entire in-memory queue, so no lease timer is needed.
+type transitWorker struct {
+	q    *TransitMemory
+	held []Item
 }
 
-func (q *TransitMemory) ClaimAny(peer int64, max int, now time.Time, lease time.Duration) ([]Item, error) {
-	return q.claim(peer, max, now, lease, true), nil
+func (w *transitWorker) Claim(peer int64, max int, now time.Time, _ time.Duration) ([]Item, error) {
+	return w.claim(peer, max, now, false), nil
+}
+func (w *transitWorker) ClaimAny(peer int64, max int, now time.Time, _ time.Duration) ([]Item, error) {
+	return w.claim(peer, max, now, true), nil
 }
 
-func (q *TransitMemory) claim(peer int64, max int, now time.Time, lease time.Duration, standby bool) []Item {
+// owned is called with q.mu held. Dropping and re-adding a peer can
+// replace a row while an old standby still has a response in flight.
+func (w *transitWorker) owned(peer int64, id string) *transitDelivery {
+	if p := w.q.peers[peer]; p != nil {
+		if el := p.pending[id]; el != nil {
+			row := el.Value.(*transitDelivery)
+			if row.owner == w {
+				return row
+			}
+		}
+	}
+	return nil
+}
+
+func (w *transitWorker) abandon() {
+	w.q.mu.Lock()
+	defer w.q.mu.Unlock()
+	w.releaseHeld()
+}
+
+func (w *transitWorker) releaseHeld() {
+	for _, it := range w.held {
+		if row := w.owned(it.PeerID, it.MessageID); row != nil {
+			row.owner = nil
+		}
+	}
+	clear(w.held)
+	w.held = w.held[:0]
+}
+
+func (w *transitWorker) claim(peer int64, max int, now time.Time, standby bool) []Item {
+	q := w.q
 	q.mu.Lock()
 	defer q.mu.Unlock()
+	w.releaseHeld()
 	p := q.peers[peer]
 	if p == nil || max <= 0 {
 		return nil
 	}
-	var items []Item
-	for el := p.order.Front(); el != nil && len(items) < max; el = el.Next() {
+	for el := p.order.Front(); el != nil && len(w.held) < max; el = el.Next() {
 		row := el.Value.(*transitDelivery)
-		if now.Before(row.next) && !(standby && row.released) {
+		if row.owner != nil || now.Before(row.next) && !(standby && row.released) {
 			continue
 		}
-		row.next = now.Add(lease)
-		row.released = false
-		items = append(items, row.item)
+		row.owner = w
+		// Preserve standby eligibility if the worker exits before settlement.
+		w.held = append(w.held, row.item)
 	}
-	return items
+	return w.held
 }
 
 // The sender only reads these snapshots. A batch in flight keeps its
@@ -249,12 +292,13 @@ func (q *TransitMemory) GetArticlesByIDs(_ *string, ids []*string) ([]*models.Ar
 
 // loadBatch preserves claim order without grouping by database or constructing
 // a second index of concatenated group names and IDs for each receiving peer.
-func (q *TransitMemory) loadBatch(items []Item) (out []Outgoing, gone []string) {
+func (w *transitWorker) loadBatch(items []Item) (out []Outgoing, gone []string) {
+	q := w.q
 	out = make([]Outgoing, 0, len(items))
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	for _, it := range items {
-		if a := q.articles[it.MessageID]; a != nil {
+		if a := q.articles[it.MessageID]; a != nil && w.owned(it.PeerID, it.MessageID) != nil {
 			out = append(out, Outgoing{Article: &a.article, Newsgroup: it.Newsgroup})
 		} else {
 			gone = append(gone, it.MessageID)
@@ -281,12 +325,15 @@ func (q *TransitMemory) settle(p *transitPeer, id string) {
 	}
 }
 
-func (q *TransitMemory) Done(peer int64, ids []string) error {
+func (w *transitWorker) Done(peer int64, ids []string) error {
+	q := w.q
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	if p := q.peers[peer]; p != nil {
 		for _, id := range ids {
-			q.settle(p, id)
+			if w.owned(peer, id) != nil {
+				q.settle(p, id)
+			}
 		}
 		if len(p.pending) == 0 {
 			delete(q.peers, peer)
@@ -309,24 +356,21 @@ func (q *TransitMemory) DropPeer(peer int64) error {
 	return nil
 }
 
-func (q *TransitMemory) Defer(peer int64, id, reason string, next time.Time) error {
-	return q.retry(peer, id, reason, next, false)
+func (w *transitWorker) Defer(peer int64, id, reason string, next time.Time) error {
+	return w.retry(peer, id, reason, next, false)
 }
 
-func (q *TransitMemory) Release(peer int64, id, reason string, next time.Time) error {
-	return q.retry(peer, id, reason, next, true)
+func (w *transitWorker) Release(peer int64, id, reason string, next time.Time) error {
+	return w.retry(peer, id, reason, next, true)
 }
 
-func (q *TransitMemory) retry(peer int64, id, reason string, next time.Time, released bool) error {
-	q.mu.Lock()
-	defer q.mu.Unlock()
-	if p := q.peers[peer]; p != nil {
-		if el := p.pending[id]; el != nil {
-			row := el.Value.(*transitDelivery)
-			row.item.Attempts++
-			row.item.LastError = queueTrimError(reason)
-			row.next, row.released = next, released
-		}
+func (w *transitWorker) retry(peer int64, id, reason string, next time.Time, released bool) error {
+	w.q.mu.Lock()
+	defer w.q.mu.Unlock()
+	if row := w.owned(peer, id); row != nil {
+		row.item.Attempts++
+		row.item.LastError = queueTrimError(reason)
+		row.next, row.released, row.owner = next, released, nil
 	}
 	return nil
 }

@@ -23,6 +23,7 @@ func TestTransitFanout(t *testing.T) {
 	id, body := a.MessageID, a.BodyText
 	size := int64(len(a.HeadersJSON) + len(body))
 	q := NewTransitMemory(TransitLimit{1, size}, TransitLimit{1, size}, time.Minute, 100)
+	w := &transitWorker{q: q}
 	f := newSndFixture(t, func(c *Config) { c.Queue, c.Articles = q, q })
 	now := f.clock.Now()
 	if err := q.Offer(sndArticle("<none@invalid>", "test.one"), nil, now); err != nil {
@@ -45,16 +46,16 @@ func TestTransitFanout(t *testing.T) {
 		t.Fatalf("global=%+v excluded=%+v", all, peer)
 	}
 	for _, peer := range []int64{1, 2} {
-		got, err := q.Claim(peer, 1, now, time.Minute)
+		got, err := w.Claim(peer, 1, now, time.Minute)
 		if err != nil || len(got) != 1 || got[0].MessageID != id {
 			t.Fatalf("peer %d: %v %v", peer, got, err)
 		}
 		pf := newPeerFeed(f.s, sndPeer(peer, "peer"))
-		out, gone, deferred := pf.load(got, nil)
+		out, gone, deferred := pf.load(got, nil, w)
 		if len(out) != 1 || len(gone)+len(deferred) != 0 || out[0].Article.BodyText != body || out[0].Article.HeadersJSON == "" {
 			t.Fatalf("load: %v %v %v", out, gone, deferred)
 		}
-		pf.finish(peer, []string{id, id}, nil, nil)
+		pf.finish(batchOwner{peer, w}, []string{id, id}, nil, nil)
 	}
 	if all, _ := q.Usage(1); all != (TransitLimit{}) {
 		t.Fatalf("last delivery retained %+v", all)
@@ -98,30 +99,31 @@ func TestTransitAdmission(t *testing.T) {
 func TestTransitStandbyAndLease(t *testing.T) {
 	limit := TransitLimit{2, 4096}
 	q := NewTransitMemory(limit, limit, time.Minute, 100)
+	w := &transitWorker{q: q}
 	for _, id := range []string{"<b@invalid>", "<a@invalid>"} {
 		if err := q.Offer(sndArticle(id, "test.one"), transitItems(id, 1), qEpoch); err != nil {
 			t.Fatal(err)
 		}
 	}
 	next := qEpoch.Add(time.Hour)
-	got, err := q.Claim(1, 2, qEpoch, time.Minute)
+	got, err := w.Claim(1, 2, qEpoch, time.Minute)
 	if err != nil || len(got) != 2 || got[0].MessageID != "<b@invalid>" {
 		t.Fatalf("claim order: %v %v", got, err)
 	}
-	if err := q.Defer(1, got[0].MessageID, "busy", next); err != nil {
+	if err := w.Defer(1, got[0].MessageID, "busy", next); err != nil {
 		t.Fatal(err)
 	}
-	if err := q.Release(1, got[1].MessageID, "down", next); err != nil {
+	if err := w.Release(1, got[1].MessageID, "down", next); err != nil {
 		t.Fatal(err)
 	}
-	if rows, err := q.Claim(1, 2, qEpoch, time.Minute); err != nil || len(rows) != 0 {
+	if rows, err := w.Claim(1, 2, qEpoch, time.Minute); err != nil || len(rows) != 0 {
 		t.Fatalf("primary beat backoff: %v %v", rows, err)
 	}
 	var wg sync.WaitGroup
 	results := make(chan Item, 8)
 	for range 4 {
 		wg.Go(func() {
-			rows, err := q.ClaimAny(1, 2, qEpoch, time.Minute)
+			rows, err := (&transitWorker{q: q}).ClaimAny(1, 2, qEpoch, time.Minute)
 			if err != nil {
 				t.Error(err)
 			}
@@ -134,17 +136,18 @@ func TestTransitStandbyAndLease(t *testing.T) {
 	if len(results) != 1 {
 		t.Fatalf("standby claims: %d", len(results))
 	}
-	if row := <-results; row.MessageID != got[1].MessageID || row.Attempts != 1 || row.LastError != "down" {
+	if row := <-results; row.MessageID != "<a@invalid>" || row.Attempts != 1 || row.LastError != "down" {
 		t.Fatalf("standby: %+v", row)
 	}
-	if rows, err := q.Claim(1, 2, next, time.Minute); err != nil || len(rows) != 2 {
-		t.Fatalf("expired lease and backoff: %v %v", rows, err)
+	if rows, err := w.Claim(1, 2, next, time.Minute); err != nil || len(rows) != 1 || rows[0].MessageID != "<b@invalid>" {
+		t.Fatalf("backoff ended but standby still owns its claim: %v %v", rows, err)
 	}
 }
 
 func TestTransitIDWindow(t *testing.T) {
 	limit := TransitLimit{10, 4096}
 	q := NewTransitMemory(limit, limit, time.Minute, 2)
+	w := &transitWorker{q: q}
 	a := sndArticle("<pending@invalid>", "test.one")
 	b := sndArticle("<unwanted@invalid>", "test.one")
 	if err := q.Offer(a, transitItems(a.MessageID, 1), qEpoch); err != nil {
@@ -163,7 +166,8 @@ func TestTransitIDWindow(t *testing.T) {
 	if !errors.Is(q.Check(a.MessageID, later), ErrTransitDuplicate) {
 		t.Fatal("forgot pending article")
 	}
-	if err := q.Done(1, []string{a.MessageID}); err != nil {
+	w.Claim(1, 1, later, time.Minute)
+	if err := w.Done(1, []string{a.MessageID}); err != nil {
 		t.Fatal(err)
 	}
 	if err := q.Check(a.MessageID, later); err != nil {
@@ -230,13 +234,14 @@ func BenchmarkTransitLoadBatch(b *testing.B) {
 	const count = 128
 	limit := TransitLimit{count, 1 << 20}
 	q := NewTransitMemory(limit, limit, time.Minute, count)
+	w := &transitWorker{q: q}
 	for i := range count {
 		id := "<" + strconv.Itoa(i) + "@invalid>"
 		if err := q.Offer(sndArticle(id, "test.one"), transitItems(id, 1), qEpoch); err != nil {
 			b.Fatal(err)
 		}
 	}
-	items, err := q.Claim(1, count, qEpoch, time.Minute)
+	items, err := w.Claim(1, count, qEpoch, time.Minute)
 	if err != nil || len(items) != count {
 		b.Fatal("claim failed")
 	}
@@ -248,7 +253,11 @@ func BenchmarkTransitLoadBatch(b *testing.B) {
 			pf := newPeerFeed(&Sender{cfg: Config{Articles: source}}, sndPeer(1, "peer"))
 			b.ReportAllocs()
 			for b.Loop() {
-				out, gone, deferred := pf.load(items, nil)
+				var queue deliveryQueue
+				if source == q {
+					queue = w
+				}
+				out, gone, deferred := pf.load(items, nil, queue)
 				if len(out) != count || len(gone)+len(deferred) != 0 || out[count-1].Article.MessageID != items[count-1].MessageID {
 					b.Fatal("batch mismatch")
 				}

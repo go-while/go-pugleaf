@@ -691,7 +691,8 @@ func TestPureTransitBinary(t *testing.T) {
 	recB.mu.Lock()
 	raw := string(recB.wire[large.MessageID()])
 	recB.mu.Unlock()
-	if strings.Count(raw, ".."+body[0][1:]+"\r\n") != len(body) {
+	_, gotBody, ok := strings.Cut(raw, "\r\n\r\n")
+	if !ok || gotBody != strings.Repeat("."+body[0]+"\r\n", len(body)) {
 		t.Fatal("binary relay changed body or dot stuffing")
 	}
 	got := recB.article(a.MessageID())

@@ -516,6 +516,7 @@ func (c *ClientConnection) closeAfterReply(code int, text string) error {
 		if cw, ok := c.conn.(interface{ CloseWrite() error }); ok {
 			_ = cw.CloseWrite()
 		}
+		c.drainingReply = true
 		_ = c.conn.SetReadDeadline(time.Now().Add(closeDrainTimeout))
 		_, _ = io.CopyN(io.Discard, c.textConn.R, 1<<20)
 	}
