@@ -245,15 +245,12 @@ func LoadNewsgroupDescriptions(ctx context.Context, db *database.Database, fileP
 func LoadNewsgroupsFromFiles(ctx context.Context, db *database.Database, activeFile, descFile string, createFromDesc bool) error {
 	var errors []string
 
-	// Load from active file if provided
+	// Load from active file if provided. A failed active file ends the import before the
+	// descriptions file can create groups without the requested status.
 	if activeFile != "" {
-		if _, err := os.Stat(activeFile); err == nil {
-			log.Printf("PreLoader: Loading newsgroups from active file %s...", activeFile)
-			if err := LoadNewsgroupsFromActive(ctx, db, activeFile); err != nil {
-				errors = append(errors, fmt.Sprintf("active file: %v", err))
-			}
-		} else {
-			log.Printf("PreLoader: Active file not found at %s, skipping", activeFile)
+		log.Printf("PreLoader: Loading newsgroups from active file %s...", activeFile)
+		if err := LoadNewsgroupsFromActive(ctx, db, activeFile); err != nil {
+			return fmt.Errorf("preloader: active file: %w", err)
 		}
 	}
 

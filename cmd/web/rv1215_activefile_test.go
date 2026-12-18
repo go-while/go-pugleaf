@@ -1,10 +1,12 @@
 package main
 
-// Tests of the review-1215-fixes slice activefile (issues.md #15). They use the
+// Tests of the review-1215-fixes slice activefile (issues.md #15, #16). They use the
 // shared scratch database adfWebCmdDB of adf_web_test.go with their own rv1215.* groups.
 
 import (
 	"context"
+	"database/sql"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -39,5 +41,25 @@ func TestRv1215ActiveAliasRoundTrip(t *testing.T) {
 	}
 	if !strings.Contains(string(data), line+"\n") {
 		t.Fatalf("exported active file lacks %q:\n%s", line, data)
+	}
+}
+
+// TestRv1215ImportActiveUnreadable (#16): an -import-active file that cannot be read fails
+// the run before the descriptions file creates any group.
+func TestRv1215ImportActiveUnreadable(t *testing.T) {
+	adfOptWebSkipDB(t)
+	adfOptWebResetFlags(t)
+	const group = "rv1215.desc.only"
+	importActiveFile = filepath.Join(t.TempDir(), "missing-active")
+	importDescFile = filepath.Join(t.TempDir(), "newsgroups")
+	if err := os.WriteFile(importDescFile, []byte(group+"\tcreated from descriptions\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	importCreateMissing = true
+	if code := runMaintenance(adfWebCmdDB); code == 0 {
+		t.Fatalf("runMaintenance(-import-active <missing>) = 0, want nonzero")
+	}
+	if _, err := adfWebCmdDB.MainDBGetNewsgroup(group); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("group %s after a failed import: err=%v, want no such group", group, err)
 	}
 }
