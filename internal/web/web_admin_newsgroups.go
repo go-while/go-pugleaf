@@ -1016,7 +1016,7 @@ func (s *WebServer) adminHideFuturePosts(c *Context) {
 // adminQueryFutureArticles returns the numbers of the visible articles of groupDB dated after
 // cutoff. The rows are closed before it returns, so the caller can Return groupDB afterwards.
 func adminQueryFutureArticles(groupDB *database.GroupDB, name string, cutoff time.Time) ([]int64, error) {
-	rows, err := database.RetryableQuery(groupDB.DB, "SELECT article_num FROM articles WHERE date_sent > ? AND hide = 0", cutoff.Format("2006-01-02 15:04:05"))
+	rows, err := database.RetryableQuery(groupDB.DB, "SELECT article_num FROM articles WHERE date_sent > ? AND hide = 0", cutoff.UTC().Format("2006-01-02 15:04:05"))
 	if err != nil {
 		return nil, err
 	}
