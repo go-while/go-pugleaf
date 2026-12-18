@@ -564,8 +564,8 @@ func foreignSkips(opts *runOptions) bool {
 }
 
 // groupOfSpoolDir returns the listed group whose spool path the directory ends with
-// ("SPOOL/alt/test" holds alt.test; case does not matter, as on ISO 9660 images), the
-// longest when several match; "" when none does.
+// ("SPOOL/alt/test" or "utzoo/alt.test" holds alt.test; case does not matter, as on ISO
+// 9660 images), the longest when several match; "" when none does.
 func groupOfSpoolDir(dir string, listed []string) string {
 	if dir == "" || dir == "." {
 		return ""
@@ -573,9 +573,11 @@ func groupOfSpoolDir(dir string, listed []string) string {
 	dir = strings.ToLower(dir)
 	best := ""
 	for _, g := range listed {
-		p := strings.ToLower(strings.ReplaceAll(g, ".", "/"))
-		if (dir == p || strings.HasSuffix(dir, "/"+p)) && len(g) > len(best) {
-			best = g
+		lg := strings.ToLower(g)
+		for _, p := range []string{strings.ReplaceAll(lg, ".", "/"), lg} {
+			if (dir == p || strings.HasSuffix(dir, "/"+p)) && len(g) > len(best) {
+				best = g
+			}
 		}
 	}
 	return best
