@@ -144,6 +144,19 @@ func resolveNamedGroups(db *database.Database, names []string) (found []*models.
 	return found, unknown, nil
 }
 
+// groupDBExists checks the file, as cmd/expire-news: the catalog count can lag committed articles.
+func groupDBExists(db *database.Database, groupName string) (bool, error) {
+	path := database.GroupDBFile(db.GetDataDir(), groupName)
+	info, err := os.Stat(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return info.Mode().IsRegular(), nil
+}
+
 // parseRawHeaders parses raw header string (with \n line breaks) into a map
 func parseRawHeaders(rawHeaders string) map[string][]string {
 	headers := make(map[string][]string)
@@ -263,7 +276,7 @@ func main() {
 	}
 	fmt.Printf("\n")
 
-	var totalProcessed, totalFixed int
+	var totalProcessed, totalFixed, missingGroups int
 	stopped := false
 
 	for i, newsgroup := range newsgroups {
@@ -271,6 +284,19 @@ func main() {
 			fmt.Printf("🛑 Stopped by a signal after %d of %d newsgroups\n", i, len(newsgroups))
 			stopped = true
 			break
+		}
+		// GetGroupDB would create a database for a group without one (issues.md #3).
+		exists, err := groupDBExists(db, newsgroup.Name)
+		if err != nil {
+			fmt.Printf("❌ [%d/%d] %s: %v\n", i+1, len(newsgroups), newsgroup.Name, err)
+			continue
+		}
+		if !exists {
+			missingGroups++
+			if newsgroup.MessageCount > 0 {
+				fmt.Printf("⚠️  [%d/%d] %s: no group database file, but %d articles recorded\n", i+1, len(newsgroups), newsgroup.Name, newsgroup.MessageCount)
+			}
+			continue
 		}
 		fmt.Printf("🔍 [%d/%d] Processing newsgroup: %s\n", i+1, len(newsgroups), newsgroup.Name)
 
@@ -320,6 +346,9 @@ func main() {
 	fmt.Printf("====================================================\n")
 	fmt.Printf("Total articles processed: %d\n", totalProcessed)
 	fmt.Printf("Total references fixed: %d\n", totalFixed)
+	if missingGroups > 0 {
+		fmt.Printf("Skipped %d groups without a database file\n", missingGroups)
+	}
 	if *dryRun {
 		fmt.Printf("\n🔍 DRY RUN - No changes were made\n")
 		fmt.Print(dryRunHint())
