@@ -342,7 +342,8 @@ func (w *spoolWalker) readMboxFile(name string, peek []byte, f io.Reader) error 
 	w.rest.reset(io.MultiReader(bytes.NewReader(peek), f))
 	defer w.countReadError(name)
 	w.br.Reset(&w.rest)
-	stream, err := mbox.CreateMboxStream(w.br)
+	lr := &lineReader{r: w.br}
+	stream, err := mbox.CreateMboxStream(lr)
 	if err != nil {
 		if w.rest.err == nil {
 			// the first line was a separator, so the file is truncated or holds a line the
@@ -361,7 +362,7 @@ func (w *spoolWalker) readMboxFile(name string, peek []byte, f io.Reader) error 
 	// in its name) can fail that way: for every other file the check, and the two flushes
 	// that make the pipeline wait, are left out.
 	if w.opts.group != "" || !foreignSkips(w.opts) {
-		return w.readMboxMessages(name, stream)
+		return w.readMboxMessages(name, stream, lr)
 	}
 	flushCounters(w.sink)
 	since := w.c.mark()
@@ -375,11 +376,11 @@ func (w *spoolWalker) readMboxFile(name string, peek []byte, f io.Reader) error 
 				w.c.Skipped[skipForeign]-since.foreign)
 		}
 	}()
-	return w.readMboxMessages(name, stream)
+	return w.readMboxMessages(name, stream, lr)
 }
 
 // readMboxMessages runs the per-message loop of readMboxFile over the opened mbox file.
-func (w *spoolWalker) readMboxMessages(name string, stream *mbox.MboxStream) error {
+func (w *spoolWalker) readMboxMessages(name string, stream *mbox.MboxStream, lr *lineReader) error {
 	lastErr := ""
 	for {
 		if w.stopped() {
@@ -402,11 +403,26 @@ func (w *spoolWalker) readMboxMessages(name string, stream *mbox.MboxStream) err
 			w.c.noteUnknown(1, w.opts)
 			unlock()
 			log.Printf("[MBOX-IMPORT] spool file=%q: mbox %q: parser skipped a message: %v", w.label, name, err)
+			if errors.Is(err, mbox.ErrLineTooLong) { // go on at the next message (readMbox)
+				next, rerr := resyncMbox(lr, lr)
+				if next == nil || rerr != nil {
+					if rerr != nil && w.rest.err == nil { // a read error is countReadError's
+						log.Printf("[MBOX-IMPORT] spool file=%q: mbox %q: no next message after the long line: %v",
+							w.label, name, rerr)
+						w.c.StoppedEarly = true
+					}
+					break
+				}
+				misses, _ := stream.NearMisses()
+				w.c.NearMisses += misses
+				stream, lastErr = next, ""
+			}
 			continue
 		}
 		lastErr = ""
 		w.c.Read++
-		if err := handleMessage(w.c, msg.Headers(), msg.BodyReader(), w.opts, w.sink); err != nil {
+		// a body line over mbox.MaxLineLength is counted as parser-skipped by the next ReadMessage
+		if err := handleMessage(w.c, msg.Headers(), msg.BodyReader(), w.opts, w.sink); err != nil && !errors.Is(err, mbox.ErrLineTooLong) {
 			if w.rest.err != nil {
 				return nil // countReadError records the damaged spool file once.
 			}
