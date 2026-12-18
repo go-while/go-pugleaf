@@ -109,6 +109,27 @@ class ProfileTests(unittest.TestCase):
                 with self.subTest(bad=bad), self.assertRaises(setup.SetupError):
                     setup.commands(self.root, dict(cfg, pure=dict(cfg["pure"], max_ids=bad)))
 
+    def test_zero_drain_and_optional_article_flag(self):
+        cfg = self.pure("y", "", "", "n", "", "", "", "", "", "-1", "0")
+        with patch.object(setup, "help_text", return_value=help_output(FLAGS - {"-maxartsize"})):
+            self.assertIn("-transit-drain=0s", setup.commands(self.root, cfg)[0][0][1])
+            cfg["pure"]["article_mib"] = 2
+            with self.assertRaisesRegex(setup.SetupError, "maxartsize"):
+                setup.commands(self.root, cfg)
+
+    def test_no_fallback_on_bad_manifest_or_server(self):
+        cfg = self.pure("y", "", "", "")
+        for key in ("id_minutes", "max_mib", "drain", "peer_mib", "article_mib"):
+            with self.subTest(key=key), self.assertRaises(setup.SetupError):
+                setup.pure_options(dict(cfg, pure=dict(cfg["pure"], **{key: 2**63 - 1})))
+        with self.assertRaises(setup.SetupError):
+            setup.commands(self.root, dict(cfg, profile="unknown"))
+        with (patch.object(setup, "help_text", return_value=help_output({"-feed"})),
+              patch.object(setup, "install_service") as install,
+              self.assertRaisesRegex(setup.SetupError, "Pure Transit")):
+            setup.start_installation(self.root, cfg)
+        install.assert_not_called()
+
     def test_unsupported_upgrade_does_not_stop_or_migrate(self):
         cfg = self.pure("y", "", "", "")
         args = types.SimpleNamespace(data_dir=None, nntp_port=None, web_port=None, nntps_port=None)

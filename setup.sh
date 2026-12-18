@@ -37,6 +37,7 @@ HOST = re.compile(r"(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z0-9](?:[a-z0-
 SERVICES = {"webserver", "pugleaf-nntp-server", "pugleaf-fetcher"}
 READER = "reader"
 TRANSIT = "transit"
+PURE = "pure-transit"
 UNIT = "go-pugleaf.service"
 OVERRIDE = "--overwrite-public-webserver-listener-without-ssl"
 
@@ -62,7 +63,7 @@ def require(condition, message):
 
 def deployment_profile(settings):
     profile = settings.get("profile", READER)
-    require(profile in (READER, TRANSIT), f"Unknown deployment profile {profile!r}.")
+    require(profile in (READER, TRANSIT, PURE), f"Unknown deployment profile {profile!r}.")
     return profile
 
 
@@ -192,7 +193,7 @@ def valid_payload(directory, expected, required):
                     for name, checksum in expected.items()))
 
 
-def stage_release(root, release, arch, fresh):
+def stage_release(root, release, arch, require_usermgr):
     tag = release["tag_name"]
     asset_name = f"go-pugleaf-{tag}-linux-{arch}.tar.gz"
     assets = [asset for asset in release["assets"] if asset["name"] == asset_name]
@@ -204,7 +205,7 @@ def stage_release(root, release, arch, fresh):
     releases.mkdir(exist_ok=True)
     url = f"{GITHUB}/releases/download/{tag}/"
     destination = releases / tag
-    required = SERVICES | ({"usermgr"} if fresh else set())
+    required = SERVICES | ({"usermgr"} if require_usermgr else set())
     manifest_name = f"checksums-linux-{arch}.sha256"
     detached = next((asset for asset in release["assets"] if asset["name"] == manifest_name), None)
     if destination.exists() and detached and re.fullmatch(r"sha256:[a-f0-9]{64}", detached.get("digest") or ""):
@@ -311,6 +312,78 @@ def expiry_capabilities(binary):
 
 def cli_flags(text):
     return set(re.findall(r"^[ \t]+(-[a-z][a-z0-9-]*)(?=\s|$)", text, re.MULTILINE))
+
+
+# Prompt and save whole minutes, MiB and seconds. Convert to server units only at launch.
+MIB = 1 << 20
+PURE_FIELDS = {
+    # key: prompt, default, minimum, units per input for the signed 64-bit limit
+    "id_minutes": ("Minutes to remember Message-IDs", 2, 1, 60_000_000_000),
+    "article_mib": ("Incoming article limit in MiB (0 keeps the server default)", 0, 0, MIB),
+    "max_ids": ("Maximum recent Message-IDs", 4_000_000, 1, 1),
+    "max_articles": ("Maximum articles queued in total", 40_000, 1, 1),
+    "max_mib": ("Total queued payload in MiB", 256, 1, MIB),
+    "peer_articles": ("Maximum articles queued per peer", 10_000, 1, 1),
+    "peer_mib": ("Queued payload per peer in MiB", 64, 1, MIB),
+    "drain": ("Seconds to drain on shutdown (0 skips the wait)", 30, 0, 1_000_000_000),
+}
+PURE_DEFAULTS = {key: default for key, (_, default, _, _) in PURE_FIELDS.items()}
+
+
+def pure_options(settings):
+    values = settings.get("pure")
+    require(isinstance(values, dict), "Missing Pure Transit settings.")
+    for key, (_, _, minimum, unit) in PURE_FIELDS.items():
+        value = values.get(key)
+        require(type(value) is int and minimum <= value <= (2**63 - 1) // unit,
+                f"Invalid Pure Transit setting {key}.")
+    return values
+
+
+def pure_prompt():
+    print("Pure Transit relays peer traffic without storing articles. Reading and POST are disabled.")
+    print("A restart loses the Message-ID window and any outstanding deliveries, even for accepted articles.")
+    require(yes("Accept this risk and use Pure Transit?"), "Pure Transit declined.")
+    print("Peer size limits still apply. Allow extra RAM for IDs, connections and delivery metadata.")
+    try:
+        memory = re.search(r"^MemAvailable:\s+(\d+)", Path("/proc/meminfo").read_text(), re.MULTILINE)
+        if memory:
+            print(f"The host currently reports {int(memory[1]) // 1024:,} MiB available.")
+    except OSError:
+        pass
+    values = PURE_DEFAULTS.copy()
+    for key, (prompt, default, minimum, unit) in PURE_FIELDS.items():
+        if key == "max_ids":
+            print("Defaults allow 4 million IDs, 40,000 articles / 256 MiB total,")
+            print("10,000 articles / 64 MiB per peer and 30 seconds to drain on shutdown.")
+            if yes("Use the default queue limits and drain time?", default=True):
+                break
+        maximum = (2**63 - 1) // unit
+        while True:
+            raw = answer(prompt, str(default))
+            if re.fullmatch(r"[0-9]{1,19}", raw) and minimum <= int(raw) <= maximum:
+                values[key] = int(raw)
+                break
+            print(f"Enter a whole number from {minimum} to {maximum}.")
+    return values
+
+
+def pure_flags(binary, settings=None):
+    # Check the bundled server before asking for limits and again at launch or upgrade.
+    values = PURE_DEFAULTS if settings is None else pure_options(settings)
+    args = ["-pure-transit", "-feed=true", f"-transit-id-minutes={values['id_minutes']}",
+            f"-transit-max-ids={values['max_ids']}", f"-transit-max-articles={values['max_articles']}",
+            f"-transit-max-bytes={values['max_mib'] * MIB}", f"-transit-peer-articles={values['peer_articles']}",
+            f"-transit-peer-bytes={values['peer_mib'] * MIB}", f"-transit-drain={values['drain']}s"]
+    if values["article_mib"]:
+        args.append(f"-maxartsize={values['article_mib'] * MIB}")
+    missing = {arg.partition("=")[0] for arg in args} - cli_flags(help_text(binary / "pugleaf-nntp-server"))
+    require(not missing, f"This release lacks Pure Transit support. Missing {', '.join(sorted(missing))}.")
+    return args
+
+
+def drain_seconds(settings):
+    return pure_options(settings)["drain"] if deployment_profile(settings) == PURE else 0
 
 
 def check_transit_release(binary, settings, previous=None):
@@ -668,6 +741,8 @@ def commands(root, settings):
         nntp += ["-nntpcertfile", cert, "-nntpkeyfile", key]
     if settings["nntps_port"]:
         nntp += ["-nntptlsport", str(settings["nntps_port"])]
+    if deployment_profile(settings) == PURE:
+        return [("nntp", nntp + pure_flags(binary, settings))], None
     if deployment_profile(settings) == TRANSIT:
         nntp += ["-disable-webserver-post-threads", "-readauth", "-history=true", "-feed=true"]
         periodic = None
@@ -774,11 +849,11 @@ def notify_ready():
             bus.sendto(b"READY=1\nSTATUS=Pugleaf listeners are ready", address)
 
 
-def stop(processes):
+def stop(processes, drain=0):
     running = [p for p in processes if p.poll() is None]
     for process in running:
         process.terminate()
-    deadline = time.monotonic() + 65
+    deadline = time.monotonic() + 65 + drain
     for process in running:
         try:
             process.wait(timeout=max(0, deadline - time.monotonic()))
@@ -815,7 +890,7 @@ def run_services(root, settings):
         finally:
             if running_task is not None:
                 processes.append(running_task)
-            stop(processes)
+            stop(processes, drain_seconds(settings))
 
 
 def systemd_usable():
@@ -824,13 +899,13 @@ def systemd_usable():
         stderr=subprocess.DEVNULL, timeout=10).returncode == 0
 
 
-def systemctl(*args, check=True):
-    return subprocess.run(["systemctl", "--user", *args], check=check, timeout=110,
+def systemctl(*args, check=True, timeout=110):
+    return subprocess.run(["systemctl", "--user", *args], check=check, timeout=timeout,
                           stdout=subprocess.DEVNULL if not check else None,
                           stderr=subprocess.DEVNULL if not check else None)
 
 
-def install_service(root):
+def install_service(root, settings):
     config = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config")
     units = config / "systemd/user"
     units.mkdir(parents=True, exist_ok=True)
@@ -848,7 +923,7 @@ Restart=on-failure
 RestartPreventExitStatus=78
 SuccessExitStatus=130
 KillMode=mixed
-TimeoutStopSec=75
+TimeoutStopSec={75 + drain_seconds(settings)}
 [Install]
 WantedBy=default.target
 """
@@ -994,14 +1069,23 @@ def install_fresh(root, script, release, arch, args):
     print(f"\nGo-Pugleaf setup · {release['tag_name']}")
     print(f"Data directory: {data}")
     print("Press Enter to use the answer in brackets. Press Ctrl+C to cancel.")
-    profile = {"1": READER, "2": TRANSIT}[menu("Deployment profile", {
+    profile = {"1": READER, "2": TRANSIT, "3": PURE}[menu("Deployment profile", {
         "1": "Reader: web interface, NNTP reading and optional article fetching",
-        "2": "Transit: standalone NNTP for peer feeds",
+        "2": "Transit: standalone NNTP for peer feeds with disk storage",
+        "3": "Pure Transit: RAM-only relay for peers (requires a supporting release)",
     }, "1")]
-    print("1. Name your server")
     settings = {"version": release["tag_name"], "data": str(data), "profile": profile,
-                "hostname": hostname_prompt(), "nntp_port": args.nntp_port or 1119,
-                "web_port": args.web_port or 11980, "nntps_port": args.nntps_port or 0}
+                "nntp_port": args.nntp_port or 1119, "web_port": args.web_port or 11980,
+                "nntps_port": args.nntps_port or 0}
+    binary = None
+    if profile == PURE:
+        binary = stage_release(root, release, arch, require_usermgr=True)
+        pure_flags(binary)
+        settings["pure"] = pure_prompt()
+        if settings["pure"]["article_mib"]:
+            pure_flags(binary, settings)
+    print("1. Name your server")
+    settings["hostname"] = hostname_prompt()
     print("2. Choose how clients connect")
     settings["tls"], expiry = tls_prompt(script, settings["hostname"], [])
     require(settings["tls"] or not settings["nntps_port"], "--nntps-port requires certificates.")
@@ -1018,7 +1102,8 @@ def install_fresh(root, script, release, arch, args):
     choose_available_ports(settings)
     confirm_tls(settings, expiry)
     data.mkdir(parents=True, exist_ok=True)
-    binary = stage_release(root, release, arch, fresh=True)
+    if binary is None:
+        binary = stage_release(root, release, arch, require_usermgr=True)
     if profile == TRANSIT:
         check_transit_release(binary, settings)
     scratch = Path(tempfile.mkdtemp(dir=data, prefix=".pugleaf-setup-"))
@@ -1053,11 +1138,11 @@ def defer_interrupts(message):
             signal.signal(number, handler)
 
 
-def restore_running_service(stop_settled):
+def restore_running_service(stop_settled, stop_timeout):
     with defer_interrupts("Finishing recovery of the previous service."):
         if not stop_settled:
             try:
-                systemctl("stop", UNIT, check=False)
+                systemctl("stop", UNIT, check=False, timeout=stop_timeout)
             except (OSError, subprocess.SubprocessError):
                 print("The stop did not settle. Requesting the previous service again.", file=sys.stderr)
         # Replace any outstanding stop job. The launcher waits for install.lock.
@@ -1082,18 +1167,24 @@ def upgrade(root, script, settings, release, arch, args):
     if new["profile"] == READER:
         check_http_policy(new, args.public_http)
     confirm_tls(new, expiry)
+    if new["profile"] == PURE:
+        print("Restarting Pure Transit loses recent IDs and any deliveries left after draining.")
     print(f"Before migrating {data}, setup will copy it to {root / 'backups'}.")
     require(yes("All unmanaged imports and maintenance writers must be stopped. Continue with the upgrade?"),
             "Upgrade declined.")
-    binary = stage_release(root, release, arch, fresh=False)
+    # A relay can be upgraded before the first peer-console administrator exists.
+    binary = stage_release(root, release, arch, require_usermgr=new["profile"] == PURE)
     if new["profile"] == TRANSIT:
         check_transit_release(binary, new, settings)
+    elif new["profile"] == PURE:
+        pure_flags(binary, new)
+    stop_timeout = 110 + drain_seconds(settings)
     backup = None
     migration_started = False
     stop_settled = False
     try:
         if was_running:
-            systemctl("stop", UNIT)
+            systemctl("stop", UNIT, timeout=stop_timeout)
             stop_settled = True
         with lock(root / "runtime.lock"):
             require_no_writers(data)
@@ -1122,7 +1213,7 @@ def upgrade(root, script, settings, release, arch, args):
             if (read_state(root) or {}).get("upgrade_target") == target:
                 save_state(root, settings)
             if was_running:
-                restore_running_service(stop_settled)
+                restore_running_service(stop_settled, stop_timeout)
         elif (read_state(root) or {}).get("upgrade_target") == target:
             print("Use setup.sh --rollback to restore the previous installation.", file=sys.stderr)
         raise
@@ -1229,8 +1320,17 @@ def connection_info(root, settings):
     else:
         command = shlex.join([str(root / "setup.sh"), "--configure-peers"])
         print(f"To add peers, stop the instance and run {command}.")
-        print("Transit starts NNTP with authenticated reader commands, persistent history and outbound feeding.")
-        show_transit_retention(settings)
+        if deployment_profile(settings) == PURE:
+            p = pure_options(settings)
+            limit = f"{p['article_mib']} MiB" if p["article_mib"] else "server default"
+            print("Pure Transit runs NNTP peer feeds only. Reading, POST and expiry are off.")
+            print("A restart loses recent IDs and any deliveries left in RAM.")
+            print(f"Message-IDs: {p['id_minutes']} min, up to {p['max_ids']:,} IDs. Article limit: {limit}.")
+            print(f"Queue: {p['max_articles']:,} articles / {p['max_mib']} MiB total, "
+                  f"{p['peer_articles']:,} articles / {p['peer_mib']} MiB per peer. Drain: {p['drain']}s.")
+        else:
+            print("Transit starts NNTP with authenticated reader commands, persistent history and outbound feeding.")
+            show_transit_retention(settings)
     print(f"NNTP: {settings['hostname']}:{settings['nntp_port']} (bind {settings['nntp_bind']})")
 
 
@@ -1240,7 +1340,7 @@ def setup_peers(root, web_port):
         with lock(root / "install.lock"):
             settings = read_state(root)
             check_install_ready(settings)
-            require(deployment_profile(settings) == TRANSIT, "Use the Reader web interface at /admin/peers.")
+            require(deployment_profile(settings) != READER, "Use the Reader web interface at /admin/peers.")
             try:
                 maintenance.enter_context(lock(root / "runtime.lock"))
             except SetupError as exc:
@@ -1261,7 +1361,10 @@ def setup_peers(root, web_port):
             create_admin(usermgr, data)
         log = root / "peer-console.log"
         with log.open("ab", buffering=0) as output:
-            process = subprocess.Popen([*web_command(root, console), "-feed=false"], cwd=root,
+            command = [*web_command(root, console), "-feed=false"]
+            if deployment_profile(settings) == PURE:
+                command.append("-history=false")
+            process = subprocess.Popen(command, cwd=root,
                                        stdout=output, stderr=output, start_new_session=True)
             try:
                 wait_ready(console, "web", [process], output)
@@ -1277,7 +1380,7 @@ def show_status(root, settings):
         print("Pugleaf is not installed. Run setup.sh to begin.")
         return
     profile = deployment_profile(settings)
-    print(f"Go-Pugleaf {settings['version']} · {profile.title()} · {settings['data']}")
+    print(f"Go-Pugleaf {settings['version']} · {profile.replace('-', ' ').title()} · {settings['data']}")
     if "upgrade_target" in settings:
         print(f"Upgrade to {settings['upgrade_target']} needs recovery. Backup: {settings['upgrade_backup']}")
         print("Run setup.sh --rollback to restore the previous installation.")
@@ -1298,10 +1401,12 @@ def start_installation(root, settings):
         print("Pugleaf is already running or starting.")
         connection_info(root, settings)
         return
+    if deployment_profile(settings) == PURE:
+        pure_flags(root / "releases" / settings["version"], settings)
     connection_info(root, settings)
     if systemd_usable():
         try:
-            install_service(root)
+            install_service(root, settings)
         except (SetupError, subprocess.SubprocessError) as exc:
             raise SetupError(f"Services could not be started with systemd. See {root / 'service.log'}. {exc}") from exc
         print(f"Startup requested. Check readiness with systemctl --user status {UNIT}.")
@@ -1318,7 +1423,7 @@ def signal_exit(_number, _frame):
 def main():
     script = Path(sys.argv[1]).expanduser().absolute()
     parser = argparse.ArgumentParser(allow_abbrev=False,
-                                     description="Set up one Go-Pugleaf installation for this Linux user.")
+                                     description="Set up Reader, Transit or Pure Transit for this Linux user.")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--check", action="store_true", help="show installed and latest published version")
     mode.add_argument("--status", action="store_true", help="show local setup and service status without a network check")
