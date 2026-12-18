@@ -56,8 +56,9 @@ func authRequiredErr(cmd string, code int, message string) error {
 // and the pool closes it.
 var ErrStrayReply = errors.New("nntp: stray reply lines on the connection")
 
-// ErrWrongGroup: in the fetcher's listing (Pool.XHdrFetchRangeStats) the 211 to GROUP named
-// another group than the one asked for (a name that differs only in case is accepted). An
+// ErrWrongGroup: in SelectGroup (the fetcher's check of a group) or the fetcher's listing
+// (Pool.XHdrFetchRangeStats) the 211 to GROUP named another group than the one asked for (a
+// name that differs only in case is accepted). An
 // XHDR under that selection would list the other group, and an empty answer would let the
 // fetcher pass the numbers of the requested one. The pool closes the connection.
 //
@@ -358,6 +359,8 @@ func (c *BackendConn) ListGroups() ([]GroupInfo, error) {
 // SelectGroup selects a newsgroup for operation. It always sends GROUP: the caller asks for
 // the group's current counts (the fetcher's check of a group). Commands that only need the
 // group selected use selectGroupFor, which reuses the connection's selected group.
+// A 211 that names another group (case aside, as in the fetcher's listing) is ErrWrongGroup:
+// its counts are the other group's, and the fetcher would start the group at its First.
 func (c *BackendConn) SelectGroup(groupName string) (*GroupInfo, int, error) {
 	if err := validGroupArg(groupName); err != nil {
 		return nil, 0, err
@@ -368,7 +371,11 @@ func (c *BackendConn) SelectGroup(groupName string) (*GroupInfo, int, error) {
 	if !c.IsConnected() {
 		return nil, 0, fmt.Errorf("not connected")
 	}
-	return c.selectGroupLocked(groupName)
+	gi, code, err := c.selectGroupLocked(groupName)
+	if err == nil && !c.selectedIs(groupName) {
+		return nil, code, fmt.Errorf("%w: GROUP %s answered for %q", ErrWrongGroup, groupName, c.selectedAs)
+	}
+	return gi, code, err
 }
 
 // selectGroupFor makes groupName the selected group of this connection for a command on
