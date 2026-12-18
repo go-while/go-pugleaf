@@ -360,6 +360,7 @@ func readMbox(src *source, opts *runOptions, sink inputSink, stop <-chan struct{
 // resyncMbox goes on with the rest in r.
 type lineReader struct {
 	r       *bufio.Reader
+	readErr error  // a short Peek consumed this error while bytes were still buffered
 	pending []byte // handed on before r: the separator line resyncMbox stopped at
 	lastNL  bool   // the last byte handed on was a newline
 }
@@ -372,9 +373,15 @@ func (l *lineReader) Read(p []byte) (int, error) {
 	if len(buf) == 0 {
 		// Peek waits for len(p) bytes (fewer at the end of the input or of r's buffer), so a line
 		// that fits in p is never handed on in two pieces
-		var err error
-		if buf, err = l.r.Peek(len(p)); len(buf) == 0 {
-			return 0, err
+		if l.readErr == nil {
+			buf, l.readErr = l.r.Peek(min(len(p), l.r.Size()))
+		} else {
+			// Drain only the bytes preceding the error. Another read of
+			// the input could return EOF and hide a one-time failure.
+			buf, _ = l.r.Peek(l.r.Buffered())
+		}
+		if len(buf) == 0 {
+			return 0, l.readErr
 		}
 	}
 	if i := bytes.IndexByte(buf, '\n'); i >= 0 {

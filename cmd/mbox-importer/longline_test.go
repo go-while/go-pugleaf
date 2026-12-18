@@ -5,6 +5,8 @@ package main
 
 import (
 	"bufio"
+	"errors"
+	"io"
 	"os"
 	"sort"
 	"strings"
@@ -92,5 +94,20 @@ func TestLineReaderWholeLines(t *testing.T) {
 	}
 	if s := strings.Join(got, "|"); s != "From a\n|body line\n|From b\n" {
 		t.Errorf("lines %q", s)
+	}
+}
+
+// The read after the last bytes fails once, then would report EOF.
+func TestLineReaderKeepsReadError(t *testing.T) {
+	const input = "first line\nlast line\n"
+	r := iotest.TimeoutReader(strings.NewReader(input))
+	lr := &lineReader{r: bufio.NewReader(r)}
+	src := &source{eof: &eofReader{r: lr}}
+	got, err := io.ReadAll(src.eof)
+	if string(got) != input || !errors.Is(err, iotest.ErrTimeout) {
+		t.Errorf("read %q, %v, want both lines then timeout", got, err)
+	}
+	if err := src.Close(); !errors.Is(err, iotest.ErrTimeout) {
+		t.Errorf("Close = %v, want read failure", err)
 	}
 }
