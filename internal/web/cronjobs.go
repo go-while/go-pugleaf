@@ -31,7 +31,7 @@ type CronJobManager struct {
 	reloadEvery time.Duration                     // how often StartCronManager looks for new jobs
 	loadJobs    func() ([]*models.CronJob, error) // job source (db.GetAllCronJobs); a field so tests can fail it
 
-	// after is the timer of the scheduler's wait (time.After); a field so tests can fire it.
+	// after is the timer of the scheduler's wait (nil: time.After); a field so tests can fire it.
 	after func(time.Duration) <-chan time.Time
 
 	// ended keeps the log of a job whose scheduler ended (disabled, stopped, row gone) until
@@ -499,12 +499,16 @@ func (cm *CronJobManager) runJobScheduler(job *CronJob) {
 			waitDuration := nextRun.Sub(now)
 			job.addLogLine(fmt.Sprintf("[%s] Waiting until %s (in %v)", now.Format("2006-01-02 15:04:05"), nextRun.Format("2006-01-02 15:04:05"), waitDuration))
 			// Wait
+			after := cm.after
+			if after == nil { // a manager built without NewCronJobManager
+				after = time.After
+			}
 			select {
 			case <-job.stopChan:
 				log.Printf("[CRON] Job %d/%s signal stopChan", job.ID, job.Name)
 				job.addLogLine(fmt.Sprintf("[%s] Job %d/%s got stop signal... quit now.", time.Now().Format("2006-01-02 15:04:05"), job.ID, job.Name))
 				return
-			case <-cm.after(waitDuration):
+			case <-after(waitDuration):
 			}
 			// The admin may have disabled, deleted or changed the job during the wait: read it
 			// again, so the command read before the wait never starts (issues.md #2). The top of
