@@ -164,6 +164,21 @@ func state(t *testing.T, data string) string {
 	return out + fmt.Sprintf("count=%d last=%d high=%d", count, last, high)
 }
 
+// rowsIn returns the number of rows of table in DATA/backup-import.db.
+func rowsIn(t *testing.T, data, table string) int {
+	t.Helper()
+	db, err := sql.Open("sqlite3", "file:"+filepath.Join(data, "backup-import.db")+"?mode=ro")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	var n int
+	if err := db.QueryRow("SELECT COUNT(*) FROM " + table).Scan(&n); err != nil {
+		t.Fatal(err)
+	}
+	return n
+}
+
 // TestCopy: a backup group whose articles are partly in the installed group already ends up
 // with every article once (the missing ones numbered after the installed ones); a second run
 // changes nothing.
@@ -363,5 +378,53 @@ func TestLiveWriters(t *testing.T) {
 	execAll(t, cfg, "UPDATE newsgroups SET message_count = message_count - 1")
 	if got, want := state(t, data), "1=<a1@x>(body 1) 3=<a2@x>(body 2) 4=<a3@x>(body 3) count=3 last=4 high=4"; got != want {
 		t.Errorf("expiry: %s, want %s", got, want)
+	}
+}
+
+// TestStatErrors (issues.md #13): a group database the importer cannot stat, or whose -wal it
+// cannot stat, fails the run and is not listed as imported; once readable it is copied.
+func TestStatErrors(t *testing.T) {
+	if os.Geteuid() < 1000 {
+		t.Skip("OpenDatabase refuses to run with euid < 1000")
+	}
+	database.NO_CACHE_BOOT = true
+	root := t.TempDir()
+	bak, data := filepath.Join(root, "bak"), filepath.Join(root, "data")
+	makeBackup(t, bak, 1, 2)
+	install(t, data)
+	gfile := database.GroupDBFile(bak, group)
+	// a -wal that is a symlink to itself: stat fails with ELOOP
+	if err := os.Symlink(filepath.Base(gfile)+"-wal", gfile+"-wal"); err != nil {
+		t.Fatal(err)
+	}
+	if err := run(bak, data, ""); err == nil || err.Error() != "1 groups failed" {
+		t.Errorf("run with an unreadable -wal: %v, want 1 groups failed", err)
+	}
+	if n := rowsIn(t, data, "imported"); n != 0 {
+		t.Fatalf("an unreadable -wal was listed as imported (%d rows)", n)
+	}
+	if err := os.Remove(gfile + "-wal"); err != nil {
+		t.Fatal(err)
+	}
+	// a directory without search permission: stat of the group database fails with EACCES
+	dir := filepath.Dir(gfile)
+	if err := os.Chmod(dir, 0); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(dir, 0o755) })
+	if err := run(bak, data, ""); err == nil || err.Error() != "1 groups failed" {
+		t.Errorf("run with an unreadable group database: %v, want 1 groups failed", err)
+	}
+	if n := rowsIn(t, data, "imported"); n != 0 {
+		t.Fatalf("an unreadable group database was listed as imported (%d rows)", n)
+	}
+	if err := os.Chmod(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := run(bak, data, ""); err != nil {
+		t.Fatal(err)
+	}
+	if got, want := state(t, data), "1=<a1@x>(body 1) 2=<a2@x>(body 2) count=2 last=2 high=2"; got != want {
+		t.Errorf("after the retry: %s, want %s", got, want)
 	}
 }

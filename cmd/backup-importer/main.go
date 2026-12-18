@@ -149,6 +149,10 @@ func run(backupDir, dataDir, groupsFlag string) (err error) {
 	for _, g := range todo {
 		name, file := g[0], database.GroupDBFile(backupDir, g[0])
 		n, err := copyGroup(db, backupDir, name, g[1])
+		if errors.Is(err, errNoGroupDB) {
+			log.Printf("[BACKUP-IMPORT] '%s' skipped: %v", name, err)
+			continue
+		}
 		if err != nil {
 			log.Printf("[BACKUP-IMPORT] '%s' failed: %v", name, err)
 			failed++
@@ -241,8 +245,12 @@ func selected(name, groupsFlag string) bool {
 	return in || !pos
 }
 
+// errNoGroupDB: the backup has no group database for the group (skipped, not listed as imported).
+var errNoGroupDB = errors.New("no group database in the backup")
+
 // copyGroup copies the articles of one backup group the installed group does not have and
-// returns how many were copied (also into installed overview-only rows). A group with an invalid name, without a backup database or without rows is skipped;
+// returns how many were copied (also into installed overview-only rows). A group with an invalid name or without rows is skipped,
+// one without a backup database returns errNoGroupDB;
 // a group the installed main database does not have is created.
 func copyGroup(db *database.Database, backupDir, name, desc string) (n int64, err error) {
 	if !common.IsValidGroupName(name) {
@@ -250,12 +258,20 @@ func copyGroup(db *database.Database, backupDir, name, desc string) (n int64, er
 		return 0, nil
 	}
 	file := database.GroupDBFile(backupDir, name)
-	if _, err := os.Stat(file); err != nil {
-		log.Printf("[BACKUP-IMPORT] '%s' skipped: no group database in the backup", name)
-		return 0, nil
+	if _, err := os.Stat(file); errors.Is(err, os.ErrNotExist) {
+		return 0, errNoGroupDB
+	} else if err != nil {
+		return 0, err
 	}
 	for _, suffix := range []string{"-wal", "-journal"} {
-		if st, err := os.Stat(file + suffix); err == nil && st.Size() > 0 {
+		st, err := os.Stat(file + suffix)
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return 0, err
+		}
+		if st.Size() > 0 {
 			return 0, fmt.Errorf("not copied: %s has a pending %s that would not be read (apply it in a copy of the backup first)", file, suffix)
 		}
 	}
