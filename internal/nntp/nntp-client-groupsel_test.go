@@ -442,13 +442,15 @@ func TestCliGroupSelSettle(t *testing.T) {
 	}
 }
 
-// A 211 that names another group than the one asked for returns its counts as before, but the
-// selection is not remembered: the next XOVER sends GROUP again. A 211 without the group name
-// is an error as before and is not remembered either.
+// A 211 that names another group than the one asked for is ErrWrongGroup in SelectGroup (its
+// counts are the other group's: issues.md #4); a case-only echo passes. The selection is not
+// remembered: the next XOVER sends GROUP again. A 211 without the group name is an error as
+// before and is not remembered either.
 func TestCliGroupSelReplyNamesOtherGroup(t *testing.T) {
 	t.Run("other group", func(t *testing.T) {
 		s := newCliFakeServer(t, cliFakeOpts{Script: []cliFakeStep{
-			{Expect: "GROUP asked.group", Reply: []string{"211 3 1 3 other.group"}},
+			{Expect: "GROUP asked.group", Reply: []string{"211 11 90 100 other.group"}},
+			{Expect: "GROUP asked.group", Reply: []string{"211 3 1 3 ASKED.GROUP"}},
 			{Expect: "GROUP asked.group", Reply: []string{"211 3 1 3 other.group"}},
 			{Expect: "XOVER 1-3", Reply: []string{"224 overview follows", "."}},
 			{Expect: "GROUP asked.group", Reply: []string{"211 3 1 3 asked.group"}},
@@ -460,14 +462,17 @@ func TestCliGroupSelReplyNamesOtherGroup(t *testing.T) {
 			t.Fatalf("dial: %v", err)
 		}
 		var gi *GroupInfo
+		if err := cliQuirkRun(t, "SelectGroup", func() error { var err error; gi, _, err = c.SelectGroup("asked.group"); return err }); !errors.Is(err, ErrWrongGroup) || gi != nil {
+			t.Fatalf("SelectGroup on a 211 for other.group: %+v, %v; want nil, ErrWrongGroup", gi, err)
+		}
 		if err := cliQuirkRun(t, "SelectGroup", func() error { var err error; gi, _, err = c.SelectGroup("asked.group"); return err }); err != nil {
-			t.Fatalf("SelectGroup: %v", err)
+			t.Fatalf("SelectGroup on a case-only echo: %v", err)
 		}
 		if gi.Name != "asked.group" || gi.Count != 3 || gi.First != 1 || gi.Last != 3 {
 			t.Fatalf("SelectGroup: %+v, want the counts 3 1-3 under the asked name", gi)
 		}
 		if c.selected != nil {
-			t.Fatalf("selected %+v after a 211 naming another group, want none", c.selected)
+			t.Fatalf("selected %+v after a case-only 211, want none", c.selected)
 		}
 		xover := func() {
 			t.Helper()
