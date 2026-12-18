@@ -1,6 +1,8 @@
 package main
 
 import (
+	"bufio"
+	"bytes"
 	"context"
 	"crypto/md5"
 	"encoding/hex"
@@ -19,6 +21,8 @@ import (
 	"github.com/go-while/go-pugleaf/internal/history"
 	"github.com/go-while/go-pugleaf/internal/models"
 	"github.com/go-while/go-pugleaf/internal/processor"
+
+	mbox "github.com/go-while/go-lib-mbox2nntp"
 )
 
 // progressEvery is the number of messages between two progress lines of an input.
@@ -320,11 +324,26 @@ func readMbox(src *source, opts *runOptions, sink inputSink, stop <-chan struct{
 			c.noteUnknown(1, opts)
 			unlock()
 			log.Printf("[MBOX-IMPORT] file=%q parser skipped a message: %v", src.Path, err)
+			if errors.Is(err, mbox.ErrLineTooLong) {
+				next, rerr := resyncMbox(src.eof, src.lines)
+				if next == nil || rerr != nil {
+					if rerr != nil {
+						log.Printf("[MBOX-IMPORT] file=%q no next message after the long line: %v", src.Path, rerr)
+						c.StoppedEarly = true
+					}
+					return c, nil
+				}
+				n, _ := src.Stream.NearMisses()
+				c.NearMisses += n
+				src.Stream, lastErr = next, ""
+			}
 			continue
 		}
 		lastErr = ""
 		c.Read++
-		if err := handleMessage(c, msg.Headers(), msg.BodyReader(), opts, sink); err != nil {
+		// a body line over mbox.MaxLineLength: the next ReadMessage returns the error again,
+		// and the message is counted as parser-skipped there
+		if err := handleMessage(c, msg.Headers(), msg.BodyReader(), opts, sink); err != nil && !errors.Is(err, mbox.ErrLineTooLong) {
 			countBodyError(c, sink, fmt.Sprintf("[MBOX-IMPORT] %v", err))
 		}
 		if c.Read%progressEvery == 0 {
@@ -332,6 +351,66 @@ func readMbox(src *source, opts *runOptions, sink inputSink, stop <-chan struct{
 			log.Printf("[MBOX-IMPORT] progress file=%q read=%d stored=%d present=%d skipped=%d (%s) rejected=%d errors=%d",
 				src.Path, c.Read, c.Stored, c.Present, c.skippedTotal(), c.skippedDetail(), c.Rejected, c.Errors)
 			unlock()
+		}
+	}
+}
+
+// lineReader hands on r at most one line per Read: the mbox parser on top of it, which ends
+// its stream for good at a line over mbox.MaxLineLength, holds no byte past that line, and
+// resyncMbox goes on with the rest in r.
+type lineReader struct {
+	r       *bufio.Reader
+	pending []byte // handed on before r: the separator line resyncMbox stopped at
+	lastNL  bool   // the last byte handed on was a newline
+}
+
+func (l *lineReader) Read(p []byte) (int, error) {
+	if len(p) == 0 {
+		return 0, nil
+	}
+	buf := l.pending
+	if len(buf) == 0 {
+		if _, err := l.r.Peek(1); err != nil {
+			return 0, err
+		}
+		buf, _ = l.r.Peek(min(len(p), l.r.Buffered())) // cannot fail: no more than is buffered
+	}
+	if i := bytes.IndexByte(buf, '\n'); i >= 0 {
+		buf = buf[:i+1]
+	}
+	n := copy(p, buf)
+	if len(l.pending) > 0 {
+		l.pending = l.pending[n:]
+	} else {
+		_, _ = l.r.Discard(n) // cannot fail: n bytes were peeked
+	}
+	l.lastNL = p[n-1] == '\n'
+	return n, nil
+}
+
+// resyncMbox goes on after the parser reading top (through lr) refused a line over
+// mbox.MaxLineLength: it reads past the rest of that line and every line after it up to the
+// next message separator, and returns a new parser that starts at that separator. The
+// message the long line was in is left out, as the parser leaves out a message whose
+// header it cannot parse. A nil parser: the input ended first, or err.
+func resyncMbox(top io.Reader, lr *lineReader) (*mbox.MboxStream, error) {
+	buf := make([]byte, 4096)
+	atStart := lr.lastNL // the parser took the long line up to its newline
+	for {
+		n, err := top.Read(buf) // one line, or a piece of a longer one (lineReader)
+		if n > 0 {
+			line := buf[:n]
+			if atStart && line[n-1] == '\n' && spoolIsMboxStart(line) {
+				lr.pending = append([]byte(nil), line...)
+				return mbox.CreateMboxStream(top)
+			}
+			atStart = line[n-1] == '\n'
+		}
+		if errors.Is(err, io.EOF) {
+			return nil, nil
+		}
+		if err != nil {
+			return nil, err
 		}
 	}
 }
@@ -1002,7 +1081,7 @@ func importInput(path string, opts *runOptions, sink articleSink, stop <-chan st
 	var samples []nearMiss
 	if src.Stream != nil {
 		n, s := src.Stream.NearMisses()
-		c.NearMisses = n
+		c.NearMisses += n // readMbox counted those of the parsers before a long line
 		for _, nm := range s {
 			if len(samples) == maxNearMissSamples {
 				break
