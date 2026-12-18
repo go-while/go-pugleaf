@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/go-while/go-pugleaf/internal/common"
@@ -13,6 +14,10 @@ import (
 	"github.com/go-while/go-pugleaf/internal/history"
 	"github.com/go-while/go-pugleaf/internal/models"
 )
+
+// testBeforeCapture, when set (tests only), runs in the capture goroutine of ProcessArticle
+// before the article is handed to the batch writer.
+var testBeforeCapture atomic.Pointer[func()]
 
 // ComputeMessageIDHash computes MD5 hash of a message-ID
 func ComputeMessageIDHash(messageID string) string {
@@ -392,6 +397,9 @@ func (proc *Processor) processArticle(article *models.Article, legacyNewsgroup s
 		go func(ptrs []*string, acquired bool) {
 			if acquired {
 				defer captureLimit().release()
+			}
+			if hook := testBeforeCapture.Load(); hook != nil {
+				(*hook)() // tests only: hold the capture before it is handed over
 			}
 			for _, ptr := range ptrs {
 				proc.DB.Batch.BatchCaptureOverviewForLater(ptr, article)

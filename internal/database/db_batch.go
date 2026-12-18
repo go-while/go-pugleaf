@@ -433,6 +433,16 @@ func (sq *SQ3batch) CheckNoMoreWorkInMaps() bool {
 		}
 		return false
 	}
+	// issues.md #6: a capture counted by NoteCaptured may still be on its way to a BATCHchan
+	// (capture goroutine, BatchDivider) while every queue looks empty. Checked before the
+	// tasks: a batch settles while BATCHprocessing is set and clears it only after its
+	// history adds, so all settled plus no task processing means every history add is queued.
+	if group, ok := sq.unsettledCapture(); ok {
+		if shutdownLogLimiter.allow("captures") {
+			log.Printf("[CRON-SHUTDOWN] Captured articles of '%s' not yet written", group)
+		}
+		return false
+	}
 	sq.GMux.RLock()         // Lock the mutex to ensure thread safety
 	defer sq.GMux.RUnlock() // Ensure we unlock the mutex when done
 	// Check if all maps are empty and not processing
@@ -456,6 +466,19 @@ func (sq *SQ3batch) CheckNoMoreWorkInMaps() bool {
 
 	//log.Printf("[CRON-SHUTDOWN] All clear! No more work!")
 	return true
+}
+
+// unsettledCapture returns a group with an article counted by NoteCaptured whose batch has not
+// been committed or dropped yet (commit barrier counters, db_batch_commit.go).
+func (sq *SQ3batch) unsettledCapture() (string, bool) {
+	sq.commitMu.Lock()
+	defer sq.commitMu.Unlock()
+	for group, c := range sq.commits {
+		if c.settled < c.captured {
+			return group, true
+		}
+	}
+	return "", false
 }
 
 const LockLimitBlocking = true
