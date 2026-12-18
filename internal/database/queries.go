@@ -3899,8 +3899,9 @@ func (db *Database) GetMessageIDsWithDateFilter(ctx context.Context, ng *models.
 		}
 
 		if endTime != nil {
-			whereConditions = append(whereConditions, "date_sent <= ?")
-			args = append(args, endTime.UTC().Format("2006-01-02 15:04:05"))
+			// the whole end second, also a date_sent stored with an offset ("... 23:59:59+00:00")
+			whereConditions = append(whereConditions, "date_sent < ?")
+			args = append(args, endTime.UTC().Add(time.Second).Format("2006-01-02 15:04:05"))
 		}
 
 		whereClause := ""
@@ -3983,8 +3984,9 @@ func (db *Database) GetArticlesBatchWithDateFilter(ng *models.Newsgroup, offset 
 		}
 
 		if endTime != nil {
-			whereConditions = append(whereConditions, "date_sent <= ?")
-			args = append(args, endTime.UTC().Format("2006-01-02 15:04:05"))
+			// the whole end second, also a date_sent stored with an offset ("... 23:59:59+00:00")
+			whereConditions = append(whereConditions, "date_sent < ?")
+			args = append(args, endTime.UTC().Add(time.Second).Format("2006-01-02 15:04:05"))
 		}
 
 		whereClause := ""
@@ -4045,8 +4047,9 @@ func (db *Database) GetArticleCountWithDateFilter(groupDB *GroupDB, startTime, e
 		}
 
 		if endTime != nil {
-			whereConditions = append(whereConditions, "date_sent <= ?")
-			args = append(args, endTime.UTC().Format("2006-01-02 15:04:05"))
+			// the whole end second, also a date_sent stored with an offset ("... 23:59:59+00:00")
+			whereConditions = append(whereConditions, "date_sent < ?")
+			args = append(args, endTime.UTC().Add(time.Second).Format("2006-01-02 15:04:05"))
 		}
 
 		whereClause := ""

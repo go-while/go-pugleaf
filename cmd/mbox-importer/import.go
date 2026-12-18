@@ -370,10 +370,12 @@ func (l *lineReader) Read(p []byte) (int, error) {
 	}
 	buf := l.pending
 	if len(buf) == 0 {
-		if _, err := l.r.Peek(1); err != nil {
+		// Peek waits for len(p) bytes (fewer at the end of the input or of r's buffer), so a line
+		// that fits in p is never handed on in two pieces
+		var err error
+		if buf, err = l.r.Peek(len(p)); len(buf) == 0 {
 			return 0, err
 		}
-		buf, _ = l.r.Peek(min(len(p), l.r.Buffered())) // cannot fail: no more than is buffered
 	}
 	if i := bytes.IndexByte(buf, '\n'); i >= 0 {
 		buf = buf[:i+1]

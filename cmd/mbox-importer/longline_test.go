@@ -4,10 +4,12 @@ package main
 // is read (resyncMbox); before, the input stopped there ("parser stuck").
 
 import (
+	"bufio"
 	"os"
 	"sort"
 	"strings"
 	"testing"
+	"testing/iotest"
 
 	mbox "github.com/go-while/go-lib-mbox2nntp"
 )
@@ -71,4 +73,24 @@ func TestMboxSpoolLongLineGoesOn(t *testing.T) {
 		t.Errorf("file-errors=%d, want 0", c.FileErrors)
 	}
 	longLineWant(t, c, sink.ids)
+}
+
+// A line that fits in the Read buffer comes out whole, also when the reader below delivers one
+// byte at a time; before, a separator cut at r's buffered end was not seen by resyncMbox.
+func TestLineReaderWholeLines(t *testing.T) {
+	lr := &lineReader{r: bufio.NewReaderSize(iotest.OneByteReader(strings.NewReader("From a\nbody line\nFrom b\n")), 16)}
+	buf := make([]byte, 64)
+	var got []string
+	for {
+		n, err := lr.Read(buf)
+		if n > 0 {
+			got = append(got, string(buf[:n]))
+		}
+		if err != nil {
+			break
+		}
+	}
+	if s := strings.Join(got, "|"); s != "From a\n|body line\n|From b\n" {
+		t.Errorf("lines %q", s)
+	}
 }
