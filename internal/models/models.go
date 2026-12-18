@@ -167,6 +167,7 @@ type Article struct {
 	Headers       map[string][]string `json:"-" db:"-"` // Raw headers during parsing
 	ArticleNums   map[*string]int64   `json:"-" db:"-"` // key is newsgroup pointer, value is article number
 	NNTPhead      []string            `json:"-" db:"-"` // used for peering
+	TransitBody   *TransitBody        `json:"-" db:"-"` // only for pure NNTP relay, immutable after intake
 	NNTPbody      []string            `json:"-" db:"-"` // used for peering
 	IsThrRoot     bool                `json:"-" db:"-"` // used in db_batch
 	IsReply       bool                `json:"-" db:"-"` // used in db_batch
@@ -229,6 +230,7 @@ func RecycleArticle(art *Article) {
 	art.ArticleNums = nil
 	art.NNTPhead = nil
 	art.NNTPbody = nil
+	art.TransitBody = nil
 	art.IsThrRoot = false
 	art.IsReply = false
 	art.RefSlice = nil

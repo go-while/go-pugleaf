@@ -538,7 +538,11 @@ func main() {
 				originalDateSent := article.DateSent
 				originalDateString := article.DateString
 
-				headers, err := common.ReconstructHeaders(article, true, &nntphostname, newsgroup)
+				reconstruct := common.ReconstructHeaders
+				if *RewriteDates {
+					reconstruct = common.ReconstructHeadersForRepair
+				}
+				headers, err := reconstruct(article, true, &nntphostname, newsgroup)
 				fmt.Printf("### ORG HEADER: '%s'\n%s\n", article.MessageID, article.HeadersJSON)
 				if err != nil {
 					fmt.Printf("! Error reconstructing headers for article '%s': %v\n", article.MessageID, err)

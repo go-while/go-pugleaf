@@ -63,7 +63,7 @@ func (o Outgoing) wireSize() int {
 	if o.Article == nil {
 		return 0
 	}
-	return len(o.Article.HeadersJSON) + len(o.Article.BodyText) + 512
+	return len(o.Article.HeadersJSON) + len(o.Article.BodyText) + o.Article.TransitBody.Size() + 512
 }
 
 // Transport is one open connection to a peer.

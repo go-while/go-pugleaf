@@ -149,6 +149,7 @@ type Enqueuer struct {
 	peersAt      time.Time
 	peersFailed  bool
 	peersLoading bool
+	peersReady   bool
 	// peerGen is bumped by InvalidatePeers: a read that was already in flight when it
 	// ran may have seen the table before the edit, so its result is dropped instead of
 	// restarting the TTL with stale peers.
@@ -371,10 +372,55 @@ func (e *Enqueuer) write(batch []Item) []Item {
 // still reaches an Nm peer, for the moderated group.
 func (e *Enqueuer) Select(a Snapshot) []Item {
 	peers := e.outPeers()
+	return e.selectPeers(e.withModeration(peers, a), peers)
+}
+
+// NewTransitSelector warms the initial peer list before the listener opens.
+// Otherwise the first connection can be loading it while other first offers
+// see "not ready" and have to disconnect and retry. No submit worker runs.
+func NewTransitSelector(store Store) *Enqueuer {
+	e := NewEnqueuer(nil, store, EnqueuerConfig{QueueSize: 1})
+	e.outPeers()
+	return e
+}
+
+// SelectTransit distinguishes a successfully loaded empty peer list from
+// an initial list that failed or is still loading on another connection.
+func (e *Enqueuer) SelectTransit(a Snapshot, policy ...*database.IntakeGroup) ([]Item, bool) {
+	peers := e.outPeers()
+	if len(peers) == 0 {
+		e.peerMu.Lock()
+		ready := e.peersReady
+		peers = e.peers
+		e.peerMu.Unlock()
+		if !ready {
+			return nil, false
+		}
+	}
+	// Intake already read each group, and failed lookups stop admission.
+	// Use that same decision for Nm/Nu, never the disk enqueuer's cache.
+	if a.Moderated == nil {
+		for _, p := range peers {
+			if !p.flags.NeedsModeration() {
+				continue
+			}
+			if len(policy) == 0 {
+				return nil, false
+			}
+			a.Moderated = make(map[string]bool, len(policy))
+			for _, g := range policy {
+				a.Moderated[g.Name] = g.Status == "m"
+			}
+			break
+		}
+	}
+	return e.selectPeers(a, peers), true
+}
+
+func (e *Enqueuer) selectPeers(a Snapshot, peers []*outPeer) []Item {
 	if len(peers) == 0 || a.MessageID == "" {
 		return nil
 	}
-	a = e.withModeration(peers, a)
 	var items []Item
 	for _, p := range peers {
 		if nntp.PathHasElement(a.Path, p.token) || pathHasAny(a.Path, p.excludes) {
@@ -503,6 +549,7 @@ func (e *Enqueuer) outPeers() []*outPeer {
 	}
 	e.peersFailed = false
 	usable, skipped := parseOutPeers(loaded)
+	e.peersReady = true
 	e.peers = usable
 	if names := outPeerNames(usable); names != e.peerNames {
 		e.peerNames = names

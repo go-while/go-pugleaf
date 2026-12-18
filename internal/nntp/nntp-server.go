@@ -98,6 +98,7 @@ func ParsePlaintextAuthPolicy(s string) (PlaintextAuthPolicy, error) {
 
 // NNTPServer represents the main NNTP server
 type NNTPServer struct {
+	PureTransit bool // peer commands only, no reader or posting service
 	Config      *config.ServerConfig
 	DB          *database.Database
 	Listener    net.Listener

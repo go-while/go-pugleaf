@@ -170,7 +170,8 @@ func (c *ClientConnection) handleIHave(args []string) error {
 		return err
 	}
 
-	head, body, err := c.readArticleBlock(c.feedArticleBytes())
+	var wire *models.TransitBody
+	head, body, err := c.readBlock(c.feedArticleBytes(), &wire)
 	switch {
 	case errors.Is(err, ErrArticleDrainLimit):
 		log.Printf("[NNTP] IHAVE %s: article too large to drain, closing the connection", messageID)
@@ -185,7 +186,7 @@ func (c *ClientConnection) handleIHave(args []string) error {
 		return err // I/O error: nothing can be written
 	}
 	// The wire size of what the peer transferred, taken before the hand-off below.
-	size := feedWireSize(head, body)
+	size := transitWireSize(head, body, wire)
 	// Loop and in_patterns are decided here, so the article never reaches the processor;
 	// the id is remembered as rejected, so the peer stops offering it (plan nntp-peering).
 	if reason := c.feedCheck(head); reason != "" {
@@ -197,7 +198,7 @@ func (c *ClientConnection) handleIHave(args []string) error {
 	}
 	head = c.feedPath(head)
 
-	article, err := c.buildIncomingArticle(head, body)
+	article, err := c.buildFeedArticle(head, body, wire)
 	if err != nil {
 		log.Printf("[NNTP] IHAVE %s: invalid article: %v", messageID, err)
 		if errors.Is(err, errTooManyGroups) {
@@ -216,10 +217,13 @@ func (c *ClientConnection) handleIHave(args []string) error {
 		return c.sendResponse(437, text)
 	}
 
-	groups := articleGroupNames(article) // before the hand-off, see handlePost
+	var groups []string
+	if !c.server.PureTransit {
+		groups = articleGroupNames(article)
+	}
 	code, perr := c.server.Processor.ProcessIncomingArticle(article)
 	reply, text, closeConn := intakeReply(intakeIHave, code, perr, messageID)
-	if reply == 235 {
+	if reply == 235 && !c.server.PureTransit {
 		c.server.noteArrival(messageID, groups)
 	}
 	// The processor's rejections (e.g. a control message) are logged here with their reason.
@@ -298,9 +302,10 @@ func (c *ClientConnection) handleTakeThis(args []string) error {
 	if c.feedAllowed() {
 		limit = c.feedArticleBytes()
 	}
-	head, body, err := c.readArticleBlock(limit)
+	var wire *models.TransitBody
+	head, body, err := c.readBlock(limit, &wire)
 	if !allowed {
-		head, body = nil, nil // never keep an article this client may not send
+		head, body, wire = nil, nil, nil // never keep an article this client may not send
 	}
 	reply := func(code int, text string) error {
 		if id == "" {
@@ -338,7 +343,7 @@ func (c *ClientConnection) handleTakeThis(args []string) error {
 	offer := c.peerStatsOffer(false, id)
 	// The wire size of what the peer transferred, taken before the hand-off below
 	// (0 when the article was not kept).
-	size := feedWireSize(head, body)
+	size := transitWireSize(head, body, wire)
 	if !common.ValidMessageID(id) {
 		c.rateLimitOnError()
 		text := "Rejected (invalid message-id)"
@@ -364,6 +369,10 @@ func (c *ClientConnection) handleTakeThis(args []string) error {
 		c.peerStatsFeed(offer, id, 439, size, true, text)
 		return reply(439, text)
 	case history.CaseRetry:
+		if c.server.PureTransit {
+			c.peerStatsAdd(peerFeedCounters(offer, 400, size, false))
+			return c.closeAfterReply(400, "Service temporarily unavailable")
+		}
 		text := "In progress"
 		c.peerStatsFeed(offer, id, 439, size, false, text)
 		return reply(439, text)
@@ -382,7 +391,7 @@ func (c *ClientConnection) handleTakeThis(args []string) error {
 	}
 	head = c.feedPath(head)
 
-	article, err := c.buildIncomingArticle(head, body)
+	article, err := c.buildFeedArticle(head, body, wire)
 	if err != nil {
 		log.Printf("Failed to parse TAKETHIS article data: %v", err)
 		if errors.Is(err, errTooManyGroups) {
@@ -400,10 +409,13 @@ func (c *ClientConnection) handleTakeThis(args []string) error {
 		return reply(439, text)
 	}
 
-	groups := articleGroupNames(article) // before the hand-off, see handlePost
+	var groups []string
+	if !c.server.PureTransit {
+		groups = articleGroupNames(article)
+	}
 	code, perr := c.server.Processor.ProcessIncomingArticle(article)
 	r, text, closeConn := intakeReply(intakeTakeThis, code, perr, id)
-	if r == 239 {
+	if r == 239 && !c.server.PureTransit {
 		c.server.noteArrival(id, groups)
 	}
 	// The processor's rejections (e.g. a control message) are logged here with their reason;
@@ -504,6 +516,7 @@ func (c *ClientConnection) closeAfterReply(code int, text string) error {
 		if cw, ok := c.conn.(interface{ CloseWrite() error }); ok {
 			_ = cw.CloseWrite()
 		}
+		c.drainingReply = true
 		_ = c.conn.SetReadDeadline(time.Now().Add(closeDrainTimeout))
 		_, _ = io.CopyN(io.Discard, c.textConn.R, 1<<20)
 	}
@@ -616,7 +629,37 @@ func (c *ClientConnection) injectProtoArticle(head []string) ([]string, error) {
 // only syntactically valid names get a pointer (parseIncomingArticleLines), and the
 // processor rebuilds the list with the groups it resolved.
 func (c *ClientConnection) buildIncomingArticle(headLines, bodyLines []string) (*models.Article, error) {
-	article, newsgroups, err := parseIncomingArticleLines(headLines, bodyLines)
+	return c.buildFeedArticle(headLines, bodyLines, nil)
+}
+
+func transitWireSize(head, body []string, wire *models.TransitBody) int64 {
+	if wire == nil {
+		return feedWireSize(head, body)
+	}
+	return int64(common.WireArticleSize(head, nil) + wire.UnstuffedBytes())
+}
+
+func (c *ClientConnection) buildFeedArticle(headLines, bodyLines []string, wire *models.TransitBody) (*models.Article, error) {
+	var article *models.Article
+	var newsgroups []string
+	var err error
+	if c.server.PureTransit {
+		// Skip the legacy parser's header map, combined line slice and
+		// reference parsing. The processor validates the original lines.
+		newsgroups, err = common.ParseNewsgroups(common.HeaderValue(headLines, "Newsgroups"))
+		article = &models.Article{NNTPhead: headLines, NNTPbody: bodyLines, TransitBody: wire,
+			Lines: len(bodyLines), Bytes: common.WireArticleSize(headLines, bodyLines),
+			MessageID: common.HeaderValue(headLines, "Message-ID"), Path: common.HeaderValue(headLines, "Path"),
+			Subject: common.HeaderValue(headLines, "Subject"), FromHeader: common.HeaderValue(headLines, "From")}
+		if wire != nil {
+			article.Lines = wire.Lines()
+			article.Bytes += wire.UnstuffedBytes()
+		} else {
+			article.BodyText = strings.Join(bodyLines, "\n")
+		}
+	} else {
+		article, newsgroups, err = parseIncomingArticleLines(headLines, bodyLines)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -628,6 +671,12 @@ func (c *ClientConnection) buildIncomingArticle(headLines, bodyLines []string) (
 	}
 	if len(newsgroups) > maxCross {
 		return nil, fmt.Errorf("%w: %d newsgroups (max %d)", errTooManyGroups, len(newsgroups), maxCross)
+	}
+	if c.server.PureTransit {
+		// The processor needs a primary name. No group pointer interning or
+		// article number map is needed for an article that never enters a batch.
+		article.NewsgroupsPtr = []*string{&newsgroups[0]}
+		return article, nil
 	}
 	article.ArticleNums = make(map[*string]int64, len(newsgroups))
 	for _, ng := range newsgroups {

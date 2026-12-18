@@ -1,0 +1,129 @@
+package nntp
+
+import (
+	"bufio"
+	"bytes"
+	"io"
+	"strings"
+	"testing"
+
+	"github.com/go-while/go-pugleaf/internal/models"
+)
+
+func TestTransitWireBody(t *testing.T) {
+	for body, want := range map[string]string{
+		"":            "",
+		".":           "..\r\n",
+		".a\r\n..b\n": "..a\r\n...b\r\n\r\n",
+		"\n":          "\r\n\r\n",
+		"\xff\x80\r":  "\xff\x80\r\n",
+	} {
+		var buf bytes.Buffer
+		w := bufio.NewWriterSize(&buf, 3)
+		n, err := writeArticleLines(w, []string{"Path: test"}, body, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err = w.Flush(); err != nil {
+			t.Fatal(err)
+		}
+		wire := "Path: test\r\n\r\n" + want + ".\r\n"
+		if buf.String() != wire || n != len(wire) {
+			t.Errorf("body %q got %q (%d bytes), want %q", body, buf.String(), n, wire)
+		}
+	}
+}
+
+// BenchmarkTransitWire measures framing to a buffered sink, excluding the
+// network, CHECK negotiation, intake and other sender work.
+func BenchmarkTransitWire(b *testing.B) {
+	for name, lines := range map[string]int{"text": 32, "binary": 6144} {
+		b.Run(name, func(b *testing.B) {
+			body := strings.Repeat(strings.Repeat("x", 127)+"\n", lines)
+			w := bufio.NewWriterSize(io.Discard, 64<<10)
+			b.SetBytes(int64(len(body)))
+			b.ReportAllocs()
+			for b.Loop() {
+				if _, err := writeArticleLines(w, []string{"Path: test"}, body, 0); err != nil {
+					b.Fatal(err)
+				}
+				if err := w.Flush(); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}
+
+func TestTransitPackedInput(t *testing.T) {
+	c, w := sessPipeConn(t)
+	c.server.PureTransit = true
+	c.setupTransitReader()
+	go func() {
+		_, _ = io.WriteString(w, "Subject: a\r\n\r\n..one\r\n\r\nlast\r\n.\r\n\r\nreplace\r\n.\r\n\r\n\r\n.\r\n\r\n.\r\nNEXT\r\n")
+	}()
+	check := func(wire *models.TransitBody, want string, lines, size int) {
+		t.Helper()
+		var b bytes.Buffer
+		writer := bufio.NewWriterSize(&b, 5)
+		n, err := writeTransfer(writer, nil, "", lines, wire)
+		if err != nil || writer.Flush() != nil || b.String() != "\r\n"+want+".\r\n" || n != b.Len() {
+			t.Fatalf("got %q (%d) want body %q, err=%v", b.String(), n, want, err)
+		}
+		if lines == 0 && wire != nil || lines != 0 && (wire == nil || wire.Lines() != lines || wire.UnstuffedBytes() != size) {
+			t.Fatalf("line count or size, want %d/%d", lines, size)
+		}
+	}
+	var first *models.TransitBody
+	if _, _, err := c.readBlock(0, &first); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		body  string
+		lines int
+	}{{"replace\r\n", 1}, {"\r\n", 1}, {"", 0}} {
+		var next *models.TransitBody
+		if _, _, err := c.readBlock(0, &next); err != nil {
+			t.Fatal(err)
+		}
+		check(next, tc.body, tc.lines, len(tc.body))
+	}
+	check(first, "..one\r\n\r\nlast\r\n", 3, 14)
+	if line, err := c.readCommandLine(); err != nil || line != "NEXT" {
+		t.Fatalf("next command %q %v", line, err)
+	}
+}
+
+func TestTransitBoundedCommand(t *testing.T) {
+	r := bufio.NewReaderSize(strings.NewReader(strings.Repeat("x", commandLineHardLimit)+"NEXT\r\n"), 128<<10)
+	if _, err := readBoundedCommand(r); err != errCommandOverflow {
+		t.Fatal(err)
+	}
+	if got, err := readBoundedCommand(r); err != nil || string(got) != "NEXT\r\n" {
+		t.Fatalf("got %q %v", got, err)
+	}
+}
+
+func TestTransitBodyChecks(t *testing.T) {
+	b := models.NewTransitBody(0)
+	b.AppendWireLine([]byte(".." + strings.Repeat("x", 997) + "\r\n"))
+	if b.LongestLine() != 998 || b.HasNUL() {
+		t.Fatal("legal stuffed line")
+	}
+	b.AppendWireLine([]byte(strings.Repeat("x", 998) + "\x00\n"))
+	if b.LongestLine() != 999 || !b.HasNUL() {
+		t.Fatal("invalid body")
+	}
+}
+
+func TestTransitBodyFraming(t *testing.T) {
+	b := models.NewTransitBody(0)
+	for _, line := range []string{"a\n", ".a\n", "...b\r\n", "\r\n", "\xff\r\n"} {
+		b.AppendWireLine([]byte(line))
+	}
+	var dst bytes.Buffer
+	n, err := b.WriteTo(&dst)
+	if err != nil || int(n) != b.Size() || dst.String() != "a\r\n..a\r\n...b\r\n\r\n\xff\r\n" {
+		t.Fatalf("wire body %q, n=%d err=%v", dst.String(), n, err)
+	}
+}

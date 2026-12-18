@@ -81,7 +81,8 @@ func (proc *Processor) processArticle(article *models.Article, legacyNewsgroup s
 	// A-tools-1: one capture slot per article, taken before article.Mux is locked (a waiting
 	// producer holds no article mutex, so there is no lock cycle with the capture goroutines).
 	// Every return that does not hand the article to the capture goroutine frees the slot.
-	acquired := captureLimit().acquire(true, proc.DB.IsDBshutdown)
+	transit := !bulkmode && proc.Transit != nil
+	acquired := !transit && captureLimit().acquire(true, proc.DB.IsDBshutdown)
 	handedOff := false
 	defer func() {
 		if !handedOff {
@@ -92,9 +93,12 @@ func (proc *Processor) processArticle(article *models.Article, legacyNewsgroup s
 		}
 	}()
 
-	msgIdItem := history.MsgIdCache.GetORCreate(article.MessageID)
-	if msgIdItem == nil {
-		return history.CaseError, fmt.Errorf("error in ProcessArticle: msgIdItem is nil")
+	var msgIdItem *history.MessageIdItem
+	if !transit {
+		msgIdItem = history.MsgIdCache.GetORCreate(article.MessageID)
+		if msgIdItem == nil {
+			return history.CaseError, fmt.Errorf("error in ProcessArticle: msgIdItem is nil")
+		}
 	}
 	var newsgroups []string
 	var intakeGroups []*database.IntakeGroup // non-bulk: resolved groups, same order as newsgroups
@@ -103,7 +107,7 @@ func (proc *Processor) processArticle(article *models.Article, legacyNewsgroup s
 	defer article.Mux.Unlock()
 
 	// Pipeline safety: Implement CaseWrite/CaseDupes logic for deduplication
-	if !bulkmode { // rslight legacy importer runs in bulkmode! so we skip history checks here!!!
+	if !bulkmode && !transit { // rslight legacy importer runs in bulkmode! so we skip history checks here!!!
 
 		// claim the message-id first, then check history: only one goroutine can hold the claim
 		msgIdItem.Mux.Lock()
@@ -180,7 +184,7 @@ func (proc *Processor) processArticle(article *models.Article, legacyNewsgroup s
 			return history.CaseError, rejected("article contains NUL")
 		}
 		// RFC 5322 §2.1.1: a body line over 998 octets refuses the article (441/437/439)
-		if common.HasLongBodyLine(article.NNTPbody, article.BodyText) {
+		if (article.TransitBody != nil && article.TransitBody.LongestLine() > common.MaxLineOctets) || common.HasLongBodyLine(article.NNTPbody, article.BodyText) {
 			log.Printf("[INTAKE] article %s rejected: body line longer than 998 octets", article.MessageID)
 			proc.setCaseDupes(msgIdItem, bulkmode)
 			return history.CaseError, common.ErrLineTooLong
@@ -235,6 +239,21 @@ func (proc *Processor) processArticle(article *models.Article, legacyNewsgroup s
 			}
 			proc.setCaseDupes(msgIdItem, bulkmode)
 			return history.CaseError, err
+		}
+		if transit {
+			if article.Subject == "" || article.FromHeader == "" {
+				return history.CaseError, rejected("missing mandatory header")
+			}
+			// feedPath already prepended our identity. Keep the complete group list
+			// for outgoing poison patterns and strip the upstream Xref as on disk.
+			// The archive formatter treats pre-1979 timestamps as missing.
+			// Here the original Date already passed intake (possibly on the
+			// strength of Injection-Date). Give the formatter an RFC fallback.
+			if dateSent.Year() < 1979 {
+				article.DateString = dateSent.UTC().Format(time.RFC1123Z)
+			}
+			article.HeadersJSON = strings.Join(stripXrefLines(lines), "\n")
+			return proc.Transit.Accept(article, names, groups)
 		}
 		intakeGroups = groups
 		for _, g := range groups {

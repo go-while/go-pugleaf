@@ -49,15 +49,19 @@ func intakeGroupDecision(g database.IntakeGroup, posted bool) (keep bool, modera
 // measures the same octets as the server limit and the peer's in_max_size. It never opens a
 // group database.
 // Errors: a failed lookup wraps common.ErrIntakeTemporary; a kept moderated group without
-// approval or an empty result wraps common.ErrIntakeRejected.
+// approval or an empty result wraps common.ErrIntakeRejected. For pure transit,
+// also return the known groups excluded by local policy at the end of the
+// slice. The first entry must remain a valid local destination. The relay
+// needs every resolved status to apply Nm/Nu to the original crosspost.
 func (proc *Processor) resolveIntakeGroups(names []string, posted, approved bool, wireSize int) (keep []*database.IntakeGroup, err error) {
 	moderated := false
+	var excluded []*database.IntakeGroup
 	for _, name := range names {
 		if common.IsReservedGroupName(name) {
 			log.Printf("[INTAKE] newsgroup '%s' dropped: reserved name", name)
 			continue
 		}
-		g, err := proc.DB.GetIntakeGroup(name)
+		g, err := proc.intakeGroup(name)
 		if err != nil {
 			if errors.Is(err, sql.ErrNoRows) {
 				log.Printf("[INTAKE] newsgroup '%s' dropped: no such newsgroup", name)
@@ -66,6 +70,10 @@ func (proc *Processor) resolveIntakeGroups(names []string, posted, approved bool
 			return nil, fmt.Errorf("%w: newsgroup lookup: %v", common.ErrIntakeTemporary, err)
 		}
 		ok, mod := intakeGroupDecision(*g, posted)
+		tooLarge := g.MaxArtSize > 0 && int64(wireSize) > g.MaxArtSize
+		if proc.Transit != nil && (!ok || tooLarge) {
+			excluded = append(excluded, g)
+		}
 		if !ok {
 			if !g.Active {
 				log.Printf("[INTAKE] newsgroup '%s' dropped: inactive", name)
@@ -74,7 +82,7 @@ func (proc *Processor) resolveIntakeGroups(names []string, posted, approved bool
 			}
 			continue
 		}
-		if g.MaxArtSize > 0 && int64(wireSize) > g.MaxArtSize {
+		if tooLarge {
 			log.Printf("[INTAKE] newsgroup '%s' dropped: article of %d bytes exceeds max_art_size %d", name, wireSize, g.MaxArtSize)
 			continue
 		}
@@ -87,7 +95,7 @@ func (proc *Processor) resolveIntakeGroups(names []string, posted, approved bool
 	if len(keep) == 0 {
 		return nil, fmt.Errorf("%w: no valid newsgroup", common.ErrIntakeRejected)
 	}
-	return keep, nil
+	return append(keep, excluded...), nil
 }
 
 // releaseClaim gives up the CaseLock claim on a message-id after a temporary failure (K5):
@@ -195,6 +203,9 @@ func logHeaderDefects(messageID string, d common.HeaderDefects) {
 // intakeBodyHasNUL reports whether the article body holds a NUL octet (decision D2: refused
 // on POST, IHAVE, TAKETHIS and on the fetch path, like INN).
 func intakeBodyHasNUL(article *models.Article) bool {
+	if article.TransitBody != nil && article.TransitBody.HasNUL() {
+		return true
+	}
 	if common.BodyHasNUL(article.NNTPbody) {
 		return true
 	}
@@ -377,4 +388,34 @@ func captureLimit() *captureLimiter {
 // CaptureInFlight returns the number of capture slots currently taken (A-tools-1).
 func CaptureInFlight() int {
 	return len(captureLimit().slots)
+}
+
+// Cache only successful policy lookups for the pure relay. A miss or DB
+// failure is never cached. Keep the reader's immediate setting changes.
+type transitGroupCache struct {
+	sync.Mutex
+	until  time.Time
+	groups map[string]*database.IntakeGroup
+}
+
+func (proc *Processor) intakeGroup(name string) (*database.IntakeGroup, error) {
+	if proc.Transit == nil {
+		return proc.DB.GetIntakeGroup(name)
+	}
+	c := &proc.transitGroups
+	c.Lock()
+	defer c.Unlock()
+	now := time.Now()
+	if !now.Before(c.until) {
+		c.groups = make(map[string]*database.IntakeGroup)
+		c.until = now.Add(30 * time.Second)
+	}
+	if g := c.groups[name]; g != nil {
+		return g, nil
+	}
+	g, err := proc.DB.GetIntakeGroup(name)
+	if err == nil && len(c.groups) < 16384 {
+		c.groups[name] = g
+	}
+	return g, err
 }

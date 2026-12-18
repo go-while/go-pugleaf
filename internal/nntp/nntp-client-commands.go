@@ -1655,7 +1655,7 @@ func transferHeaders(article *models.Article, nntphostname *string, newsgroup st
 	}
 	// RFC 5322 §2.1.1: never send a line over 998 octets (the Path line excepted: it grows
 	// by our own identity); such an article is skipped like an unsafe stored block
-	if common.HasLongHeaderLine(headers) || common.HasLongBodyLine(nil, article.BodyText) {
+	if common.HasLongHeaderLine(headers) || common.HasLongBodyLine(nil, article.BodyText) || (article.TransitBody != nil && article.TransitBody.LongestLine() > common.MaxLineOctets) {
 		return nil, fmt.Errorf("%w: line longer than %d octets", common.ErrRelayHeadersInvalid, common.MaxLineOctets)
 	}
 	return headers, nil
@@ -1765,7 +1765,7 @@ func (c *BackendConn) IHave(article *models.Article, nntphostname *string, newsg
 
 	// Send headers, separator, body (dot-stuffed, byte-exact) and terminator
 	writer := bufio.NewWriter(c.conn)
-	tx, werr := writeArticleLines(writer, headers, article.BodyText, article.Lines)
+	tx, werr := writeTransfer(writer, headers, article.BodyText, article.Lines, article.TransitBody)
 	txBytes += tx
 	if werr != nil {
 		c.ForceCloseConn()
@@ -1862,7 +1862,7 @@ func (c *BackendConn) SendTakeThisArticleStreaming(article *models.Article, nntp
 	}
 
 	// Send headers, separator, body (dot-stuffed, byte-exact) and terminator
-	tx, err := writeArticleLines(writer, headers, article.BodyText, article.Lines)
+	tx, err := writeTransfer(writer, headers, article.BodyText, article.Lines, article.TransitBody)
 	txBytes += tx
 	if err != nil {
 		c.ForceCloseConn()
@@ -1988,7 +1988,7 @@ func (c *BackendConn) PostArticleContext(ctx context.Context, article *models.Ar
 
 	// Send headers, separator, body (dot-stuffed, byte-exact) and terminator
 	writer := bufio.NewWriter(c.conn)
-	if _, err := writeArticleLines(writer, headers, article.BodyText, article.Lines); err != nil {
+	if _, err := writeTransfer(writer, headers, article.BodyText, article.Lines, article.TransitBody); err != nil {
 		return 0, fmt.Errorf("failed to write article: %w", err)
 	}
 
@@ -2018,30 +2018,15 @@ func dotStuff(line string) string {
 	return line
 }
 
-// wireBodyLines splits a stored body into its wire lines: the exact inverse of
-// the parser's strings.Join(lines, "\n"), so a final empty line is kept. One
-// trailing "\r" per line is removed (CRLF is added on the wire). An empty body
-// has no lines, unless the stored line count is 1: the join of one blank line
-// is empty too (issues.md #25).
-func wireBodyLines(body string, count int) []string {
-	if body == "" {
-		if count == 1 {
-			return []string{""}
-		}
-		return nil
-	}
-	lines := strings.Split(body, "\n")
-	for i, l := range lines {
-		lines[i] = strings.TrimSuffix(l, "\r")
-	}
-	return lines
-}
-
 // writeArticleLines writes an article in the POST/TAKETHIS wire format: every
-// header line dot-stuffed + CRLF, an empty line, every wireBodyLines(body, lines)
+// header line dot-stuffed + CRLF, an empty line, every stored body
 // line dot-stuffed + CRLF, then "." CRLF. It returns the bytes written into w
 // (the caller flushes).
 func writeArticleLines(w *bufio.Writer, headers []string, body string, lines int) (int, error) {
+	return writeTransfer(w, headers, body, lines, nil)
+}
+
+func writeTransfer(w *bufio.Writer, headers []string, body string, lines int, wire *models.TransitBody) (int, error) {
 	total := 0
 	for _, h := range headers {
 		n, err := w.WriteString(dotStuff(h) + CRLF)
@@ -2055,11 +2040,34 @@ func writeArticleLines(w *bufio.Writer, headers []string, body string, lines int
 	if err != nil {
 		return total, fmt.Errorf("write header/body separator: %w", err)
 	}
-	for _, l := range wireBodyLines(body, lines) {
-		n, err := w.WriteString(dotStuff(l) + CRLF)
-		total += n
+	// Keep trailing empty lines and strip one CR per line. Splitting into
+	// a slice and building a new string per line multiplied allocations by
+	// the number of receiving peers for large binary articles.
+	// A single blank line and zero lines both join to the empty string.
+	if wire != nil {
+		written, err := wire.WriteTo(w)
+		total += int(written)
 		if err != nil {
-			return total, fmt.Errorf("write body line: %w", err)
+			return total, fmt.Errorf("write transit body: %w", err)
+		}
+	} else if body != "" || lines == 1 {
+		for line := range strings.SplitSeq(body, "\n") {
+			if strings.HasPrefix(line, ".") {
+				if err := w.WriteByte('.'); err != nil {
+					return total, fmt.Errorf("write stuffing dot: %w", err)
+				}
+				total++
+			}
+			n, err := w.WriteString(strings.TrimSuffix(line, "\r"))
+			total += n
+			if err != nil {
+				return total, fmt.Errorf("write body line: %w", err)
+			}
+			n, err = w.WriteString(CRLF)
+			total += n
+			if err != nil {
+				return total, fmt.Errorf("write body line: %w", err)
+			}
 		}
 	}
 	n, err = w.WriteString(DOT + CRLF)

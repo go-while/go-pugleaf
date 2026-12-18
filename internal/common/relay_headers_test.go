@@ -395,3 +395,23 @@ func TestCliHdrEnsureLocalPathPrefix(t *testing.T) {
 		}
 	}
 }
+
+func TestCliHdrDateRepair(t *testing.T) {
+	for _, original := range []string{"", "invalid"} {
+		a := cliHdrArticle("Date-Received: Sat, 26-Sep-87 10:35:30 -0400", "up.invalid")
+		a.DateString = original
+		a.DateSent = time.Unix(-1, 0)
+		if _, err := ReconstructHeaders(a, false, nil, "test.one"); err != nil {
+			t.Fatal(err)
+		}
+		if a.DateString != original || !a.DateSent.Equal(time.Unix(-1, 0)) {
+			t.Fatal("normal reconstruction modified article")
+		}
+		if _, err := ReconstructHeadersForRepair(a, false, nil, "test.one"); err != nil {
+			t.Fatal(err)
+		}
+		if a.DateString != "Sat, 26 Sep 1987 14:35:30 +0000" || !a.DateSent.Equal(time.Date(1987, 9, 26, 14, 35, 30, 0, time.UTC)) {
+			t.Fatalf("repair command cannot persist the corrected date: %q, %v", a.DateString, a.DateSent)
+		}
+	}
+}

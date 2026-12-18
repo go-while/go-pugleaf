@@ -25,9 +25,19 @@ import (
 
 const DebugProcessorHeaders bool = false // flag for legacy header processing
 
+// Transit accepts validated peer articles in place of the batch writer.
+// Admission must atomically recheck the ID before publishing deliveries.
+type Transit interface {
+	CheckMessageID(string) int
+	RememberReject(string)
+	Accept(*models.Article, []string, []*database.IntakeGroup) (int, error)
+}
+
 type Processor struct {
-	DB   *database.Database
-	Pool *nntp.Pool
+	Transit       Transit
+	transitGroups transitGroupCache
+	DB            *database.Database
+	Pool          *nntp.Pool
 	// Cache         *MsgTmpCache // REMOVED: Migrated to MsgIdCache
 	ThreadCounter *Counter
 	LegacyCounter *Counter // Counter for legacy imports, if needed
@@ -205,6 +215,10 @@ func (proc *Processor) AddArticleToHistory(messageID string, groupID, articleNum
 // another connection is processing right now (CaseLock/CaseWrite) is left alone.
 // The history part is a no-op if history is disabled.
 func (proc *Processor) RememberReject(messageID string) {
+	if proc.Transit != nil {
+		proc.Transit.RememberReject(messageID)
+		return
+	}
 	if messageID == "" {
 		return
 	}
@@ -294,6 +308,9 @@ func (proc *Processor) WaitForBatchCompletion() {
 // history.CaseDupes if it is known, history.CaseError on a history error and history.CasePass if it is new.
 // It never changes the state of the cache item.
 func (proc *Processor) CheckMessageID(messageID string) int {
+	if proc.Transit != nil {
+		return proc.Transit.CheckMessageID(messageID)
+	}
 	if messageID == "" {
 		return history.CaseError
 	}
@@ -450,8 +467,10 @@ func (proc *Processor) ProcessIncomingArticle(article *models.Article) (int, err
 
 	// Use the primary newsgroup for processing
 	// The article will be available in all cross-posted groups
-	log.Printf("Processing incoming article with Message-ID: %s for primary newsgroup %s (cross-posted to %d groups)",
-		article.MessageID, *article.NewsgroupsPtr[0], len(article.NewsgroupsPtr))
+	if proc.Transit == nil {
+		log.Printf("Processing incoming article with Message-ID: %s for primary newsgroup %s (cross-posted to %d groups)",
+			article.MessageID, *article.NewsgroupsPtr[0], len(article.NewsgroupsPtr))
+	}
 
 	bulkmode := false
 	// read before the call: once it returned, the batch goroutine may own the article
