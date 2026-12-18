@@ -3,6 +3,7 @@ package feed
 import (
 	"errors"
 	"strconv"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -263,5 +264,92 @@ func BenchmarkTransitLoadBatch(b *testing.B) {
 				}
 			}
 		})
+	}
+}
+
+func TestTransitBodyLifetime(t *testing.T) {
+	for _, tc := range []string{"settle", "drop", "snapshot", "retry"} {
+		t.Run(tc, func(t *testing.T) {
+			limit := TransitLimit{10, 1 << 20}
+			q := NewTransitMemory(limit, limit, time.Minute, 10)
+			a := sndArticle("<body@test.invalid>", "test.one")
+			b := models.NewTransitBody(4096)
+			line := strings.Repeat("x", 126) + "\r\n"
+			for range 32 {
+				b.AppendWireLine([]byte(line))
+			}
+			a.TransitBody = b
+			a.BodyText = ""
+			id := a.MessageID
+			if err := q.Offer(a, transitItems(id, 1, 2), qEpoch); err != nil {
+				t.Fatal(err)
+			}
+			w1, w2 := &transitWorker{q: q}, &transitWorker{q: q}
+			one, _ := w1.Claim(1, 1, qEpoch, time.Minute)
+			two, _ := w2.ClaimAny(2, 1, qEpoch, time.Minute)
+			if len(one) != 1 || len(two) != 1 {
+				t.Fatal("missing claim")
+			}
+			out, _ := w2.loadBatch(two)
+			if len(out) != 1 || out[0].Article.TransitBody != b {
+				t.Fatal("expected shared body")
+			}
+			check := func(body *models.TransitBody) {
+				var got strings.Builder
+				if _, err := body.WriteTo(&got); err != nil || got.String() != strings.Repeat(line, 32) {
+					t.Fatal("body changed while borrowed")
+				}
+			}
+			switch tc {
+			case "drop":
+				if err := q.DropPeer(2); err != nil {
+					t.Fatal(err)
+				}
+			case "snapshot":
+				arts, err := q.GetArticlesByIDs(nil, []*string{&id})
+				if err != nil || len(arts) != 1 {
+					t.Fatal("missing snapshot")
+				}
+				out[0].Article = arts[0]
+			case "retry":
+				if err := w2.Defer(2, id, "busy", qEpoch); err != nil {
+					t.Fatal(err)
+				}
+			}
+			w1.Done(1, []string{id})
+			check(out[0].Article.TransitBody)
+			if tc == "retry" {
+				rows, _ := w2.Claim(2, 1, qEpoch, time.Minute)
+				if len(rows) != 1 || rows[0].Attempts != 1 {
+					t.Fatal("missing retry")
+				}
+				retried, _ := w2.loadBatch(rows)
+				check(retried[0].Article.TransitBody)
+			}
+			w2.Done(2, []string{id})
+			if total, _ := q.Usage(1); total != (TransitLimit{}) {
+				t.Fatalf("still charged: %+v", total)
+			}
+			if tc == "drop" || tc == "snapshot" {
+				check(out[0].Article.TransitBody)
+			} else if b.RetainedBytes() != 0 {
+				t.Fatal("settled body not released")
+			}
+		})
+	}
+}
+
+func TestTransitIDOrdering(t *testing.T) {
+	limit := TransitLimit{4, 4096}
+	q := NewTransitMemory(limit, limit, time.Minute, 4)
+	q.RememberReject("first", qEpoch)
+	q.RememberReject("later", qEpoch.Add(2*time.Second))
+	q.RememberReject("delayed", qEpoch.Add(time.Second))
+	at := qEpoch.Add(time.Minute + time.Second)
+	if q.Check("first", at) != nil || q.Check("delayed", at) != ErrTransitDuplicate {
+		t.Fatal("out-of-order arrivals shortened the window")
+	}
+	if q.Check("later", at.Add(time.Second)) != nil || q.Check("delayed", at.Add(time.Second)) != nil {
+		t.Fatal("IDs did not expire together")
 	}
 }

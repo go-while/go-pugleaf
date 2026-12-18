@@ -1764,7 +1764,7 @@ func (c *BackendConn) IHave(article *models.Article, nntphostname *string, newsg
 	}
 
 	// Send headers, separator, body (dot-stuffed, byte-exact) and terminator
-	writer := bufio.NewWriter(c.conn)
+	writer := c.TextConn.W
 	tx, werr := writeTransfer(writer, headers, article.BodyText, article.Lines, article.TransitBody)
 	txBytes += tx
 	if werr != nil {
@@ -1844,13 +1844,6 @@ func (c *BackendConn) SendTakeThisArticleStreaming(article *models.Article, nntp
 		log.Printf("[NNTP-CLIENT] Newsgroup: '%s' | skip TAKETHIS: %v", newsgroup, err)
 		return 0, 0, err, true
 	}
-	//writer := bufio.NewWriterSize(c.conn, c.GetBufSize(article.Bytes)) // Slightly larger buffer than article size for headers
-	writer := bufio.NewWriter(c.conn)
-
-	//c.mux.Lock()
-	//defer c.mux.Unlock()
-
-	//startSend := time.Now()
 	// Send TAKETHIS command
 	cmdID, err = c.sendCmd("TAKETHIS %s", article.MessageID)
 	if errors.Is(err, ErrInvalidCommandArg) {
@@ -1861,7 +1854,9 @@ func (c *BackendConn) SendTakeThisArticleStreaming(article *models.Article, nntp
 		return 0, 0, fmt.Errorf("failed SendTakeThisArticleStreaming command: %w", err), false
 	}
 
-	// Send headers, separator, body (dot-stuffed, byte-exact) and terminator
+	// Cmd flushed the command and the caller holds the connection lock
+	// through the transfer. Reuse its writer for the body.
+	writer := c.TextConn.W
 	tx, err := writeTransfer(writer, headers, article.BodyText, article.Lines, article.TransitBody)
 	txBytes += tx
 	if err != nil {
@@ -2029,8 +2024,12 @@ func writeArticleLines(w *bufio.Writer, headers []string, body string, lines int
 func writeTransfer(w *bufio.Writer, headers []string, body string, lines int, wire *models.TransitBody) (int, error) {
 	total := 0
 	for _, h := range headers {
-		n, err := w.WriteString(dotStuff(h) + CRLF)
+		n, err := w.WriteString(dotStuff(h))
 		total += n
+		if err == nil {
+			n, err = w.WriteString(CRLF)
+			total += n
+		}
 		if err != nil {
 			return total, fmt.Errorf("write header line: %w", err)
 		}

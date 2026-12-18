@@ -29,6 +29,7 @@ func (u TransitLimit) fits(limit TransitLimit, size int64) bool {
 type transitArticle struct {
 	article models.Article
 	refs    int
+	escaped bool // a reader may outlive the delivery, so do not recycle its buffer
 	size    int64
 }
 
@@ -46,8 +47,8 @@ type transitPeer struct {
 }
 
 type transitID struct {
-	id    string
-	until time.Time
+	id string
+	at time.Duration // monotonic offset from the queue's first live ID
 }
 
 // TransitMemory is both the sender's queue and its article source. All state
@@ -63,6 +64,7 @@ type TransitMemory struct {
 	maxIDs               int
 	seen                 map[string]struct{}
 	expiry               [][]transitID
+	origin               time.Time
 	draining             bool
 	wake                 map[int64]chan struct{}
 }
@@ -74,9 +76,17 @@ func NewTransitMemory(total, perPeer TransitLimit, window time.Duration, maxIDs 
 }
 
 func (q *TransitMemory) expire(now time.Time) {
+	if len(q.expiry) == 0 {
+		return
+	}
+	elapsed := now.Sub(q.origin)
+	if elapsed < q.window {
+		return
+	}
+	cutoff := elapsed - q.window
 	for len(q.expiry) > 0 {
 		block := q.expiry[0]
-		if now.Before(block[0].until) {
+		if block[0].at > cutoff {
 			return
 		}
 		delete(q.seen, block[0].id)
@@ -91,15 +101,18 @@ func (q *TransitMemory) expire(now time.Time) {
 }
 
 func (q *TransitMemory) remember(id string, now time.Time) {
-	until := now.Add(q.window)
+	// One time.Time per queue rather than one per entry. Sub retains
+	// the monotonic clock when available, even across wall clock changes.
+	if len(q.expiry) == 0 {
+		q.origin = now
+	}
+	at := now.Sub(q.origin)
 	// Connections can take their timestamps in a different order than
 	// they acquire the lock. Keep the FIFO sorted across concurrent offers.
 	var tail []transitID
 	if n := len(q.expiry); n > 0 {
 		tail = q.expiry[n-1]
-		if last := tail[len(tail)-1].until; until.Before(last) {
-			until = last
-		}
+		at = max(at, tail[len(tail)-1].at)
 	}
 	// Grow in blocks so an append never copies millions of live IDs
 	// while every sender and intake connection waits for the lock.
@@ -110,7 +123,7 @@ func (q *TransitMemory) remember(id string, now time.Time) {
 	// A trimmed ID can share storage with an entire rejected header.
 	id = strings.Clone(id)
 	q.seen[id] = struct{}{}
-	q.expiry[len(q.expiry)-1] = append(tail, transitID{id, until})
+	q.expiry[len(q.expiry)-1] = append(tail, transitID{id, at})
 }
 
 // Check includes queued IDs even after the deduplication window expires.
@@ -137,7 +150,8 @@ func (q *TransitMemory) RememberReject(id string, now time.Time) {
 }
 
 // Offer takes a validated article and the rows from Enqueuer.Select. It
-// retains immutable strings and a read-only wire buffer, so the caller may recycle the input.
+// retains immutable strings and takes ownership of the wire buffer on
+// success. The caller must not read or reuse that buffer after admission.
 // Empty selection still records the ID. A failure publishes nothing.
 func (q *TransitMemory) Offer(a *models.Article, items []Item, now time.Time) error {
 	id := a.MessageID
@@ -214,8 +228,9 @@ func (q *TransitMemory) Drain() {
 // The claim is released on settlement, retry or worker exit. A process
 // restart discards the entire in-memory queue, so no lease timer is needed.
 type transitWorker struct {
-	q    *TransitMemory
-	held []Item
+	q       *TransitMemory
+	held    []Item
+	recycle []*models.TransitBody
 }
 
 func (w *transitWorker) Claim(peer int64, max int, now time.Time, _ time.Duration) ([]Item, error) {
@@ -284,6 +299,7 @@ func (q *TransitMemory) GetArticlesByIDs(_ *string, ids []*string) ([]*models.Ar
 	out := make([]*models.Article, 0, len(ids))
 	for _, id := range ids {
 		if a := q.articles[*id]; a != nil {
+			a.escaped = true
 			out = append(out, &a.article)
 		}
 	}
@@ -307,11 +323,9 @@ func (w *transitWorker) loadBatch(items []Item) (out []Outgoing, gone []string) 
 	return out, gone
 }
 
-func (q *TransitMemory) settle(p *transitPeer, id string) {
+// settle runs under q.mu for a known pending delivery.
+func (q *TransitMemory) settle(p *transitPeer, id string) *models.TransitBody {
 	el := p.pending[id]
-	if el == nil {
-		return
-	}
 	p.order.Remove(el)
 	delete(p.pending, id)
 	a := q.articles[id]
@@ -322,23 +336,34 @@ func (q *TransitMemory) settle(p *transitPeer, id string) {
 		delete(q.articles, id)
 		q.used.Articles--
 		q.used.Bytes -= a.size
+		if !a.escaped {
+			return a.article.TransitBody
+		}
 	}
+	return nil
 }
 
 func (w *transitWorker) Done(peer int64, ids []string) error {
 	q := w.q
 	q.mu.Lock()
-	defer q.mu.Unlock()
 	if p := q.peers[peer]; p != nil {
 		for _, id := range ids {
 			if w.owned(peer, id) != nil {
-				q.settle(p, id)
+				if b := q.settle(p, id); b != nil {
+					w.recycle = append(w.recycle, b)
+				}
 			}
 		}
 		if len(p.pending) == 0 {
 			delete(q.peers, peer)
 		}
 	}
+	q.mu.Unlock()
+	for _, b := range w.recycle {
+		b.Recycle()
+	}
+	clear(w.recycle)
+	w.recycle = w.recycle[:0]
 	return nil
 }
 
@@ -346,7 +371,12 @@ func (q *TransitMemory) DropPeer(peer int64) error {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	if p := q.peers[peer]; p != nil {
-		for id := range p.pending {
+		for id, el := range p.pending {
+			// A standby can still be sending this peer's row. Even if another
+			// peer settles last, its sender must not recycle a buffer in use.
+			if el.Value.(*transitDelivery).owner != nil {
+				q.articles[id].escaped = true
+			}
 			q.settle(p, id)
 		}
 		delete(q.peers, peer)

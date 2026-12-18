@@ -68,6 +68,8 @@ func (o Outgoing) wireSize() int {
 
 // Transport is one open connection to a peer.
 type Transport interface {
+	// Articles are borrowed only until Send returns. An in-memory body
+	// may be recycled immediately after its last delivery is settled.
 	// Send offers every article and returns one Result per article, in order (an article
 	// without an answer is a Defer). offered is how many CHECK or IHAVE commands were written
 	// (Stats.Offered: one per article that reached the wire, never the TAKETHIS on top of its
