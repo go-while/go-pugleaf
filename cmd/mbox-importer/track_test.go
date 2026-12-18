@@ -511,6 +511,32 @@ func TestMboxTrackForeignRun(t *testing.T) {
 	tr.close(nil, 0)
 }
 
+// TestMboxTrackLaterRunHeld pins issue #12: a -reimport run A opened before run B of this
+// host does not take B's claim (A's snapshot of live runs at open does not know B), and A's
+// result never overwrites the row of an input B owns.
+func TestMboxTrackLaterRunHeld(t *testing.T) {
+	mtQuiet(t)
+	dir := t.TempDir()
+	in := plannedInput{Path: "/mirror/a.mbox", Source: sourceCLI, Size: 1, Mtime: 2, Supported: true}
+
+	a := mtOpen(t, dir, true, false)
+	b := mtOpen(t, dir, false, false)
+	idB, state, err := b.claimInput(in)
+	if err != nil || state != claimTake {
+		t.Fatalf("claim of B = %v, %v, want claimTake", state, err)
+	}
+	if id, state, err := a.claimInput(in); err != nil || state != claimHeld || id != idB {
+		t.Errorf("claim of A with -reimport = %d, %v, %v, want %d, claimHeld", id, state, err, idB)
+	}
+	b.finishInput(idB, newCounters(in.Path), false, false)
+	a.finishInput(idB, nil, true, false) // A must not overwrite B's result
+	a.close(nil, 0)
+	b.close(nil, 0)
+	if status, reason := mtStatusOf(t, mtRaw(t, dir), in.Path); status != trackDone {
+		t.Errorf("status = %q/%q, want %q (B's result)", status, reason, trackDone)
+	}
+}
+
 func TestMboxTrackProcIdentity(t *testing.T) {
 	self := trackSelf()
 	if self.pid != os.Getpid() {

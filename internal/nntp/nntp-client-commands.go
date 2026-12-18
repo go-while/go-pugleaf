@@ -56,8 +56,9 @@ func authRequiredErr(cmd string, code int, message string) error {
 // and the pool closes it.
 var ErrStrayReply = errors.New("nntp: stray reply lines on the connection")
 
-// ErrWrongGroup: in the fetcher's listing (Pool.XHdrFetchRangeStats) the 211 to GROUP named
-// another group than the one asked for (a name that differs only in case is accepted). An
+// ErrWrongGroup: in SelectGroup (the fetcher's check of a group) or the fetcher's listing
+// (Pool.XHdrFetchRangeStats) the 211 to GROUP named another group than the one asked for (a
+// name that differs only in case is accepted). An
 // XHDR under that selection would list the other group, and an empty answer would let the
 // fetcher pass the numbers of the requested one. The pool closes the connection.
 //
@@ -358,6 +359,8 @@ func (c *BackendConn) ListGroups() ([]GroupInfo, error) {
 // SelectGroup selects a newsgroup for operation. It always sends GROUP: the caller asks for
 // the group's current counts (the fetcher's check of a group). Commands that only need the
 // group selected use selectGroupFor, which reuses the connection's selected group.
+// A 211 that names another group (case aside, as in the fetcher's listing) is ErrWrongGroup:
+// its counts are the other group's, and the fetcher would start the group at its First.
 func (c *BackendConn) SelectGroup(groupName string) (*GroupInfo, int, error) {
 	if err := validGroupArg(groupName); err != nil {
 		return nil, 0, err
@@ -368,7 +371,11 @@ func (c *BackendConn) SelectGroup(groupName string) (*GroupInfo, int, error) {
 	if !c.IsConnected() {
 		return nil, 0, fmt.Errorf("not connected")
 	}
-	return c.selectGroupLocked(groupName)
+	gi, code, err := c.selectGroupLocked(groupName)
+	if err == nil && !c.selectedIs(groupName) {
+		return nil, code, fmt.Errorf("%w: GROUP %s answered for %q", ErrWrongGroup, groupName, c.selectedAs)
+	}
+	return gi, code, err
 }
 
 // selectGroupFor makes groupName the selected group of this connection for a command on
@@ -1438,7 +1445,9 @@ func ParseHeaders(article *models.Article, headerLines []string) error {
 			continue
 		}
 		switch strings.ToLower(headerName) {
-		case "newsgroups", "date", "references", "subject", "from", "path":
+		case "newsgroups", "date", "references", "subject", "from", "path",
+			// the bulk paths' fallback dates (processor fallbackDateHeaders: issues.md #9)
+			"posted", "date-received", "nntp-posting-date", "injection-date", "x-original-date":
 			//pass
 		default:
 			// not needed
@@ -1749,7 +1758,7 @@ func (c *BackendConn) IHave(article *models.Article, nntphostname *string, newsg
 
 	// Send headers, separator, body (dot-stuffed, byte-exact) and terminator
 	writer := bufio.NewWriter(c.conn)
-	tx, werr := writeArticleLines(writer, headers, article.BodyText)
+	tx, werr := writeArticleLines(writer, headers, article.BodyText, article.Lines)
 	txBytes += tx
 	if werr != nil {
 		c.ForceCloseConn()
@@ -1846,7 +1855,7 @@ func (c *BackendConn) SendTakeThisArticleStreaming(article *models.Article, nntp
 	}
 
 	// Send headers, separator, body (dot-stuffed, byte-exact) and terminator
-	tx, err := writeArticleLines(writer, headers, article.BodyText)
+	tx, err := writeArticleLines(writer, headers, article.BodyText, article.Lines)
 	txBytes += tx
 	if err != nil {
 		c.ForceCloseConn()
@@ -1972,7 +1981,7 @@ func (c *BackendConn) PostArticleContext(ctx context.Context, article *models.Ar
 
 	// Send headers, separator, body (dot-stuffed, byte-exact) and terminator
 	writer := bufio.NewWriter(c.conn)
-	if _, err := writeArticleLines(writer, headers, article.BodyText); err != nil {
+	if _, err := writeArticleLines(writer, headers, article.BodyText, article.Lines); err != nil {
 		return 0, fmt.Errorf("failed to write article: %w", err)
 	}
 
@@ -2005,9 +2014,13 @@ func dotStuff(line string) string {
 // wireBodyLines splits a stored body into its wire lines: the exact inverse of
 // the parser's strings.Join(lines, "\n"), so a final empty line is kept. One
 // trailing "\r" per line is removed (CRLF is added on the wire). An empty body
-// has no lines.
-func wireBodyLines(body string) []string {
+// has no lines, unless the stored line count is 1: the join of one blank line
+// is empty too (issues.md #25).
+func wireBodyLines(body string, count int) []string {
 	if body == "" {
+		if count == 1 {
+			return []string{""}
+		}
 		return nil
 	}
 	lines := strings.Split(body, "\n")
@@ -2018,10 +2031,10 @@ func wireBodyLines(body string) []string {
 }
 
 // writeArticleLines writes an article in the POST/TAKETHIS wire format: every
-// header line dot-stuffed + CRLF, an empty line, every wireBodyLines(body)
+// header line dot-stuffed + CRLF, an empty line, every wireBodyLines(body, lines)
 // line dot-stuffed + CRLF, then "." CRLF. It returns the bytes written into w
 // (the caller flushes).
-func writeArticleLines(w *bufio.Writer, headers []string, body string) (int, error) {
+func writeArticleLines(w *bufio.Writer, headers []string, body string, lines int) (int, error) {
 	total := 0
 	for _, h := range headers {
 		n, err := w.WriteString(dotStuff(h) + CRLF)
@@ -2035,7 +2048,7 @@ func writeArticleLines(w *bufio.Writer, headers []string, body string) (int, err
 	if err != nil {
 		return total, fmt.Errorf("write header/body separator: %w", err)
 	}
-	for _, l := range wireBodyLines(body) {
+	for _, l := range wireBodyLines(body, lines) {
 		n, err := w.WriteString(dotStuff(l) + CRLF)
 		total += n
 		if err != nil {

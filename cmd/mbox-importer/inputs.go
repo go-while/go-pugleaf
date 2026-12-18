@@ -34,6 +34,7 @@ type source struct {
 	Stream *mbox.MboxStream // nil: the input is an empty file
 
 	eof     *eofReader  // what the parser reads; nil for an empty input
+	lines   *lineReader // under eof: lets readMbox go on after a long line (resyncMbox)
 	closers []io.Closer // closed in order by Close
 	cmd     *exec.Cmd   // the 7z process, nil for the other kinds
 	stderr  *tailBuffer // the 7z process's stderr (last stderrKeep bytes)
@@ -260,7 +261,8 @@ func openSource(path, sevenZip string) (*source, error) {
 		r = stdout
 	}
 
-	s.eof = &eofReader{r: bufio.NewReaderSize(r, inputBufferSize)}
+	s.lines = &lineReader{r: bufio.NewReaderSize(r, inputBufferSize)}
+	s.eof = &eofReader{r: s.lines}
 	stream, err := mbox.CreateMboxStream(s.eof)
 	if err != nil {
 		if kind != "7z" && s.eof.n == 0 && s.eof.sawEOF && s.eof.err == nil {
