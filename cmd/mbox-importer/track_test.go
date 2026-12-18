@@ -1,8 +1,10 @@
 package main
 
 import (
+	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -11,6 +13,8 @@ import (
 	"strings"
 	"sync"
 	"testing"
+
+	"github.com/mattn/go-sqlite3"
 )
 
 // mtQuiet sends the log output of a test to io.Discard and restores it afterwards (the
@@ -337,6 +341,46 @@ func TestMboxTrackFinishStatus(t *testing.T) {
 		status, reason := mtStatusOf(t, db, tc.path)
 		if status != tc.status || !strings.Contains(reason, tc.reasonPart) {
 			t.Errorf("%s = %q/%q, want %q containing %q", tc.path, status, reason, tc.status, tc.reasonPart)
+		}
+	}
+}
+
+// Probe the writer lock at both the live-run scan and the input update.
+// A zero busy timeout keeps the probes independent of timing.
+func TestMboxTrackSweepHoldsWriter(t *testing.T) {
+	dir := t.TempDir()
+	tr := mtOpen(t, dir, false, false)
+	defer tr.close(nil, 0)
+	other := mtRaw(t, dir)
+	if _, err := other.Exec("PRAGMA busy_timeout=0"); err != nil {
+		t.Fatal(err)
+	}
+	conn, err := tr.db.Conn(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	writes := make(map[string]error)
+	err = conn.Raw(func(driver any) error {
+		driver.(*sqlite3.SQLiteConn).RegisterAuthorizer(func(op int, table, column, db string) int {
+			if (op == sqlite3.SQLITE_READ && table == "runs") || (op == sqlite3.SQLITE_UPDATE && table == "inputs") {
+				if _, tried := writes[table]; !tried {
+					_, writes[table] = other.Exec("UPDATE runs SET version=version")
+				}
+			}
+			return sqlite3.SQLITE_OK
+		})
+		return nil
+	})
+	if closeErr := conn.Close(); err != nil || closeErr != nil {
+		t.Fatalf("install authorizer: %v, close: %v", err, closeErr)
+	}
+	if err := tr.sweepInterrupted(); err != nil {
+		t.Fatal(err)
+	}
+	for _, table := range []string{"runs", "inputs"} {
+		var busy sqlite3.Error
+		if err, ok := writes[table]; !ok || !errors.As(err, &busy) || busy.Code != sqlite3.ErrBusy {
+			t.Errorf("%s competing write attempted=%v, err=%v, want SQLITE_BUSY", table, ok, err)
 		}
 	}
 }
