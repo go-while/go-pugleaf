@@ -669,30 +669,25 @@ func addEntryToConfigFile(configFile, listenHost string, listenPort int, targetA
 	host := strings.TrimSuffix(strings.TrimPrefix(strings.TrimSpace(listenHost), "["), "]")
 	configLine := net.JoinHostPort(host, strconv.Itoa(listenPort)) + ":" + net.JoinHostPort(targetHost, targetPort)
 
-	// Check if config file exists and read existing content
-	var existingLines []string
-	if _, err := os.Stat(configFile); err == nil {
-		// File exists, read it
-		file, err := os.Open(configFile)
+	// Compare parsed mappings like the loader (inline comments stripped): an identical
+	// mapping is not added twice, another target for the same listener is refused (issues.md #19)
+	newFile := true
+	if info, err := os.Stat(configFile); err == nil {
+		newFile = info.Size() == 0
+		configs, _, err := parseConfigFile(configFile, "", "127.0.0.1", 9050, "", "")
 		if err != nil {
-			log.Fatalf("Error: Failed to open existing config file '%s': %v", configFile, err)
+			log.Fatalf("Error: Failed to read existing config file '%s': %v", configFile, err)
 		}
-		defer file.Close()
-
-		scanner := bufio.NewScanner(file)
-		for scanner.Scan() {
-			line := strings.TrimSpace(scanner.Text())
-			existingLines = append(existingLines, line)
-
-			// Check for duplicates
-			if line == configLine {
+		for _, c := range configs {
+			if c.Target.ListenHost != host || c.Target.ListenPort != listenPort {
+				continue
+			}
+			if c.Target.TargetHost == targetHost && c.Target.TargetPort == targetPort {
 				log.Printf("Warning: Entry '%s' already exists in config file", configLine)
 				return
 			}
-		}
-
-		if err := scanner.Err(); err != nil {
-			log.Fatalf("Error: Failed to read existing config file '%s': %v", configFile, err)
+			log.Fatalf("Error: %s already forwards to %s in '%s'; remove that entry first",
+				net.JoinHostPort(host, strconv.Itoa(listenPort)), net.JoinHostPort(c.Target.TargetHost, c.Target.TargetPort), configFile)
 		}
 	}
 
@@ -704,7 +699,7 @@ func addEntryToConfigFile(configFile, listenHost string, listenPort int, targetA
 	defer file.Close()
 
 	// Add header comment if this is a new file
-	if len(existingLines) == 0 {
+	if newFile {
 		fmt.Fprintf(file, "# tcp2tor configuration file\n")
 		fmt.Fprintf(file, "# Format: listen_host:listen_port:target_host:target_port\n")
 		fmt.Fprintf(file, "#\n")
