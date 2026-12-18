@@ -883,6 +883,7 @@ func (proc *Processor) ValidateCacheIntegrity(groupName string) error {
 	scanner := newAnalyzeCacheScanner(file)
 	lineNum := 0
 	validLines := 0
+	invalidLines, firstInvalid := 0, 0
 
 	for scanner.Scan() {
 		lineNum++
@@ -895,23 +896,27 @@ func (proc *Processor) ValidateCacheIntegrity(groupName string) error {
 		parts := strings.Split(line, "\t")
 		if len(parts) < 8 {
 			log.Printf("Warning: Invalid cache line %d in group '%s': insufficient fields", lineNum, groupName)
+		} else if _, err := strconv.ParseInt(parts[0], 10, 64); err != nil {
+			log.Printf("Warning: Invalid cache line %d in group '%s': invalid article number", lineNum, groupName)
+		} else {
+			validLines++
 			continue
 		}
-
-		// Validate article number
-		if _, err := strconv.ParseInt(parts[0], 10, 64); err != nil {
-			continue
+		if invalidLines == 0 {
+			firstInvalid = lineNum
 		}
-
-		validLines++
+		invalidLines++
 	}
 
 	if err := scanner.Err(); err != nil {
 		return fmt.Errorf("error reading cache file: %w", err)
 	}
 
-	log.Printf("Cache validation for group '%s': %d total lines, %d valid lines", groupName, lineNum, validLines)
+	log.Printf("Cache validation for group '%s': %d total lines, %d valid lines, %d malformed", groupName, lineNum, validLines, invalidLines)
 
+	if invalidLines > 0 {
+		return fmt.Errorf("cache file has %d malformed lines (first at line %d)", invalidLines, firstInvalid)
+	}
 	if validLines == 0 {
 		return fmt.Errorf("cache file contains no valid data")
 	}

@@ -196,3 +196,36 @@ func TestAnalyzeCacheStatsLabelsCachedCount(t *testing.T) {
 		analyzeCheckExport(t, format, outDir, group, 2, 1, 100)
 	}
 }
+
+// #28: a valid row does not hide a malformed nonblank row; blank lines stay allowed.
+func TestAnalyzeValidateCacheRejectsMalformedRows(t *testing.T) {
+	const group = "alt.test.validate"
+	valid := adfOptCacheLine(1, "<1@x>", "", 100)
+	cases := []struct {
+		name    string
+		rows    []string
+		wantErr bool
+	}{
+		{"valid and blank", []string{valid, "", adfOptCacheLine(2, "<2@x>", "", 100)}, false},
+		{"three fields", []string{valid, "2\tsubj\tfrom"}, true},
+		{"empty article number", []string{valid, adfOptCacheLine(2, "<2@x>", "", 100)[1:]}, true},
+		{"non-numeric article number", []string{valid, "x" + adfOptCacheLine(2, "<2@x>", "", 100)}, true},
+	}
+	for _, c := range cases {
+		proc, _ := adfOptProc(t, "h.example")
+		_, cacheFile, err := proc.analyzeCacheFile(group)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(filepath.Dir(cacheFile), 0o750); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(cacheFile, []byte(strings.Join(c.rows, "\n")+"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		err = proc.ValidateCacheIntegrity(group)
+		if (err != nil) != c.wantErr {
+			t.Errorf("%s: ValidateCacheIntegrity = %v, want error %v", c.name, err, c.wantErr)
+		}
+	}
+}
