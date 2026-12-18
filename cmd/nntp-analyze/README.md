@@ -122,7 +122,8 @@ The default port 563 is the TLS port: for a plain-text server on port 119 add `-
 
 ### Basic Statistics
 - Group name and provider (the `-host` name without the port)
-- Group size (article count reported by the server) and article number range
+- Group size (article count reported by the server) and article number range; with `-cache-stats`
+  the count and number range of the cache file, labelled `(cached)`
 - Number of analyzed articles, with a warning when it is lower than the group size
 - Total bytes
 - Date range (oldest to newest article), time span and articles per day
