@@ -187,7 +187,8 @@ func hideFuturePosts(db *database.Database) error {
 		}
 
 		// Find articles that are posted more than 48 hours in the future and not already hidden
-		articleRows, err := groupDB.DB.Query("SELECT article_num FROM articles WHERE date_sent > ? AND hide = 0", cutoffTime.Format("2006-01-02 15:04:05"))
+		// date_sent is stored as UTC text (db_batch.go): compare with the cutoff in UTC
+		articleRows, err := groupDB.DB.Query("SELECT article_num FROM articles WHERE date_sent > ? AND hide = 0", cutoffTime.UTC().Format("2006-01-02 15:04:05"))
 		if err != nil {
 			log.Printf("[WEB]: Future posts migration error querying articles for %s: %v", name, err)
 			db.ForceCloseGroupDB(groupDB)
