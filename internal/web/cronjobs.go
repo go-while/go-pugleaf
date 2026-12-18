@@ -30,6 +30,9 @@ type CronJobManager struct {
 	reloadEvery time.Duration                     // how often StartCronManager looks for new jobs
 	loadJobs    func() ([]*models.CronJob, error) // job source (db.GetAllCronJobs); a field so tests can fail it
 
+	// after is the timer of the scheduler's wait (time.After); a field so tests can fire it.
+	after func(time.Duration) <-chan time.Time
+
 	// ended keeps the log of a job whose scheduler ended (disabled, stopped, row gone) until
 	// the job starts again, so the admin can still read why and how it ended. Guarded by
 	// mutex; created on first use; at most maxEndedJobLogs entries of at most maxLogLines lines.
@@ -80,6 +83,7 @@ func NewCronJobManager(db *database.Database) *CronJobManager {
 		jobs:        make(map[int64]*CronJob),
 		stopChannel: make(chan struct{}),
 		reloadEvery: cronReloadEvery,
+		after:       time.After,
 	}
 	cm.loadJobs = db.GetAllCronJobs
 	return cm
@@ -495,8 +499,16 @@ func (cm *CronJobManager) runJobScheduler(job *CronJob) {
 				log.Printf("[CRON] Job %d/%s signal stopChan", job.ID, job.Name)
 				job.addLogLine(fmt.Sprintf("[%s] Job %d/%s got stop signal... quit now.", time.Now().Format("2006-01-02 15:04:05"), job.ID, job.Name))
 				return
-			case <-time.After(waitDuration):
-				// Continue
+			case <-cm.after(waitDuration):
+			}
+			// The admin may have disabled, deleted or changed the job during the wait: read it
+			// again, so the command read before the wait never starts (issues.md #2). The top of
+			// the loop ends the scheduler for a deleted or disabled job and reschedules a changed one.
+			fresh, err := cm.db.GetCronJobByID(job.ID)
+			if err != nil || !fresh.Enabled || fresh.Command != cronJob.Command ||
+				fresh.IntervalMinutes != cronJob.IntervalMinutes || fresh.StartHourMinute != cronJob.StartHourMinute {
+				job.addLogLine(fmt.Sprintf("[%s] Job %d/%s was changed, disabled or deleted during the wait: not started", time.Now().Format("2006-01-02 15:04:05"), job.ID, job.Name))
+				continue
 			}
 		}
 

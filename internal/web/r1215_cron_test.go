@@ -1,0 +1,103 @@
+package web
+
+// Tests for slice cron of plan review-1215-fixes:
+//   - issues.md #2: the scheduler reads the job again when its timer fires; a job disabled,
+//     deleted or given a new command during the wait never starts its old command.
+
+import (
+	"runtime"
+	"testing"
+	"time"
+
+	"github.com/go-while/go-pugleaf/internal/models"
+)
+
+// r1215CronTimers makes cm's scheduler wait on timers the test fires: each wait sends its
+// timer channel (buffered, so firing never blocks) to the returned channel.
+func r1215CronTimers(cm *CronJobManager) <-chan chan time.Time {
+	waits := make(chan chan time.Time, 16)
+	cm.after = func(time.Duration) <-chan time.Time {
+		ch := make(chan time.Time, 1)
+		waits <- ch
+		return ch
+	}
+	return waits
+}
+
+// r1215CronNextTimer returns the timer of the scheduler's next wait.
+func r1215CronNextTimer(t *testing.T, waits <-chan chan time.Time) chan time.Time {
+	t.Helper()
+	select {
+	case ch := <-waits:
+		return ch
+	case <-time.After(testWait): // hang guard
+		t.Fatalf("the scheduler did not start a wait within %v", testWait)
+		return nil
+	}
+}
+
+// r1215CronSetCommand writes command into the row of job.
+func r1215CronSetCommand(t *testing.T, job *models.CronJob, command string) {
+	t.Helper()
+	row, err := w0DB(t).GetCronJobByID(job.ID)
+	if err != nil {
+		t.Fatalf("GetCronJobByID(%d): %v", job.ID, err)
+	}
+	row.Command = command
+	if err := w0DB(t).UpdateCronJob(row); err != nil {
+		t.Fatalf("UpdateCronJob(%d): %v", job.ID, err)
+	}
+}
+
+func TestR1215CronReloadBeforeLaunch(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("uses sh -c commands")
+	}
+	for _, change := range []string{"disable", "delete", "replace"} {
+		t.Run(change, func(t *testing.T) {
+			cm := NewCronJobManager(w0DB(t)) // not started: no reload loop
+			waits := r1215CronTimers(cm)
+			row := adfCronInsert(t, true, 1440)
+			t.Cleanup(func() { adfCronStopManager(t, cm) }) // runs before adfCronInsert's row delete
+			oldMark, newMark := w0Name("r1215-old"), w0Name("r1215-new")
+			r1215CronSetCommand(t, row, "echo "+oldMark)
+			row.Command = "echo " + oldMark
+
+			if err := cm.startJob(row); err != nil {
+				t.Fatalf("startJob = %v", err)
+			}
+			job := adfCronRegistered(cm, row.ID)
+			if job == nil {
+				t.Fatalf("job %d not registered", row.ID)
+			}
+			timer := r1215CronNextTimer(t, waits)
+
+			// The admin acts during the wait, then the timer fires.
+			switch change {
+			case "disable":
+				adfCronSetEnabled(t, row, false)
+			case "delete":
+				if err := w0DB(t).DeleteCronJob(row.ID); err != nil {
+					t.Fatalf("DeleteCronJob(%d): %v", row.ID, err)
+				}
+			case "replace":
+				r1215CronSetCommand(t, row, "echo "+newMark)
+				t.Cleanup(func() { adfCronSetEnabled(t, row, false) })
+			}
+			timer <- time.Now()
+
+			if change == "replace" {
+				// The changed job is rescheduled; its next run starts the new command.
+				r1215CronNextTimer(t, waits) <- time.Now()
+				if !adfCronWait(func() bool { return adfCronHasLog(job, "STDOUT: "+newMark) }) {
+					t.Fatalf("the new command did not run after the rescheduled wait")
+				}
+			} else if !adfCronWait(func() bool { return adfCronRegistered(cm, row.ID) == nil }) {
+				t.Fatalf("job %d still registered after it was %sd during the wait", row.ID, change)
+			}
+			if adfCronHasLog(job, "STDOUT: "+oldMark) || adfCronHasLog(job, "Command: 'echo "+oldMark+"'") {
+				t.Fatalf("the old command started after the job was %sd during the wait (issues.md #2)", change)
+			}
+		})
+	}
+}
