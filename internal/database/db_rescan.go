@@ -2,8 +2,10 @@ package database
 
 import (
 	"database/sql"
+	"errors"
 	"fmt"
 	"log"
+	"os"
 	"sort"
 	"strconv"
 	"strings"
@@ -99,7 +101,17 @@ func (db *Database) CheckDatabaseConsistency(newsgroup string) (*ConsistencyRepo
 		report.MainDBLastArticle = lastArticle
 	}
 
-	// 2. Get group databases
+	// 2. Get group databases. GetGroupDB would create a missing file: a catalog group
+	// without one stays fileless, unless the main DB records articles for it.
+	if _, err := os.Stat(GroupDBFile(db.GetDataDir(), newsgroup)); err != nil {
+		if !errors.Is(err, os.ErrNotExist) {
+			report.Errors = append(report.Errors, fmt.Sprintf("Failed to check group database file: %v", err))
+		} else if report.MainDBLastArticle > 0 {
+			report.Errors = append(report.Errors, fmt.Sprintf("Group database file is missing, main DB last_article is %d", report.MainDBLastArticle))
+		}
+		report.HasInconsistencies = len(report.Errors) > 0
+		return report, nil
+	}
 	groupDB, err := db.GetGroupDB(newsgroup)
 	if err != nil {
 		report.Errors = append(report.Errors, fmt.Sprintf("Failed to get group databases: %v", err))
