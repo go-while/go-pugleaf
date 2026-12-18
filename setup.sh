@@ -365,6 +365,11 @@ def pure_prompt():
                 values[key] = int(raw)
                 break
             print(f"Enter a whole number from {minimum} to {maximum}.")
+    if values["article_mib"] > min(values["max_mib"], values["peer_mib"]):
+        print(f"Warning: The {values['article_mib']} MiB incoming limit exceeds a queue limit "
+              f"({values['max_mib']} MiB total, {values['peer_mib']} MiB per peer).")
+        print("Large articles can be repeatedly deferred even with empty queues.")
+        print("Allow room in both queues for a full article including its stored headers and body.")
     return values
 
 

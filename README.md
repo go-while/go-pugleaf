@@ -72,7 +72,8 @@ Check available disk space before opting in. On v0.6.38 the first expiry pass ca
 a database for every active group, including empty groups. At 2.25 MiB per empty database,
 the full ISC catalog of about 45,000 groups would need roughly 100 GiB before article storage.
 
-**Pure Transit** (choice 3) is a peer-only NNTP relay. Choose it only if you can lose accepted
+**Pure Transit** is a peer-only NNTP relay. It is off by default. Choose **3** in the installer
+to enable `-pure-transit` with a supporting release. Choose it only if you can lose accepted
 articles on restart. Pending deliveries and recent Message-IDs live in RAM. The server keeps
 configuration, peer statistics and logs on disk. It disables reading and POST. Setup starts
 no web service, fetcher or expiry job. Use the same stopped-instance `--configure-peers`
@@ -86,8 +87,13 @@ An incompatible upgrade stops before shutting down the running relay.
 After confirming the risk, choose a duplicate window (default 2 minutes) and an optional
 article size limit in MiB (0 keeps the server setting, peer-specific limits take precedence).
 Defaults allow 4 million recent IDs and 40,000 queued articles or 256 MiB of payload, with
-10,000 articles or 64 MiB per peer. Budget extra memory for IDs, connections and delivery
-metadata. On shutdown the relay allows 30 seconds for queued deliveries. Choose custom limits
+10,000 articles or 64 MiB per peer. Leave room in both payload limits for the largest article
+you expect to forward, including its stored headers and body. If either limit is too small,
+the relay can repeatedly defer an article even with empty queues. Setup warns when the
+explicit incoming size exceeds either limit. Peer overrides and the in-memory size can differ.
+Budget extra memory for IDs, connections and delivery metadata.
+
+On shutdown the relay allows 30 seconds for queued deliveries. Choose custom limits
 to change the drain time in whole seconds (0 skips the wait). Upgrades keep these settings.
 
 NNTP uses port 1119 and Reader web uses port 11980. Reader asks about public access separately for

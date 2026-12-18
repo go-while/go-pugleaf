@@ -117,6 +117,27 @@ class ProfileTests(unittest.TestCase):
             with self.assertRaisesRegex(setup.SetupError, "maxartsize"):
                 setup.commands(self.root, cfg)
 
+    def test_queue_sizing_guidance(self):
+        # A large incoming article can exceed either payload budget even when idle.
+        for article, limits, warning in [
+            ("65", [""], "64 MiB per peer"),
+            ("2", ["n", "", "", "1", "", "4", ""], "1 MiB total"),
+            ("2", ["n", "", "", "4", "", "1", ""], "1 MiB per peer"),
+            ("64", [""], None),
+            ("0", [""], None),
+        ]:
+            output = io.StringIO()
+            with (self.subTest(article=article, limits=limits),
+                  patch("builtins.input", side_effect=["y", "", article, *limits]),
+                  contextlib.redirect_stdout(output)):
+                values = setup.pure_prompt()
+                self.assertEqual(values["article_mib"], int(article))
+                if warning:
+                    self.assertIn("repeatedly deferred", output.getvalue())
+                    self.assertIn(warning, output.getvalue().split("Warning:")[-1])
+                else:
+                    self.assertNotIn("repeatedly deferred", output.getvalue())
+
     def test_no_fallback_on_bad_manifest_or_server(self):
         cfg = self.pure("y", "", "", "")
         for key in ("id_minutes", "max_mib", "drain", "peer_mib", "article_mib"):
