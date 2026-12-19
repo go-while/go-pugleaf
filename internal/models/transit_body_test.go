@@ -34,8 +34,22 @@ func TestTransitBufferReuse(t *testing.T) {
 			t.Fatal("reused payload changed")
 		}
 	}
-	if cap(bodyChunks)*transitChunkBytes+cap(smallBodies)*smallBodyBytes != 20<<20 {
+	if cap(bodyChunks)*transitChunkBytes+cap(smallBodies)*smallBodyBytes+cap(body224)*(224<<10)+cap(body64)*(64<<10) != 20<<20 {
 		t.Fatal("idle pool bound")
+	}
+}
+
+func TestTransitBinarySequence(t *testing.T) {
+	for _, tc := range []struct{ size, capacity int }{
+		{512, 512}, {513, 736}, {736, 736}, {737, 800}, {800, 800}, {801, 1056},
+	} {
+		b := NewTransitBody(1 << 20)
+		payload := bytes.Repeat([]byte{1}, tc.size<<10)
+		b.put(payload)
+		if b.RetainedBytes() != tc.capacity<<10 || !bytes.Equal(bytes.Join(b.AppendBuffers(nil), nil), payload) {
+			t.Fatalf("size %d retained %d", tc.size, b.RetainedBytes())
+		}
+		b.Recycle()
 	}
 }
 

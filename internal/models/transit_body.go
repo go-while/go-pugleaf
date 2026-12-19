@@ -20,7 +20,9 @@ const transitChunkBytes = 256 << 10
 const smallBodyBytes = 8 << 10
 
 var smallBodies = make(chan []byte, 256)
-var bodyChunks = make(chan []byte, (18<<20)/transitChunkBytes)
+var bodyChunks = make(chan []byte, 48)
+var body224 = make(chan []byte, 16)
+var body64 = make(chan []byte, 40)
 
 func getBodyBlock(pool chan []byte, size int) []byte {
 	select {
@@ -47,7 +49,13 @@ func NewTransitBody(hint int) *TransitBody {
 
 func recycleBodyBlock(b []byte) {
 	pool := bodyChunks
-	if cap(b) <= smallBodyBytes {
+	switch cap(b) {
+	case 224 << 10:
+		pool = body224
+	case 64 << 10:
+		pool = body64
+	case transitChunkBytes:
+	default:
 		pool = smallBodies
 	}
 	if len(pool) == cap(pool) {
@@ -83,6 +91,12 @@ func (b *TransitBody) put(p []byte) {
 		// its small allocation before charging a whole binary chunk.
 		if b.prefix < smallBodyBytes {
 			b.data = getBodyBlock(smallBodies, smallBodyBytes-b.prefix)
+		} else if b.prefix == 512<<10 {
+			// Cover common binary sizes at 736 and 800 KiB without
+			// copying a partially filled block after the dot arrives.
+			b.data = getBodyBlock(body224, 224<<10)
+		} else if b.prefix == 736<<10 {
+			b.data = getBodyBlock(body64, 64<<10)
 		} else {
 			b.data = getBodyBlock(bodyChunks, transitChunkBytes)
 		}

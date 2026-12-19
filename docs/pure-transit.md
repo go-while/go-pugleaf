@@ -38,8 +38,9 @@ write. TLS, compression and pending buffered output use the buffered writer.
 
 Queue byte limits charge the stored headers and the full capacity of every
 body chunk, including unused space in the last one. A cold stream starts with
-an 8 KiB buffer. For binary traffic, budget in 256 KiB chunks per article.
-For example, a 769 KiB body on a warmed binary stream occupies 1,024 KiB.
+an 8 KiB buffer. Warm binary streams allocate 256, 256, 224 and 64 KiB blocks
+as needed, then repeat 256 KiB for larger articles.
+For example, a 769 KiB body on a warmed binary stream occupies 800 KiB.
 The relay checks capacity for every selected peer before it accepts an article.
 Each peer has its own queue lock. Workers take new deliveries in arrival order
 without scanning articles already in flight. Due retries go first, ordered by
