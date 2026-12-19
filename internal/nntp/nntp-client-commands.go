@@ -1630,6 +1630,62 @@ func (c *BackendConn) SendCheckMultiple(messageIDs []*string, readCHECKResponses
 	return checksSent, nil
 }
 
+// StreamCheckBatch bounds the work a rolling sender does before checking
+// for replies again. The command count and byte windows can limit it further.
+const StreamCheckBatch = 32
+
+// SendCheckBatch writes a burst for a single rolling MODE STREAM writer.
+// The caller reserves space in both the request and response queues. Only
+// flushed groups are registered. A write failure retires the connection.
+func (c *BackendConn) SendCheckBatch(ids []*string, requests chan *ReadRequest, job *CHTTJob, demux *ResponseDemuxer) (int, error) {
+	if len(ids) == 0 || len(ids) > StreamCheckBatch || len(ids) > cap(requests)-len(requests) {
+		return 0, fmt.Errorf("CHECK batch of %d exceeds available window or is empty", len(ids))
+	}
+	for _, id := range ids {
+		if id == nil {
+			return 0, fmt.Errorf("CHECK: %w", ErrInvalidCommandArg)
+		}
+		if err := validMessageIDArg(*id); err != nil {
+			return 0, fmt.Errorf("CHECK: %w", err)
+		}
+	}
+	c.mux.Lock()
+	defer c.mux.Unlock()
+	if !c.IsConnected() || c.ModeReader {
+		return 0, fmt.Errorf("CHECK requires a connected non-reader socket")
+	}
+	c.lastUsed = time.Now()
+	tc := c.TextConn
+	var commands [StreamCheckBatch]uint
+	sent := 0
+	for i, id := range ids {
+		// Preserve the textproto request/response sequence used by TAKETHIS.
+		cmd := tc.Next()
+		commands[i] = cmd
+		tc.StartRequest(cmd)
+		// bufio.Writer retains the first error until Flush.
+		tc.W.WriteString("CHECK ")
+		tc.W.WriteString(*id)
+		tc.W.WriteString("\r\n")
+		tc.EndRequest(cmd)
+		if i+1 < len(ids) && tc.W.Available() >= len(*ids[i+1])+len("CHECK \r\n") {
+			continue
+		}
+		if err := tc.W.Flush(); err != nil {
+			return sent, fmt.Errorf("flush CHECK batch: %w", err)
+		}
+		for j := sent; j <= i; j++ {
+			demux.RegisterCommand(commands[j], TYPE_CHECK)
+			requests <- GetReadRequest(commands[j], job, ids[j], j+1, len(ids))
+		}
+		job.Mux.Lock()
+		job.CheckSentCount += uint64(i + 1 - sent)
+		job.Mux.Unlock()
+		sent = i + 1
+	}
+	return sent, nil
+}
+
 // transferHeaders builds the header lines of an article for an outbound
 // transfer (TAKETHIS and IHAVE): relay the stored header block where it is
 // complete (RFC 5537 §3.6), rebuild it with ReconstructHeaders where it is

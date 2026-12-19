@@ -71,23 +71,51 @@ func (pf *peerFeed) sendWindow(t *streamTransport, owner batchOwner, first Outgo
 	var wanted []string
 	var used int64
 	checks, takes, waiting, refused := 0, 0, 0, 0
+	// Keep replies aligned with their articles until stats and the queue
+	// have consumed them. Never wait for another reply to fill a batch.
+	var out [nntp.StreamCheckBatch]Outgoing
+	var results [nntp.StreamCheckBatch]Result
+	var retries map[string]int
+	count, offered := 0, 0
+	flush := func(ok bool) {
+		if count == 0 {
+			return
+		}
+		pf.settleRun(owner, out[:count], results[:count], offered, ok, retries, cs)
+		clear(out[:count])
+		clear(results[:count])
+		clear(retries)
+		count, offered = 0, 0
+		if ok {
+			pf.setDown(false)
+		}
+	}
 	settle := func(r Result, ok bool) {
 		f := pending[r.MessageID]
 		delete(pending, r.MessageID)
 		used -= int64(f.out.wireSize())
-		var retries map[string]int
-		if f.attempts != 0 {
-			retries = map[string]int{r.MessageID: f.attempts}
+		if f.attempts != 0 && r.Outcome == OutcomeDefer {
+			if retries == nil {
+				retries = make(map[string]int)
+			}
+			retries[r.MessageID] = f.attempts
 		}
-		pf.settleRun(owner, []Outgoing{f.out}, []Result{r}, f.offered, ok, retries, cs)
+		out[count], results[count] = f.out, r
+		offered += f.offered
+		count++
+		if count == len(results) {
+			flush(ok)
+		}
 	}
 	defer func() {
+		flush(true)
 		logLaxWaiting(t.peerName, waiting)
 		logLaxRefused(t.peerName, refused)
 		if err != nil {
 			for id := range pending {
 				settle(Result{MessageID: id, Outcome: OutcomeDefer, Err: err.Error()}, false)
 			}
+			flush(false)
 		}
 	}()
 	sendTake := func(id string) error {
@@ -110,20 +138,40 @@ func (pf *peerFeed) sendWindow(t *streamTransport, owner batchOwner, first Outgo
 		return nil
 	}
 	start := func(f flight) error {
-		id := f.out.Article.MessageID
-		pending[id] = f
-		used += int64(f.out.wireSize())
-		if !sendableMessageID(id) {
-			settle(unsendableResult(id, &waiting), true)
+		var ids [nntp.StreamCheckBatch]*string
+		n := 0
+		for {
+			id := f.out.Article.MessageID
+			pending[id] = f
+			used += int64(f.out.wireSize())
+			if !sendableMessageID(id) {
+				settle(unsendableResult(id, &waiting), true)
+				break
+			}
+			if cfg.Direct {
+				return sendTake(id)
+			}
+			ids[n] = &f.out.Article.MessageID
+			n++
+			if n == len(ids) || checks+n == cfg.Checks || used >= cfg.Bytes {
+				break
+			}
+			next, ok := w.claimNext(owner.peer, pf.s.now(), cfg.Bytes-used)
+			if !ok {
+				break
+			}
+			f = next
+		}
+		if n == 0 {
 			return nil
 		}
-		if cfg.Direct {
-			return sendTake(id)
+		sent, e := t.conn.SendCheckBatch(ids[:n], t.rrCheck, t.job, t.demux)
+		for _, id := range ids[:sent] {
+			f := pending[*id]
+			f.offered = 1
+			pending[*id] = f
 		}
-		n, e := t.conn.SendCheckMultiple([]*string{&f.out.Article.MessageID}, t.rrCheck, t.job, t.demux)
-		f.offered = int(n)
-		pending[id] = f
-		checks++
+		checks += sent
 		return e
 	}
 	if e := start(flight{out: first, attempts: attempts}); e != nil {
@@ -134,15 +182,19 @@ func (pf *peerFeed) sendWindow(t *streamTransport, owner batchOwner, first Outgo
 		if pf.stopping() {
 			return errStopping
 		}
-		select {
-		case <-t.errChan:
-			common.SignalErrChan(t.errChan)
-			return errConnLost
-		default:
-		}
 		var wake <-chan struct{}
 		// Handle buffered responses before writing more, including a peer's 400.
 		if len(checkReplies) == 0 && len(takeReplies) == 0 {
+			flush(true)
+			select {
+			case <-t.errChan:
+				common.SignalErrChan(t.errChan)
+				if len(checkReplies)+len(takeReplies) > 0 {
+					continue
+				}
+				return errConnLost
+			default:
+			}
 			if len(wanted) > 0 && takes < cfg.Takes {
 				id := wanted[0]
 				wanted = wanted[1:]
@@ -170,6 +222,9 @@ func (pf *peerFeed) sendWindow(t *streamTransport, owner batchOwner, first Outgo
 			continue
 		case <-t.errChan:
 			common.SignalErrChan(t.errChan)
+			if len(checkReplies)+len(takeReplies) > 0 {
+				continue
+			}
 			return errConnLost
 		case rd = <-checkReplies:
 			rr = <-t.rrCheck
@@ -206,7 +261,6 @@ func (pf *peerFeed) sendWindow(t *streamTransport, owner batchOwner, first Outgo
 			return denied(code, fmt.Errorf("feed: peer %s answered %d for %s", t.peerName, code, id))
 		}
 		settle(r, true)
-		pf.setDown(false)
 	}
 	return nil
 }

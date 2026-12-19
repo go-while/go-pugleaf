@@ -59,10 +59,17 @@ options to the pure transit command.
 ```
 
 The connection has one writer and a separate reply reader. A positive
-TAKETHIS window enables rolling delivery. Each CHECK reserves space for the
-article until a final reply. A 238 moves it to the wanted list, still using
-a CHECK slot until transmission. Sending the body transfers the slot to
-the TAKETHIS window. Each final reply frees its slot and byte reservation.
+TAKETHIS window enables rolling delivery. The writer groups up to 32 ready
+CHECKs in one flush, splitting earlier when the output buffer, CHECK window
+or byte budget fills. It sends a partial group immediately if no more articles
+are ready. The sender settles up to 32 available final replies together and
+flushes the results before waiting for more work. Neither operation has a
+batch timer.
+
+Each CHECK reserves space for the article until a final reply. A 238 moves it
+to the wanted list, still using a CHECK slot until transmission. Sending the
+body transfers the slot to the TAKETHIS window. Each final reply frees its
+slot and byte reservation.
 A failed connection puts unfinished deliveries back on the queue for retry.
 IHAVE and standby delivery of a primary's backlog keep their existing protocol.
 

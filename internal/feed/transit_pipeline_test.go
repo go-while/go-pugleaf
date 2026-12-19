@@ -219,3 +219,50 @@ func TestTransitRollingLimits(t *testing.T) {
 		}
 	}
 }
+
+// A burst can end in a disconnect while completed replies are still in
+// the demuxer's channel. Keep the acknowledged prefix, retry only the rest.
+func TestTransitRollingCheckDisconnect(t *testing.T) {
+	ids := []string{"<a@invalid>", "<b@invalid>", "<c@invalid>", "<d@invalid>"}
+	srv := fakeserver.New(t, fakeserver.Options{Handler: func(conn *fakeserver.Conn) {
+		if l, e := conn.ReadLine(); e != nil || l != "MODE STREAM" {
+			t.Errorf("mode %q %v", l, e)
+			return
+		}
+		if err := conn.WriteLines("203 streaming"); err != nil {
+			t.Error(err)
+			return
+		}
+		for _, id := range ids {
+			if l, e := conn.ReadLine(); e != nil || l != "CHECK "+id {
+				t.Errorf("got %q %v", l, e)
+				return
+			}
+		}
+		if err := conn.WriteLines("438 "+ids[0], "438 "+ids[1], "431 "+ids[2]); err != nil {
+			t.Error(err)
+		}
+	}})
+	s, q := rollingSender(t, srv, TransitPipeline{Checks: 4, Takes: 1, Bytes: 1 << 20}, ids...)
+	testkit.WaitFor(t, sndWait, "retry only deferred and unanswered IDs", func() bool {
+		q.mu.RLock()
+		defer q.mu.RUnlock()
+		p := q.peers[1]
+		p.mu.Lock()
+		defer p.mu.Unlock()
+		if len(p.pending) != 2 {
+			return false
+		}
+		for _, id := range ids[2:] {
+			if row := p.pending[id]; row == nil || row.owner != nil || row.item.Attempts != 1 {
+				return false
+			}
+		}
+		return true
+	})
+	s.Stop()
+	stats, _ := q.ReadStats()
+	if v := stats[1]; v.Refused != 2 || v.Deferred != 2 || v.Offered != 4 {
+		t.Fatalf("stats %+v", v)
+	}
+}
