@@ -73,7 +73,7 @@ func main() {
 	flag.DurationVar(&idleTimeout, "idletimeout", nntp.DefaultNNTPcliconnTimeout, "close a client connection after this long without a command (RFC 3977: at least 3m)")
 	flag.DurationVar(&articleDelay, "articledelay", nntp.DefaultArticleCmdDelay, "delay before each ARTICLE/HEAD/BODY/STAT reply")
 	flag.DurationVar(&groupDelay, "groupdelay", nntp.DefaultGroupCmdDelay, "delay before each GROUP reply")
-	flag.DurationVar(&errorDelay, "errordelay", nntp.DefaultErrorDelay, "delay before each error reply (412/420/423/430/481/482/500/501)")
+	flag.DurationVar(&errorDelay, "errordelay", nntp.DefaultErrorDelay, "delay before error replies (412/420/423/430/481/482/500/501), AUTHINFO only in pure transit")
 	flag.StringVar(&plaintextAuth, "plaintextauth", "accept", "AUTHINFO on connections without TLS: accept (not advertised), advertise or refuse (483)")
 	flag.BoolVar(&readAuth, "readauth", false, "require AUTHINFO before reader commands (GROUP, ARTICLE, XOVER, ...)")
 	flag.BoolVar(&enforceUserMaxConns, "enforce-user-maxconns", false, "limit authenticated connections per NNTP user to its maxconns value")

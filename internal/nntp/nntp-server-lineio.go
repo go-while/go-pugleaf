@@ -178,14 +178,17 @@ func (c *ClientConnection) readArticleBlock(maxBytes int64) (headLines, bodyLine
 	return c.readBlock(maxBytes, nil)
 }
 
-// A pure relay retains one normalized wire buffer. Other intake paths
-// continue to receive separate, unstuffed body lines.
+// A pure relay retains one normalized wire buffer and uses the fetcher's
+// ARTICLE line limit. Other paths keep the lower cap on separate line strings.
 func (c *ClientConnection) readBlock(maxBytes int64, wire **models.TransitBody) (headLines, bodyLines []string, err error) {
+	const maxHead = 1024
+	maxLines := 16384
 	if c.server == nil || !c.server.PureTransit {
 		wire = nil
+	} else if wire != nil {
+		maxLines = MaxReadLinesArticle
 	}
 	var packed *models.TransitBody
-	const maxHead, maxLines = 1024, 16384
 	if maxBytes <= 0 {
 		maxBytes = DefaultMaxArticleBytes
 	}

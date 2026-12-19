@@ -14,6 +14,14 @@ This boot option is off by default. It requires the outgoing feed and overrides
 services stopped on this node. There is no migration or replay of an existing
 reader queue. Starting without the flag restores the normal storage path.
 
+Feed errors are answered immediately so a bad article cannot stall later
+commands in the pipeline. Only AUTHINFO errors retain the `-errordelay` delay.
+
+Pure-transit IHAVE and TAKETHIS accept up to 262,144 lines per article,
+matching the fetcher's ARTICLE limit. This includes up to 1,024 header lines,
+the blank separator and the body. The terminating dot is excluded. The
+configured byte limits still apply independently.
+
 ## Delivery and loss
 
 The relay checks incoming IHAVE and TAKETHIS articles against the usual peer,

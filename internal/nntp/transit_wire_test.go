@@ -4,11 +4,40 @@ import (
 	"bufio"
 	"bytes"
 	"io"
+	"net/textproto"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/go-while/go-pugleaf/internal/models"
 )
+
+func TestTransitErrorDelay(t *testing.T) {
+	for _, pure := range []bool{false, true} {
+		reg, _ := hPeerIP("")
+		hs := newTestServer(t, hServerOpts{Proc: &hFakeProcessor{}, Peers: reg, PureTransit: pure, ErrorDelay: time.Millisecond})
+		c := hs.dial(t)
+		want := int64(1)
+		if pure {
+			want = 0
+		}
+		for _, tc := range []struct {
+			cmd    string
+			code   int
+			delays int64
+		}{
+			{"CHECK", 501, want},
+			{"MODE STREAM", 203, 0},
+			{"AUTHINFO", 501, 1},
+		} {
+			before := hs.S.ErrorDelayCount()
+			code, line := c.Cmd("%s", tc.cmd)
+			if got := hs.S.ErrorDelayCount() - before; code != tc.code || got != tc.delays {
+				t.Errorf("pure=%t %s: got %d %q and %d delays, want %d and %d", pure, tc.cmd, code, line, got, tc.code, tc.delays)
+			}
+		}
+	}
+}
 
 func TestTransitWireBody(t *testing.T) {
 	for body, want := range map[string]string{
@@ -91,6 +120,43 @@ func TestTransitPackedInput(t *testing.T) {
 	check(first, "..one\r\n\r\nlast\r\n", 3, 14)
 	if line, err := c.readCommandLine(); err != nil || line != "NEXT" {
 		t.Fatalf("next command %q %v", line, err)
+	}
+}
+
+func TestTransitArticleLineLimit(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		pure        bool
+		head, total int
+		wantErr     error
+	}{
+		{"transit at limit", true, 1, MaxReadLinesArticle, nil},
+		{"transit over limit", true, 1, MaxReadLinesArticle + 1, ErrArticleTooLarge},
+		{"too many headers", true, 1025, 1027, ErrArticleTooLarge},
+		{"ordinary at limit", false, 1, 16384, nil},
+		{"ordinary over limit", false, 1, 16385, ErrArticleTooLarge},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// The blank separator counts toward the article limit, the final dot does not.
+			n := tc.total - tc.head - 1
+			input := strings.Repeat("X: a\r\n", tc.head) + "\r\n" + strings.Repeat("x\r\n", n) + ".\r\nNEXT\r\n"
+			c := &ClientConnection{server: &NNTPServer{PureTransit: tc.pure}, textConn: new(textproto.Conn)}
+			c.textConn.R = bufio.NewReader(strings.NewReader(input))
+			var wire *models.TransitBody
+			_, body, err := c.readBlock(1<<20, &wire)
+			if err != tc.wantErr {
+				t.Fatalf("readBlock: got %v, want %v", err, tc.wantErr)
+			}
+			if err == nil && tc.pure && (wire == nil || wire.Lines() != n) {
+				t.Fatalf("expected %d packed body lines", n)
+			}
+			if err == nil && !tc.pure && len(body) != n {
+				t.Fatalf("got %d body lines, want %d", len(body), n)
+			}
+			if line, err := c.readCommandLine(); err != nil || line != "NEXT" {
+				t.Fatalf("next command %q, err=%v", line, err)
+			}
+		})
 	}
 }
 
