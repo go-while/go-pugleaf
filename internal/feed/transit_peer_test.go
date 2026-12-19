@@ -28,7 +28,8 @@ func TestTransitIndependentPeerSettlement(t *testing.T) {
 	}
 	// Keep the index and first peer busy. Neither is needed to settle
 	// the second delivery while the first still holds a reference.
-	q.mu.Lock()
+	shard := q.shard(id)
+	shard.mu.Lock()
 	first.peer.mu.Lock()
 	done := make(chan bool, 1)
 	go func() {
@@ -48,7 +49,7 @@ func TestTransitIndependentPeerSettlement(t *testing.T) {
 		t.Error("second peer blocked by unrelated lock")
 	}
 	first.peer.mu.Unlock()
-	q.mu.Unlock()
+	shard.mu.Unlock()
 	later := qEpoch.Add(2 * time.Minute)
 	if q.Check(id, later) != ErrTransitDuplicate || b.RetainedBytes() == 0 {
 		t.Fatal("live article lost after history expiry")
@@ -89,8 +90,10 @@ func TestTransitSimultaneousSettlementAndDrop(t *testing.T) {
 			t.Fatalf("peer %d: total=%v peer=%v", peer, all, p)
 		}
 	}
-	if len(q.articles) != 0 {
-		t.Fatal("retained deliveries")
+	for i := range q.shards {
+		if len(q.shards[i].articles) != 0 {
+			t.Fatal("retained deliveries")
+		}
 	}
 }
 
@@ -149,5 +152,110 @@ func BenchmarkTransitBusyPeer(b *testing.B) {
 				}
 			}
 		})
+	}
+}
+
+// A stalled index must not serialize another ID, including its final
+// delivery. Hold the lock throughout the other ID's entire lifetime.
+func TestTransitIndependentIndexes(t *testing.T) {
+	limit := TransitLimit{2, 1 << 20}
+	q := NewTransitMemory(limit, limit, time.Minute, 10)
+	const id = "<other@test.invalid>"
+	locked := &q.shards[0]
+	if q.shard(id) == locked {
+		locked = &q.shards[1]
+	}
+	locked.mu.Lock()
+	defer locked.mu.Unlock()
+	done := make(chan error, 1)
+	go func() {
+		if err := q.Offer(sndArticle(id, "test.one"), transitItems(id, 1), qEpoch); err != nil {
+			done <- err
+			return
+		}
+		later := qEpoch.Add(2 * time.Minute)
+		if q.Check(id, later) != ErrTransitDuplicate {
+			done <- fmt.Errorf("forgot active article")
+			return
+		}
+		w := &transitWorker{q: q}
+		w.Claim(1, 1, later, 0)
+		w.Done(1, []string{id})
+		done <- q.Check(id, later)
+	}()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(sndWait):
+		t.Fatal("unrelated index blocked delivery")
+	}
+}
+
+func TestTransitSharedIDLimit(t *testing.T) {
+	limit := TransitLimit{1, 1 << 20}
+	q := NewTransitMemory(limit, limit, time.Minute, 1)
+	const a = "<one@test.invalid>"
+	b := "<two@test.invalid>"
+	for q.shard(a) == q.shard(b) {
+		b = "x" + b
+	}
+	q.RememberReject(a, qEpoch)
+	if q.Check(b, qEpoch) != ErrTransitFull {
+		t.Fatal("shards exceeded shared ID limit")
+	}
+	if err := q.Offer(sndArticle(b, "test.one"), nil, qEpoch.Add(time.Minute)); err != nil {
+		t.Fatal("expired ID in another shard blocked admission", err)
+	}
+	if q.Check(b, qEpoch.Add(time.Minute)) != ErrTransitDuplicate {
+		t.Fatal("lost replacement ID")
+	}
+}
+
+func TestTransitConcurrentAdmission(t *testing.T) {
+	const count = 32
+	limit := TransitLimit{count, 1 << 20}
+	for _, ids := range []int{count, 4 * count} {
+		q := NewTransitMemory(limit, TransitLimit{4 * count, 1 << 20}, time.Minute, ids)
+		start := make(chan struct{})
+		results := make(chan error, 4*count)
+		for i := range 4 * count {
+			go func() {
+				id := fmt.Sprintf("<%d@test.invalid>", i/2)
+				peers := []int64{1, 2, 2}
+				if i%2 != 0 {
+					peers = []int64{2, 2, 1}
+				}
+				<-start
+				results <- q.Offer(sndArticle(id, "test.one"), transitItems(id, peers...), qEpoch)
+			}()
+		}
+		close(start)
+		accepted, duplicates := 0, 0
+		for range 4 * count {
+			select {
+			case err := <-results:
+				switch err {
+				case nil:
+					accepted++
+				case ErrTransitDuplicate:
+					duplicates++
+				case ErrTransitFull:
+				default:
+					t.Fatal(err)
+				}
+			case <-time.After(sndWait):
+				t.Fatal("opposite peer orders blocked admission")
+			}
+		}
+		if accepted != count || duplicates != count || q.ids.Load() != count {
+			t.Fatalf("accepted=%d duplicates=%d history=%d", accepted, duplicates, q.ids.Load())
+		}
+		for _, peer := range []int64{1, 2} {
+			if all, p := q.Usage(peer); all.Articles != count || p != all {
+				t.Fatalf("partial fanout to %d: %+v %+v", peer, all, p)
+			}
+		}
 	}
 }

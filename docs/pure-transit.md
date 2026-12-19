@@ -95,6 +95,11 @@ a peer needs CHECK or rejects significant traffic.
 | `-transit-direct` | false | Skip CHECK on primary rolling streams |
 | `-transit-drain` | 30s | Graceful drain time before sender shutdown |
 
+The relay hashes each Message-ID to one of 64 in-memory shards. The recent
+ID and any active article share a shard so concurrent offers for the same ID
+cannot both succeed. All shards share the configured limits. When the history
+fills, expired entries on other shards can free space for a new ID.
+
 Pending deliveries suppress duplicate IDs even past the window. Size the ID
 limit for the peak number of distinct IDs in the window. For text feeds, the
 count limits may bind first. For binary feeds, provision bytes for the expected

@@ -1,8 +1,11 @@
 package feed
 
 import (
+	"cmp"
 	"container/heap"
 	"errors"
+	"hash/maphash"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -130,107 +133,191 @@ func (row *transitDelivery) outgoing() Outgoing {
 
 type transitID struct {
 	id string
-	at time.Duration // monotonic offset from the queue's first live ID
+	at time.Duration // monotonic offset from the shard's first live ID
 }
 
-// TransitMemory.mu protects admission, ID history and total usage. Only
-// admission locks multiple peers, always under mu. A worker never takes
-// mu while holding a peer lock. Registry writes take both mu and peersMu,
-// so workers can look up a peer under peersMu alone.
+// A Message-ID and its active article always live under the same lock.
+// Each shard owns its expiry FIFO. Capacity is shared across all shards.
+type transitShard struct {
+	mu       sync.Mutex
+	articles map[string]*transitArticle
+	seen     map[string]struct{}
+	expiry   [][]transitID
+	origin   time.Time
+}
+
+// Offers share the registry lock and take one shard, then destination locks
+// in peer ID order. DropPeer has exclusive registry access. Workers release
+// the peer lock before final removal. Accounting never takes another lock.
 type TransitMemory struct {
-	mu                   sync.Mutex
+	seed      maphash.Seed
+	shards    [64]transitShard
+	window    time.Duration
+	maxIDs    int64
+	ids       atomic.Int64
+	nextPrune atomic.Pointer[time.Time]
+
+	mu       sync.RWMutex
+	peers    map[int64]*transitPeer
+	stats    map[int64]Stats
+	wake     map[int64]chan struct{}
+	draining atomic.Bool
+
+	accounting           sync.Mutex
 	total, perPeer, used TransitLimit
-	articles             map[string]*transitArticle
-	peersMu              sync.RWMutex
-	peers                map[int64]*transitPeer
-	stats                map[int64]Stats
-	window               time.Duration
-	maxIDs               int
-	seen                 map[string]struct{}
-	expiry               [][]transitID
-	origin               time.Time
-	draining             bool
-	wake                 map[int64]chan struct{}
+	latest               time.Time
+	full                 atomic.Bool
 }
 
 func NewTransitMemory(total, perPeer TransitLimit, window time.Duration, maxIDs int) *TransitMemory {
-	return &TransitMemory{wake: make(map[int64]chan struct{}), total: total, perPeer: perPeer, window: window, maxIDs: maxIDs,
-		articles: make(map[string]*transitArticle), peers: make(map[int64]*transitPeer),
-		stats: make(map[int64]Stats), seen: make(map[string]struct{})}
+	q := &TransitMemory{wake: make(map[int64]chan struct{}), total: total, perPeer: perPeer, window: window, maxIDs: int64(maxIDs),
+		seed: maphash.MakeSeed(), peers: make(map[int64]*transitPeer), stats: make(map[int64]Stats)}
+	for i := range q.shards {
+		s := &q.shards[i]
+		s.articles = make(map[string]*transitArticle)
+		s.seen = make(map[string]struct{})
+	}
+	return q
 }
 
-func (q *TransitMemory) expire(now time.Time) {
-	if len(q.expiry) == 0 {
+func (q *TransitMemory) shard(id string) *transitShard {
+	return &q.shards[maphash.String(q.seed, id)%uint64(len(q.shards))]
+}
+
+// Only a full history needs to reclaim space from other shards before
+// admitting a new ID. Cache the earliest expiry to avoid a scan per CHECK
+// while an overloaded relay is refusing traffic.
+func (q *TransitMemory) reclaim(now time.Time) {
+	if q.ids.Load() < q.maxIDs {
 		return
 	}
-	elapsed := now.Sub(q.origin)
+	if at := q.nextPrune.Load(); at == nil || !now.Before(*at) {
+		q.Prune(now)
+	}
+}
+
+func (s *transitShard) expire(q *TransitMemory, now time.Time) {
+	if len(s.expiry) == 0 {
+		return
+	}
+	elapsed := now.Sub(s.origin)
 	if elapsed < q.window {
 		return
 	}
 	cutoff := elapsed - q.window
-	for len(q.expiry) > 0 {
-		block := q.expiry[0]
+	before := len(s.seen)
+	for len(s.expiry) > 0 {
+		block := s.expiry[0]
 		if block[0].at > cutoff {
-			return
+			break
 		}
-		delete(q.seen, block[0].id)
+		delete(s.seen, block[0].id)
 		block[0] = transitID{}
 		if len(block) == 1 {
-			q.expiry[0] = nil
-			q.expiry = q.expiry[1:]
+			s.expiry[0] = nil
+			s.expiry = s.expiry[1:]
 		} else {
-			q.expiry[0] = block[1:]
+			s.expiry[0] = block[1:]
 		}
+	}
+	if removed := before - len(s.seen); removed != 0 {
+		q.ids.Add(-int64(removed))
 	}
 }
 
-func (q *TransitMemory) remember(id string, now time.Time) {
-	// One time.Time per queue rather than one per entry. Sub retains
+func (s *transitShard) remember(q *TransitMemory, id string, now time.Time) {
+	// One time.Time per shard rather than one per entry. Sub retains
 	// the monotonic clock when available, even across wall clock changes.
-	if len(q.expiry) == 0 {
-		q.origin = now
+	if len(s.expiry) == 0 {
+		s.origin = now
 	}
-	at := now.Sub(q.origin)
+	at := now.Sub(s.origin)
 	// Connections can take their timestamps in a different order than
 	// they acquire the lock. Keep the FIFO sorted across concurrent offers.
 	var tail []transitID
-	if n := len(q.expiry); n > 0 {
-		tail = q.expiry[n-1]
+	if n := len(s.expiry); n > 0 {
+		tail = s.expiry[n-1]
 		at = max(at, tail[len(tail)-1].at)
 	}
 	// Grow in blocks so an append never copies millions of live IDs
-	// while every sender and intake connection waits for the lock.
+	// while other connections wait for this shard.
 	if len(tail) == cap(tail) {
-		tail = make([]transitID, 0, min(512, q.maxIDs))
-		q.expiry = append(q.expiry, tail)
+		tail = make([]transitID, 0, min(512, int(q.maxIDs)))
+		s.expiry = append(s.expiry, tail)
 	}
 	// A trimmed ID can share storage with an entire rejected header.
 	id = strings.Clone(id)
-	q.seen[id] = struct{}{}
-	q.expiry[len(q.expiry)-1] = append(tail, transitID{id, at})
+	s.seen[id] = struct{}{}
+	s.expiry[len(s.expiry)-1] = append(tail, transitID{id, at})
+}
+
+func (s *transitShard) known(id string) bool {
+	_, seen := s.seen[id]
+	return seen || s.articles[id] != nil
+}
+
+// Keep exact shared limits without partitioning spare capacity. The high
+// water mark preserves the window for callers arriving out of timestamp order.
+func (q *TransitMemory) reserve(now time.Time, payload bool, size int64) (time.Time, bool) {
+	q.accounting.Lock()
+	defer q.accounting.Unlock()
+	if q.ids.Load() >= q.maxIDs || payload && !q.used.fits(q.total, size) {
+		return now, false
+	}
+	if payload {
+		q.used.Articles++
+		q.used.Bytes += size
+		q.full.Store(!q.used.fits(q.total, 1))
+	}
+	if q.ids.Add(1) == 1 || now.After(q.latest) {
+		q.latest = now
+	}
+	return q.latest, true
 }
 
 // Check includes queued IDs even after the deduplication window expires.
 func (q *TransitMemory) Check(id string, now time.Time) error {
-	q.mu.Lock()
-	defer q.mu.Unlock()
-	q.expire(now)
-	if _, seen := q.seen[id]; q.articles[id] != nil || seen {
+	q.reclaim(now)
+	s := q.shard(id)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.expire(q, now)
+	if s.known(id) {
 		return ErrTransitDuplicate
 	}
-	if q.draining || len(q.seen) >= q.maxIDs || !q.used.fits(q.total, 1) {
+	if q.draining.Load() || q.ids.Load() >= q.maxIDs || q.full.Load() {
 		return ErrTransitFull
 	}
 	return nil
 }
 
 func (q *TransitMemory) RememberReject(id string, now time.Time) {
-	q.mu.Lock()
-	defer q.mu.Unlock()
-	q.expire(now)
-	if _, seen := q.seen[id]; len(q.seen) < q.maxIDs && q.articles[id] == nil && !seen {
-		q.remember(id, now)
+	q.reclaim(now)
+	q.mu.RLock()
+	defer q.mu.RUnlock()
+	s := q.shard(id)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.expire(q, now)
+	if !s.known(id) {
+		if at, ok := q.reserve(now, false, 0); ok {
+			s.remember(q, id, at)
+		}
 	}
+}
+
+// Only the first admission to a new destination needs a registry write.
+// Recheck the map under the write lock in case another offer won the race.
+func (q *TransitMemory) lockPeers(items []Item) bool {
+	q.mu.RLock()
+	for _, it := range items {
+		if q.peers[it.PeerID] == nil {
+			q.mu.RUnlock()
+			q.mu.Lock()
+			return true
+		}
+	}
+	return false
 }
 
 // Offer takes a validated article and the rows from Enqueuer.Select. It
@@ -240,23 +327,29 @@ func (q *TransitMemory) RememberReject(id string, now time.Time) {
 func (q *TransitMemory) Offer(a *models.Article, items []Item, now time.Time) error {
 	id := a.MessageID
 	size := int64(len(a.HeadersJSON)) + int64(len(a.BodyText)) + int64(a.TransitBody.RetainedBytes())
-	q.mu.Lock()
-	defer q.mu.Unlock()
-	q.expire(now)
-	if _, seen := q.seen[id]; q.articles[id] != nil || seen {
+	q.reclaim(now)
+	byPeer := func(a, b Item) int { return cmp.Compare(a.PeerID, b.PeerID) }
+	if len(items) > 1 && !slices.IsSortedFunc(items, byPeer) {
+		items = slices.Clone(items)
+		slices.SortStableFunc(items, byPeer)
+	}
+	if q.lockPeers(items) {
+		defer q.mu.Unlock()
+	} else {
+		defer q.mu.RUnlock()
+	}
+	s := q.shard(id)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.expire(q, now)
+	if s.known(id) {
 		return ErrTransitDuplicate
 	}
-	if q.draining || len(q.seen) >= q.maxIDs || len(items) > 0 && !q.used.fits(q.total, size) {
+	if q.draining.Load() {
 		return ErrTransitFull
 	}
-	// Admission is serialized, so peer locks need no sorting. Collapse
-	// duplicate destinations before locking to avoid taking a lock twice.
 	var local [4]*transitPeer
 	peers := local[:0]
-	var selected map[int64]bool
-	if len(items) > 1 {
-		selected = make(map[int64]bool, len(items))
-	}
 	defer func() {
 		for _, p := range peers {
 			if p != nil {
@@ -265,13 +358,10 @@ func (q *TransitMemory) Offer(a *models.Article, items []Item, now time.Time) er
 		}
 	}()
 	var refs int64
-	for _, it := range items {
-		if selected != nil {
-			if selected[it.PeerID] {
-				peers = append(peers, nil)
-				continue
-			}
-			selected[it.PeerID] = true
+	for i, it := range items {
+		if i > 0 && items[i-1].PeerID == it.PeerID {
+			peers = append(peers, nil)
+			continue
 		}
 		p := q.peers[it.PeerID]
 		if p == nil {
@@ -284,7 +374,11 @@ func (q *TransitMemory) Offer(a *models.Article, items []Item, now time.Time) er
 		}
 		refs++
 	}
-	q.remember(id, now)
+	at, ok := q.reserve(now, len(items) != 0, size)
+	if !ok {
+		return ErrTransitFull
+	}
+	s.remember(q, id, at)
 	if len(items) == 0 {
 		return nil
 	}
@@ -293,18 +387,14 @@ func (q *TransitMemory) Offer(a *models.Article, items []Item, now time.Time) er
 		Bytes: a.Bytes, Lines: a.Lines, ImportedAt: now, DateSent: a.DateSent, DateString: a.DateString,
 	}}
 	stored.refs.Store(refs)
-	q.articles[id] = stored
-	q.used.Articles++
-	q.used.Bytes += size
+	s.articles[id] = stored
 	for i, it := range items {
 		p := peers[i]
 		if p == nil {
 			continue
 		}
 		if q.peers[p.id] == nil {
-			q.peersMu.Lock()
 			q.peers[p.id] = p
-			q.peersMu.Unlock()
 		}
 		row := &transitDelivery{item: it, article: stored}
 		p.pending[id] = row
@@ -322,19 +412,22 @@ func (q *TransitMemory) Offer(a *models.Article, items []Item, now time.Time) er
 }
 
 func (q *TransitMemory) Usage(peer int64) (TransitLimit, TransitLimit) {
-	q.mu.Lock()
-	defer q.mu.Unlock()
+	q.mu.RLock()
+	defer q.mu.RUnlock()
+	var usage TransitLimit
 	if p := q.peers[peer]; p != nil {
 		p.mu.Lock()
 		defer p.mu.Unlock()
-		return q.used, p.usage
+		usage = p.usage
 	}
-	return q.used, TransitLimit{}
+	q.accounting.Lock()
+	defer q.accounting.Unlock()
+	return q.used, usage
 }
 
 func (q *TransitMemory) Drain() {
 	q.mu.Lock()
-	q.draining = true
+	q.draining.Store(true)
 	q.mu.Unlock()
 }
 
@@ -387,9 +480,9 @@ func (w *transitWorker) releaseHeld() {
 }
 
 func (w *transitWorker) claim(peer int64, max int, now time.Time, standby bool) []Item {
-	w.q.peersMu.RLock()
+	w.q.mu.RLock()
 	p := w.q.peers[peer]
-	w.q.peersMu.RUnlock()
+	w.q.mu.RUnlock()
 	if p != w.peer {
 		w.abandon()
 		w.peer = p
@@ -413,14 +506,15 @@ func (w *transitWorker) claim(peer int64, max int, now time.Time, standby bool) 
 // The sender only reads these snapshots. A batch in flight keeps its
 // references alive even if another worker settles the final delivery.
 func (q *TransitMemory) GetArticlesByIDs(_ *string, ids []*string) ([]*models.Article, error) {
-	q.mu.Lock()
-	defer q.mu.Unlock()
 	out := make([]*models.Article, 0, len(ids))
 	for _, id := range ids {
-		if a := q.articles[*id]; a != nil {
+		s := q.shard(*id)
+		s.mu.Lock()
+		if a := s.articles[*id]; a != nil {
 			a.escaped = true
 			out = append(out, &a.article)
 		}
+		s.mu.Unlock()
 	}
 	return out, nil
 }
@@ -445,12 +539,19 @@ func (w *transitWorker) loadBatch(items []Item) (out []Outgoing, gone []string) 
 	return out, gone
 }
 
-// forget runs under q.mu after the final delivery relinquished the body.
-// Until then the ID stays pinned even if its history window has expired.
+// The last reference keeps an expired ID pinned until removal under
+// its shard lock. No other lookup can borrow the buffer after deletion.
 func (q *TransitMemory) forget(a *transitArticle) {
-	delete(q.articles, a.article.MessageID)
+	id := a.article.MessageID
+	s := q.shard(id)
+	s.mu.Lock()
+	delete(s.articles, id)
+	q.accounting.Lock()
 	q.used.Articles--
 	q.used.Bytes -= a.size
+	q.full.Store(!q.used.fits(q.total, 1))
+	q.accounting.Unlock()
+	s.mu.Unlock()
 }
 
 func (w *transitWorker) Done(peer int64, ids []string) error {
@@ -471,14 +572,8 @@ func (w *transitWorker) Done(peer int64, ids []string) error {
 	}
 	p.mu.Unlock()
 	if len(w.final) > 0 {
-		w.q.mu.Lock()
 		for _, a := range w.final {
 			w.q.forget(a)
-		}
-		w.q.mu.Unlock()
-		// After removal no new snapshots can escape. Never clear a buffer
-		// borrowed by an external reader or an in-flight dropped peer.
-		for _, a := range w.final {
 			if !a.escaped && a.article.TransitBody != nil {
 				a.article.TransitBody.Recycle()
 			}
@@ -496,7 +591,10 @@ func (q *TransitMemory) DropPeer(peer int64) error {
 		p.mu.Lock()
 		for _, row := range p.pending {
 			if row.owner != nil {
+				s := q.shard(row.article.article.MessageID)
+				s.mu.Lock()
 				row.article.escaped = true
+				s.mu.Unlock()
 			}
 			if row.article.refs.Add(-1) == 0 {
 				q.forget(row.article)
@@ -505,9 +603,7 @@ func (q *TransitMemory) DropPeer(peer int64) error {
 		p.pending = nil
 		p.first, p.last = nil, nil
 		p.deferred, p.released = nil, nil
-		q.peersMu.Lock()
 		delete(q.peers, peer)
-		q.peersMu.Unlock()
 		p.mu.Unlock()
 	}
 	delete(q.stats, peer)
@@ -572,13 +668,36 @@ func (q *TransitMemory) ReadStats() (map[int64]Stats, error) {
 func (q *TransitMemory) Prune(now time.Time) error {
 	q.mu.Lock()
 	defer q.mu.Unlock()
-	q.expire(now)
+	var earliest time.Time
+	for i := range q.shards {
+		s := &q.shards[i]
+		s.mu.Lock()
+		s.expire(q, now)
+		if len(s.expiry) > 0 {
+			at := s.origin.Add(s.expiry[0][0].at).Add(q.window)
+			if earliest.IsZero() || at.Before(earliest) {
+				earliest = at
+			}
+		}
+		s.mu.Unlock()
+	}
+	if q.ids.Load() >= q.maxIDs {
+		q.nextPrune.Store(&earliest)
+	} else {
+		q.nextPrune.Store(nil)
+	}
 	return nil
 }
 
 // ready is obtained before Claim so an arrival between Claim and sleep
 // cannot be missed. One outstanding wakeup is enough for a batch.
 func (q *TransitMemory) ready(peer int64) <-chan struct{} {
+	q.mu.RLock()
+	ch := q.wake[peer]
+	q.mu.RUnlock()
+	if ch != nil {
+		return ch
+	}
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	if q.wake[peer] == nil {

@@ -215,19 +215,32 @@ func TestTransitIDBlocks(t *testing.T) {
 	if err := q.Prune(qEpoch.Add(time.Hour)); err != nil {
 		t.Fatal(err)
 	}
-	for i := range 1025 {
-		q.RememberReject(strconv.Itoa(i), qEpoch.Add(time.Hour+time.Duration(i)*time.Millisecond))
+	// Exercise three expiry blocks in a single shard, even with a random seed.
+	var ids []string
+	for i := 0; len(ids) < 1025; i++ {
+		id := strconv.Itoa(i)
+		if q.shard(id) != &q.shards[0] {
+			continue
+		}
+		q.RememberReject(id, qEpoch.Add(time.Hour+time.Duration(len(ids))*time.Millisecond))
+		ids = append(ids, id)
 	}
 	at := qEpoch.Add(time.Hour + time.Minute + 511*time.Millisecond)
-	if q.Check("511", at) != nil || q.Check("512", at) != ErrTransitDuplicate {
+	if q.Check(ids[511], at) != nil || q.Check(ids[512], at) != ErrTransitDuplicate {
 		t.Fatal("expiry across blocks")
 	}
 	q.RememberReject("again", at)
 	if q.Check("again", at) != ErrTransitDuplicate {
 		t.Fatal("append after expiry")
 	}
-	if err := q.Prune(at.Add(time.Minute)); err != nil || len(q.seen) != 0 || len(q.expiry) != 0 {
+	if err := q.Prune(at.Add(time.Minute)); err != nil || q.ids.Load() != 0 {
 		t.Fatal("failed to drain ID window")
+	}
+	for i := range q.shards {
+		s := &q.shards[i]
+		if len(s.seen) != 0 || len(s.expiry) != 0 {
+			t.Fatal("retained history")
+		}
 	}
 }
 
