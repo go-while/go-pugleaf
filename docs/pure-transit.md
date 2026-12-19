@@ -30,8 +30,10 @@ lookup can be reused for 30 seconds. Outgoing patterns and flags apply to the
 original Newsgroups list. Posting and reader service are disabled. An ARTICLE,
 HEAD, BODY or STAT lookup receives 430.
 
-The relay keeps the body in NNTP wire format. It normalizes line endings and
-leading dots during intake and checks line lengths and NUL bytes. All interested
+The relay keeps the body in NNTP wire format. Intake copies complete CRLF
+lines together from the bytes already buffered, without waiting to fill a
+batch. It handles partial lines, unusual line endings, unescaped leading dots
+and the final dot individually. It checks line lengths and NUL bytes. All interested
 peers share the immutable body chunks. On plain TCP, each sender can gather its
 rewritten headers, the chunks and the terminating dot in a single vectored
 write. TLS, compression and pending buffered output use the buffered writer.

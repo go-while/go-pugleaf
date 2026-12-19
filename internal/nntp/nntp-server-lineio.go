@@ -197,16 +197,34 @@ func (c *ClientConnection) readBlock(maxBytes int64, wire **models.TransitBody) 
 	tooLarge := false
 	inHeaders := true
 	headCount, lineCount := 0, 0
+	r := c.textConn.R
 
 	for {
-		if c.conn != nil && (wire == nil || c.textConn.R.Size() <= commandLineHardLimit) {
+		// Once the first body line is packed, copy runs of ordinary wire
+		// lines directly from the current socket buffer. Never read ahead
+		// to fill a batch. Let ReadSlice handle the next boundary below.
+		if packed != nil && !tooLarge && r.Size() > commandLineHardLimit {
+			// Conservatively count all buffered dots toward the byte
+			// limit until the scanner identifies the stuffed ones.
+			n := min(int64(r.Buffered()), maxBytes-(total-stuffing), drainLimit-total)
+			if n > 0 {
+				// Both operations stay within Buffered(), so neither needs I/O.
+				buf, _ := r.Peek(int(n))
+				used, lines, dots := packed.AppendWireBatch(buf, maxLines-lineCount)
+				_, _ = r.Discard(used)
+				total += int64(used)
+				stuffing += int64(dots)
+				lineCount += lines
+			}
+		}
+		if c.conn != nil && (wire == nil || r.Size() <= commandLineHardLimit) {
 			_ = c.conn.SetReadDeadline(time.Now().Add(c.ioTimeout()))
 		}
 		var raw, last []byte
 		long := false // the line spanned more than one buffer fill
 		first := true // the chunk that starts this line
 		for {
-			chunk, rerr := c.textConn.R.ReadSlice('\n')
+			chunk, rerr := r.ReadSlice('\n')
 			total += int64(len(chunk))
 			if first {
 				first = false

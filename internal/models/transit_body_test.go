@@ -62,6 +62,24 @@ func TestTransitSmallHint(t *testing.T) {
 	}
 }
 
+func TestTransitWireBatchBoundaries(t *testing.T) {
+	const prefix = "first\r\n..stuffed\r\n\r\n"
+	for _, tail := range []string{".\r\nNEXT\r\n", ".\n", ".single\r\n", "bare\n", "extra\r\r\n", "partial\r"} {
+		b := NewTransitBody(3)
+		raw := []byte(prefix + tail)
+		n, lines, dots := b.AppendWireBatch(raw, 10)
+		if n != len(prefix) || lines != 3 || dots != 1 || b.Lines() != 3 ||
+			b.LongestLine() != len(".stuffed") || b.UnstuffedBytes() != len(prefix)-1 {
+			t.Fatalf("tail %q: consumed %d, lines %d, dots %d", tail, n, lines, dots)
+		}
+		clear(raw)
+		if !bytes.Equal(bytes.Join(b.AppendBuffers(nil), nil), []byte(prefix)) {
+			t.Fatal("batch retained reader memory or changed wire bytes")
+		}
+		b.Recycle()
+	}
+}
+
 func TestTransitChunks(t *testing.T) {
 	b := NewTransitBody(transitChunkBytes)
 	// Fill the first block up to the CRLF, then split the next CRLF.

@@ -124,6 +124,36 @@ func TestTransitPackedInput(t *testing.T) {
 	}
 }
 
+func TestTransitBufferedBody(t *testing.T) {
+	const head = "Subject: test\r\n\r\n"
+	const tail = ".single\r\nbare\nextra\r\r\n"
+	const normalized = "..single\r\nbare\r\nextra\r\n"
+	// Span multiple socket refills and body chunks. Count stuffing dots
+	// against the drain limit only, even when the last batch is cut short.
+	const repeats = 3000
+	body := strings.Repeat(".."+strings.Repeat("x", 125)+"\r\n", repeats)
+	input := head + body + tail + ".\r\nNEXT\r\n"
+	limit := int64(len(head) + len(body) - repeats + len(tail))
+	for _, maxBytes := range []int64{limit, limit - 1} {
+		c := &ClientConnection{server: &NNTPServer{PureTransit: true}, textConn: new(textproto.Conn)}
+		c.textConn.R = bufio.NewReaderSize(strings.NewReader(input), 128<<10)
+		var wire *models.TransitBody
+		_, _, err := c.readBlock(maxBytes, &wire)
+		if maxBytes == limit {
+			if err != nil || wire == nil || wire.Lines() != repeats+3 || wire.LongestLine() != 126 ||
+				string(bytes.Join(wire.AppendBuffers(nil), nil)) != body+normalized {
+				t.Fatalf("buffered intake at byte limit: %v", err)
+			}
+			wire.Recycle()
+		} else if err != ErrArticleTooLarge || wire != nil {
+			t.Fatalf("over byte limit: %v", err)
+		}
+		if next, err := c.readCommandLine(); err != nil || next != "NEXT" {
+			t.Fatalf("next command %q, err=%v", next, err)
+		}
+	}
+}
+
 func TestTransitArticleLineLimit(t *testing.T) {
 	for _, tc := range []struct {
 		name        string
@@ -142,7 +172,11 @@ func TestTransitArticleLineLimit(t *testing.T) {
 			n := tc.total - tc.head - 1
 			input := strings.Repeat("X: a\r\n", tc.head) + "\r\n" + strings.Repeat("x\r\n", n) + ".\r\nNEXT\r\n"
 			c := &ClientConnection{server: &NNTPServer{PureTransit: tc.pure}, textConn: new(textproto.Conn)}
-			c.textConn.R = bufio.NewReader(strings.NewReader(input))
+			if tc.pure {
+				c.textConn.R = bufio.NewReaderSize(strings.NewReader(input), 128<<10)
+			} else {
+				c.textConn.R = bufio.NewReader(strings.NewReader(input))
+			}
 			var wire *models.TransitBody
 			_, body, err := c.readBlock(1<<20, &wire)
 			if err != tc.wantErr {

@@ -104,6 +104,38 @@ func (b *TransitBody) put(p []byte) {
 	b.data = append(b.data, p...)
 }
 
+// AppendWireBatch copies complete, normalized body lines together. It stops
+// before the terminator, a partial line or a line needing normalization.
+// The caller bounds raw by the remaining byte and drain budgets.
+func (b *TransitBody) AppendWireBatch(raw []byte, maxLines int) (consumed, lines, stuffing int) {
+	longest := b.longest
+	for consumed < len(raw) && lines < maxLines {
+		line := raw[consumed:]
+		lf := bytes.IndexByte(line, '\n')
+		if lf < 1 || line[lf-1] != '\r' || (lf > 1 && line[lf-2] == '\r') {
+			break
+		}
+		width := lf - 1
+		if line[0] == '.' {
+			if width < 2 || line[1] != '.' {
+				break
+			}
+			stuffing++
+			width--
+		}
+		longest = max(longest, width)
+		consumed += lf + 1
+		lines++
+	}
+	if consumed > 0 {
+		b.put(raw[:consumed])
+		b.lines += lines
+		b.unstuffed += consumed - stuffing
+		b.longest = longest
+	}
+	return consumed, lines, stuffing
+}
+
 // AppendWireLine consumes one ReadSlice result ending in LF, excluding the
 // terminator. Normalize bare LF and unescaped leading dots just as the
 // reader + writer do. The common path copies the line verbatim.
