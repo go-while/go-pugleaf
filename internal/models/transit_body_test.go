@@ -2,10 +2,17 @@ package models
 
 import (
 	"bytes"
+	"io"
 	"testing"
 )
 
 func TestTransitBufferReuse(t *testing.T) {
+	for len(bodyChunks) > 0 {
+		<-bodyChunks
+	}
+	for len(smallBodies) > 0 {
+		<-smallBodies
+	}
 	for _, size := range []int{4096, 65536, 768 << 10} {
 		b := NewTransitBody(size)
 		b.AppendWireLine([]byte("previous body\r\n"))
@@ -15,15 +22,71 @@ func TestTransitBufferReuse(t *testing.T) {
 			t.Fatal("payload retained in idle buffer")
 		}
 		next := NewTransitBody(size)
-		if next.Size() != 0 || next.Lines() != 0 || next.RetainedBytes() != size || &next.data[:1][0] != &old[0] {
-			t.Fatalf("buffer of %d bytes was not reused empty", size)
+		expected := transitChunkBytes
+		if size <= smallBodyBytes {
+			expected = size
+		}
+		if next.Size() != 0 || next.Lines() != 0 || next.RetainedBytes() != expected || &next.data[:1][0] != &old[0] {
+			t.Fatalf("reuse for %d", size)
 		}
 		next.AppendWireLine([]byte("abc\r\n"))
 		if string(next.data) != "abc\r\n" {
 			t.Fatal("reused payload changed")
 		}
 	}
-	if bodyBuffers(1<<20+1) != nil {
-		t.Fatal("unbounded buffer cached")
+	if cap(bodyChunks)*transitChunkBytes+cap(smallBodies)*smallBodyBytes != 20<<20 {
+		t.Fatal("idle pool bound")
 	}
 }
+
+func TestTransitSmallHint(t *testing.T) {
+	b := NewTransitBody(3)
+	defer b.Recycle()
+	b.AppendWireLine([]byte("ab\r\n"))
+	if b.Size() != 4 || b.RetainedBytes() > smallBodyBytes || string(bytes.Join(b.AppendBuffers(nil), nil)) != "ab\r\n" {
+		t.Fatal("a small increase in text size should stay within the small buffer budget")
+	}
+}
+
+func TestTransitChunks(t *testing.T) {
+	b := NewTransitBody(transitChunkBytes)
+	// Fill the first block up to the CRLF, then split the next CRLF.
+	line := append(bytes.Repeat([]byte{'a'}, 126), '\r', '\n')
+	line[0] = 0
+	b.AppendWireLine(line)
+	line[0] = 'x'
+	for i := 1; i < transitChunkBytes/128-1; i++ {
+		b.AppendWireLine(line)
+	}
+	b.AppendWireLine(append(bytes.Repeat([]byte{'y'}, 127), '\n'))
+	b.AppendWireLine([]byte(".end\n"))
+	if !b.HasNUL() || b.LongestLine() != 127 || b.UnstuffedBytes() != transitChunkBytes+7 || b.Size() != transitChunkBytes+8 || b.RetainedBytes() != 2*transitChunkBytes {
+		t.Fatalf("size=%d unstuffed=%d retained=%d", b.Size(), b.UnstuffedBytes(), b.RetainedBytes())
+	}
+	parts := b.AppendBuffers(nil)
+	if len(parts) != 2 || parts[0][0] != 0 || parts[0][transitChunkBytes-1] != '\r' || string(parts[1]) != "\n..end\r\n" {
+		t.Fatal("wire boundary")
+	}
+	other := b.AppendBuffers(nil)
+	clear(other)
+	var dst bytes.Buffer
+	if n, err := b.WriteTo(&dst); err != nil || n != int64(b.Size()) || !bytes.Equal(dst.Bytes(), bytes.Join(parts, nil)) {
+		t.Fatal("shared payload changed")
+	}
+	if n, err := b.WriteTo(shortTransitWriter{}); err != io.ErrShortWrite || n != transitChunkBytes-1 {
+		t.Fatalf("short write: %d, %v", n, err)
+	}
+	b.Recycle()
+	if b.Size() != 0 || b.RetainedBytes() != 0 {
+		t.Fatal("retained after recycle")
+	}
+	for _, p := range parts {
+		if !bytes.Equal(p, make([]byte, len(p))) {
+			t.Fatal("payload retained in idle chunk")
+		}
+	}
+}
+
+type shortTransitWriter struct{}
+
+func (shortTransitWriter) Write(p []byte) (int, error) { return len(p) - 1, nil }

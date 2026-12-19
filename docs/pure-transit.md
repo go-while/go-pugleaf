@@ -31,9 +31,15 @@ original Newsgroups list. Posting and reader service are disabled. An ARTICLE,
 HEAD, BODY or STAT lookup receives 430.
 
 The relay keeps the body in NNTP wire format. It normalizes line endings and
-leading dots during intake, checks line lengths and NUL bytes, then sends the
-same buffer to every interested peer. Header rewriting remains separate.
-Queue byte limits charge the allocated body buffer and the stored header bytes.
+leading dots during intake and checks line lengths and NUL bytes. All interested
+peers share the immutable body chunks. On plain TCP, each sender can gather its
+rewritten headers, the chunks and the terminating dot in a single vectored
+write. TLS, compression and pending buffered output use the buffered writer.
+
+Queue byte limits charge the stored headers and the full capacity of every
+body chunk, including unused space in the last one. A cold stream starts with
+an 8 KiB buffer. For binary traffic, budget in 256 KiB chunks per article.
+For example, a 769 KiB body on a warmed binary stream occupies 1,024 KiB.
 The relay checks capacity for every selected peer before it accepts an article.
 Each peer has its own queue lock. Workers take new deliveries in arrival order
 without scanning articles already in flight. Due retries go first, ordered by
@@ -145,7 +151,7 @@ matching feed.** CHECK can return 431 and IHAVE 436. A temporary failure after
 a TAKETHIS body results in 400 and disconnect. An unsuccessful admission
 creates no partial delivery and no accepted ID. There is no disk spill.
 
-100 Gbit/s of input is 12.5 GB/s before framing. At that rate the default
-64 MiB peer budget represents about 5.4 ms of lag. Increase it for fast
+100 Gbit/s of input is 12,500 MByte/s before framing. At that rate the default
+64 MiB peer budget represents at most 5.4 ms of lag. Increase it for fast
 binary feeds and plan for the sum of all outbound rates. These defaults
 are starting limits, not a measured throughput rating.

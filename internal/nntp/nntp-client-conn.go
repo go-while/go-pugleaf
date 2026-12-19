@@ -33,6 +33,9 @@ var ErrResponseLineTooLong = errors.New("nntp: response line too long")
 // ErrResponseLineTooLong, and every later Read fails with the same error.
 type deadlineConn struct {
 	net.Conn
+	// Private scratch for the connection's single writer. No article data
+	// may remain referenced after a vectored transfer.
+	writeVec     net.Buffers
 	readTimeout  atomic.Int64 // nanoseconds; <= 0: no read deadline
 	writeTimeout atomic.Int64 // nanoseconds; <= 0: no write deadline
 	maxLine      atomic.Int64 // response line cap in bytes; <= 0: no cap
@@ -201,12 +204,17 @@ func (dc *deadlineConn) Read(p []byte) (int, error) {
 	return ret, err
 }
 
+func (dc *deadlineConn) armWriteDeadline() error {
+	if t := time.Duration(dc.writeTimeout.Load()); t > 0 {
+		return dc.Conn.SetWriteDeadline(time.Now().Add(t))
+	}
+	return nil
+}
+
 // Write arms the write deadline, then writes to the socket.
 func (dc *deadlineConn) Write(p []byte) (int, error) {
-	if t := time.Duration(dc.writeTimeout.Load()); t > 0 {
-		if err := dc.Conn.SetWriteDeadline(time.Now().Add(t)); err != nil {
-			return 0, err
-		}
+	if err := dc.armWriteDeadline(); err != nil {
+		return 0, err
 	}
 	n, err := dc.Conn.Write(p)
 	if dc.ctr != nil {

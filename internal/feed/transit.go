@@ -321,8 +321,8 @@ func (q *TransitMemory) lockPeers(items []Item) bool {
 }
 
 // Offer takes a validated article and the rows from Enqueuer.Select. It
-// retains immutable strings and takes ownership of the wire buffer on
-// success. The caller must not read or reuse that buffer after admission.
+// retains immutable strings and takes ownership of the wire chunks on
+// success. The caller must not read or reuse them after admission.
 // Empty selection still records the ID. A failure publishes nothing.
 func (q *TransitMemory) Offer(a *models.Article, items []Item, now time.Time) error {
 	id := a.MessageID

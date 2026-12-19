@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"io"
+	"net"
 	"net/textproto"
 	"strings"
 	"testing"
@@ -192,4 +193,104 @@ func TestTransitBodyFraming(t *testing.T) {
 	if err != nil || int(n) != b.Size() || dst.String() != "a\r\n..a\r\n...b\r\n\r\n\xff\r\n" {
 		t.Fatalf("wire body %q, n=%d err=%v", dst.String(), n, err)
 	}
+}
+
+// Write the same multi-chunk article twice. Consuming the first vector must
+// not change the body shared with another sender.
+func TestTransitWriteVector(t *testing.T) {
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+	sock, err := net.DialTimeout("tcp", l.Addr().String(), hDeadline)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sock.Close()
+	peer, err := l.Accept()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer peer.Close()
+	if err := peer.SetReadDeadline(time.Now().Add(hDeadline)); err != nil {
+		t.Fatal(err)
+	}
+	dc := newDeadlineConn(sock, 0, hDeadline)
+	var ctr byteCounters
+	dc.setCounters(&ctr)
+	c := &BackendConn{dconn: dc, TextConn: textproto.NewConn(dc)}
+	line := []byte(".." + strings.Repeat("x", 127) + "\r\n")
+	body := models.NewTransitBody(768 << 10)
+	defer body.Recycle()
+	for range 6000 {
+		body.AppendWireLine(line)
+	}
+	article := &models.Article{TransitBody: body}
+	headers := []string{"Path: test", ".test: value"}
+	want := []byte("Path: test\r\n..test: value\r\n\r\n" + strings.Repeat(string(line), 6000) + ".\r\n")
+	done := make(chan error, 1)
+	got := make([]byte, 2*len(want))
+	go func() { _, e := io.ReadFull(peer, got); done <- e }()
+	checkReleased := func() {
+		t.Helper()
+		if len(dc.writeVec) < 4 {
+			t.Fatal("expected multiple chunks plus headers and terminator")
+		}
+		for _, p := range dc.writeVec {
+			if p != nil {
+				t.Fatal("writer retained article")
+			}
+		}
+	}
+	for range 2 {
+		n, e := c.writeFeedTransfer(headers, article)
+		if e != nil || n != len(want) {
+			t.Fatalf("write: %d, %v", n, e)
+		}
+		checkReleased()
+	}
+	if err := <-done; err != nil || !bytes.Equal(got, bytes.Repeat(want, 2)) {
+		t.Fatalf("wire mismatch: %v", err)
+	}
+	if ctr.txRaw.Load() != int64(len(got)) || ctr.txWire.Load() != int64(len(got)) {
+		t.Fatal("wrong byte counters")
+	}
+
+	// A pending command must stay ahead of the transfer, even on bare TCP.
+	// After a transport upgrade, every byte must pass through the wrapper.
+	tiny := models.NewTransitBody(64)
+	defer tiny.Recycle()
+	tiny.AppendWireLine([]byte("body\r\n"))
+	article.TransitBody = tiny
+	for _, prefix := range []string{"command\r\n", ""} {
+		if prefix == "" {
+			dc.swapConn(struct{ net.Conn }{sock})
+		}
+		dc.writeVec = nil
+		w := c.TextConn.W
+		if _, err := w.WriteString(prefix); err != nil {
+			t.Fatal(err)
+		}
+		frame := prefix + "\r\nbody\r\n.\r\n"
+		if _, err := c.writeFeedTransfer(nil, article); err != nil || dc.writeVec != nil || w.Buffered() != len(frame) {
+			t.Fatalf("expected buffered transfer: %v", err)
+		}
+		if err := w.Flush(); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := io.ReadFull(peer, got[:len(frame)]); err != nil || string(got[:len(frame)]) != frame {
+			t.Fatalf("buffered wire mismatch: %v", err)
+		}
+	}
+
+	// Force writev itself to fail, before it consumes any descriptors.
+	sock.Close()
+	dc = newDeadlineConn(sock, 0, 0)
+	c = &BackendConn{dconn: dc, TextConn: textproto.NewConn(dc)}
+	article.TransitBody = body
+	if n, err := c.writeFeedTransfer(headers, article); err == nil || n != 0 {
+		t.Fatalf("write on closed socket: %d, %v", n, err)
+	}
+	checkReleased()
 }

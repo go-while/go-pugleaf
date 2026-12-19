@@ -7,7 +7,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"log"
+	"net"
 	"net/textproto"
 	"strconv"
 	"strings"
@@ -1821,7 +1823,7 @@ func (c *BackendConn) IHave(article *models.Article, nntphostname *string, newsg
 
 	// Send headers, separator, body (dot-stuffed, byte-exact) and terminator
 	writer := c.TextConn.W
-	tx, werr := writeTransfer(writer, headers, article.BodyText, article.Lines, article.TransitBody)
+	tx, werr := c.writeFeedTransfer(headers, article)
 	txBytes += tx
 	if werr != nil {
 		c.ForceCloseConn()
@@ -1913,7 +1915,7 @@ func (c *BackendConn) SendTakeThisArticleStreaming(article *models.Article, nntp
 	// Cmd flushed the command and the caller holds the connection lock
 	// through the transfer. Reuse its writer for the body.
 	writer := c.TextConn.W
-	tx, err := writeTransfer(writer, headers, article.BodyText, article.Lines, article.TransitBody)
+	tx, err := c.writeFeedTransfer(headers, article)
 	txBytes += tx
 	if err != nil {
 		c.ForceCloseConn()
@@ -2075,6 +2077,47 @@ func dotStuff(line string) string {
 // (the caller flushes).
 func writeArticleLines(w *bufio.Writer, headers []string, body string, lines int) (int, error) {
 	return writeTransfer(w, headers, body, lines, nil)
+}
+
+// writeFeedTransfer runs under the connection lock after IHAVE or TAKETHIS
+// has flushed the command. Keep TLS, compression and buffered data on the
+// normal writer. Only a bare TCP socket can gather the chunks with writev.
+func (c *BackendConn) writeFeedTransfer(headers []string, article *models.Article) (int, error) {
+	w, dc, body := c.TextConn.W, c.dconn, article.TransitBody
+	if body != nil && dc != nil && w.Buffered() == 0 {
+		if tcp, ok := dc.Conn.(*net.TCPConn); ok {
+			return dc.writeTransit(tcp, w.AvailableBuffer(), headers, body)
+		}
+	}
+	return writeTransfer(w, headers, article.BodyText, article.Lines, body)
+}
+
+var transitTerminator = []byte(DOT + CRLF)
+
+func (dc *deadlineConn) writeTransit(tcp *net.TCPConn, head []byte, headers []string, body *models.TransitBody) (int, error) {
+	if err := dc.armWriteDeadline(); err != nil {
+		return 0, err
+	}
+	for _, h := range headers {
+		head = append(head, dotStuff(h)...)
+		head = append(head, CRLF...)
+	}
+	head = append(head, CRLF...)
+	vec := append(dc.writeVec[:0], head)
+	vec = body.AppendBuffers(vec)
+	vec = append(vec, transitTerminator)
+	// WriteTo consumes the vector, including on partial writes. Retain the
+	// original slice to clear all references before the body is recycled.
+	dc.writeVec = vec
+	n, err := vec.WriteTo(tcp)
+	clear(dc.writeVec)
+	if dc.ctr != nil {
+		dc.count(&dc.ctr.txRaw, &dc.ctr.txWire, int(n))
+	}
+	if err == nil && int(n) != len(head)+body.Size()+len(transitTerminator) {
+		err = io.ErrShortWrite
+	}
+	return int(n), err
 }
 
 func writeTransfer(w *bufio.Writer, headers []string, body string, lines int, wire *models.TransitBody) (int, error) {
