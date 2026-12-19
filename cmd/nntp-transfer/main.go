@@ -346,6 +346,15 @@ func main() {
 	if err != nil {
 		log.Fatalf("Failed to initialize database: %v", err)
 	}
+	// copy/xref mode (docs/copy-xref-mode.md), read once: the stored Xref is sent unchanged
+	// and hidden articles are not sent
+	common.CopyXrefMode, err = db.IsCopyXrefMode()
+	if err != nil {
+		log.Fatalf("Failed to read %s from database: %v", database.CFG_KEY_COPYXREFMODE, err)
+	}
+	if common.CopyXrefMode {
+		log.Printf("[TRANSFER] copy/xref mode on: the stored Xref is sent unchanged, articles with hide > 0 are not sent")
+	}
 
 	// setup redis cache for message IDs
 	REDIS_TTL = time.Duration(*redisTTL) * time.Second
@@ -1204,6 +1213,9 @@ func runTransfer(db *database.Database, newsgroups []*models.Newsgroup, batchChe
 	}
 	log.Printf("Summary: mode=%s | total: %d | transferred: %d | cache_hits: %d (before_check: %d, before_takethis: %d) | checked: %d/%d | wanted: %d | unwanted: %d | rejected: %d | retry: %d  | skipped: %d | TX_Errors: %d | connErrors: %d",
 		transferModeName(), globalTotalArticles, totalTransferred, totalRedisCacheHits, totalRedisCacheBeforeCheck, totalRedisCacheBeforeTakethis, totalChecked, totalCheckSentCount, totalWanted, totalUnwanted, totalRejected, totalRetry, totalSkipped, totalTXErrors, totalConnErrors)
+	if common.CopyXrefMode {
+		log.Printf("Summary: copy/xref mode | hidden (not sent): %d | loaded without a stored Xref: %d", copyXrefHidden.Load(), copyXrefNoXref.Load())
+	}
 	nntp.ResultsMutex.Unlock()
 	log.Printf("Debug: StructChansCap1: %d/%d", len(common.StructChansCap1), cap(common.StructChansCap1))
 	return nil
@@ -2930,6 +2942,7 @@ func CHTTWorker(db *database.Database, workerID int, conn *nntp.BackendConn, rs 
 				job.Response(false, err)
 				continue
 			}
+			wantedArticles = copyXrefFilter(db, wantedArticles, job)
 
 			if len(wantedArticles) == 0 {
 				log.Printf("Newsgroup: '%s' | TTworker (%d): No valid wanted articles found in ArticleMap for job #%d", *job.Newsgroup, workerID, job.JobID)

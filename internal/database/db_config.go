@@ -2,6 +2,7 @@ package database
 
 import (
 	"database/sql"
+	"errors"
 	"log"
 	"strconv"
 	"strings"
@@ -82,6 +83,72 @@ func (db *Database) IsRegistrationEnabled() (bool, error) {
 		return true, nil // Default to enabled
 	}
 	return value == "true", nil
+}
+
+// CFG_KEY_COPYXREFMODE is the main DB config key of copy/xref mode ("true" = on, absent = off):
+// intake keeps the received Xref in the stored header block and nntp-transfer sends it on
+// unchanged (docs/copy-xref-mode.md). It is set only while no newsgroup holds articles and is
+// never cleared.
+const CFG_KEY_COPYXREFMODE = "CopyXrefMode"
+
+// ErrCopyXrefModeNotFresh refuses EnableCopyXrefMode while a newsgroup holds articles.
+var ErrCopyXrefModeNotFresh = errors.New("copy/xref mode can only be enabled while no newsgroup holds articles")
+
+// query_CopyXrefModeUsedGroup finds a newsgroup that holds articles by the main DB counters
+// (no group DB is opened).
+const query_CopyXrefModeUsedGroup = `SELECT 1 FROM newsgroups WHERE message_count > 0 OR last_article > 0`
+
+// CopyXrefModeAllowed reports whether EnableCopyXrefMode would accept now: no newsgroup has
+// message_count > 0 or last_article > 0 (0 newsgroups, or only empty ones).
+func (db *Database) CopyXrefModeAllowed() (bool, error) {
+	var one int
+	err := RetryableQueryRowScan(db.mainDB, query_CopyXrefModeUsedGroup+" LIMIT 1", nil, &one)
+	if errors.Is(err, sql.ErrNoRows) {
+		return true, nil
+	}
+	return false, err
+}
+
+// IsCopyXrefMode reports whether copy/xref mode is on. It reads the main DB directly, not the
+// config cache: the tools read it once at start.
+func (db *Database) IsCopyXrefMode() (bool, error) {
+	v, err := db.getConfigValueDirect(CFG_KEY_COPYXREFMODE)
+	if err != nil {
+		return false, err
+	}
+	return v == "true", nil
+}
+
+// EnableCopyXrefMode turns copy/xref mode on. One statement checks the rule of
+// CopyXrefModeAllowed (no newsgroup holds articles, by the main DB counters) and sets the key
+// (check and write in one statement); otherwise it returns
+// ErrCopyXrefModeNotFresh, unless the mode is already on (then it is a no-op). Nothing clears
+// the key.
+func (db *Database) EnableCopyXrefMode() error {
+	res, err := RetryableExec(db.mainDB, `
+		INSERT OR REPLACE INTO config (key, value)
+		SELECT ?, 'true' WHERE NOT EXISTS (`+query_CopyXrefModeUsedGroup+`)
+	`, CFG_KEY_COPYXREFMODE)
+	if err != nil {
+		return err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n == 0 {
+		on, err := db.IsCopyXrefMode()
+		if err != nil {
+			return err
+		}
+		if !on {
+			return ErrCopyXrefModeNotFresh
+		}
+	}
+	if db.ConfigCache != nil {
+		db.ConfigCache.InvalidateCache()
+	}
+	return nil
 }
 
 // MaxCrossPosts returns the config key MaxCrossPosts: the most newsgroups one article may be

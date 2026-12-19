@@ -49,6 +49,9 @@ type Processor struct {
 	// cache (<AnalyzeDataDir>/cache/<host>/). Empty: DB.GetDataDir() is used; with
 	// neither set the cache functions return an error (no cwd-relative fallback).
 	AnalyzeDataDir string
+	// CopyXrefMode (main DB key CopyXrefMode, read once by NewProcessorE): intake keeps the
+	// received Xref in the stored header block instead of stripping it (docs/copy-xref-mode.md).
+	CopyXrefMode bool
 
 	// xrefMiss remembers group IDs of history tokens that the main DB does not know (a
 	// deleted group), so XrefLocations does not query and log them on every served article.
@@ -163,6 +166,13 @@ func NewProcessorE(db *database.Database, nntpPool *nntp.Pool, useShortHashLen i
 	if err := db.Migrate(); err != nil {
 		log.Printf("Warning: Failed to ensure main database setup: %v", err)
 	}
+	copyXref, err := db.IsCopyXrefMode()
+	if err != nil {
+		return nil, fmt.Errorf("config %s: %w", database.CFG_KEY_COPYXREFMODE, err)
+	}
+	if copyXref {
+		log.Printf("[PROCESSOR] copy/xref mode on: intake keeps the received Xref in the stored headers")
+	}
 
 	// Initialize history system with 16-DB sharding
 	hist, err := history.NewHistory(HistoryConfigFor(db.GetDataDir(), useShortHashLen), db.WG)
@@ -181,6 +191,7 @@ func NewProcessorE(db *database.Database, nntpPool *nntp.Pool, useShortHashLen i
 		History:       hist,
 		MsgIdCache:    history.NewMsgIdItemCache(),
 		BridgeManager: nil, // Initialize as nil (disabled by default)
+		CopyXrefMode:  copyXref,
 	}
 
 	proc.DB.Batch.SetProcessor(proc) // Set the processor in the database instance for threading checks
