@@ -11,8 +11,9 @@ The mode is for this export and reimport into INN only, not for serving readers.
 ## Turning it on
 
 - Admin page, tab Settings, row "Copy/xref mode": tick the box and save.
-- Only while the main database has no newsgroups. The server checks this again in the
-  same statement that sets the bit, so a database that already holds groups can not be
+- Only while no newsgroup holds articles: no groups yet, or only empty ones (by the
+  message_count and last_article counters of the main database). The server checks this
+  again in the same statement that sets the bit, so a database with articles can not be
   switched into the mode.
 - It is permanent. No page, flag or tool turns it off. Start with a new data directory
   (`-data`) if you need a normal instance.

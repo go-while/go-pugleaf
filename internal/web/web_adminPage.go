@@ -609,14 +609,13 @@ func (s *WebServer) adminPage(c *Context) {
 	}
 
 	// Copy/xref mode of the settings tab (docs/copy-xref-mode.md)
-	copyXref, err := s.DB.IsCopyXrefMode()
-	if err != nil {
+	view := adminPageView{AdminPageData: data}
+	if view.CopyXrefMode, err = s.DB.IsCopyXrefMode(); err != nil {
 		log.Printf("[WEB] Failed to read %s: %v", database.CFG_KEY_COPYXREFMODE, err)
-	}
-	view := adminPageView{
-		AdminPageData:         data,
-		CopyXrefMode:          copyXref,
-		CopyXrefModeAvailable: err == nil && !copyXref && s.DB.MainDBGetAllNewsgroupsCount() == 0,
+	} else if !view.CopyXrefMode {
+		if view.CopyXrefModeAvailable, err = s.DB.CopyXrefModeAllowed(); err != nil {
+			log.Printf("[WEB] Failed to check whether copy/xref mode can be enabled: %v", err)
+		}
 	}
 
 	// Render the modular admin templates (cached under the "admin" name with adminTemplateFuncs)
@@ -627,12 +626,12 @@ func (s *WebServer) adminPage(c *Context) {
 type adminPageView struct {
 	AdminPageData
 	CopyXrefMode          bool // main DB key CopyXrefMode is on (permanent)
-	CopyXrefModeAvailable bool // off and the main DB has 0 newsgroups: it can be enabled
+	CopyXrefModeAvailable bool // off and no newsgroup holds articles: it can be enabled
 }
 
 // adminEnableCopyXrefMode turns copy/xref mode on (docs/copy-xref-mode.md). The mode is
-// permanent: no handler turns it off, and EnableCopyXrefMode refuses a main DB that holds a
-// newsgroup (checked in the same statement that sets it). The confirm checkbox must be ticked.
+// permanent: no handler turns it off, and EnableCopyXrefMode refuses it while a newsgroup holds
+// articles (checked in the same statement that sets it). The confirm checkbox must be ticked.
 func (s *WebServer) adminEnableCopyXrefMode(c *Context) {
 	if !s.requireAdminAuth(c) {
 		return
