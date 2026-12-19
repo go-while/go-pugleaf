@@ -3,6 +3,8 @@ package models
 import (
 	"bytes"
 	"io"
+	"strconv"
+	"strings"
 )
 
 // TransitBody stores dot-stuffed CRLF lines without the terminating dot.
@@ -11,7 +13,8 @@ import (
 type TransitBody struct {
 	data                      []byte
 	full                      [][]byte
-	prefix                    int
+	prefix, estimate          int
+	encoded                   bool
 	lines, unstuffed, longest int
 }
 
@@ -21,8 +24,36 @@ const smallBodyBytes = 8 << 10
 
 var smallBodies = make(chan []byte, 256)
 var bodyChunks = make(chan []byte, 48)
-var body224 = make(chan []byte, 16)
-var body64 = make(chan []byte, 40)
+
+// Keep the same aggregate idle limit as the fixed-size implementation.
+// The 256 and 224 KiB blocks serve most of the sampled binary traffic.
+type tailClass struct {
+	size int
+	free chan []byte
+}
+
+var tailClasses = [...]tailClass{
+	{2 << 10, make(chan []byte, 16)},
+	{4 << 10, make(chan []byte, 16)},
+	{8 << 10, make(chan []byte, 40)},
+	{16 << 10, make(chan []byte, 8)},
+	{32 << 10, make(chan []byte, 8)},
+	{48 << 10, make(chan []byte, 4)},
+	{64 << 10, make(chan []byte, 8)},
+	{96 << 10, make(chan []byte, 3)},
+	{128 << 10, make(chan []byte, 3)},
+	{192 << 10, make(chan []byte, 2)},
+	{224 << 10, make(chan []byte, 16)},
+}
+
+func tailPool(size int) *tailClass {
+	for i := range tailClasses {
+		if size <= tailClasses[i].size {
+			return &tailClasses[i]
+		}
+	}
+	return nil
+}
 
 func getBodyBlock(pool chan []byte, size int) []byte {
 	select {
@@ -42,21 +73,25 @@ func NewTransitBody(hint int) *TransitBody {
 		hint = smallBodyBytes
 	}
 	if hint <= smallBodyBytes {
-		return &TransitBody{data: getBodyBlock(smallBodies, hint)}
+		return &TransitBody{data: getSmallBlock(hint)}
 	}
 	return &TransitBody{data: getBodyBlock(bodyChunks, transitChunkBytes)}
 }
 
+func getSmallBlock(size int) []byte {
+	if c := tailPool(size); c != nil && c.size == size {
+		return getBodyBlock(c.free, size)
+	}
+	return getBodyBlock(smallBodies, size)
+}
+
 func recycleBodyBlock(b []byte) {
 	pool := bodyChunks
-	switch cap(b) {
-	case 224 << 10:
-		pool = body224
-	case 64 << 10:
-		pool = body64
-	case transitChunkBytes:
-	default:
+	if cap(b) != transitChunkBytes {
 		pool = smallBodies
+		if c := tailPool(cap(b)); c != nil && c.size == cap(b) {
+			pool = c.free
+		}
 	}
 	if len(pool) == cap(pool) {
 		return
@@ -77,6 +112,56 @@ func (b *TransitBody) Recycle() {
 	*b = TransitBody{}
 }
 
+// Hints affect only the next block choice. Never use them for framing,
+// admission, validation or the number of bytes charged to a queue.
+func (b *TransitBody) SetSizeHints(headers []string) {
+	var lines int
+	for _, h := range headers {
+		name, value, ok := strings.Cut(h, ":")
+		if !ok {
+			continue
+		}
+		switch {
+		case strings.EqualFold(name, "Bytes"):
+			if n, err := strconv.ParseUint(strings.TrimSpace(value), 10, 30); err == nil && n > 0 {
+				b.estimate = int(n)
+				return
+			}
+		case strings.EqualFold(name, "Lines"):
+			if n, err := strconv.ParseUint(strings.TrimSpace(value), 10, 22); err == nil {
+				lines = int(n)
+			}
+		}
+	}
+	b.estimate = lines * 130
+}
+
+// A multipart yEnc range describes this part, unlike the total file size
+// in =ybegin. Approximate escaping and line breaks with 1/32 plus 1 KiB.
+func (b *TransitBody) partHint(line []byte) {
+	if bytes.HasPrefix(line, []byte("=ybegin ")) {
+		b.encoded = true
+		return
+	}
+	if !b.encoded || !bytes.HasPrefix(line, []byte("=ypart begin=")) {
+		return
+	}
+	first, last, ok := bytes.Cut(bytes.TrimSpace(line[len("=ypart begin="):]), []byte(" end="))
+	if !ok {
+		return
+	}
+	start, err := strconv.ParseUint(string(first), 10, 64)
+	if err != nil || start == 0 {
+		return
+	}
+	end, err := strconv.ParseUint(string(last), 10, 64)
+	if err != nil || end < start || end-start >= 1<<30 {
+		return
+	}
+	size := int(end-start) + 1
+	b.estimate = size + size/32 + 1024
+}
+
 func (b *TransitBody) put(p []byte) {
 	for len(p) > cap(b.data)-len(b.data) {
 		n := cap(b.data) - len(b.data)
@@ -90,13 +175,9 @@ func (b *TransitBody) put(p []byte) {
 		// If a text article barely exceeds the previous size hint, finish
 		// its small allocation before charging a whole binary chunk.
 		if b.prefix < smallBodyBytes {
-			b.data = getBodyBlock(smallBodies, smallBodyBytes-b.prefix)
-		} else if b.prefix == 512<<10 {
-			// Cover common binary sizes at 736 and 800 KiB without
-			// copying a partially filled block after the dot arrives.
-			b.data = getBodyBlock(body224, 224<<10)
-		} else if b.prefix == 736<<10 {
-			b.data = getBodyBlock(body64, 64<<10)
+			b.data = getSmallBlock(smallBodyBytes - b.prefix)
+		} else if c := tailPool(b.estimate - b.prefix); b.estimate > b.prefix && c != nil {
+			b.data = getBodyBlock(c.free, c.size)
 		} else {
 			b.data = getBodyBlock(bodyChunks, transitChunkBytes)
 		}
@@ -118,6 +199,9 @@ func (b *TransitBody) AppendWireLine(raw []byte) {
 	width := n
 	if stuffed {
 		width--
+	}
+	if b.lines < 3 && len(raw) <= 1024 && len(raw) > 0 && raw[0] == '=' {
+		b.partHint(raw)
 	}
 	b.lines++
 	b.unstuffed += width + 2

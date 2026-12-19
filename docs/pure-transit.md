@@ -38,9 +38,15 @@ write. TLS, compression and pending buffered output use the buffered writer.
 
 Queue byte limits charge the stored headers and the full capacity of every
 body chunk, including unused space in the last one. A cold stream starts with
-an 8 KiB buffer. Warm binary streams allocate 256, 256, 224 and 64 KiB blocks
-as needed, then repeat 256 KiB for larger articles.
-For example, a 769 KiB body on a warmed binary stream occupies 800 KiB.
+an 8 KiB buffer. Warm binary streams start with 256 KiB. When more space is
+needed, the relay can choose a smaller block for the estimated remaining
+bytes. It tries Bytes, then Lines times 130. A multipart yEnc range in the
+first three body lines supersedes either hint. It estimates the wire size
+as the part length plus 1/32 of that length and 1 KiB of headroom.
+
+The relay takes blocks only as data arrives. Missing or exhausted estimates
+fall back to 256 KiB blocks. The terminating dot, article limits and actual
+retained capacity still determine framing, rejection and queue accounting.
 The relay checks capacity for every selected peer before it accepts an article.
 Each peer has its own queue lock. Workers take new deliveries in arrival order
 without scanning articles already in flight. Due retries go first, ordered by

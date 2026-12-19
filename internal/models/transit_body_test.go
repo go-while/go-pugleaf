@@ -13,6 +13,11 @@ func TestTransitBufferReuse(t *testing.T) {
 	for len(smallBodies) > 0 {
 		<-smallBodies
 	}
+	for _, c := range tailClasses {
+		for len(c.free) > 0 {
+			<-c.free
+		}
+	}
 	for _, size := range []int{4096, 65536, 768 << 10} {
 		b := NewTransitBody(size)
 		b.AppendWireLine([]byte("previous body\r\n"))
@@ -34,20 +39,47 @@ func TestTransitBufferReuse(t *testing.T) {
 			t.Fatal("reused payload changed")
 		}
 	}
-	if cap(bodyChunks)*transitChunkBytes+cap(smallBodies)*smallBodyBytes+cap(body224)*(224<<10)+cap(body64)*(64<<10) != 20<<20 {
+	idle := cap(bodyChunks)*transitChunkBytes + cap(smallBodies)*smallBodyBytes
+	for _, c := range tailClasses {
+		idle += c.size * cap(c.free)
+	}
+	if idle != 20<<20 {
 		t.Fatal("idle pool bound")
 	}
 }
 
-func TestTransitBinarySequence(t *testing.T) {
-	for _, tc := range []struct{ size, capacity int }{
-		{512, 512}, {513, 736}, {736, 736}, {737, 800}, {800, 800}, {801, 1056},
+func TestTransitHints(t *testing.T) {
+	for _, tc := range []struct {
+		header, part       string
+		estimate, capacity int
+	}{
+		{"Bytes: 740000", "", 740000, 736},
+		{"lInEs: 6100", "", 793000, 776},
+		{"Bytes: 410000", "=ypart begin=1 end=716800", 740224, 736},
+		{"Bytes: 410000", "=ypart begin=768001 end=1536000", 793024, 776},
+		{"Bytes: -1", "=ypart begin=3 end=1", 0, 768},
+		{"Bytes: 0", "=ypart begin=0 end=200", 0, 768},
+		{"Lines: 999999999999", "=ypart begin=1 end=18446744073709551615", 0, 768},
 	} {
 		b := NewTransitBody(1 << 20)
-		payload := bytes.Repeat([]byte{1}, tc.size<<10)
+		b.SetSizeHints([]string{tc.header})
+		b.AppendWireLine([]byte("=ybegin part=2 line=128 size=9000000 name=test\r\n"))
+		if tc.part != "" {
+			b.AppendWireLine([]byte(tc.part + "\r\n"))
+		}
+		if b.estimate != tc.estimate {
+			t.Fatalf("estimate %d want %d", b.estimate, tc.estimate)
+		}
+		payload := bytes.Repeat([]byte{1}, (tc.capacity-1)<<10)
+		b.put(payload[b.Size():])
+		if b.RetainedBytes() != tc.capacity<<10 {
+			t.Fatalf("retained %d want %d KiB", b.RetainedBytes(), tc.capacity)
+		}
+		// Exhaust even an underestimated tail and check the full wire payload.
+		before := bytes.Join(b.AppendBuffers(nil), nil)
 		b.put(payload)
-		if b.RetainedBytes() != tc.capacity<<10 || !bytes.Equal(bytes.Join(b.AppendBuffers(nil), nil), payload) {
-			t.Fatalf("size %d retained %d", tc.size, b.RetainedBytes())
+		if !bytes.Equal(bytes.Join(b.AppendBuffers(nil), nil), append(before, payload...)) {
+			t.Fatal("wire changed after estimate overflow")
 		}
 		b.Recycle()
 	}

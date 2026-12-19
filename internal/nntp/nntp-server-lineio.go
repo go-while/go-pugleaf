@@ -259,6 +259,7 @@ func (c *ClientConnection) readBlock(maxBytes int64, wire **models.TransitBody) 
 		if wire != nil && !inHeaders {
 			if packed == nil {
 				packed = models.NewTransitBody(min(c.transitHint, int(min(maxBytes, 1<<20))))
+				packed.SetSizeHints(headLines)
 			}
 			packed.AppendWireLine(raw)
 		} else {
