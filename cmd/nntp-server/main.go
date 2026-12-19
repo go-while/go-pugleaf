@@ -297,7 +297,7 @@ func main() {
 	if transit.enabled {
 		memory = feed.NewTransitMemory(transit.total, transit.peer, time.Duration(transit.minutes)*time.Minute, transit.maxIDs)
 		proc.Transit = &transitRelay{q: memory, peers: feed.NewTransitSelector(db)}
-		feedSender, err = feed.NewSender(feed.Config{Queue: memory, Peers: db, Articles: memory, Hostname: processor.LocalNNTPHostname, Stats: peerStats, PollInterval: 100 * time.Millisecond})
+		feedSender, err = feed.NewSender(feed.Config{Pipeline: transit.pipeline, Queue: memory, Peers: db, Articles: memory, Hostname: processor.LocalNNTPHostname, Stats: peerStats, PollInterval: 100 * time.Millisecond})
 		if err != nil {
 			log.Fatal(err)
 		}

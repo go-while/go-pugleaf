@@ -1,10 +1,11 @@
 package feed
 
 import (
-	"container/list"
+	"container/heap"
 	"errors"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/go-while/go-pugleaf/internal/models"
@@ -28,22 +29,103 @@ func (u TransitLimit) fits(limit TransitLimit, size int64) bool {
 
 type transitArticle struct {
 	article models.Article
-	refs    int
+	refs    atomic.Int64
 	escaped bool // a reader may outlive the delivery, so do not recycle its buffer
 	size    int64
 }
 
 type transitDelivery struct {
 	item     Item
+	article  *transitArticle
+	link     *transitDelivery // only linked while ready
 	owner    *transitWorker
 	next     time.Time
 	released bool
 }
 
+// Only unowned rows are queued. Normal traffic is a FIFO with no
+// extra list allocations. A standby can take released rows before their
+// deadline, but must respect backoff on an explicit peer deferral.
 type transitPeer struct {
-	order   list.List
-	pending map[string]*list.Element
-	usage   TransitLimit
+	mu                 sync.Mutex
+	id                 int64
+	pending            map[string]*transitDelivery
+	first, last        *transitDelivery
+	deferred, released transitRetries
+	usage              TransitLimit
+}
+
+type transitRetries []*transitDelivery
+
+func (h transitRetries) Len() int           { return len(h) }
+func (h transitRetries) Less(i, j int) bool { return h[i].next.Before(h[j].next) }
+func (h transitRetries) Swap(i, j int)      { h[i], h[j] = h[j], h[i] }
+func (h *transitRetries) Push(x any)        { *h = append(*h, x.(*transitDelivery)) }
+func (h *transitRetries) Pop() any {
+	i := len(*h) - 1
+	row := (*h)[i]
+	(*h)[i] = nil
+	*h = (*h)[:i]
+	return row
+}
+
+func (p *transitPeer) enqueue(row *transitDelivery) {
+	if p.last == nil {
+		p.first = row
+	} else {
+		p.last.link = row
+	}
+	p.last = row
+}
+
+func (p *transitPeer) requeue(row *transitDelivery) {
+	row.owner = nil
+	switch {
+	case row.released:
+		heap.Push(&p.released, row)
+	case !row.next.IsZero():
+		heap.Push(&p.deferred, row)
+	default:
+		row.link = p.first
+		p.first = row
+		if p.last == nil {
+			p.last = row
+		}
+	}
+}
+
+// take checks the byte limit before changing ownership. Due retries take
+// priority over fresh arrivals so continuous traffic cannot starve them.
+func (p *transitPeer) take(w *transitWorker, now time.Time, standby bool, space int64) *transitDelivery {
+	var h *transitRetries
+	if len(p.deferred) > 0 && !now.Before(p.deferred[0].next) {
+		h = &p.deferred
+	}
+	if len(p.released) > 0 && (standby || !now.Before(p.released[0].next)) && (h == nil || p.released[0].next.Before((*h)[0].next)) {
+		h = &p.released
+	}
+	row := p.first
+	if h != nil {
+		row = (*h)[0]
+	}
+	if row == nil || space >= 0 && int64(row.outgoing().wireSize()) > space {
+		return nil
+	}
+	if h != nil {
+		heap.Pop(h)
+	} else {
+		p.first = row.link
+		row.link = nil
+		if p.first == nil {
+			p.last = nil
+		}
+	}
+	row.owner = w
+	return row
+}
+
+func (row *transitDelivery) outgoing() Outgoing {
+	return Outgoing{Article: &row.article.article, Newsgroup: row.item.Newsgroup}
 }
 
 type transitID struct {
@@ -51,13 +133,15 @@ type transitID struct {
 	at time.Duration // monotonic offset from the queue's first live ID
 }
 
-// TransitMemory is both the sender's queue and its article source. All state
-// changes, including publishing the ID and every delivery, share one lock.
-// No storage or network calls run under it.
+// TransitMemory.mu protects admission, ID history and total usage. Only
+// admission locks multiple peers, always under mu. A worker never takes
+// mu while holding a peer lock. Registry writes take both mu and peersMu,
+// so workers can look up a peer under peersMu alone.
 type TransitMemory struct {
 	mu                   sync.Mutex
 	total, perPeer, used TransitLimit
 	articles             map[string]*transitArticle
+	peersMu              sync.RWMutex
 	peers                map[int64]*transitPeer
 	stats                map[int64]Stats
 	window               time.Duration
@@ -165,14 +249,40 @@ func (q *TransitMemory) Offer(a *models.Article, items []Item, now time.Time) er
 	if q.draining || len(q.seen) >= q.maxIDs || len(items) > 0 && !q.used.fits(q.total, size) {
 		return ErrTransitFull
 	}
-	for _, it := range items {
-		var usage TransitLimit
-		if p := q.peers[it.PeerID]; p != nil {
-			usage = p.usage
+	// Admission is serialized, so peer locks need no sorting. Collapse
+	// duplicate destinations before locking to avoid taking a lock twice.
+	var local [4]*transitPeer
+	peers := local[:0]
+	var selected map[int64]bool
+	if len(items) > 1 {
+		selected = make(map[int64]bool, len(items))
+	}
+	defer func() {
+		for _, p := range peers {
+			if p != nil {
+				p.mu.Unlock()
+			}
 		}
-		if !usage.fits(q.perPeer, size) {
+	}()
+	var refs int64
+	for _, it := range items {
+		if selected != nil {
+			if selected[it.PeerID] {
+				peers = append(peers, nil)
+				continue
+			}
+			selected[it.PeerID] = true
+		}
+		p := q.peers[it.PeerID]
+		if p == nil {
+			p = &transitPeer{id: it.PeerID, pending: make(map[string]*transitDelivery)}
+		}
+		p.mu.Lock()
+		peers = append(peers, p)
+		if !p.usage.fits(q.perPeer, size) {
 			return ErrTransitFull
 		}
+		refs++
 	}
 	q.remember(id, now)
 	if len(items) == 0 {
@@ -182,22 +292,25 @@ func (q *TransitMemory) Offer(a *models.Article, items []Item, now time.Time) er
 		MessageID: id, HeadersJSON: a.HeadersJSON, BodyText: a.BodyText, TransitBody: a.TransitBody, Path: a.Path,
 		Bytes: a.Bytes, Lines: a.Lines, ImportedAt: now, DateSent: a.DateSent, DateString: a.DateString,
 	}}
+	stored.refs.Store(refs)
 	q.articles[id] = stored
 	q.used.Articles++
 	q.used.Bytes += size
-	for _, it := range items {
-		p := q.peers[it.PeerID]
+	for i, it := range items {
+		p := peers[i]
 		if p == nil {
-			p = &transitPeer{pending: make(map[string]*list.Element)}
-			q.peers[it.PeerID] = p
-		}
-		if p.pending[id] != nil {
 			continue
 		}
-		p.pending[id] = p.order.PushBack(&transitDelivery{item: it})
+		if q.peers[p.id] == nil {
+			q.peersMu.Lock()
+			q.peers[p.id] = p
+			q.peersMu.Unlock()
+		}
+		row := &transitDelivery{item: it, article: stored}
+		p.pending[id] = row
+		p.enqueue(row)
 		p.usage.Articles++
 		p.usage.Bytes += size
-		stored.refs++
 		if ch := q.wake[it.PeerID]; ch != nil {
 			select {
 			case ch <- struct{}{}:
@@ -212,6 +325,8 @@ func (q *TransitMemory) Usage(peer int64) (TransitLimit, TransitLimit) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	if p := q.peers[peer]; p != nil {
+		p.mu.Lock()
+		defer p.mu.Unlock()
 		return q.used, p.usage
 	}
 	return q.used, TransitLimit{}
@@ -223,14 +338,15 @@ func (q *TransitMemory) Drain() {
 	q.mu.Unlock()
 }
 
-// A worker processes one batch synchronously. A slow socket must never
-// let a second connection reclaim a live batch, even on a standby feed.
+// A worker borrows rows from one peer at a time. A slow socket must never
+// let a second connection reclaim a live row, even on a standby feed.
 // The claim is released on settlement, retry or worker exit. A process
 // restart discards the entire in-memory queue, so no lease timer is needed.
 type transitWorker struct {
-	q       *TransitMemory
-	held    []Item
-	recycle []*models.TransitBody
+	q     *TransitMemory
+	peer  *transitPeer
+	held  []Item
+	final []*transitArticle
 }
 
 func (w *transitWorker) Claim(peer int64, max int, now time.Time, _ time.Duration) ([]Item, error) {
@@ -240,30 +356,30 @@ func (w *transitWorker) ClaimAny(peer int64, max int, now time.Time, _ time.Dura
 	return w.claim(peer, max, now, true), nil
 }
 
-// owned is called with q.mu held. Dropping and re-adding a peer can
-// replace a row while an old standby still has a response in flight.
+// The peer pointer identifies a single generation. A late reply from a
+// standby must never settle rows added after the primary was dropped.
 func (w *transitWorker) owned(peer int64, id string) *transitDelivery {
-	if p := w.q.peers[peer]; p != nil {
-		if el := p.pending[id]; el != nil {
-			row := el.Value.(*transitDelivery)
-			if row.owner == w {
-				return row
-			}
+	if w.peer.id == peer {
+		if row := w.peer.pending[id]; row != nil && row.owner == w {
+			return row
 		}
 	}
 	return nil
 }
 
 func (w *transitWorker) abandon() {
-	w.q.mu.Lock()
-	defer w.q.mu.Unlock()
-	w.releaseHeld()
+	if p := w.peer; p != nil && len(w.held) > 0 {
+		p.mu.Lock()
+		w.releaseHeld()
+		p.mu.Unlock()
+	}
 }
 
 func (w *transitWorker) releaseHeld() {
-	for _, it := range w.held {
+	for i := len(w.held) - 1; i >= 0; i-- {
+		it := w.held[i]
 		if row := w.owned(it.PeerID, it.MessageID); row != nil {
-			row.owner = nil
+			w.peer.requeue(row)
 		}
 	}
 	clear(w.held)
@@ -271,21 +387,24 @@ func (w *transitWorker) releaseHeld() {
 }
 
 func (w *transitWorker) claim(peer int64, max int, now time.Time, standby bool) []Item {
-	q := w.q
-	q.mu.Lock()
-	defer q.mu.Unlock()
-	w.releaseHeld()
-	p := q.peers[peer]
-	if p == nil || max <= 0 {
+	w.q.peersMu.RLock()
+	p := w.q.peers[peer]
+	w.q.peersMu.RUnlock()
+	if p != w.peer {
+		w.abandon()
+		w.peer = p
+	}
+	if p == nil {
 		return nil
 	}
-	for el := p.order.Front(); el != nil && len(w.held) < max; el = el.Next() {
-		row := el.Value.(*transitDelivery)
-		if row.owner != nil || now.Before(row.next) && !(standby && row.released) {
-			continue
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	w.releaseHeld()
+	for len(w.held) < max {
+		row := p.take(w, now, standby, -1)
+		if row == nil {
+			break
 		}
-		row.owner = w
-		// Preserve standby eligibility if the worker exits before settlement.
 		w.held = append(w.held, row.item)
 	}
 	return w.held
@@ -309,61 +428,64 @@ func (q *TransitMemory) GetArticlesByIDs(_ *string, ids []*string) ([]*models.Ar
 // loadBatch preserves claim order without grouping by database or constructing
 // a second index of concatenated group names and IDs for each receiving peer.
 func (w *transitWorker) loadBatch(items []Item) (out []Outgoing, gone []string) {
-	q := w.q
 	out = make([]Outgoing, 0, len(items))
-	q.mu.Lock()
-	defer q.mu.Unlock()
+	if w.peer != nil {
+		w.peer.mu.Lock()
+		defer w.peer.mu.Unlock()
+	}
 	for _, it := range items {
-		if a := q.articles[it.MessageID]; a != nil && w.owned(it.PeerID, it.MessageID) != nil {
-			out = append(out, Outgoing{Article: &a.article, Newsgroup: it.Newsgroup})
-		} else {
-			gone = append(gone, it.MessageID)
+		if w.peer != nil {
+			if row := w.owned(it.PeerID, it.MessageID); row != nil {
+				out = append(out, row.outgoing())
+				continue
+			}
 		}
+		gone = append(gone, it.MessageID)
 	}
 	return out, gone
 }
 
-// settle runs under q.mu for a known pending delivery.
-func (q *TransitMemory) settle(p *transitPeer, id string) *models.TransitBody {
-	el := p.pending[id]
-	p.order.Remove(el)
-	delete(p.pending, id)
-	a := q.articles[id]
-	p.usage.Articles--
-	p.usage.Bytes -= a.size
-	a.refs--
-	if a.refs == 0 {
-		delete(q.articles, id)
-		q.used.Articles--
-		q.used.Bytes -= a.size
-		if !a.escaped {
-			return a.article.TransitBody
-		}
-	}
-	return nil
+// forget runs under q.mu after the final delivery relinquished the body.
+// Until then the ID stays pinned even if its history window has expired.
+func (q *TransitMemory) forget(a *transitArticle) {
+	delete(q.articles, a.article.MessageID)
+	q.used.Articles--
+	q.used.Bytes -= a.size
 }
 
 func (w *transitWorker) Done(peer int64, ids []string) error {
-	q := w.q
-	q.mu.Lock()
-	if p := q.peers[peer]; p != nil {
-		for _, id := range ids {
-			if w.owned(peer, id) != nil {
-				if b := q.settle(p, id); b != nil {
-					w.recycle = append(w.recycle, b)
-				}
+	p := w.peer
+	if p == nil {
+		return nil
+	}
+	p.mu.Lock()
+	for _, id := range ids {
+		if row := w.owned(peer, id); row != nil {
+			delete(p.pending, id)
+			p.usage.Articles--
+			p.usage.Bytes -= row.article.size
+			if row.article.refs.Add(-1) == 0 {
+				w.final = append(w.final, row.article)
 			}
 		}
-		if len(p.pending) == 0 {
-			delete(q.peers, peer)
+	}
+	p.mu.Unlock()
+	if len(w.final) > 0 {
+		w.q.mu.Lock()
+		for _, a := range w.final {
+			w.q.forget(a)
 		}
+		w.q.mu.Unlock()
+		// After removal no new snapshots can escape. Never clear a buffer
+		// borrowed by an external reader or an in-flight dropped peer.
+		for _, a := range w.final {
+			if !a.escaped && a.article.TransitBody != nil {
+				a.article.TransitBody.Recycle()
+			}
+		}
+		clear(w.final)
+		w.final = w.final[:0]
 	}
-	q.mu.Unlock()
-	for _, b := range w.recycle {
-		b.Recycle()
-	}
-	clear(w.recycle)
-	w.recycle = w.recycle[:0]
 	return nil
 }
 
@@ -371,15 +493,22 @@ func (q *TransitMemory) DropPeer(peer int64) error {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	if p := q.peers[peer]; p != nil {
-		for id, el := range p.pending {
-			// A standby can still be sending this peer's row. Even if another
-			// peer settles last, its sender must not recycle a buffer in use.
-			if el.Value.(*transitDelivery).owner != nil {
-				q.articles[id].escaped = true
+		p.mu.Lock()
+		for _, row := range p.pending {
+			if row.owner != nil {
+				row.article.escaped = true
 			}
-			q.settle(p, id)
+			if row.article.refs.Add(-1) == 0 {
+				q.forget(row.article)
+			}
 		}
+		p.pending = nil
+		p.first, p.last = nil, nil
+		p.deferred, p.released = nil, nil
+		q.peersMu.Lock()
 		delete(q.peers, peer)
+		q.peersMu.Unlock()
+		p.mu.Unlock()
 	}
 	delete(q.stats, peer)
 	delete(q.wake, peer)
@@ -395,12 +524,16 @@ func (w *transitWorker) Release(peer int64, id, reason string, next time.Time) e
 }
 
 func (w *transitWorker) retry(peer int64, id, reason string, next time.Time, released bool) error {
-	w.q.mu.Lock()
-	defer w.q.mu.Unlock()
+	if w.peer == nil {
+		return nil
+	}
+	w.peer.mu.Lock()
+	defer w.peer.mu.Unlock()
 	if row := w.owned(peer, id); row != nil {
 		row.item.Attempts++
 		row.item.LastError = queueTrimError(reason)
-		row.next, row.released, row.owner = next, released, nil
+		row.next, row.released = next, released
+		w.peer.requeue(row)
 	}
 	return nil
 }
@@ -428,7 +561,9 @@ func (q *TransitMemory) ReadStats() (map[int64]Stats, error) {
 	for id, p := range q.peers {
 		s := out[id]
 		s.PeerID = id
+		p.mu.Lock()
 		s.QueueDepth = int64(len(p.pending))
+		p.mu.Unlock()
 		out[id] = s
 	}
 	return out, nil

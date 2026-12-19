@@ -1,0 +1,221 @@
+package feed
+
+import (
+	"testing"
+	"time"
+
+	testkit "github.com/go-while/nntp-testkit"
+	"github.com/go-while/nntp-testkit/fakeserver"
+)
+
+func rollingSender(t *testing.T, server *fakeserver.Server, window TransitPipeline, ids ...string) (*Sender, *TransitMemory) {
+	t.Helper()
+	limit := TransitLimit{32, 1 << 20}
+	q := NewTransitMemory(limit, limit, time.Minute, 100)
+	f := newSndFixture(t, func(c *Config) {
+		c.Queue, c.Articles, c.Dial, c.Pipeline = q, q, nil, window
+		c.ReloadInterval = time.Hour
+	})
+	f.peers.set(sndRowFor(server, nil))
+	for _, id := range ids {
+		if err := q.Offer(sndArticle(id, "test.one"), transitItems(id, 1), f.clock.Now()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := f.s.Start(); err != nil {
+		t.Fatal(err)
+	}
+	return f.s, q
+}
+
+// Withhold CHECK 2 until body 1, and the reply to body 1 until CHECK 3.
+// Neither a fixed batch nor a synchronous sender can complete this exchange.
+func TestTransitRollingOverlap(t *testing.T) {
+	const a, b, c = "<a@test.invalid>", "<b@test.invalid>", "<c@test.invalid>"
+	srv := fakeserver.New(t, fakeserver.Options{Handler: func(conn *fakeserver.Conn) {
+		for _, step := range [][2]string{
+			{"MODE STREAM", "203 streaming"},
+			{"CHECK " + a, ""},
+			{"CHECK " + b, "238 " + a},
+			{"TAKETHIS " + a, "238 " + b},
+			{"CHECK " + c, "239 " + a},
+			{"TAKETHIS " + b, "438 " + c},
+		} {
+			line, err := conn.ReadLine()
+			if err != nil || line != step[0] {
+				t.Errorf("want %q got %q (%v)", step[0], line, err)
+				return
+			}
+			if line == "TAKETHIS "+a || line == "TAKETHIS "+b {
+				if _, err = conn.ReadDotBlock(); err != nil {
+					t.Error(err)
+					return
+				}
+			}
+			if step[1] != "" {
+				if err = conn.WriteLines(step[1]); err != nil {
+					t.Error(err)
+					return
+				}
+			}
+		}
+		if err := conn.WriteLines("239 " + b); err != nil {
+			t.Error(err)
+		}
+	}})
+	s, q := rollingSender(t, srv, TransitPipeline{Checks: 2, Takes: 1, Bytes: 1 << 20}, a, b, c)
+	testkit.WaitFor(t, sndWait, "three settled deliveries", func() bool { u, _ := q.Usage(1); return u.Articles == 0 })
+	s.Stop()
+	stats, _ := q.ReadStats()
+	if v := stats[1]; v.Accepted != 2 || v.Refused != 1 || v.Offered != 3 {
+		t.Fatalf("stats %+v", v)
+	}
+}
+
+func TestTransitRollingDirectDisconnect(t *testing.T) {
+	const a, b, c = "<a@test.invalid>", "<b@test.invalid>", "<c@test.invalid>"
+	srv := fakeserver.New(t, fakeserver.Options{Handler: func(conn *fakeserver.Conn) {
+		if l, e := conn.ReadLine(); e != nil || l != "MODE STREAM" {
+			t.Errorf("mode %q %v", l, e)
+			return
+		}
+		if err := conn.WriteLines("203 streaming"); err != nil {
+			t.Error(err)
+			return
+		}
+		for _, id := range []string{a, b, c} {
+			if l, e := conn.ReadLine(); e != nil || l != "TAKETHIS "+id {
+				t.Errorf("unexpected %q %v", l, e)
+				return
+			}
+			if _, err := conn.ReadDotBlock(); err != nil {
+				t.Error(err)
+				return
+			}
+			if id == b {
+				if err := conn.WriteLines("239 " + a); err != nil {
+					t.Error(err)
+					return
+				}
+			}
+		}
+		// The third transfer refilled the slot freed by the first reply.
+	}})
+	s, q := rollingSender(t, srv, TransitPipeline{Checks: 2, Takes: 2, Direct: true, Bytes: 1 << 20}, a, b, c)
+	testkit.WaitFor(t, sndWait, "disconnect releases both unanswered deliveries", func() bool {
+		q.mu.Lock()
+		defer q.mu.Unlock()
+		p := q.peers[1]
+		if p != nil {
+			p.mu.Lock()
+			defer p.mu.Unlock()
+		}
+		if p == nil || len(p.pending) != 2 {
+			return false
+		}
+		for _, id := range []string{b, c} {
+			if p.pending[id] == nil {
+				return false
+			}
+			row := p.pending[id]
+			if row.owner != nil || row.item.Attempts != 1 {
+				return false
+			}
+		}
+		return true
+	})
+	s.Stop()
+	if srv.Count("CHECK") != 0 {
+		t.Fatal("direct sent CHECK")
+	}
+}
+
+func TestTransitRollingBudget(t *testing.T) {
+	const a, b = "<a@test.invalid>", "<b@test.invalid>"
+	limit := TransitLimit{2, 1 << 20}
+	q := NewTransitMemory(limit, limit, time.Minute, 10)
+	for _, id := range []string{a, b} {
+		if err := q.Offer(sndArticle(id, "test.one"), transitItems(id, 1), qEpoch); err != nil {
+			t.Fatal(err)
+		}
+	}
+	w := &transitWorker{q: q}
+	items, _ := w.Claim(1, 1, qEpoch, 0)
+	out, _ := w.loadBatch(items)
+	size := int64(out[0].wireSize())
+	if _, ok := w.claimNext(1, qEpoch, size-1); ok {
+		t.Fatal("over budget")
+	}
+	if f, ok := w.claimNext(1, qEpoch, size); !ok || f.out.Article.MessageID != b {
+		t.Fatal("exact fit missed")
+	}
+	if err := w.Done(1, []string{a, b}); err != nil {
+		t.Fatal(err)
+	}
+	if u, _ := q.Usage(1); u.Articles != 0 {
+		t.Fatal("refill lost the first claim")
+	}
+}
+
+func TestTransitRollingOutcomes(t *testing.T) {
+	const a, b, c, d = "<a@test.invalid>", "<b@test.invalid>", "<c@test.invalid>", "<d@test.invalid>"
+	srv := fakeserver.New(t, fakeserver.Options{Handler: fakeserver.PeerHandler(&fakeserver.PeerOptions{
+		Have: map[string]bool{a: true}, Defer431Once: map[string]bool{b: true}, Reject: map[string]bool{c: true},
+	})})
+	s, q := rollingSender(t, srv, TransitPipeline{Checks: 2, Takes: 1, Bytes: 1 << 20}, a, b, c, d)
+	testkit.WaitFor(t, sndWait, "only 431 left", func() bool {
+		q.mu.Lock()
+		defer q.mu.Unlock()
+		p := q.peers[1]
+		if p != nil {
+			p.mu.Lock()
+			defer p.mu.Unlock()
+		}
+		return p != nil && len(p.pending) == 1 && p.pending[b] != nil && p.pending[b].item.Attempts == 1
+	})
+	s.Stop()
+	stats, _ := q.ReadStats()
+	if v := stats[1]; v.Accepted != 1 || v.Refused != 1 || v.Rejected != 1 || v.Deferred != 1 || v.Offered != 4 {
+		t.Fatalf("stats %+v", v)
+	}
+}
+
+func TestTransitRollingStop(t *testing.T) {
+	const id = "<stop@test.invalid>"
+	waiting := make(chan struct{})
+	srv := fakeserver.New(t, fakeserver.Options{Handler: func(conn *fakeserver.Conn) {
+		if l, e := conn.ReadLine(); e != nil || l != "MODE STREAM" {
+			t.Errorf("mode %q %v", l, e)
+			return
+		}
+		if err := conn.WriteLines("203 streaming"); err != nil {
+			t.Error(err)
+			return
+		}
+		if l, e := conn.ReadLine(); e != nil || l != "CHECK "+id {
+			t.Errorf("unexpected %q %v", l, e)
+			return
+		}
+		close(waiting)
+		_, _ = conn.ReadLine()
+	}})
+	s, q := rollingSender(t, srv, TransitPipeline{Checks: 1, Takes: 1, Bytes: 1}, id)
+	select {
+	case <-waiting:
+	case <-time.After(sndWait):
+		t.Fatal("no CHECK")
+	}
+	s.Stop()
+	w := &transitWorker{q: q}
+	if got, _ := w.Claim(1, 1, s.now().Add(time.Hour), 0); len(got) != 1 || got[0].MessageID != id {
+		t.Fatalf("unanswered article lost or stranded: %v", got)
+	}
+}
+
+func TestTransitRollingLimits(t *testing.T) {
+	for _, p := range []TransitPipeline{{Direct: true}, {Takes: 1, Checks: 1}, {Takes: 4097, Checks: 1, Bytes: 1}, {Takes: 1, Checks: 4097, Bytes: 1}, {Takes: -1, Checks: 1, Bytes: 1}} {
+		if p.Validate() == nil {
+			t.Errorf("accepted %+v", p)
+		}
+	}
+}

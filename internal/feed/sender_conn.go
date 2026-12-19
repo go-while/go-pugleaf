@@ -428,7 +428,6 @@ func (t *streamTransport) readResult(rrChan chan *nntp.ReadRequest, respChan cha
 		return "", 0, "", fmt.Errorf("feed: peer %s: empty read request", t.peerName)
 	}
 	msgID = *rr.MsgID
-	cmdID := rr.CmdID
 
 	var rd *nntp.ResponseData
 	select {
@@ -438,6 +437,11 @@ func (t *streamTransport) readResult(rrChan chan *nntp.ReadRequest, respChan cha
 		rr.ClearReadRequest(nil)
 		return msgID, 0, "", errConnLost
 	}
+	return t.pairResult(rr, rd)
+}
+
+func (t *streamTransport) pairResult(rr *nntp.ReadRequest, rd *nntp.ResponseData) (msgID string, code int, line string, err error) {
+	msgID, cmdID := *rr.MsgID, rr.CmdID
 	code, line, err = rd.Code, rd.Line, rd.Err
 	mismatch := rd.CmdID != cmdID
 	wantID := msgID

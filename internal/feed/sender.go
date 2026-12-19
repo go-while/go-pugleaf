@@ -95,10 +95,11 @@ type queuePrunerCount interface {
 // Config configures a Sender. Queue, Peers and Articles are required; every duration and count
 // takes its default when zero.
 type Config struct {
-	Queue    SenderQueue   // per-peer deliveries
-	Peers    PeerSource    // the peer list, re-read every ReloadInterval
-	Articles ArticleSource // where the queued articles are read from
-	Hostname string        // our Path identity, prepended to the relayed Path exactly once
+	Pipeline TransitPipeline // optional rolling delivery for the RAM queue
+	Queue    SenderQueue     // per-peer deliveries
+	Peers    PeerSource      // the peer list, re-read every ReloadInterval
+	Articles ArticleSource   // where the queued articles are read from
+	Hostname string          // our Path identity, prepended to the relayed Path exactly once
 
 	Clock Clock  // nil: the real time
 	Dial  Dialer // nil: DialPeer with the timeouts below
@@ -212,6 +213,14 @@ func NewSender(cfg Config) (*Sender, error) {
 		// feed the article straight back: never start the feed like that.
 		return nil, fmt.Errorf("feed: sender needs a Hostname (our Path identity)")
 	}
+	if err := cfg.Pipeline.Validate(); err != nil {
+		return nil, err
+	}
+	if cfg.Pipeline.Takes != 0 {
+		if _, ok := cfg.Queue.(*TransitMemory); !ok {
+			return nil, fmt.Errorf("feed: rolling delivery requires transit memory")
+		}
+	}
 	cfg = cfg.withDefaults()
 	s := &Sender{
 		cfg:      cfg,
@@ -226,7 +235,7 @@ func NewSender(cfg Config) (*Sender, error) {
 			ConnectTimeout: cfg.ConnectTimeout,
 			ReadTimeout:    cfg.ReadTimeout,
 			WriteTimeout:   cfg.WriteTimeout,
-			Batch:          cfg.Batch,
+			Batch:          max(cfg.Batch, cfg.Pipeline.depth()),
 		}
 		s.cfg.Dial = func(p *models.Peer) (Transport, error) { return DialPeer(p, opts) }
 	}
@@ -726,7 +735,11 @@ func (pf *peerFeed) connWorker(idx int) {
 		if pf.stopping() {
 			return
 		}
-		items, err := queue.Claim(pf.peer.ID, pf.s.cfg.Batch, pf.s.now(), pf.s.cfg.Lease)
+		batch := pf.s.cfg.Batch
+		if pf.s.cfg.Pipeline.Takes > 0 {
+			batch = 1 // the rolling sender claims more as slots open
+		}
+		items, err := queue.Claim(pf.peer.ID, batch, pf.s.now(), pf.s.cfg.Lease)
 		owner := batchOwner{pf.peer.ID, queue} // the peer whose queue rows the batch is: a standby's primary
 		if err == nil && len(items) == 0 {
 			if primary := pf.standbyTarget(); primary != 0 {
@@ -928,6 +941,14 @@ func backoffDelay(n int, base, max time.Duration) time.Duration {
 // batch of large articles does not sit in one pipeline. It returns false when the connection
 // must be closed; the articles of the runs that were not sent are deferred with that reason.
 func (pf *peerFeed) sendBatch(t Transport, owner batchOwner, out []Outgoing, attempts map[string]int, cs *connStats) bool {
+	if st, ok := t.(*streamTransport); ok && pf.s.cfg.Pipeline.Takes > 0 && owner.peer == pf.peer.ID && len(out) == 1 {
+		w := owner.queue.(*transitWorker)
+		err := pf.sendWindow(st, owner, out[0], attempts[out[0].Article.MessageID], cs, w.q.ready(owner.peer))
+		if err != nil {
+			pf.sendError(t, cs, err)
+		}
+		return err == nil
+	}
 	for len(out) > 0 {
 		run := pf.byteRun(out)
 		ok, err := pf.sendRun(t, owner, out[:run], attempts, cs)
@@ -935,17 +956,21 @@ func (pf *peerFeed) sendBatch(t Transport, owner batchOwner, out []Outgoing, att
 			out = out[run:]
 			continue
 		}
-		if isPeerDenied(err) {
-			pf.addStats(cs, peerstats.Counters{Denied: 1}) // the peer refuses our feed
-		}
-		pf.setLastError(err.Error())
-		log.Printf("[FEED] peer %s: %s connection lost: %v", pf.peer.Name, t.Mode(), err)
+		pf.sendError(t, cs, err)
 		if rest := out[run:]; len(rest) > 0 {
 			pf.deferAll(owner, rest, attempts, err.Error())
 		}
 		return false
 	}
 	return true
+}
+
+func (pf *peerFeed) sendError(t Transport, cs *connStats, err error) {
+	if isPeerDenied(err) {
+		pf.addStats(cs, peerstats.Counters{Denied: 1})
+	}
+	pf.setLastError(err.Error())
+	log.Printf("[FEED] peer %s: %s connection lost: %v", pf.peer.Name, t.Mode(), err)
 }
 
 // byteRun returns how many of the articles at the front of out fit into one send (at least one).
@@ -969,7 +994,12 @@ func (pf *peerFeed) byteRun(out []Outgoing) int {
 // sendRun offers one run of articles and acknowledges every one of them.
 func (pf *peerFeed) sendRun(t Transport, owner batchOwner, out []Outgoing, attempts map[string]int, cs *connStats) (bool, error) {
 	res, offered, err := t.Send(out)
-	pf.record(out, res, offered, err == nil, cs)
+	pf.settleRun(owner, out, res, offered, err == nil, attempts, cs)
+	return err == nil, err
+}
+
+func (pf *peerFeed) settleRun(owner batchOwner, out []Outgoing, res []Result, offered int, ok bool, attempts map[string]int, cs *connStats) {
+	pf.record(out, res, offered, ok, cs)
 	var (
 		done      []string
 		deferred  []deferItem
@@ -1000,7 +1030,6 @@ func (pf *peerFeed) sendRun(t Transport, owner batchOwner, out []Outgoing, attem
 	if len(delivered) > 0 && pf.s.cfg.Delivered != nil {
 		pf.s.cfg.Delivered(delivered)
 	}
-	return err == nil, err
 }
 
 // finish acknowledges the items of one batch in the queue of owner (this peer, or the primary a

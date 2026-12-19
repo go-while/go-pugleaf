@@ -26,8 +26,14 @@ The relay keeps the body in NNTP wire format. It normalizes line endings and
 leading dots during intake, checks line lengths and NUL bytes, then sends the
 same buffer to every interested peer. Header rewriting remains separate.
 Queue byte limits charge the allocated body buffer and the stored header bytes.
-The queue shares one payload across interested peers. Each acceptance, refusal
-or rejection settles that peer. The last settlement releases the payload.
+The relay checks capacity for every selected peer before it accepts an article.
+Each peer has its own queue lock. Workers take new deliveries in arrival order
+without scanning articles already in flight. Due retries go first, ordered by
+retry time. A standby can take a released delivery immediately but still
+respects an explicit deferral from a peer.
+
+Each acceptance, refusal or rejection settles one peer's reference to the
+shared article. The last settlement releases the payload.
 The relay clears reusable body buffers before caching them. The idle buffer
 cache holds at most 20 MiB per process, outside the queue byte limits. It
 does not retain articles or Message-IDs. A buffer still referenced by an
@@ -42,6 +48,37 @@ On SIGINT or SIGTERM the relay stops accepting articles, lets the sender drain
 and logs outstanding delivery counts per peer before discarding them. A crash
 loses all queued deliveries. Each start begins with an empty duplicate window.
 
+## Rolling outbound delivery
+
+By default the sender runs in batches. To let each primary streaming connection
+offer new articles while earlier replies are still outstanding, add these
+options to the pure transit command.
+
+```sh
+-transit-takethis-window 500 -transit-check-window 500 -transit-window-bytes 8388608
+```
+
+The connection has one writer and a separate reply reader. A positive
+TAKETHIS window enables rolling delivery. Each CHECK reserves space for the
+article until a final reply. A 238 moves it to the wanted list, still using
+a CHECK slot until transmission. Sending the body transfers the slot to
+the TAKETHIS window. Each final reply frees its slot and byte reservation.
+A failed connection puts unfinished deliveries back on the queue for retry.
+IHAVE and standby delivery of a primary's backlog keep their existing protocol.
+
+Both stages share the per-connection byte budget. The estimate uses the stored
+headers, body and 512 bytes of framing allowance. One larger article can travel
+alone so it cannot block the queue indefinitely. References borrow the queued
+payload. A window of 500 permits up to 500 outstanding commands of that kind,
+but the default 8 MiB permits only about ten 768 KiB articles across both stages.
+Size the per-peer and global queue limits for all active connections as well.
+
+Use `-transit-direct` only if **all** primary streaming peers want unsolicited
+TAKETHIS. This skips CHECK and counts each transmitted article as an offer.
+It can save a round trip but sends the full body even for duplicates and
+refused articles. It requires a positive TAKETHIS window. Leave it off when
+a peer needs CHECK or rejects significant traffic.
+
 ## Sizing and overload
 
 | Boot flag | Default | What it bounds |
@@ -52,6 +89,10 @@ loses all queued deliveries. Each start begins with an empty duplicate window.
 | `-transit-max-bytes` | 268435456 | Shared header and body bytes |
 | `-transit-peer-articles` | 10,000 | Outstanding articles per peer |
 | `-transit-peer-bytes` | 67108864 | Outstanding header and body bytes per peer |
+| `-transit-takethis-window` | 0 | Rolling TAKETHIS slots per connection, 1–4096 to enable |
+| `-transit-check-window` | 500 | Rolling CHECK slots per connection, 1–4096 |
+| `-transit-window-bytes` | 8388608 | Estimated outstanding article bytes per rolling connection |
+| `-transit-direct` | false | Skip CHECK on primary rolling streams |
 | `-transit-drain` | 30s | Graceful drain time before sender shutdown |
 
 Pending deliveries suppress duplicate IDs even past the window. Size the ID
