@@ -6,6 +6,7 @@ the article numbers from each article's Xref and refuses articles without one.
 
 Example: repack an INN CNFS spool. Fetch the old spool into go-pugleaf, hide the spam
 there, then send the rest with `nntp-transfer` to a fresh INN with `xrefslave: true`.
+The mode is for this export and reimport into INN only, not for serving readers.
 
 ## Turning it on
 
@@ -34,9 +35,3 @@ there, then send the rest with `nntp-transfer` to a fresh INN with `xrefslave: t
 - Unchanged: the peer feeds of `nntp-server` drop the Xref as before; POST to another
   server never carries it.
 
-## Notes
-
-- Readers: `nntp-server` replaces a stored Xref by its own in every `-xref` mode except
-  `off`. With `-xref off` the stored lines are served unchanged, so readers then see the
-  source's original Xref.
-- The web gateway's header view shows the stored block, original Xref included.
