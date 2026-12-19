@@ -608,8 +608,53 @@ func (s *WebServer) adminPage(c *Context) {
 		ActiveTab:                     activeTab,
 	}
 
+	// Copy/xref mode of the settings tab (docs/copy-xref-mode.md)
+	copyXref, err := s.DB.IsCopyXrefMode()
+	if err != nil {
+		log.Printf("[WEB] Failed to read %s: %v", database.CFG_KEY_COPYXREFMODE, err)
+	}
+	view := adminPageView{
+		AdminPageData:         data,
+		CopyXrefMode:          copyXref,
+		CopyXrefModeAvailable: err == nil && !copyXref && s.DB.MainDBGetAllNewsgroupsCount() == 0,
+	}
+
 	// Render the modular admin templates (cached under the "admin" name with adminTemplateFuncs)
-	s.renderTemplateSet(c, http.StatusOK, "admin", adminTemplateFuncs, "base.html", data, adminTemplateFiles...)
+	s.renderTemplateSet(c, http.StatusOK, "admin", adminTemplateFuncs, "base.html", view, adminTemplateFiles...)
+}
+
+// adminPageView is AdminPageData with the copy/xref mode state of the settings tab.
+type adminPageView struct {
+	AdminPageData
+	CopyXrefMode          bool // main DB key CopyXrefMode is on (permanent)
+	CopyXrefModeAvailable bool // off and the main DB has 0 newsgroups: it can be enabled
+}
+
+// adminEnableCopyXrefMode turns copy/xref mode on (docs/copy-xref-mode.md). The mode is
+// permanent: no handler turns it off, and EnableCopyXrefMode refuses a main DB that holds a
+// newsgroup (checked in the same statement that sets it). The confirm checkbox must be ticked.
+func (s *WebServer) adminEnableCopyXrefMode(c *Context) {
+	if !s.requireAdminAuth(c) {
+		return
+	}
+	session := s.getWebSession(c)
+	if c.PostForm("confirm") != "on" {
+		session.SetError("Copy/xref mode not enabled: tick the confirmation box")
+		c.Redirect(http.StatusSeeOther, "/admin?tab=settings")
+		return
+	}
+	err := s.DB.EnableCopyXrefMode()
+	switch {
+	case errors.Is(err, database.ErrCopyXrefModeNotFresh):
+		session.SetError("Copy/xref mode not enabled: " + err.Error())
+	case err != nil:
+		log.Printf("[WEB] Failed to enable copy/xref mode: %v", err)
+		session.SetError("Failed to enable copy/xref mode: " + err.Error())
+	default:
+		log.Printf("[WEB] copy/xref mode enabled (permanent)")
+		session.SetSuccess("Copy/xref mode enabled (permanent). Restart running fetchers, importers, nntp-server and nntp-transfer to pick it up.")
+	}
+	c.Redirect(http.StatusSeeOther, "/admin?tab=settings")
 }
 
 // adminTemplateFuncs are the template functions of the admin page. They hold no request state,

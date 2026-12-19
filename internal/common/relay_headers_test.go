@@ -141,7 +141,7 @@ func TestCliHdrRelayVerbatim(t *testing.T) {
 		"Organization: x",
 	}
 	a := cliHdrArticle(cliHdrLines(stored...), "up.invalid!poster!not-for-mail")
-	got, err := relayHeaders(a, cliHdrHost, false)
+	got, err := relayHeaders(a, cliHdrHost, false, false)
 	if err != nil {
 		t.Fatalf("relayHeaders: %v", err)
 	}
@@ -164,7 +164,7 @@ func TestCliHdrRelayVerbatim(t *testing.T) {
 	// No Path header and no path column: one Path line inserted first.
 	a = cliHdrArticle(cliHdrLines("From: A <a@b.invalid>", "Newsgroups: a.b", "Subject: s",
 		"Date: "+cliHdrDate, "Message-ID: "+cliHdrMsgID), "")
-	got, err = relayHeaders(a, cliHdrHost, false)
+	got, err = relayHeaders(a, cliHdrHost, false, false)
 	if err != nil {
 		t.Fatalf("relayHeaders without Path: %v", err)
 	}
@@ -175,7 +175,7 @@ func TestCliHdrRelayVerbatim(t *testing.T) {
 	// No local host, no Path header, no path column: "not-for-mail", never an empty Path.
 	a = cliHdrArticle(cliHdrLines("From: A <a@b.invalid>", "Newsgroups: a.b", "Subject: s",
 		"Date: "+cliHdrDate, "Message-ID: "+cliHdrMsgID), "")
-	got, err = relayHeaders(a, "", false)
+	got, err = relayHeaders(a, "", false, false)
 	if err != nil {
 		t.Fatalf("relayHeaders without host and path: %v", err)
 	}
@@ -187,7 +187,7 @@ func TestCliHdrRelayVerbatim(t *testing.T) {
 	a = cliHdrArticle(cliHdrLines("Path: news.test.invalid!.POSTED!poster!not-for-mail", "From: A <a@b.invalid>",
 		"Newsgroups: a.b", "Subject: s", "Date: "+cliHdrDate, "Message-ID: "+cliHdrMsgID),
 		"news.test.invalid!.POSTED!poster!not-for-mail")
-	got, err = relayHeaders(a, cliHdrHost, false)
+	got, err = relayHeaders(a, cliHdrHost, false, false)
 	if err != nil {
 		t.Fatalf("relayHeaders with local path: %v", err)
 	}
@@ -204,14 +204,14 @@ func TestCliHdrRelayGoogleAndDate(t *testing.T) {
 			"Date: "+date, "Message-ID: "+cliHdrMsgID)
 	}
 	a := cliHdrArticle(block(cliHdrDate), "p!not-for-mail")
-	got, err := relayHeaders(a, cliHdrHost, true)
+	got, err := relayHeaders(a, cliHdrHost, true, false)
 	if err != nil {
 		t.Fatalf("relayHeaders(ignoreGoogle=true): %v", err)
 	}
 	if g := cliHdrWithPrefix(got, "X-Google-Foo:"); len(g) != 0 {
 		t.Errorf("ignoreGoogle=true kept %q", g)
 	}
-	got, err = relayHeaders(a, cliHdrHost, false)
+	got, err = relayHeaders(a, cliHdrHost, false, false)
 	if err != nil {
 		t.Fatalf("relayHeaders(ignoreGoogle=false): %v", err)
 	}
@@ -231,7 +231,7 @@ func TestCliHdrRelayGoogleAndDate(t *testing.T) {
 	if err != nil {
 		t.Fatalf("outboundDate: %v", err)
 	}
-	got, err = relayHeaders(a, cliHdrHost, false)
+	got, err = relayHeaders(a, cliHdrHost, false, false)
 	if err != nil {
 		t.Fatalf("relayHeaders(non-RFC date): %v", err)
 	}
@@ -242,7 +242,7 @@ func TestCliHdrRelayGoogleAndDate(t *testing.T) {
 	// RFC stored Date: kept verbatim even when the column differs.
 	a = cliHdrArticle(block(cliHdrDate), "p!not-for-mail")
 	a.DateString = "Mon, 01 Jan 2024 00:00:00 +0000"
-	got, err = relayHeaders(a, cliHdrHost, false)
+	got, err = relayHeaders(a, cliHdrHost, false, false)
 	if err != nil {
 		t.Fatalf("relayHeaders(RFC date): %v", err)
 	}
@@ -264,7 +264,7 @@ func TestCliHdrRelayGoogleAndDate(t *testing.T) {
 			if !zeroSent {
 				a.DateSent = sent
 			}
-			got, err = relayHeaders(a, cliHdrHost, false)
+			got, err = relayHeaders(a, cliHdrHost, false, false)
 			if err != nil {
 				t.Errorf("relayHeaders(%q, zeroSent=%v): %v", date, zeroSent, err)
 				continue
@@ -291,7 +291,7 @@ func TestCliHdrRelayBareCR(t *testing.T) {
 		"Message-ID: " + cliHdrMsgID,
 	}
 	a := cliHdrArticle(cliHdrLines(stored...), "up.invalid!poster!not-for-mail")
-	got, err := relayHeaders(a, cliHdrHost, false)
+	got, err := relayHeaders(a, cliHdrHost, false, false)
 	if err != nil {
 		t.Fatalf("relayHeaders with a bare CR: %v", err)
 	}
@@ -311,7 +311,7 @@ func TestCliHdrRelayBareCR(t *testing.T) {
 	bad := cliHdrArticle(strings.Join([]string{"Path: p!not-for-mail", "From: A <a@b.invalid>",
 		"Newsgroups: a.b", "Subject: a\nb", "Date: " + cliHdrDate, "Message-ID: " + cliHdrMsgID}, "\x00"),
 		"p!not-for-mail")
-	if _, err := relayHeaders(bad, cliHdrHost, false); !errors.Is(err, ErrRelayHeadersInvalid) {
+	if _, err := relayHeaders(bad, cliHdrHost, false, false); !errors.Is(err, ErrRelayHeadersInvalid) {
 		t.Errorf("block with NUL separators: err = %v, want ErrRelayHeadersInvalid", err)
 	}
 }
@@ -337,7 +337,7 @@ func TestCliHdrRelayInvalid(t *testing.T) {
 	for _, tc := range cases {
 		a := cliHdrArticle(tc.block, "p!not-for-mail")
 		a.MessageID = tc.msgID
-		_, err := relayHeaders(a, cliHdrHost, false)
+		_, err := relayHeaders(a, cliHdrHost, false, false)
 		if !errors.Is(err, ErrRelayHeadersInvalid) {
 			t.Errorf("%s: err = %v, want ErrRelayHeadersInvalid", tc.name, err)
 		}
@@ -365,13 +365,13 @@ func TestCliHdrRelayIncomplete(t *testing.T) {
 	}
 	for _, tc := range cases {
 		a := cliHdrArticle(tc.block, "p!not-for-mail")
-		_, err := relayHeaders(a, cliHdrHost, false)
+		_, err := relayHeaders(a, cliHdrHost, false, false)
 		if !errors.Is(err, ErrRelayHeadersIncomplete) {
 			t.Errorf("%s: err = %v, want ErrRelayHeadersIncomplete", tc.name, err)
 		}
 	}
 	// The complete block relays.
-	if _, err := relayHeaders(cliHdrArticle(cliHdrLines(full...), "p!not-for-mail"), cliHdrHost, false); err != nil {
+	if _, err := relayHeaders(cliHdrArticle(cliHdrLines(full...), "p!not-for-mail"), cliHdrHost, false, false); err != nil {
 		t.Errorf("complete block: %v", err)
 	}
 }
@@ -412,6 +412,54 @@ func TestCliHdrDateRepair(t *testing.T) {
 		}
 		if a.DateString != "Sat, 26 Sep 1987 14:35:30 +0000" || !a.DateSent.Equal(time.Date(1987, 9, 26, 14, 35, 30, 0, time.UTC)) {
 			t.Fatalf("repair command cannot persist the corrected date: %q, %v", a.DateString, a.DateSent)
+		}
+	}
+}
+
+// Copy/xref mode (docs/copy-xref-mode.md): with keepXref the stored Xref, continuation
+// included, is relayed unchanged by both the verbatim path and the ReconstructHeaders
+// fallback; without it both drop it. The POST rebuild (withPath false) always drops it.
+func TestCopyXrefRelayKeepsXref(t *testing.T) {
+	xref := []string{"Xref: srchost a.b:12", " c.d:34"}
+	stored := append([]string{
+		"From: A <a@b.invalid>",
+		"Newsgroups: a.b,c.d",
+		"Path: up.invalid!poster!not-for-mail",
+		"Subject: hello",
+	}, xref...)
+	stored = append(stored, "Date: "+cliHdrDate, "Message-ID: "+cliHdrMsgID)
+	host := cliHdrHost
+	for _, keep := range []bool{false, true} {
+		a := cliHdrArticle(cliHdrLines(stored...), "up.invalid!poster!not-for-mail")
+		relayed, err := relayHeaders(a, cliHdrHost, false, keep)
+		if err != nil {
+			t.Fatalf("keepXref=%v: relayHeaders: %v", keep, err)
+		}
+		rebuilt, err := reconstructHeaders(a, true, &host, "", false, keep)
+		if err != nil {
+			t.Fatalf("keepXref=%v: reconstructHeaders: %v", keep, err)
+		}
+		for name, got := range map[string][]string{"relayHeaders": relayed, "reconstructHeaders": rebuilt} {
+			i := -1
+			for j, h := range got {
+				if strings.HasPrefix(strings.ToLower(h), "xref:") {
+					i = j
+					break
+				}
+			}
+			switch {
+			case keep && (i < 0 || i+1 >= len(got) || !reflect.DeepEqual(got[i:i+2], xref)):
+				t.Errorf("keepXref=true: %s lost or changed the Xref: %q", name, got)
+			case !keep && (i >= 0 || strings.Contains(strings.Join(got, "\n"), "c.d:34")):
+				t.Errorf("keepXref=false: %s kept the Xref: %q", name, got)
+			}
+		}
+		posted, err := reconstructHeaders(a, false, &host, "", false, keep)
+		if err != nil {
+			t.Fatalf("keepXref=%v: reconstructHeaders(withPath=false): %v", keep, err)
+		}
+		if strings.Contains(strings.ToLower(strings.Join(posted, "\n")), "xref:") {
+			t.Errorf("keepXref=%v: the POST rebuild kept the Xref: %q", keep, posted)
 		}
 	}
 }

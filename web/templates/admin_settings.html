@@ -221,6 +221,28 @@
                         </td>
                     </tr>
 
+                    <!-- Copy/xref mode (docs/copy-xref-mode.md): permanent, only on a fresh DB -->
+                    <tr>
+                        <td>
+                            <strong><i class="bi bi-files me-1" aria-hidden="true"></i>Copy/xref mode:</strong>
+                            <code>{{if .CopyXrefMode}}on (permanent){{else}}off{{end}}</code>
+                            <div class="adm-help">Intake keeps the received Xref in the stored headers and nntp-transfer sends it on unchanged, without articles hidden as spam (for an INN peer with xrefslave). It can only be enabled while the database has no newsgroups and can never be turned off; restart running tools after enabling it.</div>
+                        </td>
+                        <td>
+                            {{if .CopyXrefMode}}
+                            <span class="pl-muted">on (permanent)</span>
+                            {{else}}
+                            <form action="/admin/settings/copy-xref-mode" method="post" class="adm-inline">
+                                <input type="checkbox" class="form-check-input" name="confirm" id="copy-xref-confirm"{{if not .CopyXrefModeAvailable}} disabled{{end}}>
+                                <label class="form-check-label" for="copy-xref-confirm">{{if .CopyXrefModeAvailable}}enable permanently{{else}}only on a fresh database (0 newsgroups){{end}}</label>
+                                <button type="submit" class="pl-btn pl-btn-sm" title="Enable" aria-label="Enable copy/xref mode"{{if not .CopyXrefModeAvailable}} disabled{{end}}>
+                                    <i class="bi bi-check-lg" aria-hidden="true"></i>
+                                </button>
+                            </form>
+                            {{end}}
+                        </td>
+                    </tr>
+
                     <!-- Reverse Proxy Setting -->
                     <tr>
                         <td>

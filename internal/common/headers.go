@@ -14,6 +14,11 @@ import (
 
 var VERBOSE_HEADERS bool = false
 var IgnoreGoogleHeaders bool = false
+
+// CopyXrefMode is set by nntp-transfer from the main DB key CopyXrefMode (copy/xref mode):
+// RelayHeaders and ReconstructHeaders (with withPath) then keep the stored Xref unchanged
+// instead of dropping it. Only nntp-transfer sets it; the peer feeds of nntp-server never do.
+var CopyXrefMode bool = false
 var UseStrictGroupValidation bool = false
 var ErrNoNewsgroups = fmt.Errorf("ErrNoNewsgroups")
 var unwantedChars = "\t\x00;:,<>#*()[]{}?!%$§/\\@\"'`"
@@ -265,16 +270,17 @@ func selectOutboundDate(article *models.Article, repair bool) (string, error) {
 
 // ReconstructHeaders reconstructs the header lines from an article for transmission
 func ReconstructHeaders(article *models.Article, withPath bool, nntphostname *string, newsgroup string) ([]string, error) {
-	return reconstructHeaders(article, withPath, nntphostname, newsgroup, false)
+	return reconstructHeaders(article, withPath, nntphostname, newsgroup, false, CopyXrefMode)
 }
 
 // ReconstructHeadersForRepair also updates the caller's private article
 // when Date-Received supplies a recovered date for nntp-transfer.
 func ReconstructHeadersForRepair(article *models.Article, withPath bool, nntphostname *string, newsgroup string) ([]string, error) {
-	return reconstructHeaders(article, withPath, nntphostname, newsgroup, true)
+	return reconstructHeaders(article, withPath, nntphostname, newsgroup, true, CopyXrefMode)
 }
 
-func reconstructHeaders(article *models.Article, withPath bool, nntphostname *string, newsgroup string, repair bool) ([]string, error) {
+// keepXref (copy/xref mode) keeps the stored Xref lines of a relay (withPath).
+func reconstructHeaders(article *models.Article, withPath bool, nntphostname *string, newsgroup string, repair, keepXref bool) ([]string, error) {
 	var headers []string
 
 	// Add basic headers that we know about
@@ -416,7 +422,7 @@ checkHeader:
 				ignoredLines++
 				continue checkHeader
 			}
-			if IgnoreHeadersMap[strings.ToLower(header)] {
+			if IgnoreHeadersMap[strings.ToLower(header)] && !(keepXref && withPath && strings.EqualFold(header, "xref")) {
 				ignoreLine = true
 				continue checkHeader
 			}

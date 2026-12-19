@@ -239,6 +239,7 @@ func ihaveJob(db *database.Database, workerID int, conn *nntp.BackendConn, rs *R
 		log.Printf("Newsgroup: '%s' | IHaveWorker (%d): error fetching articles for job #%d: %v", newsgroup, workerID, job.JobID, err)
 		return false, err
 	}
+	articles = copyXrefFilter(articles, job)
 	if len(articles) == 0 {
 		log.Printf("Newsgroup: '%s' | IHaveWorker (%d): no articles found for job #%d", newsgroup, workerID, job.JobID)
 		return false, nil

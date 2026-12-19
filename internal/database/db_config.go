@@ -2,6 +2,7 @@ package database
 
 import (
 	"database/sql"
+	"errors"
 	"log"
 	"strconv"
 	"strings"
@@ -82,6 +83,55 @@ func (db *Database) IsRegistrationEnabled() (bool, error) {
 		return true, nil // Default to enabled
 	}
 	return value == "true", nil
+}
+
+// CFG_KEY_COPYXREFMODE is the main DB config key of copy/xref mode ("true" = on, absent = off):
+// intake keeps the received Xref in the stored header block and nntp-transfer sends it on
+// unchanged (docs/copy-xref-mode.md). It is set only on a fresh DB and never cleared.
+const CFG_KEY_COPYXREFMODE = "CopyXrefMode"
+
+// ErrCopyXrefModeNotFresh refuses EnableCopyXrefMode on a main DB that holds a newsgroup.
+var ErrCopyXrefModeNotFresh = errors.New("copy/xref mode can only be enabled on a fresh database (0 newsgroups)")
+
+// IsCopyXrefMode reports whether copy/xref mode is on. It reads the main DB directly, not the
+// config cache: the tools read it once at start.
+func (db *Database) IsCopyXrefMode() (bool, error) {
+	v, err := db.getConfigValueDirect(CFG_KEY_COPYXREFMODE)
+	if err != nil {
+		return false, err
+	}
+	return v == "true", nil
+}
+
+// EnableCopyXrefMode turns copy/xref mode on. One statement checks that the main DB has no
+// newsgroup and sets the key, so a group created at the same time cannot slip in between;
+// with a newsgroup it returns ErrCopyXrefModeNotFresh, unless the mode is already on (then it
+// is a no-op). Nothing clears the key.
+func (db *Database) EnableCopyXrefMode() error {
+	res, err := RetryableExec(db.mainDB, `
+		INSERT OR REPLACE INTO config (key, value)
+		SELECT ?, 'true' WHERE NOT EXISTS (SELECT 1 FROM newsgroups)
+	`, CFG_KEY_COPYXREFMODE)
+	if err != nil {
+		return err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n == 0 {
+		on, err := db.IsCopyXrefMode()
+		if err != nil {
+			return err
+		}
+		if !on {
+			return ErrCopyXrefModeNotFresh
+		}
+	}
+	if db.ConfigCache != nil {
+		db.ConfigCache.InvalidateCache()
+	}
+	return nil
 }
 
 // MaxCrossPosts returns the config key MaxCrossPosts: the most newsgroups one article may be

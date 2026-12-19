@@ -50,18 +50,19 @@ func EnsureLocalPathPrefix(path, localHost string) string {
 // RelayHeaders returns the stored header block of article (HeadersJSON) for
 // relaying: the lines in stored order and unchanged, except that the Path
 // field is replaced in place by one "Path: " + EnsureLocalPathPrefix line
-// (inserted first when absent), Xref fields are dropped, X-Goo* fields are
+// (inserted first when absent), Xref fields are dropped (kept unchanged when
+// CopyXrefMode is set), X-Goo* fields are
 // dropped when IgnoreGoogleHeaders is set, and a Date value that is not an RFC
 // date is replaced by outboundDate. Errors wrap ErrRelayHeadersInvalid (skip
 // the article) or ErrRelayHeadersIncomplete (fall back to ReconstructHeaders);
 // unsafe checks run first.
 func RelayHeaders(article *models.Article, localHost string) ([]string, error) {
-	return relayHeaders(article, localHost, IgnoreGoogleHeaders)
+	return relayHeaders(article, localHost, IgnoreGoogleHeaders, CopyXrefMode)
 }
 
-// relayHeaders is RelayHeaders with the X-Goo* switch as an argument (tests
-// use it, so the package flag is never mutated).
-func relayHeaders(article *models.Article, localHost string, ignoreGoogle bool) ([]string, error) {
+// relayHeaders is RelayHeaders with the X-Goo* and copy/xref switches as
+// arguments (tests use it, so the package flags are never mutated).
+func relayHeaders(article *models.Article, localHost string, ignoreGoogle, keepXref bool) ([]string, error) {
 	// relayField is one header field of the stored block: the field line and
 	// its continuation lines, and its lower-case name ("" when malformed).
 	type relayField struct {
@@ -206,7 +207,7 @@ func relayHeaders(article *models.Article, localHost string, ignoreGoogle bool) 
 		switch {
 		case f == pathField:
 			out = append(out, pathLine)
-		case f.name == "xref":
+		case f.name == "xref" && !keepXref:
 			// dropped (RFC 5537 §3.6 allows it; Xref is local to the sender)
 		case ignoreGoogle && strings.HasPrefix(f.name, "x-goo"):
 			// dropped (-ignore-google-headers)
