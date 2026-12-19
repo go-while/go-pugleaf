@@ -7,6 +7,7 @@ package nntp
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -22,6 +23,51 @@ func flNntpdbSetActive(t *testing.T, group string, active bool) {
 	t.Helper()
 	if err := hTestDB(t).UpdateNewsgroupActive(group, active); err != nil {
 		t.Fatalf("UpdateNewsgroupActive(%s, %v): %v", group, active, err)
+	}
+}
+
+func TestOverviewOnlyBodyAndLineCount(t *testing.T) {
+	hs := newTestServer(t, hServerOpts{})
+	g := hGroup(t, "overview.body", 3, nil)
+	gdb, err := hTestDB(t).GetGroupDB(g)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer gdb.Return()
+	// Rows 1 and 2 have only overview data. Row 3 stores one real blank line.
+	if _, err := gdb.DB.Exec(`UPDATE articles SET lines = CASE WHEN article_num = 2 THEN 12 ELSE 1 END,
+		body_text = CASE WHEN article_num = 3 THEN '' END`); err != nil {
+		t.Fatal(err)
+	}
+	c := hs.dial(t)
+	c.ExpectCmd(211, "GROUP %s", g)
+	for _, row := range []struct {
+		num   int64
+		count string
+		body  []string
+	}{
+		{1, "1", nil},
+		{2, "12", nil},
+		{3, "1", []string{""}},
+	} {
+		num := fmt.Sprint(row.num)
+		for _, arg := range []string{num, hMessageID(g, row.num)} {
+			over := ovhBlock(t, c, 224, "OVER %s", arg)
+			ovhExpectNums(t, "OVER "+arg, ovhOverNums(t, over), row.num)
+			if got := strings.Split(over[0], "\t")[7]; got != row.count {
+				t.Errorf("OVER %s lines = %s, want %s", arg, got, row.count)
+			}
+			if got := ovhBlock(t, c, 225, "HDR :lines %s", arg); len(got) != 1 || got[0] != num+" "+row.count {
+				t.Errorf("HDR :lines %s = %q, want %s %s", arg, got, num, row.count)
+			}
+			if got := ovhBlock(t, c, 222, "BODY %s", arg); !slices.Equal(got, row.body) {
+				t.Errorf("BODY %s = %q, want %q", arg, got, row.body)
+			}
+			article := ovhBlock(t, c, 220, "ARTICLE %s", arg)
+			if sep := slices.Index(article, ""); sep < 0 || !slices.Equal(article[sep+1:], row.body) {
+				t.Errorf("ARTICLE %s = %q, want body %q", arg, article, row.body)
+			}
+		}
 	}
 }
 
