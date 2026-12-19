@@ -216,10 +216,13 @@ func NewSender(cfg Config) (*Sender, error) {
 	if err := cfg.Pipeline.Validate(); err != nil {
 		return nil, err
 	}
+	var depth int
 	if cfg.Pipeline.Takes != 0 {
-		if _, ok := cfg.Queue.(*TransitMemory); !ok {
+		q, ok := cfg.Queue.(*TransitMemory)
+		if !ok || q == nil {
 			return nil, fmt.Errorf("feed: rolling delivery requires transit memory")
 		}
+		depth = cfg.Pipeline.depth(q)
 	}
 	cfg = cfg.withDefaults()
 	s := &Sender{
@@ -235,7 +238,7 @@ func NewSender(cfg Config) (*Sender, error) {
 			ConnectTimeout: cfg.ConnectTimeout,
 			ReadTimeout:    cfg.ReadTimeout,
 			WriteTimeout:   cfg.WriteTimeout,
-			Batch:          max(cfg.Batch, cfg.Pipeline.depth()),
+			Batch:          max(cfg.Batch, depth),
 		}
 		s.cfg.Dial = func(p *models.Peer) (Transport, error) { return DialPeer(p, opts) }
 	}

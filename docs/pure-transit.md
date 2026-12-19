@@ -64,7 +64,14 @@ CHECKs in one flush, splitting earlier when the output buffer, CHECK window
 or byte budget fills. It sends a partial group immediately if no more articles
 are ready. The sender settles up to 32 available final replies together and
 flushes the results before waiting for more work. Neither operation has a
-batch timer.
+batch timer. A peer can request one article and receive its body while
+other CHECKs are still unanswered.
+
+The rolling sender uses the returned Message-ID and the pending command for
+that article to handle reordered replies, even across CHECK and TAKETHIS.
+A reply without a Message-ID can be applied only when a single article is
+pending. An ambiguous, unknown or invalid reply closes the connection and
+leaves unfinished articles for retry.
 
 Each CHECK reserves space for the article until a final reply. A 238 moves it
 to the wanted list, still using a CHECK slot until transmission. Sending the
@@ -79,6 +86,16 @@ alone so it cannot block the queue indefinitely. References borrow the queued
 payload. A window of 500 permits up to 500 outstanding commands of that kind,
 but the default 8 MiB permits only about ten 768 KiB articles across both stages.
 Size the per-peer and global queue limits for all active connections as well.
+
+For a large CHECK window, set `-transit-check-window 65536` and enable
+rolling delivery with a positive `-transit-takethis-window`. Each stage
+accepts up to 131,072 slots per connection. A slot is a ceiling on pending
+work. Filling 65,536 CHECK slots with distinct 768 KiB articles would pin
+48 GiB of bodies before headers and framing, even if the peer refuses them
+all. The default global and per-peer article limits also prevent that depth.
+Reserve bytes and article counts for the backlog you can afford. Connections
+allocate tracking buffers up front, bounded by the queue counts and the
+per-connection byte budget, with room for the ordinary batch sender.
 
 Use `-transit-direct` only if **all** primary streaming peers want unsolicited
 TAKETHIS. This skips CHECK and counts each transmitted article as an offer.
@@ -96,8 +113,8 @@ a peer needs CHECK or rejects significant traffic.
 | `-transit-max-bytes` | 268435456 | Shared header and body bytes |
 | `-transit-peer-articles` | 10,000 | Outstanding articles per peer |
 | `-transit-peer-bytes` | 67108864 | Outstanding header and body bytes per peer |
-| `-transit-takethis-window` | 0 | Rolling TAKETHIS slots per connection, 1–4096 to enable |
-| `-transit-check-window` | 500 | Rolling CHECK slots per connection, 1–4096 |
+| `-transit-takethis-window` | 0 | Rolling TAKETHIS slots per connection, 1–131072 to enable |
+| `-transit-check-window` | 500 | Rolling CHECK slots per connection, 1–131072 |
 | `-transit-window-bytes` | 8388608 | Estimated outstanding article bytes per rolling connection |
 | `-transit-direct` | false | Skip CHECK on primary rolling streams |
 | `-transit-drain` | 30s | Graceful drain time before sender shutdown |

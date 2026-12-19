@@ -213,10 +213,74 @@ func TestTransitRollingStop(t *testing.T) {
 }
 
 func TestTransitRollingLimits(t *testing.T) {
-	for _, p := range []TransitPipeline{{Direct: true}, {Takes: 1, Checks: 1}, {Takes: 4097, Checks: 1, Bytes: 1}, {Takes: 1, Checks: 4097, Bytes: 1}, {Takes: -1, Checks: 1, Bytes: 1}} {
+	for _, n := range []int{65536, 131072} {
+		if err := (TransitPipeline{Takes: n, Checks: n, Bytes: 1 << 30}).Validate(); err != nil {
+			t.Errorf("window %d: %v", n, err)
+		}
+	}
+	for _, p := range []TransitPipeline{{Direct: true}, {Takes: 1, Checks: 1}, {Takes: MaxTransitWindow + 1, Checks: 1, Bytes: 1}, {Takes: 1, Checks: MaxTransitWindow + 1, Bytes: 1}, {Takes: -1, Checks: 1, Bytes: 1}} {
 		if p.Validate() == nil {
 			t.Errorf("accepted %+v", p)
 		}
+	}
+}
+
+func TestTransitRollingDepth(t *testing.T) {
+	q := &TransitMemory{total: TransitLimit{100000, 1 << 30}, perPeer: TransitLimit{65536, 1 << 30}}
+	p := TransitPipeline{Checks: 131072, Takes: 500, Bytes: 1 << 30}
+	if n := p.depth(q); n != 65536 {
+		t.Fatalf("peer limit: %d", n)
+	}
+	p.Bytes = 1024
+	if n := p.depth(q); n != 2 {
+		t.Fatalf("byte bound: %d", n)
+	}
+	p.Bytes, p.Direct = 1<<30, true
+	if n := p.depth(q); n != 500 {
+		t.Fatalf("direct: %d", n)
+	}
+}
+
+// Withhold A until B's body has been acknowledged. The 239 for B
+// occupies a CHECK position on the wire and the 438 for A a TAKETHIS
+// position. Neither can be matched by position or by command type.
+func TestTransitRollingReorderedReplies(t *testing.T) {
+	const a, b = "<a@test.invalid>", "<b@test.invalid>"
+	srv := fakeserver.New(t, fakeserver.Options{Handler: func(conn *fakeserver.Conn) {
+		for _, step := range [][2]string{
+			{"MODE STREAM", "203 streaming"},
+			{"CHECK " + a, ""},
+			{"CHECK " + b, "238 " + b},
+			{"TAKETHIS " + b, "239 " + b},
+		} {
+			line, err := conn.ReadLine()
+			if err != nil || line != step[0] {
+				t.Errorf("want %q got %q (%v)", step[0], line, err)
+				return
+			}
+			if line == "TAKETHIS "+b {
+				if _, err := conn.ReadDotBlock(); err != nil {
+					t.Error(err)
+					return
+				}
+			}
+			if step[1] != "" {
+				if err = conn.WriteLines(step[1]); err != nil {
+					t.Error(err)
+					return
+				}
+			}
+		}
+		if err := conn.WriteLines("438 " + a); err != nil {
+			t.Error(err)
+		}
+	}})
+	s, q := rollingSender(t, srv, TransitPipeline{Checks: 65536, Takes: 1, Bytes: 1 << 20}, a, b)
+	testkit.WaitFor(t, sndWait, "reordered replies settled", func() bool { u, _ := q.Usage(1); return u.Articles == 0 })
+	s.Stop()
+	stats, _ := q.ReadStats()
+	if v := stats[1]; v.Accepted != 1 || v.Refused != 1 || v.Offered != 2 || v.Deferred != 0 {
+		t.Fatalf("stats %+v", v)
 	}
 }
 

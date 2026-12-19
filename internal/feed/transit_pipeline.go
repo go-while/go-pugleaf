@@ -2,11 +2,15 @@ package feed
 
 import (
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/go-while/go-pugleaf/internal/common"
 	"github.com/go-while/go-pugleaf/internal/nntp"
 )
+
+// MaxTransitWindow is the per-stage limit for one rolling connection.
+const MaxTransitWindow = 1 << 17
 
 // TransitPipeline controls one rolling MODE STREAM connection. Zero Takes
 // retains the batch sender. Checks includes wanted articles awaiting a slot.
@@ -20,20 +24,34 @@ func (p TransitPipeline) Validate() error {
 	if p.Takes == 0 && !p.Direct {
 		return nil
 	}
-	if p.Takes < 1 || p.Takes > 4096 || p.Checks < 1 || p.Checks > 4096 || p.Bytes < 1 {
-		return fmt.Errorf("rolling transit needs CHECK and TAKETHIS windows in 1..4096 and a positive byte budget")
+	if p.Takes < 1 || p.Takes > MaxTransitWindow || p.Checks < 1 || p.Checks > MaxTransitWindow || p.Bytes < 1 {
+		return fmt.Errorf("rolling transit needs CHECK and TAKETHIS windows in 1..%d and a positive byte budget", MaxTransitWindow)
 	}
 	return nil
 }
 
-func (p TransitPipeline) depth() int {
-	if p.Takes == 0 || p.Direct {
-		return p.Takes
+// Bound channel allocations by the work one connection could actually
+// hold. Each reservation includes framing, even for an empty body. The
+// first article may exceed the byte window and travel alone.
+func (p TransitPipeline) depth(q *TransitMemory) int {
+	n := p.Takes
+	if !p.Direct {
+		n = max(n, p.Checks)
 	}
-	return max(p.Checks, p.Takes)
+	n = min(n, q.total.Articles, q.perPeer.Articles)
+	return int(min(int64(n), max(1, p.Bytes/transitFramingBytes)))
 }
 
+type flightStage uint8
+
+const (
+	awaitCheck flightStage = iota
+	awaitBody
+	awaitTake
+)
+
 type flight struct {
+	stage    flightStage
 	out      Outgoing
 	attempts int
 	offered  int
@@ -130,10 +148,14 @@ func (pf *peerFeed) sendWindow(t *streamTransport, owner batchOwner, first Outgo
 			settle(Result{MessageID: id, Outcome: OutcomeDrop, Err: e.Error()}, true)
 			return nil
 		}
+		// In rolling mode pending owns reply matching. The client's FIFO
+		// ticket would retain the wrong article after a reordered reply.
+		(<-t.rrTake).ClearReadRequest(nil)
 		if cfg.Direct {
 			f.offered = 1
-			pending[id] = f
 		}
+		f.stage = awaitTake
+		pending[id] = f
 		takes++
 		return nil
 	}
@@ -167,6 +189,7 @@ func (pf *peerFeed) sendWindow(t *streamTransport, owner batchOwner, first Outgo
 		}
 		sent, e := t.conn.SendCheckBatch(ids[:n], t.rrCheck, t.job, t.demux)
 		for _, id := range ids[:sent] {
+			(<-t.rrCheck).ClearReadRequest(nil)
 			f := pending[*id]
 			f.offered = 1
 			pending[*id] = f
@@ -215,8 +238,6 @@ func (pf *peerFeed) sendWindow(t *streamTransport, owner batchOwner, first Outgo
 			}
 		}
 		var rd *nntp.ResponseData
-		var rr *nntp.ReadRequest
-		var take bool
 		select {
 		case <-wake:
 			continue
@@ -227,30 +248,43 @@ func (pf *peerFeed) sendWindow(t *streamTransport, owner batchOwner, first Outgo
 			}
 			return errConnLost
 		case rd = <-checkReplies:
-			rr = <-t.rrCheck
 		case rd = <-takeReplies:
-			rr = <-t.rrTake
-			take = true
-			takes--
 		}
-		expected := *rr.MsgID
-		id, code, _, e := t.pairResult(rr, rd)
-		if e != nil {
-			return e
+		// The demuxer's channels reflect command order. A streaming
+		// reply identifies its actual request by Message-ID and stage.
+		code, line, readErr := rd.Code, rd.Line, rd.Err
+		nntp.RecycleResponseData(rd)
+		if readErr != nil {
+			return readErr
 		}
-		if id != expected {
-			return fmt.Errorf("feed: peer %s answered for %s, expected %s", t.peerName, id, expected)
+		id := strings.TrimLeft(line, " \t")
+		if end := strings.IndexAny(id, " \t"); end >= 0 {
+			id = id[:end]
 		}
+		if !strings.HasPrefix(id, "<") && len(pending) == 1 {
+			// A legacy reply without an ID is unambiguous only here.
+			for id = range pending {
+			}
+		}
+		f, ok := pending[id]
+		if !ok || f.stage == awaitBody {
+			return denied(code, fmt.Errorf("feed: peer %s sent unexpected reply %d for %q", t.peerName, code, id))
+		}
+		take := f.stage == awaitTake
 		if !take && code == 238 {
+			f.stage = awaitBody
+			pending[id] = f
 			wanted = append(wanted, id)
 			continue
 		}
-		if !take {
+		if take {
+			takes--
+		} else {
 			checks--
 		}
 		r := Result{MessageID: id, Code: code, Transferred: take}
 		switch {
-		case code == 438 || code == 435 || code == 439 || code == 437:
+		case !take && (code == 438 || code == 435), take && (code == 439 || code == 437):
 		case take && (code == 239 || code == 235):
 		case code == 431 || take && code == 436:
 			r.Outcome = OutcomeDefer

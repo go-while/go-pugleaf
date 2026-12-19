@@ -56,6 +56,8 @@ type Outgoing struct {
 	Newsgroup string
 }
 
+const transitFramingBytes = 512
+
 // wireSize is roughly what this article costs on the wire: the stored header block, the body
 // and some room for the command and the dot stuffing. It bounds how much one batch sends
 // (Config.BatchBytes), so an exact count is not needed.
@@ -63,7 +65,7 @@ func (o Outgoing) wireSize() int {
 	if o.Article == nil {
 		return 0
 	}
-	return len(o.Article.HeadersJSON) + len(o.Article.BodyText) + o.Article.TransitBody.Size() + 512
+	return len(o.Article.HeadersJSON) + len(o.Article.BodyText) + o.Article.TransitBody.Size() + transitFramingBytes
 }
 
 // Transport is one open connection to a peer.
