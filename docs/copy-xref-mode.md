@@ -26,18 +26,23 @@ The mode is for this export and reimport into INN only, not for serving readers.
 ## What changes
 
 - Intake (fetcher, importers, NNTP peers): the received `Xref:` line, with its
-  continuation lines, stays unchanged in the stored header block. Without the mode it is
+  continuation lines, stays in the stored header block (the mbox importer repairs it like
+  every field: `Xref : v` becomes `Xref: v`, a tab becomes a space). Without the mode it is
   stripped. Article numbering, history and Path are unchanged: go-pugleaf numbers its own
   groups as always. Every local copy of a crosspost keeps the same original Xref, which
   lists all groups of the source.
 - `nntp-transfer`: the relayed headers keep the stored Xref unchanged (the verbatim relay
   and the rebuilt header block). Articles with `hide > 0` (hidden in go-pugleaf, for
   example as spam) are not sent; a crosspost is not sent from any group when its copy in
-  one local group is hidden. They are counted as skipped. The run summary prints one more
-  line with the hidden articles and the articles loaded without a stored Xref (an
-  xrefslave INN refuses those). That count is of loaded articles, before the Redis cache
-  check and the send, not of sent ones; a hidden article the peer already declined at
-  CHECK is not loaded and not counted.
+  one local group is hidden (group names matched case-insensitively, Newsgroups split like
+  the importer does). They are counted as skipped. When that check fails for a crosspost
+  (a group database can not be read), the article is held back and counted as retry, so
+  the group stays open for the next run. The run summary prints one more line with the
+  hidden articles and the articles loaded without a stored Xref (an xrefslave INN refuses
+  those). That count leaves out the hidden and held-back articles and is taken before the
+  second Redis cache check and the send, so it is not a count of sent articles; articles
+  the first Redis check or the peer's CHECK answer already excluded are never loaded and
+  not counted.
 - Unchanged: the peer feeds of `nntp-server` drop the Xref as before; POST to another
   server never carries it.
 

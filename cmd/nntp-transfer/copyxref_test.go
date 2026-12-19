@@ -151,3 +151,93 @@ func TestCopyXrefTransferHiddenCrosspost(t *testing.T) {
 		t.Errorf("offered %q, skipped %d; want %s and %s offered, %s skipped", got, skipped, visibleID, aloneID, hiddenID)
 	}
 }
+
+// TestCopyXrefTransferCrosspostLookup (review r2 findings 1 and 2): the hide check of a
+// crosspost finds the local group case-insensitively (hidden copy in A.B, Newsgroups a.b) and
+// splits Newsgroups like the importer (';'); a failed lookup (g.h has no hide column) keeps
+// the article back as retry, so the progress DB does not mark the group done. Only the
+// crosspost visible everywhere is sent.
+func TestCopyXrefTransferCrosspostLookup(t *testing.T) {
+	old := common.CopyXrefMode
+	t.Cleanup(func() { common.CopyXrefMode = old })
+	common.CopyXrefMode = true
+	txIHaveMode(t, "always")
+	txIHaveQueues(t, 1)
+	db := txIHaveOpenDB(t)
+	const caseID, semiID, failID, visibleID = "<cx-case@tx.invalid>", "<cx-semi@tx.invalid>", "<cx-fail@tx.invalid>", "<cx-vis@tx.invalid>"
+	insert := func(group string, num int, msgid, newsgroups string, hide int) {
+		t.Helper()
+		gdb, err := db.GetGroupDB(group)
+		if err != nil {
+			t.Fatalf("GetGroupDB %s: %v", group, err)
+		}
+		defer gdb.Return()
+		if _, err := gdb.DB.Exec(
+			`INSERT INTO articles (article_num, message_id, subject, from_header, date_sent, date_string, "references", bytes, lines, path, headers_json, body_text, hide)
+			 VALUES (?, ?, 'cx', 'tester@tx.invalid', '2024-01-01 00:00:00', 'Mon, 01 Jan 2024 00:00:00 +0000', '', 10, 1, 'not-for-mail', ?, 'body', ?)`,
+			num, msgid, "Newsgroups: "+newsgroups+"\nXref: srchost x.y:1", hide); err != nil {
+			t.Fatalf("insert %s into %s: %v", msgid, group, err)
+		}
+	}
+	for _, g := range []string{"A.B", "e.f", "g.h", "c.d"} {
+		if err := db.InsertNewsgroup(&models.Newsgroup{Name: g, Active: true}); err != nil {
+			t.Fatalf("InsertNewsgroup %s: %v", g, err)
+		}
+	}
+	insert("A.B", 1, caseID, "a.b,c.d", 1)
+	insert("c.d", 1, caseID, "a.b,c.d", 0)
+	insert("e.f", 1, semiID, "e.f;c.d", 1)
+	insert("c.d", 2, semiID, "e.f;c.d", 0)
+	insert("g.h", 1, failID, "g.h,c.d", 0)
+	insert("c.d", 3, failID, "g.h,c.d", 0)
+	insert("A.B", 2, visibleID, "a.b,c.d", 0)
+	insert("c.d", 4, visibleID, "a.b,c.d", 0)
+	gdb, err := db.GetGroupDB("g.h")
+	if err != nil {
+		t.Fatalf("GetGroupDB g.h: %v", err)
+	}
+	_, err = gdb.DB.Exec(`ALTER TABLE articles RENAME COLUMN hide TO hide_gone`)
+	gdb.Return()
+	if err != nil {
+		t.Fatalf("break g.h: %v", err)
+	}
+
+	s := txIHavePeer(t, &fakeserver.PeerOptions{NoStream: true})
+	pool := txIHavePool(t, s)
+	conn, _, err := transferGetConn(pool, s.Host())
+	if err != nil {
+		t.Fatalf("transferGetConn: %v", err)
+	}
+	var mux sync.Mutex
+	var offered []string
+	send := func(article *models.Article, newsgroup string) (int, int, error) {
+		mux.Lock()
+		defer mux.Unlock()
+		offered = append(offered, article.MessageID)
+		return 235, 100, nil
+	}
+	rs := txIHaveStartWorker(t, db, conn, send)
+	defer txIHaveStopWorker(t, rs)
+
+	group := "c.d"
+	var ids []*string
+	for _, id := range []string{caseID, semiID, failID, visibleID} {
+		id := id
+		ids = append(ids, &id)
+	}
+	progress, offsetQ := txIHaveProgress(&group)
+	resp := txIHaveSendJob(t, txIHaveJob(&group, ids, progress, offsetQ))
+	if resp == nil || resp.Err != nil {
+		t.Fatalf("job response: %+v", resp)
+	}
+	mux.Lock()
+	got := strings.Join(offered, " ")
+	mux.Unlock()
+	progress.Mux.RLock()
+	skipped, retry := progress.Skipped, progress.Retry
+	progress.Mux.RUnlock()
+	if got != visibleID || skipped != 2 || retry != 1 {
+		t.Errorf("offered %q, skipped %d, retry %d; want only %s offered, 2 skipped (%s, %s), 1 retry (%s)",
+			got, skipped, retry, visibleID, caseID, semiID, failID)
+	}
+}

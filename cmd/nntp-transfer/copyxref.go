@@ -43,10 +43,11 @@ func copyXrefFilter(db *database.Database, articles []*models.Article, job *nntp
 		if !hidden {
 			var err error
 			if hidden, err = copyXrefHiddenElsewhere(db, a.MessageID, common.HeaderValue(lines, "Newsgroups"), own); err != nil {
-				// not sent: it may be hidden in the group that could not be read
-				log.Printf("[TRANSFER] copy/xref mode: skip '%s': hide check of its crosspost groups failed: %v", a.MessageID, err)
+				// not sent now (it may be hidden in the group that could not be read), booked
+				// as retry: the progress DB then keeps the group open for the next run
+				log.Printf("[TRANSFER] copy/xref mode: retry '%s' later: hide check of its crosspost groups failed: %v", a.MessageID, err)
 				if job != nil && job.NGTProgress != nil {
-					job.NGTProgress.Increment(nntp.IncrFLAG_SKIPPED, 1)
+					job.NGTProgress.Increment(nntp.IncrFLAG_RETRY, 1)
 				}
 				continue
 			}
@@ -67,19 +68,34 @@ func copyXrefFilter(db *database.Database, articles []*models.Article, job *nntp
 }
 
 // copyXrefHiddenElsewhere reports whether the article messageID, loaded from group own, has a
-// copy with hide > 0 in another group of its Newsgroups value that this database carries
-// (hide is per group row). Names this database does not carry are skipped.
+// copy with hide > 0 in another local group named in its Newsgroups value (hide is per group
+// row). The value is split like the importer does (common.SeparatorRegex), and every local
+// group whose name matches a listed one case-insensitively is checked (mixed-case variants
+// can coexist); names this database does not carry are skipped.
 func copyXrefHiddenElsewhere(db *database.Database, messageID, newsgroups, own string) (bool, error) {
-	for _, name := range strings.Split(newsgroups, ",") {
-		name = strings.TrimSpace(name)
-		if name == "" || name == own {
-			continue
+	var listed []string
+	for _, name := range common.SeparatorRegex.Split(newsgroups, -1) {
+		if name = strings.TrimSpace(name); name != "" {
+			listed = append(listed, name)
 		}
-		if _, err := db.GetNewsgroupID(name); errors.Is(err, sql.ErrNoRows) {
-			continue
-		} else if err != nil {
+	}
+	if len(listed) < 2 {
+		return false, nil // not a crosspost
+	}
+	var locals []string
+	for _, name := range listed {
+		matches, err := copyXrefLocalGroups(db, name)
+		if err != nil {
 			return false, err
 		}
+		locals = append(locals, matches...)
+	}
+	seen := map[string]bool{own: true}
+	for _, name := range locals {
+		if seen[name] {
+			continue
+		}
+		seen[name] = true
 		gdb, err := db.GetGroupDB(name)
 		if err != nil {
 			return false, err
@@ -98,4 +114,23 @@ func copyXrefHiddenElsewhere(db *database.Database, messageID, newsgroups, own s
 		}
 	}
 	return false, nil
+}
+
+// copyXrefLocalGroups returns the names of the local newsgroups that match name
+// case-insensitively.
+func copyXrefLocalGroups(db *database.Database, name string) ([]string, error) {
+	rows, err := database.RetryableQuery(db.GetMainDB(), "SELECT name FROM newsgroups WHERE name = ? COLLATE NOCASE", name)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var names []string
+	for rows.Next() {
+		var n string
+		if err := rows.Scan(&n); err != nil {
+			return nil, err
+		}
+		names = append(names, n)
+	}
+	return names, rows.Err()
 }

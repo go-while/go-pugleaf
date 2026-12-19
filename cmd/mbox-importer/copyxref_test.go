@@ -4,6 +4,8 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+
+	"github.com/go-while/go-pugleaf/internal/common"
 )
 
 // TestCopyXrefImportKeepsXref (docs/copy-xref-mode.md): with runOptions.keepXref (copy/xref
@@ -41,6 +43,32 @@ func TestCopyXrefImportKeepsXref(t *testing.T) {
 		}
 		if !strings.Contains(strings.Join(r.head, "\n"), "Lines: 1") {
 			t.Errorf("keep=%v: the field after the Xref was lost: %q", keep, r.head)
+		}
+	}
+}
+
+// TestCopyXrefImportRepairsXref (review r2 finding 3): in copy/xref mode an Xref with a
+// broken field name or a tab after the colon goes through the importer's normal repair, so
+// the stored block keeps a parsable "Xref: " field with its continuation.
+func TestCopyXrefImportRepairsXref(t *testing.T) {
+	msgid := "<cx-repair@example.invalid>"
+	for _, xref := range [][]string{
+		{"Xref : srchost a.b:12", " c.d:34"},
+		{"Xref:\tsrchost a.b:12", "\tc.d:34"},
+	} {
+		raw := append([]string{"From: A <a@example.invalid>", "Newsgroups: a.b,c.d", "Subject: s",
+			"Date: Tue, 24 Jun 2003 19:30:12 +0200", "Message-ID: " + msgid}, xref...)
+		head, reason := rewriteHeadXref(msgid, raw, true)
+		if reason != skipNone {
+			t.Fatalf("%q: rewriteHeadXref reason %v", xref, reason)
+		}
+		joined := strings.Join(head, "\n")
+		if !strings.Contains(joined, "Xref: srchost a.b:12\n c.d:34") {
+			t.Errorf("%q: rewritten head has no repaired Xref with its continuation: %q", xref, head)
+		}
+		normalized, err := common.CheckHeaderBlock(head, common.HeaderBlockFetch)
+		if err != nil || !strings.Contains(strings.Join(normalized, "\n"), "Xref: srchost a.b:12\n c.d:34") {
+			t.Errorf("%q: the fetch-mode header check drops the Xref: %q, %v", xref, normalized, err)
 		}
 	}
 }

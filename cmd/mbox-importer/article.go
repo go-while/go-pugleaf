@@ -336,8 +336,8 @@ func rewriteHead(msgid string, head []string) (newhead []string, reason skipReas
 }
 
 // rewriteHeadXref is rewriteHead; with keepXref (copy/xref mode, docs/copy-xref-mode.md)
-// the Xref field and its continuations are kept as the other fields' lines are cleaned,
-// without the colon-space repair, instead of being dropped.
+// the Xref field and its continuations are kept, cleaned and repaired ("Xref : v" becomes
+// "Xref: v") like every other field, instead of being dropped.
 func rewriteHeadXref(msgid string, head []string, keepXref bool) (newhead []string, reason skipReason) {
 	if len(head) > maxHeaderLines {
 		return nil, skipTooManyHeaders
@@ -394,11 +394,10 @@ func rewriteHeadXref(msgid string, head []string, keepXref bool) (newhead []stri
 		}
 		switch strings.ToLower(key) {
 		case "xref":
-			if keepXref {
-				dropping, haveField = false, true
-				newhead = append(newhead, line)
+			if !keepXref {
+				continue
 			}
-			continue
+			// copy/xref mode: kept and repaired like any other field below
 		case "expires", "x-mbox2nntp-format":
 			continue
 		case "message-id":
