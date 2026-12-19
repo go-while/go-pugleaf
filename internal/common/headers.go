@@ -382,6 +382,12 @@ checkHeader:
 		}
 
 		if !isSpacedLine {
+			// copy/xref mode: a stored Xref field goes out as stored (name case and spacing
+			// unchanged), its continuation lines too, before the checks and rewrites below
+			if colon := strings.IndexByte(headerLine, ':'); keepXref && withPath && colon > 0 && strings.EqualFold(headerLine[:colon], "xref") {
+				headers = append(headers, headerLine)
+				continue checkHeader
+			}
 			if len(headerLine) < 4 { // "X: A"
 				log.Printf("Short header: '%s' line=%d in msgId='%s' (continue)", headerLine, i, article.MessageID)
 				ignoreLine = true
@@ -422,7 +428,7 @@ checkHeader:
 				ignoredLines++
 				continue checkHeader
 			}
-			if IgnoreHeadersMap[strings.ToLower(header)] && !(keepXref && withPath && strings.EqualFold(header, "xref")) {
+			if IgnoreHeadersMap[strings.ToLower(header)] {
 				ignoreLine = true
 				continue checkHeader
 			}

@@ -463,3 +463,33 @@ func TestCopyXrefRelayKeepsXref(t *testing.T) {
 		}
 	}
 }
+
+// Copy/xref mode, reconstruct fallback (review r1 finding 3): a stored Xref with a tab after
+// the colon, a lower-case name or a tab continuation goes out byte for byte with keepXref
+// (the colon-space check and the name rewrite would drop or change it); without keepXref it
+// is dropped.
+func TestCopyXrefReconstructKeepsXrefVerbatim(t *testing.T) {
+	host := cliHdrHost
+	for _, xref := range [][]string{
+		{"Xref:\tsrchost a.b:12", "\tc.d:34"},
+		{"xref: srchost a.b:12 c.d:34"},
+		{"XREF:srchost a.b:12"},
+	} {
+		stored := append([]string{"From: A <a@b.invalid>", "Newsgroups: a.b,c.d", "Subject: hello"}, xref...)
+		stored = append(stored, "Organization: x")
+		a := cliHdrArticle(cliHdrLines(stored...), "up.invalid!poster!not-for-mail")
+		for _, keep := range []bool{false, true} {
+			got, err := reconstructHeaders(a, true, &host, "", false, keep)
+			if err != nil {
+				t.Fatalf("%q keepXref=%v: reconstructHeaders: %v", xref, keep, err)
+			}
+			joined := strings.Join(got, "\n")
+			if keep && !strings.Contains(joined, strings.Join(xref, "\n")+"\nOrganization: x") {
+				t.Errorf("keepXref=true: Xref %q not kept byte for byte: %q", xref, got)
+			}
+			if !keep && strings.Contains(strings.ToLower(joined), "srchost") {
+				t.Errorf("keepXref=false: Xref %q kept: %q", xref, got)
+			}
+		}
+	}
+}

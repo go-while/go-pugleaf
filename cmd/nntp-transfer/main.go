@@ -1214,7 +1214,7 @@ func runTransfer(db *database.Database, newsgroups []*models.Newsgroup, batchChe
 	log.Printf("Summary: mode=%s | total: %d | transferred: %d | cache_hits: %d (before_check: %d, before_takethis: %d) | checked: %d/%d | wanted: %d | unwanted: %d | rejected: %d | retry: %d  | skipped: %d | TX_Errors: %d | connErrors: %d",
 		transferModeName(), globalTotalArticles, totalTransferred, totalRedisCacheHits, totalRedisCacheBeforeCheck, totalRedisCacheBeforeTakethis, totalChecked, totalCheckSentCount, totalWanted, totalUnwanted, totalRejected, totalRetry, totalSkipped, totalTXErrors, totalConnErrors)
 	if common.CopyXrefMode {
-		log.Printf("Summary: copy/xref mode | hidden (not sent): %d | offered without a stored Xref: %d", copyXrefHidden.Load(), copyXrefNoXref.Load())
+		log.Printf("Summary: copy/xref mode | hidden (not sent): %d | loaded without a stored Xref: %d", copyXrefHidden.Load(), copyXrefNoXref.Load())
 	}
 	nntp.ResultsMutex.Unlock()
 	log.Printf("Debug: StructChansCap1: %d/%d", len(common.StructChansCap1), cap(common.StructChansCap1))
@@ -2942,7 +2942,7 @@ func CHTTWorker(db *database.Database, workerID int, conn *nntp.BackendConn, rs 
 				job.Response(false, err)
 				continue
 			}
-			wantedArticles = copyXrefFilter(wantedArticles, job)
+			wantedArticles = copyXrefFilter(db, wantedArticles, job)
 
 			if len(wantedArticles) == 0 {
 				log.Printf("Newsgroup: '%s' | TTworker (%d): No valid wanted articles found in ArticleMap for job #%d", *job.Newsgroup, workerID, job.JobID)

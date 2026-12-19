@@ -332,6 +332,13 @@ func hasNonBlankContinuation(head []string, i int) bool {
 // when it has a readable one (fallbackDateLine), else it is skipped as no-date. The Title and
 // date fields stay in the header block.
 func rewriteHead(msgid string, head []string) (newhead []string, reason skipReason) {
+	return rewriteHeadXref(msgid, head, false)
+}
+
+// rewriteHeadXref is rewriteHead; with keepXref (copy/xref mode, docs/copy-xref-mode.md)
+// the Xref field and its continuations are kept as the other fields' lines are cleaned,
+// without the colon-space repair, instead of being dropped.
+func rewriteHeadXref(msgid string, head []string, keepXref bool) (newhead []string, reason skipReason) {
 	if len(head) > maxHeaderLines {
 		return nil, skipTooManyHeaders
 	}
@@ -386,7 +393,13 @@ func rewriteHead(msgid string, head []string) (newhead []string, reason skipReas
 			continue
 		}
 		switch strings.ToLower(key) {
-		case "xref", "expires", "x-mbox2nntp-format":
+		case "xref":
+			if keepXref {
+				dropping, haveField = false, true
+				newhead = append(newhead, line)
+			}
+			continue
+		case "expires", "x-mbox2nntp-format":
 			continue
 		case "message-id":
 			if !hasMsgID {

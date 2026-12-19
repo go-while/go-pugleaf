@@ -408,6 +408,7 @@ func runWith(args []string, stopChan <-chan struct{}) (code int) {
 		proc = nil
 		return 1
 	}
+	opts.keepXref = proc.CopyXrefMode // read once by NewProcessorE
 
 	res := importScans(planned, scan, opts, newProcessorSink(db, proc, stop), stop, track)
 	res.InputErrors += len(expandErrs)

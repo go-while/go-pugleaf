@@ -11,10 +11,12 @@ The mode is for this export and reimport into INN only, not for serving readers.
 ## Turning it on
 
 - Admin page, tab Settings, row "Copy/xref mode": tick the box and save.
-- Only while no newsgroup holds articles: no groups yet, or only empty ones (by the
-  message_count and last_article counters of the main database). The server checks this
-  again in the same statement that sets the bit, so a database with articles can not be
-  switched into the mode.
+- Enable it before any intake starts (fetcher, importer, NNTP peers): on a new data
+  directory, before the first article arrives.
+- It is refused while a newsgroup holds articles by the message_count and last_article
+  counters of the main database (no groups, or only empty ones, are fine). This is no
+  absolute guarantee: articles are committed to a group before the counters are updated,
+  so an import that runs while you enable the mode can slip through.
 - It is permanent. No page, flag or tool turns it off. Start with a new data directory
   (`-data`) if you need a normal instance.
 - The bit is the main DB config key `CopyXrefMode` (`true`). Every tool reads it once at
@@ -26,13 +28,16 @@ The mode is for this export and reimport into INN only, not for serving readers.
 - Intake (fetcher, importers, NNTP peers): the received `Xref:` line, with its
   continuation lines, stays unchanged in the stored header block. Without the mode it is
   stripped. Article numbering, history and Path are unchanged: go-pugleaf numbers its own
-  groups as always. A crossposted article is stored once; its original Xref already lists
-  all groups of the source.
+  groups as always. Every local copy of a crosspost keeps the same original Xref, which
+  lists all groups of the source.
 - `nntp-transfer`: the relayed headers keep the stored Xref unchanged (the verbatim relay
   and the rebuilt header block). Articles with `hide > 0` (hidden in go-pugleaf, for
-  example as spam) are not sent; they are counted as skipped. The run summary prints one
-  more line with the hidden articles and the offered articles without a stored Xref (an
-  xrefslave INN refuses those).
+  example as spam) are not sent; a crosspost is not sent from any group when its copy in
+  one local group is hidden. They are counted as skipped. The run summary prints one more
+  line with the hidden articles and the articles loaded without a stored Xref (an
+  xrefslave INN refuses those). That count is of loaded articles, before the Redis cache
+  check and the send, not of sent ones; a hidden article the peer already declined at
+  CHECK is not loaded and not counted.
 - Unchanged: the peer feeds of `nntp-server` drop the Xref as before; POST to another
   server never carries it.
 
