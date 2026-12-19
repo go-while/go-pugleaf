@@ -68,11 +68,14 @@ func TestCopyXrefIntakeBulk(t *testing.T) {
 // TestCopyXrefIntakeFeed: peer intake (IHAVE/TAKETHIS) keeps or strips the Xref.
 func TestCopyXrefIntakeFeed(t *testing.T) {
 	for _, keep := range []bool{false, true} {
-		proc := ipolSetup(t, 0)
-		proc.CopyXrefMode = keep
-		msgid := ipolMsgID(fmt.Sprintf("copyxref-%v", keep))
-		code, err := ipolFeed(t, proc, msgid, ipolHead(msgid, copyXrefLines...), []string{"body"}, "", 0)
-		ipolWantAccepted(t, fmt.Sprintf("keep=%v", keep), code, err)
-		copyXrefCheck(t, ipolStoredHeaders(t, proc, msgid), keep)
+		// one scratch DB per subtest: the next one opens after this one's cleanup
+		t.Run(fmt.Sprintf("keep=%v", keep), func(t *testing.T) {
+			proc := ipolSetup(t, 0)
+			proc.CopyXrefMode = keep
+			msgid := ipolMsgID(fmt.Sprintf("copyxref-%v", keep))
+			code, err := ipolFeed(t, proc, msgid, ipolHead(msgid, copyXrefLines...), []string{"body"}, "", 0)
+			ipolWantAccepted(t, "feed", code, err)
+			copyXrefCheck(t, ipolStoredHeaders(t, proc, msgid), keep)
+		})
 	}
 }
