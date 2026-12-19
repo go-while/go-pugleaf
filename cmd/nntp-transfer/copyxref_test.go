@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/go-while/go-pugleaf/internal/common"
+	"github.com/go-while/go-pugleaf/internal/database"
 	"github.com/go-while/go-pugleaf/internal/models"
 	"github.com/go-while/nntp-testkit/fakeserver"
 )
@@ -83,6 +84,7 @@ func TestCopyXrefTransferSkipsHidden(t *testing.T) {
 // but visible in c.d is not sent from c.d in copy/xref mode; a crosspost visible in both
 // groups and an article of c.d alone are.
 func TestCopyXrefTransferHiddenCrosspost(t *testing.T) {
+	copyXrefResetGroupCache(t)
 	old := common.CopyXrefMode
 	t.Cleanup(func() { common.CopyXrefMode = old })
 	common.CopyXrefMode = true
@@ -158,6 +160,7 @@ func TestCopyXrefTransferHiddenCrosspost(t *testing.T) {
 // the article back as retry, so the progress DB does not mark the group done. Only the
 // crosspost visible everywhere is sent.
 func TestCopyXrefTransferCrosspostLookup(t *testing.T) {
+	copyXrefResetGroupCache(t)
 	old := common.CopyXrefMode
 	t.Cleanup(func() { common.CopyXrefMode = old })
 	common.CopyXrefMode = true
@@ -239,5 +242,40 @@ func TestCopyXrefTransferCrosspostLookup(t *testing.T) {
 	if got != visibleID || skipped != 2 || retry != 1 {
 		t.Errorf("offered %q, skipped %d, retry %d; want only %s offered, 2 skipped (%s, %s), 1 retry (%s)",
 			got, skipped, retry, visibleID, caseID, semiID, failID)
+	}
+}
+
+// copyXrefResetGroupCache empties the run-wide group name cache before and after the test:
+// every test has its own database.
+func copyXrefResetGroupCache(t *testing.T) {
+	t.Helper()
+	reset := func() {
+		copyXrefGroupCache.mu.Lock()
+		copyXrefGroupCache.m = make(map[string][]string)
+		copyXrefGroupCache.mu.Unlock()
+	}
+	reset()
+	t.Cleanup(reset)
+}
+
+// TestCopyXrefLocalGroupsCached: the case-insensitive group lookup is memoized for the run,
+// so a second lookup of the same name in another case does not query the newsgroups table
+// again (the renamed row is not seen).
+func TestCopyXrefLocalGroupsCached(t *testing.T) {
+	copyXrefResetGroupCache(t)
+	db := txIHaveOpenDB(t)
+	if err := db.InsertNewsgroup(&models.Newsgroup{Name: "A.B", Active: true}); err != nil {
+		t.Fatalf("InsertNewsgroup: %v", err)
+	}
+	got, err := copyXrefLocalGroups(db, "a.b")
+	if err != nil || len(got) != 1 || got[0] != "A.B" {
+		t.Fatalf("first lookup = %q, %v; want [A.B]", got, err)
+	}
+	if _, err := database.RetryableExec(db.GetMainDB(), "UPDATE newsgroups SET name = 'z.z' WHERE name = 'A.B'"); err != nil {
+		t.Fatalf("rename: %v", err)
+	}
+	got, err = copyXrefLocalGroups(db, "A.b")
+	if err != nil || len(got) != 1 || got[0] != "A.B" {
+		t.Errorf("second lookup = %q, %v; want the cached [A.B]", got, err)
 	}
 }

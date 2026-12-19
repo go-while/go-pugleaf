@@ -5,6 +5,7 @@ import (
 	"errors"
 	"log"
 	"strings"
+	"sync"
 	"sync/atomic"
 
 	"github.com/go-while/go-pugleaf/internal/common"
@@ -116,15 +117,29 @@ func copyXrefHiddenElsewhere(db *database.Database, messageID, newsgroups, own s
 	return false, nil
 }
 
+// copyXrefGroupCache memoizes copyXrefLocalGroups for the transfer run, keyed by the lower-case
+// name: the newsgroups table does not change during a transfer, and the workers run
+// concurrently.
+var copyXrefGroupCache = struct {
+	mu sync.Mutex
+	m  map[string][]string
+}{m: make(map[string][]string)}
+
 // copyXrefLocalGroups returns the names of the local newsgroups that match name
-// case-insensitively.
+// case-insensitively (memoized in copyXrefGroupCache; errors are not cached).
 func copyXrefLocalGroups(db *database.Database, name string) ([]string, error) {
+	key := strings.ToLower(name)
+	copyXrefGroupCache.mu.Lock()
+	names, ok := copyXrefGroupCache.m[key]
+	copyXrefGroupCache.mu.Unlock()
+	if ok {
+		return names, nil
+	}
 	rows, err := database.RetryableQuery(db.GetMainDB(), "SELECT name FROM newsgroups WHERE name = ? COLLATE NOCASE", name)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	var names []string
 	for rows.Next() {
 		var n string
 		if err := rows.Scan(&n); err != nil {
@@ -132,5 +147,11 @@ func copyXrefLocalGroups(db *database.Database, name string) ([]string, error) {
 		}
 		names = append(names, n)
 	}
-	return names, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	copyXrefGroupCache.mu.Lock()
+	copyXrefGroupCache.m[key] = names
+	copyXrefGroupCache.mu.Unlock()
+	return names, nil
 }
