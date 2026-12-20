@@ -94,6 +94,22 @@ func (c *ClientConnection) feedArticleBytes() int64 {
 type transitReader struct{ c *ClientConnection }
 
 func (r transitReader) Read(p []byte) (int, error) {
+	if len(r.c.transitTail) > 0 {
+		n := copy(p, r.c.transitTail)
+		if n == len(r.c.transitTail) && cap(r.c.transitTail) <= 4096 {
+			r.c.transitTail = r.c.transitTail[:0]
+		} else {
+			r.c.transitTail = r.c.transitTail[n:]
+			if len(r.c.transitTail) == 0 {
+				r.c.transitTail = nil
+			}
+		}
+		return n, nil
+	}
+	if err := r.c.transitErr; err != nil {
+		r.c.transitErr = nil
+		return 0, err
+	}
 	if !r.c.drainingReply {
 		r.c.UpdateDeadlines()
 	}
@@ -103,7 +119,8 @@ func (r transitReader) Read(p []byte) (int, error) {
 // Called only on a fresh connection, including immediately after STARTTLS.
 func (c *ClientConnection) setupTransitReader() {
 	if c.server != nil && c.server.PureTransit {
-		c.textConn.R = bufio.NewReaderSize(transitReader{c}, 128<<10)
+		c.transitTail, c.transitErr = nil, nil
+		c.textConn.R = bufio.NewReaderSize(transitReader{c}, 64<<10)
 	}
 }
 
@@ -219,6 +236,17 @@ func (c *ClientConnection) readBlock(maxBytes int64, wire **models.TransitBody) 
 				buf, _ := r.Peek(int(n))
 				used, lines, dots := packed.AppendWireBatch(buf, maxLines-lineCount)
 				_, _ = r.Discard(used)
+				total += int64(used)
+				stuffing += int64(dots)
+				lineCount += lines
+			}
+			if c.conn != nil && len(c.transitTail) == 0 && c.transitErr == nil {
+				budget := min(maxBytes-(total-stuffing), drainLimit-total)
+				used, lines, dots, rest, e := packed.ReadWireBatch(r, budget, maxLines-lineCount)
+				// Includes incomplete lines, the terminator and pipelined
+				// commands. They must survive both appends and recycling.
+				c.transitTail = append(c.transitTail[:0], rest...)
+				c.transitErr = e
 				total += int64(used)
 				stuffing += int64(dots)
 				lineCount += lines

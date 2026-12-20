@@ -181,6 +181,48 @@ func TestTransitBufferedBody(t *testing.T) {
 	}
 }
 
+type transitInputConn struct {
+	transitDrainConn
+	src    *strings.Reader
+	direct bool
+}
+
+func (c *transitInputConn) Read(p []byte) (int, error) {
+	c.direct = c.direct || len(p) > 64<<10
+	n, err := c.src.Read(p)
+	if c.src.Len() == 0 {
+		err = io.EOF // including the final read with data
+	}
+	return n, err
+}
+
+func TestTransitDirectInput(t *testing.T) {
+	const head = "Subject: test\r\n\r\n"
+	line := ".." + strings.Repeat("x", 126) + "\r\n"
+	for _, pad := range []int{0, 1, 2, 63, 107, 108, 109, 110, 111, 128} {
+		body := strings.Repeat("x", pad) + "\r\n" + strings.Repeat(line, 850)
+		input := head + body + ".\r\nTAKETHIS <next@invalid>\r\n" + head + strings.Repeat(line, 1000) + ".bare\n.\r\nQUIT\r\n"
+		conn := &transitInputConn{src: strings.NewReader(input)}
+		c := NewClientConnection(conn, &NNTPServer{PureTransit: true}, false)
+		c.transitHint = 1 << 20
+		for i, want := range []string{body, strings.Repeat(line, 1000) + "..bare\r\n"} {
+			var b *models.TransitBody
+			_, _, err := c.readBlock(1<<20, &b)
+			if err != nil || b == nil || !conn.direct || string(bytes.Join(b.AppendBuffers(nil), nil)) != want {
+				t.Fatalf("pad %d body %d direct=%v err=%v", pad, i, conn.direct, err)
+			}
+			b.Recycle()
+			wantCmd := []string{"TAKETHIS <next@invalid>", "QUIT"}[i]
+			if cmd, err := c.readCommandLine(); err != nil || cmd != wantCmd {
+				t.Fatalf("pad %d command %q err=%v", pad, cmd, err)
+			}
+		}
+		if _, err := c.readCommandLine(); err != io.EOF {
+			t.Fatalf("lost read error: %v", err)
+		}
+	}
+}
+
 func TestTransitArticleLineLimit(t *testing.T) {
 	for _, tc := range []struct {
 		name        string

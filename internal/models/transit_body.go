@@ -1,6 +1,7 @@
 package models
 
 import (
+	"bufio"
 	"bytes"
 	"io"
 )
@@ -109,6 +110,36 @@ func (b *TransitBody) put(p []byte) {
 // before the terminator, a partial line or a line needing normalization.
 // The caller bounds raw by the remaining byte and drain budgets.
 func (b *TransitBody) AppendWireBatch(raw []byte, maxLines int) (consumed, lines, stuffing int) {
+	return b.scanWireBatch(raw, maxLines, false)
+}
+
+// ReadWireBatch can bypass a socket buffer refill if the next incomplete
+// line and a large read fit in this chunk. The caller must put rest back
+// before any further use of b, and preserve an error following those bytes.
+func (b *TransitBody) ReadWireBatch(r *bufio.Reader, budget int64, maxLines int) (used, lines, dots int, rest []byte, err error) {
+	prefix := r.Buffered()
+	n := min(cap(b.data)-len(b.data), int(min(budget, transitChunkBytes)))
+	if maxLines <= 0 || n-prefix < r.Size() || prefix > 1024 {
+		return
+	}
+	raw := b.data[len(b.data) : len(b.data)+n]
+	if prefix > 0 {
+		tail, _ := r.Peek(prefix)
+		if bytes.IndexByte(tail, '\n') >= 0 {
+			return // never wait for more data past a complete line
+		}
+		copy(raw, tail)
+		_, _ = r.Discard(prefix)
+	}
+	// With no buffered bytes and at least r.Size() bytes of space, Read
+	// passes the destination directly to the underlying reader.
+	got, err := r.Read(raw[prefix:])
+	raw = raw[: prefix+got : prefix+got]
+	used, lines, dots = b.scanWireBatch(raw, maxLines, true)
+	return used, lines, dots, raw[used:], err
+}
+
+func (b *TransitBody) scanWireBatch(raw []byte, maxLines int, inPlace bool) (consumed, lines, stuffing int) {
 	longest := b.longest
 	for consumed < len(raw) && lines < maxLines {
 		line := raw[consumed:]
@@ -129,7 +160,11 @@ func (b *TransitBody) AppendWireBatch(raw []byte, maxLines int) (consumed, lines
 		lines++
 	}
 	if consumed > 0 {
-		b.put(raw[:consumed])
+		if inPlace {
+			b.data = b.data[:len(b.data)+consumed]
+		} else {
+			b.put(raw[:consumed])
+		}
 		b.lines += lines
 		b.unstuffed += consumed - stuffing
 		b.longest = longest
