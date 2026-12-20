@@ -380,6 +380,7 @@ func (q *TransitMemory) Offer(a *models.Article, items []Item, now time.Time) er
 	}
 	s.remember(q, id, at)
 	if len(items) == 0 {
+		a.TransitBody.Recycle()
 		return nil
 	}
 	stored := &transitArticle{size: size, article: models.Article{
@@ -552,6 +553,11 @@ func (q *TransitMemory) forget(a *transitArticle) {
 	q.full.Store(!q.used.fits(q.total, 1))
 	q.accounting.Unlock()
 	s.mu.Unlock()
+	// Also covers the last unclaimed delivery removed by DropPeer.
+	// Claimed removals and snapshots can still have readers.
+	if !a.escaped {
+		a.article.TransitBody.Recycle()
+	}
 }
 
 func (w *transitWorker) Done(peer int64, ids []string) error {
@@ -574,9 +580,6 @@ func (w *transitWorker) Done(peer int64, ids []string) error {
 	if len(w.final) > 0 {
 		for _, a := range w.final {
 			w.q.forget(a)
-			if !a.escaped && a.article.TransitBody != nil {
-				a.article.TransitBody.Recycle()
-			}
 		}
 		clear(w.final)
 		w.final = w.final[:0]

@@ -195,6 +195,13 @@ func (c *ClientConnection) readBlock(maxBytes int64, wire **models.TransitBody) 
 	drainLimit := maxArticleDrainBytes(maxBytes)
 	var total, stuffing int64 // raw wire octets, and the stuffing dots stripped from them
 	tooLarge := false
+	// Return chunks as soon as the article is rejected. Draining the
+	// remaining wire data can take much longer than processing it.
+	discard := func() {
+		tooLarge = true
+		packed.Recycle()
+		packed, headLines, bodyLines = nil, nil, nil
+	}
 	inHeaders := true
 	headCount, lineCount := 0, 0
 	r := c.textConn.R
@@ -235,6 +242,7 @@ func (c *ClientConnection) readBlock(maxBytes int64, wire **models.TransitBody) 
 				}
 			}
 			if total > drainLimit {
+				packed.Recycle()
 				return nil, nil, ErrArticleDrainLimit
 			}
 			if rerr == nil {
@@ -242,11 +250,12 @@ func (c *ClientConnection) readBlock(maxBytes int64, wire **models.TransitBody) 
 				break
 			}
 			if !errors.Is(rerr, bufio.ErrBufferFull) {
+				packed.Recycle()
 				return nil, nil, fmt.Errorf("failed to read article line: %w", rerr)
 			}
 			long = true
-			if total-stuffing > maxBytes {
-				tooLarge = true
+			if !tooLarge && total-stuffing > maxBytes {
+				discard()
 			}
 			if tooLarge {
 				raw = nil
@@ -259,11 +268,10 @@ func (c *ClientConnection) readBlock(maxBytes int64, wire **models.TransitBody) 
 		if !long && (bytes.Equal(last, []byte(".\r\n")) || bytes.Equal(last, []byte(".\n"))) {
 			break
 		}
-		if total-stuffing > maxBytes {
-			tooLarge = true
+		if !tooLarge && total-stuffing > maxBytes {
+			discard()
 		}
 		if tooLarge {
-			headLines, bodyLines = nil, nil
 			continue
 		}
 
@@ -297,8 +305,7 @@ func (c *ClientConnection) readBlock(maxBytes int64, wire **models.TransitBody) 
 		}
 		lineCount++
 		if headCount > maxHead || lineCount > maxLines {
-			tooLarge = true
-			headLines, bodyLines = nil, nil
+			discard()
 		}
 	}
 	if tooLarge {

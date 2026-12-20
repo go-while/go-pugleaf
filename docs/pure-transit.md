@@ -51,10 +51,13 @@ respects an explicit deferral from a peer.
 
 Each acceptance, refusal or rejection settles one peer's reference to the
 shared article. The last settlement releases the payload.
-The relay clears reusable body buffers before caching them. The idle buffer
-cache holds at most 20 MiB per process, outside the queue byte limits. It
-does not retain articles or Message-IDs. A buffer still referenced by an
-in-flight sender after peer removal is left to the garbage collector.
+The idle buffer cache holds at most 20 MiB per process outside the queue
+byte limits. Intake also returns rejected bodies and bodies without a
+destination to this cache. It resets buffers to length zero without wiping
+the allocation. Prior payload bytes can remain in RAM until overwritten or
+reclaimed. Validation and output see only the bytes written for the current
+article. A buffer still referenced by an in-flight sender after peer removal
+or borrowed by a lookup is left to the garbage collector.
 Temporary failures retry in RAM. An article with no interested peers leaves only
 its Message-ID. No article, backlog, outgoing queue or Message-ID history is
 written to disk by this path. The configuration database, aggregate peer stats

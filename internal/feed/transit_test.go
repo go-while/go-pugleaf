@@ -280,6 +280,30 @@ func BenchmarkTransitLoadBatch(b *testing.B) {
 	}
 }
 
+func TestTransitBodyAdmissionOwnership(t *testing.T) {
+	limit := TransitLimit{1, 1 << 20}
+	q := NewTransitMemory(limit, limit, time.Minute, 10)
+	makeArticle := func(id string) *models.Article {
+		a := sndArticle(id, "test.one")
+		a.BodyText, a.TransitBody = "", models.NewTransitBody(4096)
+		a.TransitBody.AppendWireLine([]byte("body\r\n"))
+		return a
+	}
+	a, b := makeArticle("<a@invalid>"), makeArticle("<b@invalid>")
+	if err := q.Offer(a, transitItems(a.MessageID, 1), qEpoch); err != nil {
+		t.Fatal(err)
+	}
+	if err := q.Offer(b, transitItems(b.MessageID, 1), qEpoch); err != ErrTransitFull || b.TransitBody.Size() != 6 {
+		t.Fatalf("failed admission must leave caller in control: %v", err)
+	}
+	if err := q.DropPeer(1); err != nil || a.TransitBody.RetainedBytes() != 0 {
+		t.Fatalf("last unclaimed delivery did not recycle: %v", err)
+	}
+	if err := q.Offer(b, nil, qEpoch); err != nil || b.TransitBody.RetainedBytes() != 0 || q.Check(b.MessageID, qEpoch) != ErrTransitDuplicate {
+		t.Fatalf("empty fanout should recycle and remember the ID: %v", err)
+	}
+}
+
 func TestTransitBodyLifetime(t *testing.T) {
 	for _, tc := range []string{"settle", "drop", "snapshot", "retry"} {
 		t.Run(tc, func(t *testing.T) {

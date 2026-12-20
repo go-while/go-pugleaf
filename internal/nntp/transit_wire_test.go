@@ -10,8 +10,35 @@ import (
 	"testing"
 	"time"
 
+	"github.com/go-while/go-pugleaf/internal/common"
+	"github.com/go-while/go-pugleaf/internal/history"
 	"github.com/go-while/go-pugleaf/internal/models"
 )
+
+func TestTransitSubmitOwnership(t *testing.T) {
+	for _, code := range []int{history.CasePass, history.CaseDupes, history.CaseRetry, history.CaseError} {
+		proc := &hFakeProcessor{processResult: code}
+		if code == history.CaseRetry {
+			proc.processErr = common.ErrIntakeTemporary
+		}
+		c := &ClientConnection{server: &NNTPServer{PureTransit: true, Processor: proc}}
+		wire := models.NewTransitBody(4096)
+		wire.AppendWireLine([]byte("payload\r\n"))
+		a := &models.Article{TransitBody: wire}
+		got, err := c.submitFeedArticle(a, &wire)
+		if got != code || err != proc.processErr || wire != nil {
+			t.Fatalf("unexpected handoff: %d %v", got, err)
+		}
+		if code == history.CasePass {
+			if a.TransitBody.Size() != 9 {
+				t.Fatal("accepted payload was recycled")
+			}
+			a.TransitBody.Recycle()
+		} else if a.TransitBody.RetainedBytes() != 0 {
+			t.Fatal("unaccepted payload was retained")
+		}
+	}
+}
 
 func TestTransitErrorDelay(t *testing.T) {
 	for _, pure := range []bool{false, true} {

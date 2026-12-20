@@ -15,12 +15,9 @@ func TestTransitBufferReuse(t *testing.T) {
 	}
 	for _, size := range []int{4096, 65536, 768 << 10} {
 		b := NewTransitBody(size)
-		b.AppendWireLine([]byte("previous body\r\n"))
+		b.AppendWireLine([]byte("previous body\x00\r\n"))
 		old := b.data
 		b.Recycle()
-		if !bytes.Equal(old, make([]byte, len(old))) {
-			t.Fatal("payload retained in idle buffer")
-		}
 		next := NewTransitBody(size)
 		expected := transitChunkBytes
 		if size <= smallBodyBytes {
@@ -30,13 +27,31 @@ func TestTransitBufferReuse(t *testing.T) {
 			t.Fatalf("reuse for %d", size)
 		}
 		next.AppendWireLine([]byte("abc\r\n"))
-		if string(next.data) != "abc\r\n" {
-			t.Fatal("reused payload changed")
+		if next.HasNUL() || next.LongestLine() != 3 || next.UnstuffedBytes() != 5 {
+			t.Fatal("stale tail affected validation")
+		}
+		vec := next.AppendBuffers(nil)
+		if len(vec) != 1 || string(vec[0]) != "abc\r\n" || cap(vec[0]) != 5 {
+			t.Fatal("reused buffer exposed stale tail in write vector")
+		}
+		var dst transitCapture
+		if n, err := next.WriteTo(&dst); err != nil || n != 5 || dst.capacity != 5 || dst.String() != "abc\r\n" {
+			t.Fatal("reused buffer exposed stale tail to writer")
 		}
 	}
 	if cap(bodyChunks)*transitChunkBytes+cap(smallBodies)*smallBodyBytes+cap(body224)*(224<<10)+cap(body64)*(64<<10) != 20<<20 {
 		t.Fatal("idle pool bound")
 	}
+}
+
+type transitCapture struct {
+	bytes.Buffer
+	capacity int
+}
+
+func (w *transitCapture) Write(p []byte) (int, error) {
+	w.capacity = cap(p)
+	return w.Buffer.Write(p)
 }
 
 func TestTransitBinarySequence(t *testing.T) {
@@ -111,11 +126,6 @@ func TestTransitChunks(t *testing.T) {
 	b.Recycle()
 	if b.Size() != 0 || b.RetainedBytes() != 0 {
 		t.Fatal("retained after recycle")
-	}
-	for _, p := range parts {
-		if !bytes.Equal(p, make([]byte, len(p))) {
-			t.Fatal("payload retained in idle chunk")
-		}
 	}
 }
 

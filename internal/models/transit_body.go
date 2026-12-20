@@ -58,10 +58,8 @@ func recycleBodyBlock(b []byte) {
 	default:
 		pool = smallBodies
 	}
-	if len(pool) == cap(pool) {
-		return
-	}
-	clear(b)
+	// Intake only appends to empty slices. Keep stale tail bytes outside
+	// every reader's length and capacity instead of wiping the payload.
 	select {
 	case pool <- b[:0]:
 	default:
@@ -70,6 +68,9 @@ func recycleBodyBlock(b []byte) {
 
 // Recycle is safe only once all readers have released their references.
 func (b *TransitBody) Recycle() {
+	if b == nil || b.data == nil {
+		return
+	}
 	for _, v := range b.full {
 		recycleBodyBlock(v)
 	}
@@ -220,7 +221,7 @@ func (b *TransitBody) WriteTo(w io.Writer) (int64, error) {
 			return total, io.ErrShortWrite
 		}
 	}
-	n, err := w.Write(b.data)
+	n, err := w.Write(b.data[:len(b.data):len(b.data)])
 	if err == nil && n != len(b.data) {
 		err = io.ErrShortWrite
 	}
