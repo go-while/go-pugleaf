@@ -98,6 +98,9 @@ func TestTransitWireBatchBoundaries(t *testing.T) {
 func TestTransitBinaryRun(t *testing.T) {
 	line := append(bytes.Repeat([]byte{'x'}, 128), '\r', '\n')
 	base := bytes.Repeat(line, 40)
+	if binaryScan && (binaryRun(base, 41) != 40 || binaryRun(base, 17) != 17) {
+		t.Fatal("binary scanner missed complete lines or exceeded the line budget")
+	}
 	check := func(raw []byte, limit int) {
 		t.Helper()
 		expected := NewTransitBody(8192)

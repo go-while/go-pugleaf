@@ -140,28 +140,12 @@ func (b *TransitBody) ReadWireBatch(r *bufio.Reader, budget int64, maxLines int)
 	return used, lines, dots, raw[used:], err
 }
 
-// Most yEnc lines carry 128 bytes before CRLF. Count newlines across a
-// short run to prove that none of the apparent lines contains an earlier
-// line break (including a terminator). Bound speculative work on bad input.
-func binaryRun(raw []byte, limit int) int {
-	n := 0
-	for n < min(limit, 32) && len(raw)-n*130 >= 130 {
-		p := raw[n*130:][:130]
-		if p[128] != '\r' || p[129] != '\n' || p[127] == '\r' || p[0] == '.' {
-			break
-		}
-		n++
-	}
-	if n > 0 && bytes.Count(raw[:n*130], []byte{'\n'}) == n {
-		return n
-	}
-	return 0
-}
-
 func (b *TransitBody) scanWireBatch(raw []byte, maxLines int, inPlace bool) (consumed, lines, stuffing int) {
 	longest := b.longest
 	for consumed < len(raw) && lines < maxLines {
 		line := raw[consumed:]
+		// The fast path proves each line is an ordinary NUL-free
+		// 128-byte line. Handle every exception with the regular parser.
 		if n := binaryRun(line, maxLines-lines); n != 0 {
 			consumed += n * 130
 			lines += n
@@ -180,12 +164,17 @@ func (b *TransitBody) scanWireBatch(raw []byte, maxLines int, inPlace bool) (con
 			stuffing++
 			width--
 		}
+		if binaryScan {
+			b.hasNUL = b.hasNUL || bytes.IndexByte(line[:lf], 0) >= 0
+		}
 		longest = max(longest, width)
 		consumed += lf + 1
 		lines++
 	}
 	if consumed > 0 {
-		b.hasNUL = b.hasNUL || bytes.IndexByte(raw[:consumed], 0) >= 0
+		if !binaryScan {
+			b.hasNUL = b.hasNUL || bytes.IndexByte(raw[:consumed], 0) >= 0
+		}
 		if inPlace {
 			b.data = b.data[:len(b.data)+consumed]
 		} else {
