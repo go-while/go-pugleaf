@@ -359,6 +359,22 @@ func TestTransitWriteVector(t *testing.T) {
 	if ctr.txRaw.Load() != int64(len(got)) || ctr.txWire.Load() != int64(len(got)) {
 		t.Fatal("wrong byte counters")
 	}
+	article.MessageID = "<body@invalid>"
+	cmd := "TAKETHIS " + article.MessageID + CRLF
+	frame := append([]byte(cmd), want...)
+	receive := make([]byte, len(frame))
+	go func() { _, e := io.ReadFull(peer, receive); done <- e }()
+	id, n, err := c.writeTakeThis(headers, article)
+	if err != nil || n != len(want) || id != 0 {
+		t.Fatalf("TAKETHIS command %d article bytes %d: %v", id, n, err)
+	}
+	if err := <-done; err != nil || !bytes.Equal(receive, frame) {
+		t.Fatalf("TAKETHIS wire mismatch: %v", err)
+	}
+	checkReleased()
+	if total := int64(len(got) + len(frame)); ctr.txRaw.Load() != total || ctr.txWire.Load() != total {
+		t.Fatal("TAKETHIS byte counters omitted the command")
+	}
 
 	// A pending command must stay ahead of the transfer, even on bare TCP.
 	// After a transport upgrade, every byte must pass through the wrapper.
@@ -384,6 +400,18 @@ func TestTransitWriteVector(t *testing.T) {
 		}
 		if _, err := io.ReadFull(peer, got[:len(frame)]); err != nil || string(got[:len(frame)]) != frame {
 			t.Fatalf("buffered wire mismatch: %v", err)
+		}
+		if _, err := w.WriteString(prefix); err != nil {
+			t.Fatal(err)
+		}
+		id++
+		next, n, err := c.writeTakeThis(nil, article)
+		if err != nil || next != id || n != len(frame)-len(prefix) || dc.writeVec != nil {
+			t.Fatalf("buffered TAKETHIS %d bytes %d: %v", next, n, err)
+		}
+		wantFrame := prefix + cmd + frame[len(prefix):]
+		if _, err := io.ReadFull(peer, got[:len(wantFrame)]); err != nil || string(got[:len(wantFrame)]) != wantFrame {
+			t.Fatalf("buffered TAKETHIS wire mismatch: %v", err)
 		}
 	}
 

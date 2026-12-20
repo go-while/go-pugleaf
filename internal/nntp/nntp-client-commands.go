@@ -1902,34 +1902,14 @@ func (c *BackendConn) SendTakeThisArticleStreaming(article *models.Article, nntp
 		log.Printf("[NNTP-CLIENT] Newsgroup: '%s' | skip TAKETHIS: %v", newsgroup, err)
 		return 0, 0, err, true
 	}
-	// Send TAKETHIS command
-	cmdID, err = c.sendCmd("TAKETHIS %s", article.MessageID)
+	cmdID, txBytes, err = c.writeTakeThis(headers, article)
 	if errors.Is(err, ErrInvalidCommandArg) {
-		return 0, 0, err, true // refused before writing: the connection is healthy
+		return 0, 0, err, true
 	}
 	if err != nil {
-		c.ForceCloseConn() // the pipeline is broken (async: the caller holds c.mux)
-		return 0, 0, fmt.Errorf("failed SendTakeThisArticleStreaming command: %w", err), false
-	}
-
-	// Cmd flushed the command and the caller holds the connection lock
-	// through the transfer. Reuse its writer for the body.
-	writer := c.TextConn.W
-	tx, err := c.writeFeedTransfer(headers, article)
-	txBytes += tx
-	if err != nil {
 		c.ForceCloseConn()
-		return 0, txBytes, fmt.Errorf("failed to write article SendTakeThisArticleStreaming: %w", err), false
+		return 0, txBytes, fmt.Errorf("failed to send TAKETHIS: %w", err), false
 	}
-	//log.Printf("Newsgroup: '%s' | TAKETHIS sent CmdID=%d '%s' txBytes: %d in %v (sending took: %v) readTAKETHISResponsesChanLen=%d/%d", newsgroup, cmdID, article.MessageID, txBytes, time.Since(start), time.Since(startSend), len(readTAKETHISResponsesChan), cap(readTAKETHISResponsesChan))
-
-	//startFlush := time.Now()
-	if err := writer.Flush(); err != nil {
-		c.ForceCloseConn()
-		return 0, txBytes, fmt.Errorf("failed to flush article data SendTakeThisArticleStreaming: %w", err), false
-	}
-
-	//chanStart := time.Now()
 	// Register command ID with demuxer as TYPE_TAKETHIS (CRITICAL: must match CHECK pattern)
 	demuxer.RegisterCommand(cmdID, TYPE_TAKETHIS)
 
@@ -2079,15 +2059,51 @@ func writeArticleLines(w *bufio.Writer, headers []string, body string, lines int
 	return writeTransfer(w, headers, body, lines, nil)
 }
 
-// writeFeedTransfer runs under the connection lock after IHAVE or TAKETHIS
+// writeTakeThis runs under the connection lock with a validated Message-ID
+// (visible ASCII, at most 250 bytes). Preserve textproto ordering even when
+// the command and article share one plain TCP write. The returned byte count
+// excludes the command, while the connection counters include it.
+func (c *BackendConn) writeTakeThis(headers []string, article *models.Article) (uint, int, error) {
+	tc := c.TextConn
+	if tcp := c.transitTCP(article); tcp != nil {
+		if err := tc.W.Flush(); err != nil {
+			return 0, 0, err
+		}
+		id := tc.Next()
+		tc.StartRequest(id)
+		defer tc.EndRequest(id)
+		head := append(tc.W.AvailableBuffer(), "TAKETHIS "...)
+		head = append(head, article.MessageID...)
+		head = append(head, CRLF...)
+		n, err := c.dconn.writeTransit(tcp, head, headers, article.TransitBody)
+		return id, max(0, n-len(head)), err
+	}
+	id, err := c.sendCmd("TAKETHIS %s", article.MessageID)
+	if err != nil {
+		return 0, 0, err
+	}
+	n, err := writeTransfer(tc.W, headers, article.BodyText, article.Lines, article.TransitBody)
+	if err == nil {
+		err = tc.W.Flush()
+	}
+	return id, n, err
+}
+
+func (c *BackendConn) transitTCP(article *models.Article) *net.TCPConn {
+	if article.TransitBody == nil || c.dconn == nil || c.TextConn.W.Buffered() != 0 {
+		return nil
+	}
+	tcp, _ := c.dconn.Conn.(*net.TCPConn)
+	return tcp
+}
+
+// writeFeedTransfer runs under the connection lock after IHAVE
 // has flushed the command. Keep TLS, compression and buffered data on the
 // normal writer. Only a bare TCP socket can gather the chunks with writev.
 func (c *BackendConn) writeFeedTransfer(headers []string, article *models.Article) (int, error) {
-	w, dc, body := c.TextConn.W, c.dconn, article.TransitBody
-	if body != nil && dc != nil && w.Buffered() == 0 {
-		if tcp, ok := dc.Conn.(*net.TCPConn); ok {
-			return dc.writeTransit(tcp, w.AvailableBuffer(), headers, body)
-		}
+	w, body := c.TextConn.W, article.TransitBody
+	if tcp := c.transitTCP(article); tcp != nil {
+		return c.dconn.writeTransit(tcp, w.AvailableBuffer(), headers, body)
 	}
 	return writeTransfer(w, headers, article.BodyText, article.Lines, body)
 }
