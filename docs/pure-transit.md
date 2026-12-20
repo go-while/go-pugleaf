@@ -32,7 +32,14 @@ HEAD, BODY or STAT lookup receives 430.
 
 The relay keeps the body in NNTP wire format. Intake copies complete CRLF
 lines together from the bytes already buffered, without waiting to fill a
-batch. It handles partial lines, unusual line endings, unescaped leading dots
+batch. When another read is needed and the current chunk has room, intake
+can read straight into that chunk. Only complete, normalized lines count
+toward the body. The connection saves any remaining bytes, including
+pipelined commands, before the chunk can be sent or reused. This can use
+up to 256 KiB of scratch per active input connection in addition to its
+64 KiB reader, outside the queue limits.
+
+Intake handles partial lines, unusual line endings, unescaped leading dots
 and the final dot individually. It checks line lengths and NUL bytes. All interested
 peers share the immutable body chunks. On plain TCP, each sender can gather its
 rewritten headers, the chunks and the terminating dot in a single vectored
