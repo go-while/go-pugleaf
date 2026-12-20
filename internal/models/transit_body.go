@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"io"
+	"sync"
 )
 
 // TransitBody stores dot-stuffed CRLF lines without the terminating dot.
@@ -21,20 +22,43 @@ type TransitBody struct {
 const transitChunkBytes = 256 << 10
 const smallBodyBytes = 8 << 10
 
-var smallBodies = make(chan []byte, 256)
-var bodyChunks = make(chan []byte, 48)
-var body224 = make(chan []byte, 16)
-var body64 = make(chan []byte, 40)
+// Prefer recently used storage without cycling through every cold block
+// retained since a burst. Each size class has its own fixed idle limit.
+type bodyPool struct {
+	mu   sync.Mutex
+	free [][]byte
+}
 
-func getBodyBlock(pool chan []byte, size int) []byte {
-	select {
-	case b := <-pool:
-		if cap(b) == size {
-			return b
-		}
-	default:
+func newBodyPool(limit int) *bodyPool {
+	return &bodyPool{free: make([][]byte, 0, limit)}
+}
+
+var smallBodies = newBodyPool(256)
+var bodyChunks = newBodyPool(48)
+var body224 = newBodyPool(16)
+var body64 = newBodyPool(40)
+
+func getBodyBlock(pool *bodyPool, size int) []byte {
+	var b []byte
+	pool.mu.Lock()
+	if n := len(pool.free); n > 0 {
+		b = pool.free[n-1]
+		pool.free[n-1] = nil
+		pool.free = pool.free[:n-1]
+	}
+	pool.mu.Unlock()
+	if cap(b) == size {
+		return b
 	}
 	return make([]byte, 0, size)
+}
+
+func (pool *bodyPool) put(b []byte) {
+	pool.mu.Lock()
+	if len(pool.free) < cap(pool.free) {
+		pool.free = append(pool.free, b[:0])
+	}
+	pool.mu.Unlock()
 }
 
 func NewTransitBody(hint int) *TransitBody {
@@ -62,10 +86,7 @@ func recycleBodyBlock(b []byte) {
 	}
 	// Intake only appends to empty slices. Keep stale tail bytes outside
 	// every reader's length and capacity instead of wiping the payload.
-	select {
-	case pool <- b[:0]:
-	default:
-	}
+	pool.put(b)
 }
 
 // Recycle is safe only once all readers have released their references.

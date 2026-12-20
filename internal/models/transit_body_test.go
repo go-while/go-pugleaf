@@ -6,13 +6,22 @@ import (
 	"testing"
 )
 
+func TestTransitBodyPool(t *testing.T) {
+	p := newBodyPool(2)
+	first, last := make([]byte, 16), make([]byte, 16)
+	p.put(first)
+	p.put(last)
+	p.put(make([]byte, 16))
+	a, b := getBodyBlock(p, 16), getBodyBlock(p, 16)
+	if len(a) != 0 || len(b) != 0 || &a[:1][0] != &last[0] || &b[:1][0] != &first[0] {
+		t.Fatal("expected the last two retained blocks in reverse order")
+	}
+	if slots := p.free[:cap(p.free)]; len(slots) != 2 || slots[0] != nil || slots[1] != nil {
+		t.Fatal("pool grew or kept a reference to a borrowed block")
+	}
+}
+
 func TestTransitBufferReuse(t *testing.T) {
-	for len(bodyChunks) > 0 {
-		<-bodyChunks
-	}
-	for len(smallBodies) > 0 {
-		<-smallBodies
-	}
 	for _, size := range []int{4096, 65536, 768 << 10} {
 		b := NewTransitBody(size)
 		b.AppendWireLine([]byte("previous body\x00\r\n"))
@@ -39,7 +48,7 @@ func TestTransitBufferReuse(t *testing.T) {
 			t.Fatal("reused buffer exposed stale tail to writer")
 		}
 	}
-	if cap(bodyChunks)*transitChunkBytes+cap(smallBodies)*smallBodyBytes+cap(body224)*(224<<10)+cap(body64)*(64<<10) != 20<<20 {
+	if cap(bodyChunks.free)*transitChunkBytes+cap(smallBodies.free)*smallBodyBytes+cap(body224.free)*(224<<10)+cap(body64.free)*(64<<10) != 20<<20 {
 		t.Fatal("idle pool bound")
 	}
 }
