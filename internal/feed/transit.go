@@ -367,9 +367,28 @@ func (w *transitWorker) Done(peer int64, ids []string) error {
 	return nil
 }
 
-func (q *TransitMemory) DropPeer(peer int64) error {
+// Called with q.mu held. Offers append and settlement only removes, so
+// any surviving admission since the snapshot must change the tail.
+func (q *TransitMemory) pendingTail(peer int64) *list.Element {
+	if p := q.peers[peer]; p != nil {
+		return p.order.Back()
+	}
+	return nil
+}
+
+func (q *TransitMemory) DropPeer(peer int64, peers PeerSource) error {
+	q.mu.Lock()
+	tail := q.pendingTail(peer)
+	q.mu.Unlock()
+	if err := confirmPeerDrop(peers, peer); err != nil {
+		return err
+	}
 	q.mu.Lock()
 	defer q.mu.Unlock()
+	if q.pendingTail(peer) != tail {
+		// The next reload can retry if the peer is still off.
+		return errPeerRetained
+	}
 	if p := q.peers[peer]; p != nil {
 		for id, el := range p.pending {
 			// A standby can still be sending this peer's row. Even if another

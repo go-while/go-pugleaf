@@ -417,12 +417,15 @@ func (q *SQLiteQueue) Depth(peerID int64) (int64, error) {
 
 // DropPeer deletes every item and the stats of a peer: its row was deleted, or its out feed
 // was turned off and the queued articles are not wanted any more.
-func (q *SQLiteQueue) DropPeer(peerID int64) error {
+func (q *SQLiteQueue) DropPeer(peerID int64, peers PeerSource) error {
 	db := q.handle()
 	if db == nil {
 		return ErrQueueClosed
 	}
 	err := database.RetryableTransactionExec(db, func(tx *sql.Tx) error {
+		if err := confirmPeerDrop(peers, peerID); err != nil {
+			return err
+		}
 		if _, err := tx.Exec("DELETE FROM feed_queue WHERE peer_id = ?", peerID); err != nil {
 			return err
 		}

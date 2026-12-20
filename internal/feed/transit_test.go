@@ -87,7 +87,7 @@ func TestTransitAdmission(t *testing.T) {
 			if all, p := q.Usage(2); all != one || p != (TransitLimit{}) {
 				t.Fatalf("partial fanout: %+v %+v", all, p)
 			}
-			if err := q.DropPeer(1); err != nil {
+			if err := q.DropPeer(1, &sndPeerSource{}); err != nil {
 				t.Fatal(err)
 			}
 			if err := q.Offer(b, transitItems(b.MessageID, 2, 1), qEpoch); err != nil {
@@ -302,7 +302,7 @@ func TestTransitBodyLifetime(t *testing.T) {
 			}
 			switch tc {
 			case "drop":
-				if err := q.DropPeer(2); err != nil {
+				if err := q.DropPeer(2, &sndPeerSource{}); err != nil {
 					t.Fatal(err)
 				}
 			case "snapshot":

@@ -71,8 +71,9 @@ type deliveryQueue interface {
 type SenderQueue interface {
 	// Depth returns how many items are queued for peerID.
 	Depth(peerID int64) (int64, error)
-	// DropPeer deletes every item and the stats of a peer (peer deleted or out feed disabled).
-	DropPeer(peerID int64) error
+	// DropPeer rechecks the outgoing feed and protects concurrent admissions.
+	// It keeps the queue and counters on a read error or errPeerRetained.
+	DropPeer(peerID int64, peers PeerSource) error
 	// WriteStats stores a peer's counters (replacing the stored ones).
 	WriteStats(s Stats) error
 	// ReadStats returns the stored counters of every peer that has any, with QueueDepth filled.

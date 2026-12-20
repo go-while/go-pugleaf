@@ -228,7 +228,7 @@ func TestQueueDropPeer(t *testing.T) {
 	if err := q.WriteStats(Stats{PeerID: 1, Offered: 5, Accepted: 4}); err != nil {
 		t.Fatalf("WriteStats: %v", err)
 	}
-	if err := q.DropPeer(1); err != nil {
+	if err := q.DropPeer(1, &sndPeerSource{}); err != nil {
 		t.Fatalf("DropPeer: %v", err)
 	}
 	if d, err := q.Depth(1); err != nil || d != 0 {
@@ -375,7 +375,7 @@ func TestQueueClosedMethodsReturnAnError(t *testing.T) {
 	if _, err := q.Depth(1); err != ErrQueueClosed {
 		t.Errorf("Depth on a closed queue = %v, want ErrQueueClosed", err)
 	}
-	if err := q.DropPeer(1); err != ErrQueueClosed {
+	if err := q.DropPeer(1, &sndPeerSource{}); err != ErrQueueClosed {
 		t.Errorf("DropPeer on a closed queue = %v, want ErrQueueClosed", err)
 	}
 	if err := q.WriteStats(Stats{PeerID: 1}); err != ErrQueueClosed {
