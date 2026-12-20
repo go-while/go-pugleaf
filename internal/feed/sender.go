@@ -183,6 +183,8 @@ type Sender struct {
 
 	wg sync.WaitGroup // every goroutine of the sender and of its peer feeds
 
+	workers sync.WaitGroup // only connection workers, including standbys
+
 	mu       sync.Mutex
 	peers    map[int64]*peerFeed
 	transit  map[int64]bool // peers whose feed is being stopped or restarted right now
@@ -522,6 +524,8 @@ type peerFeed struct {
 	done  chan struct{}
 	wg    sync.WaitGroup
 
+	workers sync.WaitGroup // only this feed's connection workers
+
 	mu        sync.Mutex
 	stats     Stats
 	logged    Stats // the counters of the last log line, to stay quiet while nothing happens
@@ -616,11 +620,19 @@ func (pf *peerFeed) port() int {
 // start launches the connection workers, the counter writer and the watcher that force-closes
 // the open connections when the feed or the whole sender stops.
 func (pf *peerFeed) start() {
+	// startPeerLocked holds s.mu. Stop excludes further starts before
+	// closing s.done, so all workers are registered before the final wait.
+	pf.s.workers.Add(pf.conns)
+	pf.workers.Add(pf.conns)
 	pf.add(func() { pf.watch() })
 	pf.add(func() { pf.statsLoop() })
 	for i := 0; i < pf.conns; i++ {
 		idx := i
-		pf.add(func() { pf.connWorker(idx) })
+		pf.add(func() {
+			defer pf.s.workers.Done()
+			defer pf.workers.Done()
+			pf.connWorker(idx)
+		})
 	}
 }
 
@@ -1254,7 +1266,15 @@ func (pf *peerFeed) snapshot() Stats {
 
 // statsLoop writes and logs the counters every StatsInterval and once more on the way out.
 func (pf *peerFeed) statsLoop() {
-	defer pf.flush(true)
+	defer func() {
+		// A reload stops only this peer. At shutdown a standby may still
+		// settle rows in our queue after our own workers have returned.
+		pf.workers.Wait()
+		if pf.s.stopping() {
+			pf.s.workers.Wait()
+		}
+		pf.flush(true)
+	}()
 	t := time.NewTicker(pf.s.cfg.StatsInterval)
 	defer t.Stop()
 	for {
