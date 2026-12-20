@@ -121,7 +121,7 @@ type Config struct {
 	BackoffMax     time.Duration
 	IdleClose      time.Duration
 	ConnectTimeout time.Duration
-	ReadTimeout    time.Duration // 0: DefaultReadTimeout, <0: no idle read timeout
+	ReadTimeout    time.Duration // idle read and each rolling reply, 0: DefaultReadTimeout, <0: disabled
 	WriteTimeout   time.Duration // 0: DefaultWriteTimeout, <0: no idle write timeout
 }
 

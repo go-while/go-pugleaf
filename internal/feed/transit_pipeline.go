@@ -55,6 +55,40 @@ type flight struct {
 	out      Outgoing
 	attempts int
 	offered  int
+	sent     time.Time
+}
+
+// Other replies keep the socket read deadline alive. Wake at the earliest
+// possible missing reply, scanning only when that bound expires. Settling
+// a request can only move the next deadline later. A 238 waiting locally
+// for a body slot has no outstanding request.
+func (w *transitWorker) watchReplies(pending map[string]flight, now time.Time, timeout time.Duration) (<-chan time.Time, error) {
+	if timeout <= 0 {
+		return nil, nil
+	}
+	if now.Before(w.replyCheck) {
+		return w.replyTimer.C, nil
+	}
+	next := now.Add(timeout)
+	for id, f := range pending {
+		if f.stage == awaitBody {
+			continue
+		}
+		due := f.sent.Add(timeout)
+		if !due.After(now) {
+			return nil, fmt.Errorf("feed: timed out waiting for streaming reply to %s", id)
+		}
+		if due.Before(next) {
+			next = due
+		}
+	}
+	w.replyCheck = next
+	if w.replyTimer == nil {
+		w.replyTimer = time.NewTimer(next.Sub(now))
+	} else {
+		w.replyTimer.Reset(next.Sub(now))
+	}
+	return w.replyTimer.C, nil
 }
 
 // claimNext borrows one more immutable payload without releasing earlier
@@ -155,6 +189,7 @@ func (pf *peerFeed) sendWindow(t *streamTransport, owner batchOwner, first Outgo
 			f.offered = 1
 		}
 		f.stage = awaitTake
+		f.sent = pf.s.now()
 		pending[id] = f
 		takes++
 		return nil
@@ -188,10 +223,12 @@ func (pf *peerFeed) sendWindow(t *streamTransport, owner batchOwner, first Outgo
 			return nil
 		}
 		sent, e := t.conn.SendCheckBatch(ids[:n], t.rrCheck, t.job, t.demux)
+		sentAt := pf.s.now()
 		for _, id := range ids[:sent] {
 			(<-t.rrCheck).ClearReadRequest(nil)
 			f := pending[*id]
 			f.offered = 1
+			f.sent = sentAt
 			pending[*id] = f
 		}
 		checks += sent
@@ -206,6 +243,7 @@ func (pf *peerFeed) sendWindow(t *streamTransport, owner batchOwner, first Outgo
 			return errStopping
 		}
 		var wake <-chan struct{}
+		var alarm <-chan time.Time
 		// Handle buffered responses before writing more, including a peer's 400.
 		if len(checkReplies) == 0 && len(takeReplies) == 0 {
 			flush(true)
@@ -218,6 +256,11 @@ func (pf *peerFeed) sendWindow(t *streamTransport, owner batchOwner, first Outgo
 				return errConnLost
 			default:
 			}
+			now := pf.s.now()
+			alarm, err = w.watchReplies(pending, now, pf.s.cfg.ReadTimeout)
+			if err != nil {
+				return err
+			}
 			if len(wanted) > 0 && takes < cfg.Takes {
 				id := wanted[0]
 				wanted = wanted[1:]
@@ -228,7 +271,7 @@ func (pf *peerFeed) sendWindow(t *streamTransport, owner batchOwner, first Outgo
 				continue
 			}
 			if used < cfg.Bytes && ((cfg.Direct && takes < cfg.Takes) || (!cfg.Direct && checks < cfg.Checks)) {
-				if f, ok := w.claimNext(owner.peer, pf.s.now(), cfg.Bytes-used); ok {
+				if f, ok := w.claimNext(owner.peer, now, cfg.Bytes-used); ok {
 					if e := start(f); e != nil {
 						return e
 					}
@@ -239,6 +282,9 @@ func (pf *peerFeed) sendWindow(t *streamTransport, owner batchOwner, first Outgo
 		}
 		var rd *nntp.ResponseData
 		select {
+		case <-alarm:
+			w.replyCheck = time.Time{}
+			continue
 		case <-wake:
 			continue
 		case <-t.errChan:

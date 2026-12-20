@@ -441,6 +441,10 @@ type transitWorker struct {
 	peer  *transitPeer
 	held  []Item
 	final []*transitArticle
+
+	// Only the rolling writer uses these, across successive windows.
+	replyTimer *time.Timer
+	replyCheck time.Time
 }
 
 func (w *transitWorker) Claim(peer int64, max int, now time.Time, _ time.Duration) ([]Item, error) {

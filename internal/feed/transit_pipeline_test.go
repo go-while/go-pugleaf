@@ -2,6 +2,7 @@ package feed
 
 import (
 	"testing"
+	"testing/synctest"
 	"time"
 
 	testkit "github.com/go-while/nntp-testkit"
@@ -329,4 +330,118 @@ func TestTransitRollingCheckDisconnect(t *testing.T) {
 	if v := stats[1]; v.Refused != 2 || v.Deferred != 2 || v.Offered != 4 {
 		t.Fatalf("stats %+v", v)
 	}
+}
+
+// The first reply never arrives. Completing the second request advances
+// the sender clock before it can refill that slot with the third article.
+func TestTransitRollingMissingReply(t *testing.T) {
+	const a, b, c = "<a@test.invalid>", "<b@test.invalid>", "<c@test.invalid>"
+	for _, direct := range []bool{false, true} {
+		cmd, reply := "CHECK ", "438 "
+		if direct {
+			cmd, reply = "TAKETHIS ", "239 "
+		}
+		t.Run(cmd[:len(cmd)-1], func(t *testing.T) {
+			limit := TransitLimit{32, 1 << 20}
+			q := NewTransitMemory(limit, limit, time.Minute, 100)
+			f := newSndFixture(t, func(cfg *Config) {
+				cfg.Queue, cfg.Articles, cfg.Dial = q, q, nil
+				cfg.Pipeline = TransitPipeline{Checks: 2, Takes: 2, Direct: direct, Bytes: 1 << 20}
+				cfg.ReloadInterval, cfg.BackoffBase, cfg.BackoffMax = time.Hour, time.Hour, time.Hour
+				cfg.ReadTimeout = time.Minute
+				clock := cfg.Clock.(*sndClock)
+				cfg.Delivered = func(ids []string) {
+					if len(ids) != 1 || ids[0] != b {
+						t.Errorf("unexpected settlement %v", ids)
+					}
+					clock.Advance(time.Minute)
+				}
+			})
+			closed := make(chan struct{})
+			srv := fakeserver.New(t, fakeserver.Options{Handler: func(conn *fakeserver.Conn) {
+				defer close(closed)
+				if l, e := conn.ReadLine(); e != nil || l != "MODE STREAM" {
+					t.Errorf("mode %q %v", l, e)
+					return
+				}
+				if err := conn.WriteLines("203 streaming"); err != nil {
+					t.Error(err)
+					return
+				}
+				for _, id := range []string{a, b} {
+					if l, e := conn.ReadLine(); e != nil || l != cmd+id {
+						t.Errorf("expected %s%s got %q %v", cmd, id, l, e)
+						return
+					}
+					if direct {
+						if _, err := conn.ReadDotBlock(); err != nil {
+							t.Error(err)
+							return
+						}
+					}
+				}
+				if err := conn.WriteLines(reply + b); err != nil {
+					t.Error(err)
+					return
+				}
+				if l, err := conn.ReadLine(); err == nil {
+					t.Errorf("refilled after unanswered %s expired: %q", a, l)
+				}
+			}})
+			f.peers.set(sndRowFor(srv, nil))
+			for _, id := range []string{a, b, c} {
+				if err := q.Offer(sndArticle(id, "test.one"), transitItems(id, 1), f.clock.Now()); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := f.s.Start(); err != nil {
+				t.Fatal(err)
+			}
+			defer f.s.Stop()
+			select {
+			case <-closed:
+			case <-time.After(sndWait):
+				t.Fatal("waiting for sender to close the connection")
+			}
+			// Check before Stop can release the worker's claims.
+			standby := &transitWorker{q: q}
+			defer standby.abandon()
+			items, err := standby.ClaimAny(1, 3, f.clock.Now().Add(2*time.Hour), 0)
+			if err != nil || len(items) != 2 {
+				t.Fatalf("standby got %v, %v", items, err)
+			}
+			want := map[string]int{a: 1, c: 0}
+			for _, item := range items {
+				if n, ok := want[item.MessageID]; !ok || n != item.Attempts {
+					t.Errorf("unexpected retry %+v", item)
+				}
+				delete(want, item.MessageID)
+			}
+		})
+	}
+}
+
+func TestTransitRollingReplyTimer(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var w transitWorker
+		pending := map[string]flight{"a": {stage: awaitCheck, sent: time.Now()}}
+		if ch, err := w.watchReplies(pending, time.Now(), -1); ch != nil || err != nil {
+			t.Fatal("disabled timeout armed")
+		}
+		ch, err := w.watchReplies(pending, time.Now(), time.Minute)
+		if err != nil {
+			t.Fatal(err)
+		}
+		<-ch
+		pending["a"] = flight{stage: awaitBody}
+		pending["b"] = flight{stage: awaitTake, sent: time.Now()}
+		ch, err = w.watchReplies(pending, time.Now(), time.Minute)
+		if err != nil {
+			t.Fatal(err)
+		}
+		<-ch
+		if _, err := w.watchReplies(pending, time.Now(), time.Minute); err == nil {
+			t.Fatal("missing TAKETHIS reply did not time out")
+		}
+	})
 }
