@@ -52,10 +52,10 @@ const (
 
 type flight struct {
 	stage    flightStage
+	offered  uint8
 	out      Outgoing
 	attempts int
-	offered  int
-	sent     time.Time
+	sent     time.Duration // since the worker's replyBase, preserving monotonic time
 }
 
 // Other replies keep the socket read deadline alive. Wake at the earliest
@@ -74,7 +74,7 @@ func (w *transitWorker) watchReplies(pending map[string]flight, now time.Time, t
 		if f.stage == awaitBody {
 			continue
 		}
-		due := f.sent.Add(timeout)
+		due := w.replyBase.Add(f.sent).Add(timeout)
 		if !due.After(now) {
 			return nil, fmt.Errorf("feed: timed out waiting for streaming reply to %s", id)
 		}
@@ -153,7 +153,7 @@ func (pf *peerFeed) sendWindow(t *streamTransport, owner batchOwner, first Outgo
 			retries[r.MessageID] = f.attempts
 		}
 		out[count], results[count] = f.out, r
-		offered += f.offered
+		offered += int(f.offered)
 		count++
 		if count == len(results) {
 			flush(ok)
@@ -170,6 +170,7 @@ func (pf *peerFeed) sendWindow(t *streamTransport, owner batchOwner, first Outgo
 			flush(false)
 		}
 	}()
+	var sentAt time.Time
 	sendTake := func(id string) error {
 		f := pending[id]
 		t.conn.Lock()
@@ -189,7 +190,8 @@ func (pf *peerFeed) sendWindow(t *streamTransport, owner batchOwner, first Outgo
 			f.offered = 1
 		}
 		f.stage = awaitTake
-		f.sent = pf.s.now()
+		sentAt = pf.s.now()
+		f.sent = sentAt.Sub(w.replyBase)
 		pending[id] = f
 		takes++
 		return nil
@@ -223,12 +225,13 @@ func (pf *peerFeed) sendWindow(t *streamTransport, owner batchOwner, first Outgo
 			return nil
 		}
 		sent, e := t.conn.SendCheckBatch(ids[:n], t.rrCheck, t.job, t.demux)
-		sentAt := pf.s.now()
+		sentAt = pf.s.now()
+		offset := sentAt.Sub(w.replyBase)
 		for _, id := range ids[:sent] {
 			(<-t.rrCheck).ClearReadRequest(nil)
 			f := pending[*id]
 			f.offered = 1
-			f.sent = sentAt
+			f.sent = offset
 			pending[*id] = f
 		}
 		checks += sent
@@ -244,9 +247,16 @@ func (pf *peerFeed) sendWindow(t *streamTransport, owner batchOwner, first Outgo
 		}
 		var wake <-chan struct{}
 		var alarm <-chan time.Time
+		// Reuse a post-write sample only on the immediately following
+		// turn, before any settlement callback or wait can intervene.
+		now := sentAt
+		sentAt = time.Time{}
 		// Handle buffered responses before writing more, including a peer's 400.
 		if len(checkReplies) == 0 && len(takeReplies) == 0 {
-			flush(true)
+			if count != 0 {
+				flush(true)
+				now = time.Time{}
+			}
 			select {
 			case <-t.errChan:
 				common.SignalErrChan(t.errChan)
@@ -256,7 +266,9 @@ func (pf *peerFeed) sendWindow(t *streamTransport, owner batchOwner, first Outgo
 				return errConnLost
 			default:
 			}
-			now := pf.s.now()
+			if now.IsZero() {
+				now = pf.s.now()
+			}
 			alarm, err = w.watchReplies(pending, now, pf.s.cfg.ReadTimeout)
 			if err != nil {
 				// Settlement may have taken us past the deadline while

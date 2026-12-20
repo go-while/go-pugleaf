@@ -443,6 +443,7 @@ type transitWorker struct {
 	final []*transitArticle
 
 	// Only the rolling writer uses these, across successive windows.
+	replyBase  time.Time
 	replyTimer *time.Timer
 	replyCheck time.Time
 }

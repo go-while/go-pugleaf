@@ -717,7 +717,7 @@ func (pf *peerFeed) connWorker(idx int) {
 	var ready <-chan struct{}
 	queue, _ := pf.s.cfg.Queue.(deliveryQueue)
 	if q, ok := pf.s.cfg.Queue.(*TransitMemory); ok {
-		w := &transitWorker{q: q}
+		w := &transitWorker{q: q, replyBase: pf.s.now()}
 		defer w.abandon()
 		queue = w
 		ready = q.ready(pf.peer.ID)

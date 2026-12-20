@@ -487,8 +487,8 @@ func testRollingReplyExpiry(t *testing.T, buffered bool) {
 
 func TestTransitRollingReplyTimer(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		var w transitWorker
-		pending := map[string]flight{"a": {stage: awaitCheck, sent: time.Now()}}
+		w := transitWorker{replyBase: time.Now()}
+		pending := map[string]flight{"a": {stage: awaitCheck}}
 		if ch, err := w.watchReplies(pending, time.Now(), -1); ch != nil || err != nil {
 			t.Fatal("disabled timeout armed")
 		}
@@ -498,7 +498,7 @@ func TestTransitRollingReplyTimer(t *testing.T) {
 		}
 		<-ch
 		pending["a"] = flight{stage: awaitBody}
-		pending["b"] = flight{stage: awaitTake, sent: time.Now()}
+		pending["b"] = flight{stage: awaitTake, sent: time.Since(w.replyBase)}
 		ch, err = w.watchReplies(pending, time.Now(), time.Minute)
 		if err != nil {
 			t.Fatal(err)
