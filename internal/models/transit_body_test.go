@@ -95,6 +95,51 @@ func TestTransitWireBatchBoundaries(t *testing.T) {
 	}
 }
 
+func TestTransitBinaryRun(t *testing.T) {
+	line := append(bytes.Repeat([]byte{'x'}, 128), '\r', '\n')
+	base := bytes.Repeat(line, 40)
+	check := func(raw []byte, limit int) {
+		t.Helper()
+		expected := NewTransitBody(8192)
+		offset, dots := 0, 0
+		for offset < len(raw) && expected.Lines() < limit {
+			p := raw[offset:]
+			i := bytes.IndexByte(p, '\n')
+			if i <= 0 || p[i-1] != '\r' || i > 1 && p[i-2] == '\r' {
+				break
+			}
+			if p[0] == '.' {
+				if i < 3 || p[1] != '.' {
+					break
+				}
+				dots++
+			}
+			expected.AppendWireLine(p[:i+1])
+			offset += i + 1
+		}
+		got := NewTransitBody(8192)
+		n, count, stuffing := got.AppendWireBatch(raw, limit)
+		if n != offset || count != expected.Lines() || stuffing != dots ||
+			got.LongestLine() != expected.LongestLine() || got.UnstuffedBytes() != expected.UnstuffedBytes() ||
+			got.HasNUL() != bytes.Contains(raw[:offset], []byte{0}) || !bytes.Equal(got.data, raw[:offset]) {
+			t.Fatalf("got %d/%d/%d want %d/%d/%d", n, count, stuffing, offset, expected.Lines(), dots)
+		}
+		got.Recycle()
+		expected.Recycle()
+	}
+	for _, limit := range []int{0, 1, 7, 31, 32, 33, 40, 41} {
+		check(base, limit)
+	}
+	for pos := range 130 {
+		for _, replacement := range []string{"\r\n.\r\n\x00", "\x00", "\n", "\r", ".", ".."} {
+			input := bytes.Clone(base)
+			copy(input[3*130+pos:], replacement)
+			check(input, 40)
+		}
+		check(base[:2*130+pos], 40)
+	}
+}
+
 func TestTransitChunks(t *testing.T) {
 	b := NewTransitBody(transitChunkBytes)
 	// Fill the first block up to the CRLF, then split the next CRLF.

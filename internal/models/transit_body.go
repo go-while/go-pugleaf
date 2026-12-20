@@ -14,6 +14,7 @@ type TransitBody struct {
 	full                      [][]byte
 	prefix                    int
 	lines, unstuffed, longest int
+	hasNUL                    bool
 }
 
 // Bound idle payload to 2 MiB of small buffers and 18 MiB of chunks.
@@ -139,10 +140,34 @@ func (b *TransitBody) ReadWireBatch(r *bufio.Reader, budget int64, maxLines int)
 	return used, lines, dots, raw[used:], err
 }
 
+// Most yEnc lines carry 128 bytes before CRLF. Count newlines across a
+// short run to prove that none of the apparent lines contains an earlier
+// line break (including a terminator). Bound speculative work on bad input.
+func binaryRun(raw []byte, limit int) int {
+	n := 0
+	for n < min(limit, 32) && len(raw)-n*130 >= 130 {
+		p := raw[n*130:][:130]
+		if p[128] != '\r' || p[129] != '\n' || p[127] == '\r' || p[0] == '.' {
+			break
+		}
+		n++
+	}
+	if n > 0 && bytes.Count(raw[:n*130], []byte{'\n'}) == n {
+		return n
+	}
+	return 0
+}
+
 func (b *TransitBody) scanWireBatch(raw []byte, maxLines int, inPlace bool) (consumed, lines, stuffing int) {
 	longest := b.longest
 	for consumed < len(raw) && lines < maxLines {
 		line := raw[consumed:]
+		if n := binaryRun(line, maxLines-lines); n != 0 {
+			consumed += n * 130
+			lines += n
+			longest = max(longest, 128)
+			continue
+		}
 		lf := bytes.IndexByte(line, '\n')
 		if lf < 1 || line[lf-1] != '\r' || (lf > 1 && line[lf-2] == '\r') {
 			break
@@ -160,6 +185,7 @@ func (b *TransitBody) scanWireBatch(raw []byte, maxLines int, inPlace bool) (con
 		lines++
 	}
 	if consumed > 0 {
+		b.hasNUL = b.hasNUL || bytes.IndexByte(raw[:consumed], 0) >= 0
 		if inPlace {
 			b.data = b.data[:len(b.data)+consumed]
 		} else {
@@ -176,6 +202,7 @@ func (b *TransitBody) scanWireBatch(raw []byte, maxLines int, inPlace bool) (con
 // terminator. Normalize bare LF and unescaped leading dots just as the
 // reader + writer do. The common path copies the line verbatim.
 func (b *TransitBody) AppendWireLine(raw []byte) {
+	b.hasNUL = b.hasNUL || bytes.IndexByte(raw, 0) >= 0
 	n := len(raw) - 1
 	crlf := n > 0 && raw[n-1] == '\r'
 	if crlf {
@@ -215,12 +242,7 @@ func (b *TransitBody) UnstuffedBytes() int { return b.unstuffed }
 func (b *TransitBody) LongestLine() int { return b.longest }
 
 func (b *TransitBody) HasNUL() bool {
-	for _, p := range b.full {
-		if bytes.IndexByte(p, 0) >= 0 {
-			return true
-		}
-	}
-	return bytes.IndexByte(b.data, 0) >= 0
+	return b.hasNUL
 }
 
 func (b *TransitBody) Size() int {
