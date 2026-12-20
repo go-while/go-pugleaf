@@ -259,6 +259,11 @@ func (pf *peerFeed) sendWindow(t *streamTransport, owner batchOwner, first Outgo
 			now := pf.s.now()
 			alarm, err = w.watchReplies(pending, now, pf.s.cfg.ReadTimeout)
 			if err != nil {
+				// Settlement may have taken us past the deadline while
+				// the demuxer was queuing the outstanding reply.
+				if len(checkReplies)+len(takeReplies) > 0 {
+					continue
+				}
 				return err
 			}
 			if len(wanted) > 0 && takes < cfg.Takes {

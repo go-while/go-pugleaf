@@ -5,6 +5,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/go-while/go-pugleaf/internal/models"
 	testkit "github.com/go-while/nntp-testkit"
 	"github.com/go-while/nntp-testkit/fakeserver"
 )
@@ -335,6 +336,15 @@ func TestTransitRollingCheckDisconnect(t *testing.T) {
 // The first reply never arrives. Completing the second request advances
 // the sender clock before it can refill that slot with the third article.
 func TestTransitRollingMissingReply(t *testing.T) {
+	testRollingReplyExpiry(t, false)
+}
+
+func TestTransitRollingReplyDuringSettlement(t *testing.T) {
+	testRollingReplyExpiry(t, true)
+}
+
+func testRollingReplyExpiry(t *testing.T, buffered bool) {
+	t.Helper()
 	const a, b, c = "<a@test.invalid>", "<b@test.invalid>", "<c@test.invalid>"
 	for _, direct := range []bool{false, true} {
 		cmd, reply := "CHECK ", "438 "
@@ -344,6 +354,8 @@ func TestTransitRollingMissingReply(t *testing.T) {
 		t.Run(cmd[:len(cmd)-1], func(t *testing.T) {
 			limit := TransitLimit{32, 1 << 20}
 			q := NewTransitMemory(limit, limit, time.Minute, 100)
+			settling, resume, delivered := make(chan struct{}), make(chan struct{}), make(chan struct{})
+			var stream *streamTransport
 			f := newSndFixture(t, func(cfg *Config) {
 				cfg.Queue, cfg.Articles, cfg.Dial = q, q, nil
 				cfg.Pipeline = TransitPipeline{Checks: 2, Takes: 2, Direct: direct, Bytes: 1 << 20}
@@ -351,12 +363,28 @@ func TestTransitRollingMissingReply(t *testing.T) {
 				cfg.ReadTimeout = time.Minute
 				clock := cfg.Clock.(*sndClock)
 				cfg.Delivered = func(ids []string) {
+					if buffered && len(ids) == 1 && ids[0] == a {
+						close(delivered)
+						return
+					}
 					if len(ids) != 1 || ids[0] != b {
 						t.Errorf("unexpected settlement %v", ids)
+					}
+					if buffered {
+						close(settling)
+						<-resume
 					}
 					clock.Advance(time.Minute)
 				}
 			})
+			dial := f.s.cfg.Dial
+			f.s.cfg.Dial = func(p *models.Peer) (Transport, error) {
+				tr, err := dial(p)
+				if err == nil {
+					stream = tr.(*streamTransport)
+				}
+				return tr, err
+			}
 			closed := make(chan struct{})
 			srv := fakeserver.New(t, fakeserver.Options{Handler: func(conn *fakeserver.Conn) {
 				defer close(closed)
@@ -384,12 +412,27 @@ func TestTransitRollingMissingReply(t *testing.T) {
 					t.Error(err)
 					return
 				}
+				if buffered {
+					select {
+					case <-settling:
+					case <-time.After(sndWait):
+						t.Error("waiting for settlement")
+						return
+					}
+					if err := conn.WriteLines(reply + a); err != nil {
+						t.Error(err)
+					}
+				}
 				if l, err := conn.ReadLine(); err == nil {
 					t.Errorf("refilled after unanswered %s expired: %q", a, l)
 				}
 			}})
 			f.peers.set(sndRowFor(srv, nil))
-			for _, id := range []string{a, b, c} {
+			ids := []string{a, b}
+			if !buffered {
+				ids = append(ids, c)
+			}
+			for _, id := range ids {
 				if err := q.Offer(sndArticle(id, "test.one"), transitItems(id, 1), f.clock.Now()); err != nil {
 					t.Fatal(err)
 				}
@@ -398,6 +441,27 @@ func TestTransitRollingMissingReply(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer f.s.Stop()
+			if buffered {
+				func() {
+					defer close(resume)
+					select {
+					case <-settling:
+					case <-time.After(sndWait):
+						t.Fatal("waiting for settlement")
+					}
+					testkit.WaitFor(t, sndWait, "reply buffered during settlement", func() bool {
+						return len(stream.demux.GetCheckResponseChan())+len(stream.demux.GetTakeThisResponseChan()) > 0
+					})
+				}()
+				select {
+				case <-delivered:
+				case <-closed:
+					t.Fatal("timed out despite buffered reply")
+				case <-time.After(sndWait):
+					t.Fatal("waiting for buffered reply")
+				}
+				return
+			}
 			select {
 			case <-closed:
 			case <-time.After(sndWait):
