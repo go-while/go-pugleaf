@@ -117,7 +117,10 @@ func (r transitReader) Read(p []byte) (int, error) {
 func (c *ClientConnection) setupTransitReader() {
 	if c.server != nil && c.server.PureTransit {
 		c.transitTail, c.transitOffset, c.transitErr = nil, 0, nil
-		c.textConn.R = bufio.NewReaderSize(transitReader{c}, 64<<10)
+		// ReadWireBatch can fill article storage directly when at least
+		// one reader buffer fits. Keep the staging area small so more of
+		// the bytes near each chunk boundary can bypass it.
+		c.textConn.R = bufio.NewReaderSize(transitReader{c}, 16<<10)
 	}
 }
 
