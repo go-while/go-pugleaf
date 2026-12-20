@@ -7,6 +7,7 @@ package feed
 // retry backoff and the per-peer counters.
 
 import (
+	"database/sql"
 	"errors"
 	"fmt"
 	"log"
@@ -63,6 +64,7 @@ const (
 // away.
 type PeerSource interface {
 	GetPeers() ([]*models.Peer, error)
+	GetPeerByID(id int64) (*models.Peer, error) // sql.ErrNoRows for a deleted peer
 }
 
 // ArticleSource reads stored articles. *database.Database implements it with GetArticlesByIDs:
@@ -472,12 +474,33 @@ func (s *Sender) startPeerLocked(p *models.Peer, carry *Stats) {
 	log.Printf("[FEED] peer %s: feeding %s:%d with up to %d connection(s)", p.Name, p.OutHost, pf.port(), pf.conns)
 }
 
+var errPeerRetained = errors.New("peer queue still needed")
+
+// The selector can observe a newer peer list than reload, including while
+// a previous feed stops. Check just this destination before deleting it.
+func confirmPeerDrop(peers PeerSource, id int64) error {
+	p, err := peers.GetPeerByID(id)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if p.OutEnabled {
+		return errPeerRetained
+	}
+	return nil
+}
+
 // dropQueue deletes the queue and the counters of a peer that has no outgoing feed any more.
 func (s *Sender) dropQueue(id int64, name string) {
 	if name == "" {
 		name = fmt.Sprintf("#%d", id)
 	}
-	if err := s.cfg.Queue.DropPeer(id); err != nil {
+	if err := s.cfg.Queue.DropPeer(id, s.cfg.Peers); err != nil {
+		if errors.Is(err, errPeerRetained) {
+			return
+		}
 		log.Printf("[FEED] peer %s: dropping the queue failed: %v", name, err)
 		return
 	}
