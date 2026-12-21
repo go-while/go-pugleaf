@@ -775,10 +775,11 @@ func feedWireSize(head, body []string) int64 {
 // the same cluster writes "<cluster>!<its host>!", so its host is compared with the token.
 func (c *ClientConnection) feedPath(head []string) []string {
 	identity := c.pathIdentity()
-	if identity == "" || len(common.HeaderValues(head, "Path")) == 0 {
+	old := common.HeaderValue(head, "Path")
+	if identity == "" || old == "" { // leave absent or blank Path for mandatory-header validation
 		return head
 	}
-	path := feedPathValue(common.HeaderValue(head, "Path"), c.pathCluster(), identity, c.peerPathToken())
+	path := feedPathValue(old, c.pathCluster(), identity, c.peerPathToken())
 	return common.ReplaceHeader(head, "Path", path)
 }
 
