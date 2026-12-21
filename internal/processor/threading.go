@@ -252,7 +252,7 @@ func (proc *Processor) processArticle(article *models.Article, legacyNewsgroup s
 			if dateSent.Year() < 1979 {
 				article.DateString = dateSent.UTC().Format(time.RFC1123Z)
 			}
-			article.HeadersJSON = strings.Join(stripXrefLines(lines), "\n")
+			article.HeadersJSON = strings.Join(proc.storedXrefLines(lines), "\n")
 			return proc.Transit.Accept(article, names, groups)
 		}
 		intakeGroups = groups
@@ -317,14 +317,15 @@ func (proc *Processor) processArticle(article *models.Article, legacyNewsgroup s
 		article.Path = common.PrependPathIdentity(article.Path, proc.DB.PathCluster(), LocalNNTPHostname)
 	}
 
-	// Store the checked header block without a foreign Xref (INT-4, A-intake-6). Non-bulk
+	// Store the checked header block without a foreign Xref (INT-4, A-intake-6; copy/xref
+	// mode keeps it: storedXrefLines). Non-bulk
 	// stores the strict-validated block as received (the NNTP layer puts the prefixed Path
 	// into it before the processor sees it); bulk gets its Path line synced to the path
 	// column (D7). A bulk article without a header block (HeadersJSON "") is left alone.
 	if !bulkmode {
-		article.HeadersJSON = strings.Join(stripXrefLines(lines), "\n")
+		article.HeadersJSON = strings.Join(proc.storedXrefLines(lines), "\n")
 	} else if lines != nil {
-		article.HeadersJSON = strings.Join(syncStoredPath(stripXrefLines(lines), article.Path), "\n")
+		article.HeadersJSON = strings.Join(syncStoredPath(proc.storedXrefLines(lines), article.Path), "\n")
 	}
 
 	// Free memory from transient fields after extracting what we need

@@ -289,6 +289,7 @@ type runOptions struct {
 	follow                             time.Duration // -follow: wait this long, then scan the source again; 0: one scan
 	commitTimeout                      time.Duration // 0: no limit
 	maxArticleSize                     int           // -max-article-size in bytes, header and body; 0: no limit
+	keepXref                           bool          // copy/xref mode (the processor's CopyXrefMode): rewriteHeadXref keeps Xref
 }
 
 // readMbox reads one input and feeds the sink. It returns errStopped (with the counters
@@ -531,7 +532,7 @@ func parseArticle(rawHead, body []string, isBinary bool, opts *runOptions) artic
 	if len(body) == 0 {
 		return skip(skipNoBody)
 	}
-	head, reason := rewriteHead(msgid, rawHead)
+	head, reason := rewriteHeadXref(msgid, rawHead, opts.keepXref)
 	if reason != skipNone {
 		return skip(reason)
 	}

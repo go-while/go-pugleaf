@@ -298,6 +298,15 @@ func stripXrefLines(lines []string) []string {
 	return common.RemoveHeaders(lines, "Xref")
 }
 
+// storedXrefLines is stripXrefLines, except in copy/xref mode (proc.CopyXrefMode), where the
+// received Xref is kept unchanged in the stored block (docs/copy-xref-mode.md).
+func (proc *Processor) storedXrefLines(lines []string) []string {
+	if proc.CopyXrefMode {
+		return lines
+	}
+	return stripXrefLines(lines)
+}
+
 // syncStoredPath replaces the value of the block's Path line with path, so the stored
 // header block serves the same Path as the path column (D7). A block without a Path line
 // (web posts) is returned unchanged.

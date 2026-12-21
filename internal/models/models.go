@@ -161,6 +161,7 @@ type Article struct {
 	Spam        int                                    `json:"spam" db:"spam"` // Simple spam counter
 	Hide        int                                    `json:"hide" db:"hide"` // Simple hide counter
 	Sanitized   bool                                   `json:"-" db:"-"`
+	BodyMissing bool                                   `json:"-" db:"-"` // NNTP reader saw a NULL body_text
 	MsgIdItem   *history.MessageIdItem                 `json:"-" db:"-"` // Cached MessageIdItem for history lookups
 
 	// Temporary fields for parsing - not stored in database
@@ -220,6 +221,7 @@ func RecycleArticle(art *Article) {
 	art.ReplyCount = 0
 	art.HeadersJSON = ""
 	art.BodyText = ""
+	art.BodyMissing = false
 	art.Path = ""
 	art.ImportedAt = time.Time{}
 	art.Spam = 0
