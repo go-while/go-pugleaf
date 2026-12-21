@@ -10,6 +10,7 @@ package feed
 // a relayed article never gets a second copy of our Path element.
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"log"
@@ -91,7 +92,7 @@ type Dialer func(p *models.Peer) (Transport, error)
 // DialOptions are the knobs of DialPeer.
 type DialOptions struct {
 	Identity       string        // our Path identity
-	ConnectTimeout time.Duration // dial, TLS handshake, greeting and AUTHINFO
+	ConnectTimeout time.Duration // whole setup through MODE STREAM
 	ReadTimeout    time.Duration // 0: the client default, < 0: none
 	WriteTimeout   time.Duration // 0: the client default, < 0: none
 	Batch          int           // the in-flight bound of one streaming batch
@@ -101,6 +102,10 @@ type DialOptions struct {
 // returns a streaming transport. A peer that refuses MODE STREAM but keeps the connection
 // (500/501 without streaming, 480 or 502) gets the IHAVE transport instead.
 func DialPeer(p *models.Peer, o DialOptions) (Transport, error) {
+	return dialPeer(context.Background(), p, o)
+}
+
+func dialPeer(ctx context.Context, p *models.Peer, o DialOptions) (Transport, error) {
 	if p == nil {
 		return nil, fmt.Errorf("feed: no peer")
 	}
@@ -128,10 +133,7 @@ func DialPeer(p *models.Peer, o DialOptions) (Transport, error) {
 		ConnectTimeout:     o.ConnectTimeout,
 		MaxConns:           1,
 	})
-	if err := conn.Connect(); err != nil {
-		return nil, err
-	}
-	code, err := conn.ModeStreamCode()
+	code, err := conn.ConnectStreamContext(ctx)
 	if err != nil {
 		// Only a status the peer answered is a refusal of streaming; a send or read error is
 		// the network, and the sender must reconnect with its backoff instead of switching
@@ -141,7 +143,7 @@ func DialPeer(p *models.Peer, o DialOptions) (Transport, error) {
 			return newIHaveTransport(conn, p, o.Identity), nil
 		}
 		conn.CloseNow()
-		return nil, fmt.Errorf("MODE STREAM: %w", err)
+		return nil, fmt.Errorf("feed setup: %w", err)
 	}
 	return newStreamTransport(conn, p, o.Identity, batch), nil
 }

@@ -7,6 +7,7 @@ package feed
 // retry backoff and the per-peer counters.
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"log"
@@ -46,8 +47,7 @@ const (
 	// below DefaultReadTimeout, so an idle connection is closed here instead of being torn
 	// down by the idle read timeout.
 	DefaultIdleClose = 30 * time.Second
-	// DefaultConnectTimeout bounds dial, TLS handshake, greeting and AUTHINFO of one connect.
-	// A connect cannot be interrupted, so this is the longest a Stop or a peer reload waits.
+	// DefaultConnectTimeout bounds dial through MODE STREAM, including TLS and AUTHINFO.
 	DefaultConnectTimeout = 10 * time.Second
 	// DefaultReadTimeout and DefaultWriteTimeout are the idle timeouts of one connection,
 	// shorter than the client's own defaults: they are the last resort behind CloseNow for a
@@ -240,7 +240,15 @@ func NewSender(cfg Config) (*Sender, error) {
 			WriteTimeout:   cfg.WriteTimeout,
 			Batch:          max(cfg.Batch, depth),
 		}
-		s.cfg.Dial = func(p *models.Peer) (Transport, error) { return DialPeer(p, opts) }
+		s.cfg.Dial = func(p *models.Peer) (Transport, error) {
+			s.mu.Lock()
+			pf := s.peers[p.ID]
+			s.mu.Unlock()
+			if pf == nil || pf.peer != p {
+				return nil, errStopping
+			}
+			return dialPeer(pf.setup, p, opts)
+		}
 	}
 	return s, nil
 }
@@ -269,9 +277,7 @@ func (s *Sender) Start() error {
 // written to the queue one last time. It is safe to call it more than once and before Start.
 //
 // Every open connection is closed socket first (BackendConn.CloseNow), so a worker waiting for
-// an answer returns at once whichever protocol it was in. The one wait that cannot be
-// interrupted is a connect that is already running, so Stop takes at most ConnectTimeout
-// (10 s by default) plus the queue calls of the last acknowledgement.
+// an answer returns at once. The default dialer also cancels in-progress setup.
 func (s *Sender) Stop() {
 	s.stopOnce.Do(func() {
 		s.mu.Lock()
@@ -511,13 +517,15 @@ type peerFeed struct {
 	done  chan struct{}
 	wg    sync.WaitGroup
 
-	mu        sync.Mutex
-	stats     Stats
-	logged    Stats // the counters of the last log line, to stay quiet while nothing happens
-	live      map[int]Transport
-	badGroups map[string]bool // newsgroups whose read failure was logged already
-	closed    bool            // no new connection is opened
-	stopOnce  sync.Once
+	mu          sync.Mutex
+	stats       Stats
+	logged      Stats // the counters of the last log line, to stay quiet while nothing happens
+	live        map[int]Transport
+	badGroups   map[string]bool // newsgroups whose read failure was logged already
+	closed      bool            // no new connection is opened
+	stopOnce    sync.Once
+	setup       context.Context
+	cancelSetup context.CancelFunc
 	// downSince is set by a failed connect or an unusable connection and cleared by the next
 	// connect that works; while it is set a standby sends our queue (plan peer-fallback-feed).
 	downSince time.Time
@@ -538,15 +546,18 @@ func newPeerFeed(s *Sender, p *models.Peer) *peerFeed {
 		conns = maxPeerConns
 	}
 	snap := *p
+	setup, cancel := context.WithCancel(context.Background())
 	return &peerFeed{
-		s:         s,
-		peer:      &snap,
-		fp:        peerFingerprint(p),
-		conns:     conns,
-		done:      make(chan struct{}),
-		stats:     Stats{PeerID: p.ID},
-		live:      make(map[int]Transport),
-		badGroups: make(map[string]bool),
+		setup:       setup,
+		cancelSetup: cancel,
+		s:           s,
+		peer:        &snap,
+		fp:          peerFingerprint(p),
+		conns:       conns,
+		done:        make(chan struct{}),
+		stats:       Stats{PeerID: p.ID},
+		live:        make(map[int]Transport),
+		badGroups:   make(map[string]bool),
 	}
 }
 
@@ -639,6 +650,7 @@ func (pf *peerFeed) watch() {
 	case <-pf.done:
 	case <-pf.s.done:
 	}
+	pf.cancelSetup()
 	pf.mu.Lock()
 	pf.closed = true
 	live := make([]Transport, 0, len(pf.live))
@@ -899,6 +911,9 @@ func (pf *peerFeed) dial(idx int) (Transport, error) {
 		return nil, errStopping
 	}
 	t, err := pf.s.cfg.Dial(pf.peer)
+	if err != nil && pf.stopping() {
+		return nil, errStopping
+	}
 	if err != nil {
 		return nil, err
 	}

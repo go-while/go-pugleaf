@@ -7,6 +7,7 @@ package feed
 import (
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/go-while/go-pugleaf/internal/models"
 	testkit "github.com/go-while/nntp-testkit"
@@ -371,5 +372,44 @@ func TestFeedSenderEndToEnd(t *testing.T) {
 	}
 	if n := s.Accepted(); n < 1 {
 		t.Errorf("the peer accepted %d connection(s)", n)
+	}
+}
+
+func TestFeedStopDuringModeStream(t *testing.T) {
+	entered, release := make(chan struct{}), make(chan struct{})
+	srv := fakeserver.New(t, fakeserver.Options{Handler: func(c *fakeserver.Conn) {
+		if l, e := c.ReadLine(); e != nil || l != "MODE STREAM" {
+			t.Errorf("mode %q %v", l, e)
+			return
+		}
+		close(entered)
+		<-release
+	}})
+	defer close(release)
+	f := newSndFixture(t, func(c *Config) {
+		c.Dial = nil
+		c.ConnectTimeout = time.Hour
+		c.ReadTimeout = time.Hour
+	})
+	const id = "<setup@test.invalid>"
+	f.arts.add(sndGroup, sndArticle(id, sndGroup))
+	if err := f.q.Enqueue([]Item{{PeerID: 1, MessageID: id, Newsgroup: sndGroup}}); err != nil {
+		t.Fatal(err)
+	}
+	f.peers.set(sndRowFor(srv, nil))
+	if err := f.s.Start(); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-entered:
+	case <-time.After(sndWait):
+		t.Fatal("no mode negotiation")
+	}
+	stopped := make(chan struct{})
+	go func() { f.s.Stop(); close(stopped) }()
+	select {
+	case <-stopped:
+	case <-time.After(sndWait):
+		t.Fatal("Stop blocked on MODE STREAM")
 	}
 }
