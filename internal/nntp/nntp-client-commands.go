@@ -1636,6 +1636,17 @@ func (c *BackendConn) SendCheckMultiple(messageIDs []*string, readCHECKResponses
 // for replies again. The command count and byte windows can limit it further.
 const StreamCheckBatch = 32
 
+// CheckFlushError includes every command in the failed flush. Some bytes
+// may have reached the peer even though the group was never registered.
+type CheckFlushError struct {
+	err       error
+	attempted int
+}
+
+func (e *CheckFlushError) Error() string  { return "flush CHECK batch: " + e.err.Error() }
+func (e *CheckFlushError) Unwrap() error  { return e.err }
+func (e *CheckFlushError) Attempted() int { return e.attempted }
+
 // SendCheckBatch writes a burst for a single rolling MODE STREAM writer.
 // The caller reserves space in both the request and response queues. Only
 // flushed groups are registered. A write failure retires the connection.
@@ -1674,7 +1685,7 @@ func (c *BackendConn) SendCheckBatch(ids []*string, requests chan *ReadRequest, 
 			continue
 		}
 		if err := tc.W.Flush(); err != nil {
-			return sent, fmt.Errorf("flush CHECK batch: %w", err)
+			return sent, &CheckFlushError{err: err, attempted: i + 1}
 		}
 		for j := sent; j <= i; j++ {
 			demux.RegisterCommand(commands[j], TYPE_CHECK)

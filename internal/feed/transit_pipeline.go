@@ -241,6 +241,15 @@ func (pf *peerFeed) sendWindow(t *streamTransport, owner batchOwner, first Outgo
 			pending[*id] = f
 		}
 		checks += sent
+		if fail, ok := e.(*nntp.CheckFlushError); ok {
+			// A standby can take untouched claims immediately. Keep the
+			// failed group pending for normal backoff on this connection.
+			for _, id := range ids[fail.Attempted():n] {
+				f := pending[*id]
+				delete(pending, *id)
+				pf.deferAll(owner, []Outgoing{f.out}, map[string]int{*id: f.attempts}, e.Error())
+			}
+		}
 		return e
 	}
 	if e := start(flight{out: first, attempts: attempts}); e != nil {

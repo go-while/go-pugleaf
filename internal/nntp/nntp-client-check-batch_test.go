@@ -29,7 +29,7 @@ func TestStreamCheckBatch(t *testing.T) {
 	for _, tc := range []struct {
 		name        string
 		width, fail int
-	}{{"one-write", 2, 0}, {"split", 218, 0}, {"partial", 218, 2}} {
+	}{{"one-write", 2, 0}, {"split", 218, 0}, {"first", 232, 1}, {"middle", 232, 2}, {"last", 232, 3}} {
 		t.Run(tc.name, func(t *testing.T) {
 			wire := &checkBatchWire{fail: tc.fail}
 			c := &BackendConn{TextConn: textproto.NewConn(wire), isConnected: make(chan struct{}, 1), hasClosed: make(chan struct{})}
@@ -51,8 +51,12 @@ func TestStreamCheckBatch(t *testing.T) {
 				if err != nil || sent != 32 || tc.width == 2 && wire.writes != 1 || tc.width > 2 && wire.writes < 2 {
 					t.Fatalf("sent=%d writes=%d err=%v", sent, wire.writes, err)
 				}
-			} else if !errors.Is(err, io.ErrClosedPipe) || sent < 1 || sent >= 32 {
-				t.Fatalf("partial sent=%d err=%v", sent, err)
+			} else {
+				group := c.TextConn.W.Size() / (len(*ids[0]) + len("CHECK \r\n"))
+				flush, ok := err.(interface{ Attempted() int })
+				if !errors.Is(err, io.ErrClosedPipe) || sent != (tc.fail-1)*group || !ok || flush.Attempted() != min(len(ids), tc.fail*group) {
+					t.Fatalf("partial sent=%d group=%d err=%v", sent, group, err)
+				}
 			}
 			if len(rr) != sent || len(d.cmdIDChan) != sent || int(job.CheckSentCount) != sent {
 				t.Fatal("registered unflushed commands")
