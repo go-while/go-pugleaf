@@ -754,8 +754,21 @@ func (pf *peerFeed) connWorker(idx int) {
 		if pf.s.cfg.Pipeline.Takes > 0 {
 			batch = 1 // the rolling sender claims more as slots open
 		}
-		items, err := queue.Claim(pf.peer.ID, batch, pf.s.now(), pf.s.cfg.Lease)
 		owner := batchOwner{pf.peer.ID, queue} // the peer whose queue rows the batch is: a standby's primary
+		var items []Item
+		var err error
+		if w, ok := queue.(*transitWorker); ok && w.standby != 0 {
+			id := w.standby
+			w.standby = 0
+			if pf.standbyTarget() == id {
+				owner.peer = id
+				items, err = queue.ClaimAny(id, pf.s.cfg.Batch, pf.s.now(), pf.s.cfg.Lease)
+			}
+		}
+		if err == nil && len(items) == 0 {
+			owner.peer = pf.peer.ID
+			items, err = queue.Claim(owner.peer, batch, pf.s.now(), pf.s.cfg.Lease)
+		}
 		if err == nil && len(items) == 0 {
 			if primary := pf.standbyTarget(); primary != 0 {
 				owner.peer = primary

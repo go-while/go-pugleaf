@@ -390,12 +390,18 @@ func (pf *peerFeed) sendWindow(t *streamTransport, owner batchOwner, first Outgo
 				}
 				continue
 			}
-			if !isolated && used < cfg.Bytes && ((cfg.Direct && takes < cfg.Takes) || (!cfg.Direct && checks < cfg.Checks)) {
+			if w.standby == 0 && !isolated && used < cfg.Bytes && ((cfg.Direct && takes < cfg.Takes) || (!cfg.Direct && checks < cfg.Checks)) {
 				if f, ok := w.claimNext(owner.peer, now, cfg.Bytes-used); ok {
 					if e := start(f); e != nil {
 						return e
 					}
 					continue
+				}
+				if pf.peer.StandbyFor > 0 && !w.q.hasWork(owner.peer, now, false) {
+					if id := pf.standbyTarget(); id != 0 && w.q.hasWork(id, now, true) {
+						w.standby = id
+						continue
+					}
 				}
 				wake = ready
 				poll = w.retryAlarm(now, pf.s.cfg.PollInterval)

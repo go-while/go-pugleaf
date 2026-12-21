@@ -748,3 +748,88 @@ func TestTransitRollingDueRetry(t *testing.T) {
 	}
 	testkit.WaitFor(t, sndWait, "both settled", func() bool { n, _ := q.Depth(1); return n == 0 })
 }
+
+func TestTransitRollingStandbyTurn(t *testing.T) {
+	const a, b, c, primary = "<a@test.invalid>", "<b@test.invalid>", "<c@test.invalid>", "<primary@test.invalid>"
+	limit := TransitLimit{32, 1 << 20}
+	q := NewTransitMemory(limit, limit, time.Minute, 100)
+	f := newSndFixture(t, func(cfg *Config) {
+		cfg.Queue, cfg.Articles, cfg.Dial = q, q, nil
+		cfg.Pipeline = TransitPipeline{Checks: 2, Takes: 2, Direct: true, Bytes: 1 << 20}
+	})
+	now := f.clock.Now()
+	offer := func(id string, peer int64) {
+		t.Helper()
+		if err := q.Offer(sndArticle(id, "test.one"), transitItems(id, peer), now); err != nil {
+			t.Fatal(err)
+		}
+	}
+	offer(primary, 2)
+	other := &transitWorker{q: q}
+	if rows, e := other.Claim(2, 1, now, 0); e != nil || len(rows) != 1 {
+		t.Fatal(rows, e)
+	}
+	if err := other.Release(2, primary, "down", now.Add(time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	offer(a, 1)
+	offer(b, 1)
+	resume := make(chan struct{})
+	srv := fakeserver.New(t, fakeserver.Options{Handler: func(conn *fakeserver.Conn) {
+		read := func(want string) bool {
+			if l, e := conn.ReadLine(); e != nil || l != want {
+				t.Errorf("want %q got %q %v", want, l, e)
+				return false
+			}
+			return true
+		}
+		if !read("MODE STREAM") {
+			return
+		}
+		conn.WriteLines("203 streaming")
+		for _, id := range []string{a, b} {
+			if !read("TAKETHIS " + id) {
+				return
+			}
+			if _, err := conn.ReadDotBlock(); err != nil {
+				t.Error(err)
+				return
+			}
+		}
+		conn.WriteLines("239 " + a)
+		<-resume
+		conn.WriteLines("239 " + b)
+		if !read("CHECK " + primary) {
+			return
+		}
+		conn.WriteLines("438 " + primary)
+		if !read("TAKETHIS " + c) {
+			return
+		}
+		if _, err := conn.ReadDotBlock(); err != nil {
+			t.Error(err)
+			return
+		}
+		conn.WriteLines("239 " + c)
+	}})
+	down := newPeerFeed(f.s, sndPeer(2, "primary"))
+	defer down.cancelSetup()
+	down.setDown(true)
+	worker := newPeerFeed(f.s, sndRowFor(srv, func(p *models.Peer) { p.StandbyFor = 2 }))
+	f.s.peers[1], f.s.peers[2] = worker, down
+	worker.start()
+	defer f.s.Stop()
+	func() {
+		defer close(resume)
+		testkit.WaitFor(t, sndWait, "standby opportunity with B outstanding", func() bool {
+			worker.mu.Lock()
+			defer worker.mu.Unlock()
+			return worker.standbyOn
+		})
+		offer(c, 1)
+	}()
+	testkit.WaitFor(t, sndWait, "both queues drained", func() bool {
+		total, _ := q.Usage(1)
+		return total.Articles == 0
+	})
+}

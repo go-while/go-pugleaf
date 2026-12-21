@@ -479,9 +479,25 @@ type transitWorker struct {
 
 	// Only the rolling writer uses these, across successive windows.
 	replyBase  time.Time
+	standby    int64 // one turn for a primary observed while our own queue was empty
 	replyTimer *time.Timer
 	retryTimer *time.Timer
 	replyCheck time.Time
+}
+
+// An advisory check only. ClaimAny takes ownership after the prior
+// window is settled and revalidates the current queue under lock.
+func (q *TransitMemory) hasWork(peer int64, now time.Time, standby bool) bool {
+	q.mu.RLock()
+	p := q.peers[peer]
+	q.mu.RUnlock()
+	if p == nil {
+		return false
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.first != nil || len(p.deferred) > 0 && !now.Before(p.deferred[0].next) ||
+		len(p.released) > 0 && (standby || !now.Before(p.released[0].next))
 }
 
 func (w *transitWorker) Claim(peer int64, max int, now time.Time, _ time.Duration) ([]Item, error) {
