@@ -674,7 +674,7 @@ func (q *enqStuckQueue) Claim(int64, int, time.Time, time.Duration) ([]Item, err
 func (q *enqStuckQueue) Done(int64, []string) error                                 { return nil }
 func (q *enqStuckQueue) Defer(int64, string, string, time.Time) error               { return nil }
 func (q *enqStuckQueue) Depth(int64) (int64, error)                                 { return 0, nil }
-func (q *enqStuckQueue) DropPeer(int64) error                                       { return nil }
+func (q *enqStuckQueue) DropPeer(int64, PeerSource) error                           { return nil }
 func (q *enqStuckQueue) WriteStats(Stats) error                                     { return nil }
 func (q *enqStuckQueue) ReadStats() (map[int64]Stats, error)                        { return nil, nil }
 func (q *enqStuckQueue) Close() error                                               { return nil }

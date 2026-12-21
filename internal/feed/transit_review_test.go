@@ -66,7 +66,7 @@ func TestTransitSlowClaim(t *testing.T) {
 	if got, _ := other.Claim(1, 1, later, time.Minute); len(got) != 0 {
 		t.Fatal("second worker took live delivery")
 	}
-	if err := q.DropPeer(1); err != nil {
+	if err := q.DropPeer(1, &sndPeerSource{}); err != nil {
 		t.Fatal(err)
 	}
 	if err := q.Offer(sndArticle(id, "test.one"), transitItems(id, 1), later); err != nil {

@@ -83,7 +83,7 @@ func TestTransitSimultaneousSettlementAndDrop(t *testing.T) {
 		}
 		wg.Go(func() { <-start; w.Done(peer, ids) })
 	}
-	wg.Go(func() { <-start; q.DropPeer(4) })
+	wg.Go(func() { <-start; q.DropPeer(4, &sndPeerSource{}) })
 	close(start)
 	wg.Wait()
 	for peer := int64(1); peer <= 4; peer++ {

@@ -52,6 +52,7 @@ type transitDelivery struct {
 type transitPeer struct {
 	mu                 sync.Mutex
 	id                 int64
+	admitted           uint64 // publication generation, including rows already claimed or deferred
 	pending            map[string]*transitDelivery
 	wake               chan struct{}
 	first, last        *transitDelivery
@@ -438,6 +439,7 @@ func (q *TransitMemory) tryOffer(a *models.Article, items []Item, now time.Time)
 			q.peers[p.id] = p
 		}
 		row := &transitDelivery{item: it, article: stored}
+		p.admitted++
 		p.pending[id] = row
 		p.enqueue(row)
 		p.usage.Articles++
@@ -644,10 +646,25 @@ func (w *transitWorker) Done(peer int64, ids []string) error {
 	return nil
 }
 
-func (q *TransitMemory) DropPeer(peer int64) error {
+func (q *TransitMemory) DropPeer(peer int64, peers PeerSource) error {
+	// Exclusive registry access excludes publication, including to existing
+	// peers. The ready list alone cannot witness a new claim and deferral.
+	q.mu.Lock()
+	p := q.peers[peer]
+	var generation uint64
+	if p != nil {
+		generation = p.admitted
+	}
+	q.mu.Unlock()
+	if err := confirmPeerDrop(peers, peer); err != nil {
+		return err
+	}
 	q.mu.Lock()
 	defer q.mu.Unlock()
-	if p := q.peers[peer]; p != nil {
+	if p != q.peers[peer] || (p != nil && p.admitted != generation) {
+		return errPeerRetained
+	}
+	if p != nil {
 		p.mu.Lock()
 		for _, row := range p.pending {
 			if row.owner != nil {

@@ -8,6 +8,7 @@ package feed
 // same package.
 
 import (
+	"database/sql"
 	"fmt"
 	"os"
 	"sync"
@@ -194,9 +195,12 @@ func (q *sndQueue) Depth(peerID int64) (int64, error) {
 	return int64(len(q.rows[peerID])), nil
 }
 
-func (q *sndQueue) DropPeer(peerID int64) error {
+func (q *sndQueue) DropPeer(peerID int64, peers PeerSource) error {
 	q.mu.Lock()
 	defer q.mu.Unlock()
+	if err := confirmPeerDrop(peers, peerID); err != nil {
+		return err
+	}
 	q.dropped = append(q.dropped, peerID)
 	delete(q.rows, peerID)
 	delete(q.stats, peerID)
@@ -298,6 +302,19 @@ func (p *sndPeerSource) GetPeers() ([]*models.Peer, error) {
 		out = append(out, &c)
 	}
 	return out, nil
+}
+
+func (p *sndPeerSource) GetPeerByID(id int64) (*models.Peer, error) {
+	rows, err := p.GetPeers()
+	if err != nil {
+		return nil, err
+	}
+	for _, peer := range rows {
+		if peer.ID == id {
+			return peer, nil
+		}
+	}
+	return nil, sql.ErrNoRows
 }
 
 func (p *sndPeerSource) set(peers ...*models.Peer) {
