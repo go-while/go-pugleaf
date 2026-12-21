@@ -33,7 +33,7 @@ func (c *ClientConnection) handleAuthInfo(args []string, line string) error {
 		return c.sendResponse(502, "Already authenticated")
 	}
 	if len(args) == 0 {
-		c.rateLimitOnError()
+		c.delayErrorReply()
 		return c.sendResponse(501, "AUTHINFO requires a subcommand")
 	}
 	if !c.isTLS && c.server.PlaintextAuth == PlaintextAuthRefuse {
@@ -42,12 +42,12 @@ func (c *ClientConnection) handleAuthInfo(args []string, line string) error {
 
 	subcommand := strings.ToUpper(args[0])
 	if subcommand != "USER" && subcommand != "PASS" {
-		c.rateLimitOnError()
+		c.delayErrorReply()
 		return c.sendResponse(501, "Unknown AUTHINFO subcommand")
 	}
 	argument := authinfoArgument(line)
 	if argument == "" {
-		c.rateLimitOnError()
+		c.delayErrorReply()
 		return c.sendResponse(501, "AUTHINFO USER and PASS require an argument")
 	}
 
@@ -59,7 +59,7 @@ func (c *ClientConnection) handleAuthInfo(args []string, line string) error {
 
 	// PASS: needs a preceding USER
 	if c.authUsername == "" {
-		c.rateLimitOnError()
+		c.delayErrorReply()
 		return c.sendResponse(482, "AUTHINFO USER required first")
 	}
 	username := c.authUsername
@@ -71,7 +71,7 @@ func (c *ClientConnection) handleAuthInfo(args []string, line string) error {
 	if peer, isPeer := c.server.Peers.Login(username, argument, c.remoteIP()); isPeer {
 		if peer == nil {
 			c.server.Stats.AuthFailure()
-			c.rateLimitOnError()
+			c.delayErrorReply()
 			return c.sendResponse(481, "Authentication failed")
 		}
 		if !c.takePeerSlot(peer) {
@@ -90,12 +90,12 @@ func (c *ClientConnection) handleAuthInfo(args []string, line string) error {
 	user, err := c.server.AuthManager.AuthenticateUser(username, argument)
 	if err != nil {
 		c.server.Stats.AuthFailure()
-		c.rateLimitOnError()
+		c.delayErrorReply()
 		return c.sendResponse(481, "Authentication failed")
 	}
 	if !c.server.acquireUserSlot(user) {
 		log.Printf("[NNTP-AUTH] user %s refused: connection limit %d reached", user.Username, user.MaxConns)
-		c.rateLimitOnError()
+		c.delayErrorReply()
 		return c.sendResponse(481, "Too many connections for this user")
 	}
 

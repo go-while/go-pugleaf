@@ -7,6 +7,7 @@ package feed
 // retry backoff and the per-peer counters.
 
 import (
+	"context"
 	"database/sql"
 	"errors"
 	"fmt"
@@ -47,8 +48,7 @@ const (
 	// below DefaultReadTimeout, so an idle connection is closed here instead of being torn
 	// down by the idle read timeout.
 	DefaultIdleClose = 30 * time.Second
-	// DefaultConnectTimeout bounds dial, TLS handshake, greeting and AUTHINFO of one connect.
-	// A connect cannot be interrupted, so this is the longest a Stop or a peer reload waits.
+	// DefaultConnectTimeout bounds dial through MODE STREAM, including TLS and AUTHINFO.
 	DefaultConnectTimeout = 10 * time.Second
 	// DefaultReadTimeout and DefaultWriteTimeout are the idle timeouts of one connection,
 	// shorter than the client's own defaults: they are the last resort behind CloseNow for a
@@ -97,10 +97,11 @@ type queuePrunerCount interface {
 // Config configures a Sender. Queue, Peers and Articles are required; every duration and count
 // takes its default when zero.
 type Config struct {
-	Queue    SenderQueue   // per-peer deliveries
-	Peers    PeerSource    // the peer list, re-read every ReloadInterval
-	Articles ArticleSource // where the queued articles are read from
-	Hostname string        // our Path identity, prepended to the relayed Path exactly once
+	Pipeline TransitPipeline // optional rolling delivery for the RAM queue
+	Queue    SenderQueue     // per-peer deliveries
+	Peers    PeerSource      // the peer list, re-read every ReloadInterval
+	Articles ArticleSource   // where the queued articles are read from
+	Hostname string          // our Path identity, prepended to the relayed Path exactly once
 
 	Clock Clock  // nil: the real time
 	Dial  Dialer // nil: DialPeer with the timeouts below
@@ -122,7 +123,7 @@ type Config struct {
 	BackoffMax     time.Duration
 	IdleClose      time.Duration
 	ConnectTimeout time.Duration
-	ReadTimeout    time.Duration // 0: DefaultReadTimeout, <0: no idle read timeout
+	ReadTimeout    time.Duration // idle read and each rolling reply, 0: DefaultReadTimeout, <0: disabled
 	WriteTimeout   time.Duration // 0: DefaultWriteTimeout, <0: no idle write timeout
 }
 
@@ -216,6 +217,17 @@ func NewSender(cfg Config) (*Sender, error) {
 		// feed the article straight back: never start the feed like that.
 		return nil, fmt.Errorf("feed: sender needs a Hostname (our Path identity)")
 	}
+	if err := cfg.Pipeline.Validate(); err != nil {
+		return nil, err
+	}
+	var depth int
+	if cfg.Pipeline.Takes != 0 {
+		q, ok := cfg.Queue.(*TransitMemory)
+		if !ok || q == nil {
+			return nil, fmt.Errorf("feed: rolling delivery requires transit memory")
+		}
+		depth = cfg.Pipeline.depth(q)
+	}
 	cfg = cfg.withDefaults()
 	s := &Sender{
 		cfg:      cfg,
@@ -230,9 +242,17 @@ func NewSender(cfg Config) (*Sender, error) {
 			ConnectTimeout: cfg.ConnectTimeout,
 			ReadTimeout:    cfg.ReadTimeout,
 			WriteTimeout:   cfg.WriteTimeout,
-			Batch:          cfg.Batch,
+			Batch:          max(cfg.Batch, depth),
 		}
-		s.cfg.Dial = func(p *models.Peer) (Transport, error) { return DialPeer(p, opts) }
+		s.cfg.Dial = func(p *models.Peer) (Transport, error) {
+			s.mu.Lock()
+			pf := s.peers[p.ID]
+			s.mu.Unlock()
+			if pf == nil || pf.peer != p {
+				return nil, errStopping
+			}
+			return dialPeer(pf.setup, p, opts)
+		}
 	}
 	return s, nil
 }
@@ -261,9 +281,7 @@ func (s *Sender) Start() error {
 // written to the queue one last time. It is safe to call it more than once and before Start.
 //
 // Every open connection is closed socket first (BackendConn.CloseNow), so a worker waiting for
-// an answer returns at once whichever protocol it was in. The one wait that cannot be
-// interrupted is a connect that is already running, so Stop takes at most ConnectTimeout
-// (10 s by default) plus the queue calls of the last acknowledgement.
+// an answer returns at once. The default dialer also cancels in-progress setup.
 func (s *Sender) Stop() {
 	s.stopOnce.Do(func() {
 		s.mu.Lock()
@@ -526,13 +544,15 @@ type peerFeed struct {
 
 	workers sync.WaitGroup // only this feed's connection workers
 
-	mu        sync.Mutex
-	stats     Stats
-	logged    Stats // the counters of the last log line, to stay quiet while nothing happens
-	live      map[int]Transport
-	badGroups map[string]bool // newsgroups whose read failure was logged already
-	closed    bool            // no new connection is opened
-	stopOnce  sync.Once
+	mu          sync.Mutex
+	stats       Stats
+	logged      Stats // the counters of the last log line, to stay quiet while nothing happens
+	live        map[int]Transport
+	badGroups   map[string]bool // newsgroups whose read failure was logged already
+	closed      bool            // no new connection is opened
+	stopOnce    sync.Once
+	setup       context.Context
+	cancelSetup context.CancelFunc
 	// downSince is set by a failed connect or an unusable connection and cleared by the next
 	// connect that works; while it is set a standby sends our queue (plan peer-fallback-feed).
 	downSince time.Time
@@ -553,15 +573,18 @@ func newPeerFeed(s *Sender, p *models.Peer) *peerFeed {
 		conns = maxPeerConns
 	}
 	snap := *p
+	setup, cancel := context.WithCancel(context.Background())
 	return &peerFeed{
-		s:         s,
-		peer:      &snap,
-		fp:        peerFingerprint(p),
-		conns:     conns,
-		done:      make(chan struct{}),
-		stats:     Stats{PeerID: p.ID},
-		live:      make(map[int]Transport),
-		badGroups: make(map[string]bool),
+		setup:       setup,
+		cancelSetup: cancel,
+		s:           s,
+		peer:        &snap,
+		fp:          peerFingerprint(p),
+		conns:       conns,
+		done:        make(chan struct{}),
+		stats:       Stats{PeerID: p.ID},
+		live:        make(map[int]Transport),
+		badGroups:   make(map[string]bool),
 	}
 }
 
@@ -662,6 +685,7 @@ func (pf *peerFeed) watch() {
 	case <-pf.done:
 	case <-pf.s.done:
 	}
+	pf.cancelSetup()
 	pf.mu.Lock()
 	pf.closed = true
 	live := make([]Transport, 0, len(pf.live))
@@ -740,7 +764,7 @@ func (pf *peerFeed) connWorker(idx int) {
 	var ready <-chan struct{}
 	queue, _ := pf.s.cfg.Queue.(deliveryQueue)
 	if q, ok := pf.s.cfg.Queue.(*TransitMemory); ok {
-		w := &transitWorker{q: q}
+		w := &transitWorker{q: q, replyBase: pf.s.now()}
 		defer w.abandon()
 		queue = w
 		ready = q.ready(pf.peer.ID)
@@ -761,8 +785,25 @@ func (pf *peerFeed) connWorker(idx int) {
 		if pf.stopping() {
 			return
 		}
-		items, err := queue.Claim(pf.peer.ID, pf.s.cfg.Batch, pf.s.now(), pf.s.cfg.Lease)
+		batch := pf.s.cfg.Batch
+		if pf.s.cfg.Pipeline.Takes > 0 {
+			batch = 1 // the rolling sender claims more as slots open
+		}
 		owner := batchOwner{pf.peer.ID, queue} // the peer whose queue rows the batch is: a standby's primary
+		var items []Item
+		var err error
+		if w, ok := queue.(*transitWorker); ok && w.standby != 0 {
+			id := w.standby
+			w.standby = 0
+			if pf.standbyTarget() == id {
+				owner.peer = id
+				items, err = queue.ClaimAny(id, pf.s.cfg.Batch, pf.s.now(), pf.s.cfg.Lease)
+			}
+		}
+		if err == nil && len(items) == 0 {
+			owner.peer = pf.peer.ID
+			items, err = queue.Claim(owner.peer, batch, pf.s.now(), pf.s.cfg.Lease)
+		}
 		if err == nil && len(items) == 0 {
 			if primary := pf.standbyTarget(); primary != 0 {
 				owner.peer = primary
@@ -918,6 +959,9 @@ func (pf *peerFeed) dial(idx int) (Transport, error) {
 		return nil, errStopping
 	}
 	t, err := pf.s.cfg.Dial(pf.peer)
+	if err != nil && pf.stopping() {
+		return nil, errStopping
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -963,6 +1007,14 @@ func backoffDelay(n int, base, max time.Duration) time.Duration {
 // batch of large articles does not sit in one pipeline. It returns false when the connection
 // must be closed; the articles of the runs that were not sent are deferred with that reason.
 func (pf *peerFeed) sendBatch(t Transport, owner batchOwner, out []Outgoing, attempts map[string]int, cs *connStats) bool {
+	if st, ok := t.(*streamTransport); ok && pf.s.cfg.Pipeline.Takes > 0 && owner.peer == pf.peer.ID && len(out) == 1 {
+		w := owner.queue.(*transitWorker)
+		err := pf.sendWindow(st, owner, out[0], attempts[out[0].Article.MessageID], cs, w.q.ready(owner.peer))
+		if err != nil {
+			pf.sendError(t, cs, err)
+		}
+		return err == nil
+	}
 	for len(out) > 0 {
 		run := pf.byteRun(out)
 		ok, err := pf.sendRun(t, owner, out[:run], attempts, cs)
@@ -970,17 +1022,21 @@ func (pf *peerFeed) sendBatch(t Transport, owner batchOwner, out []Outgoing, att
 			out = out[run:]
 			continue
 		}
-		if isPeerDenied(err) {
-			pf.addStats(cs, peerstats.Counters{Denied: 1}) // the peer refuses our feed
-		}
-		pf.setLastError(err.Error())
-		log.Printf("[FEED] peer %s: %s connection lost: %v", pf.peer.Name, t.Mode(), err)
+		pf.sendError(t, cs, err)
 		if rest := out[run:]; len(rest) > 0 {
 			pf.deferAll(owner, rest, attempts, err.Error())
 		}
 		return false
 	}
 	return true
+}
+
+func (pf *peerFeed) sendError(t Transport, cs *connStats, err error) {
+	if isPeerDenied(err) {
+		pf.addStats(cs, peerstats.Counters{Denied: 1})
+	}
+	pf.setLastError(err.Error())
+	log.Printf("[FEED] peer %s: %s connection lost: %v", pf.peer.Name, t.Mode(), err)
 }
 
 // byteRun returns how many of the articles at the front of out fit into one send (at least one).
@@ -1004,7 +1060,12 @@ func (pf *peerFeed) byteRun(out []Outgoing) int {
 // sendRun offers one run of articles and acknowledges every one of them.
 func (pf *peerFeed) sendRun(t Transport, owner batchOwner, out []Outgoing, attempts map[string]int, cs *connStats) (bool, error) {
 	res, offered, err := t.Send(out)
-	pf.record(out, res, offered, err == nil, cs)
+	pf.settleRun(owner, out, res, offered, err == nil, attempts, cs)
+	return err == nil, err
+}
+
+func (pf *peerFeed) settleRun(owner batchOwner, out []Outgoing, res []Result, offered int, ok bool, attempts map[string]int, cs *connStats) {
+	pf.record(out, res, offered, ok, cs)
 	var (
 		done      []string
 		deferred  []deferItem
@@ -1035,7 +1096,6 @@ func (pf *peerFeed) sendRun(t Transport, owner batchOwner, out []Outgoing, attem
 	if len(delivered) > 0 && pf.s.cfg.Delivered != nil {
 		pf.s.cfg.Delivered(delivered)
 	}
-	return err == nil, err
 }
 
 // finish acknowledges the items of one batch in the queue of owner (this peer, or the primary a

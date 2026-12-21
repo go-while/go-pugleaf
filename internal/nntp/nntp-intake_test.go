@@ -424,6 +424,15 @@ func TestIntkFeedPath(t *testing.T) {
 	if out := c.feedPath(noPath); strings.Join(out, "\n") != strings.Join(noPath, "\n") {
 		t.Fatalf("Path invented: %q", out)
 	}
+	for _, blank := range []string{"Path:", "Path:  \t", "Path: \t "} {
+		if got := common.HeaderValue(c.feedPath([]string{blank}), "Path"); got != "" {
+			t.Fatalf("blank Path acquired a value %q", got)
+		}
+	}
+	fold := []string{"Path:", " peer.intk.invalid!origin.invalid"}
+	if v := common.HeaderValue(c.feedPath(fold), "Path"); v != host+"!peer.intk.invalid!origin.invalid" {
+		t.Fatalf("folded Path %q", v)
+	}
 	c3, _ := intkConn(t, nil, 1024, "", true)
 	if out := c3.feedPath(head); strings.Join(out, "\n") != strings.Join(head, "\n") {
 		t.Fatalf("head changed without an identity: %q", out)

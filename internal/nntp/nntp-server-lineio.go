@@ -94,6 +94,19 @@ func (c *ClientConnection) feedArticleBytes() int64 {
 type transitReader struct{ c *ClientConnection }
 
 func (r transitReader) Read(p []byte) (int, error) {
+	if len(r.c.transitTail) > 0 {
+		n := copy(p, r.c.transitTail[r.c.transitOffset:])
+		r.c.transitOffset += n
+		if r.c.transitOffset == len(r.c.transitTail) {
+			r.c.transitTail = r.c.transitTail[:0]
+			r.c.transitOffset = 0
+		}
+		return n, nil
+	}
+	if err := r.c.transitErr; err != nil {
+		r.c.transitErr = nil
+		return 0, err
+	}
 	if !r.c.drainingReply {
 		r.c.UpdateDeadlines()
 	}
@@ -103,7 +116,11 @@ func (r transitReader) Read(p []byte) (int, error) {
 // Called only on a fresh connection, including immediately after STARTTLS.
 func (c *ClientConnection) setupTransitReader() {
 	if c.server != nil && c.server.PureTransit {
-		c.textConn.R = bufio.NewReaderSize(transitReader{c}, 128<<10)
+		c.transitTail, c.transitOffset, c.transitErr = nil, 0, nil
+		// ReadWireBatch can fill article storage directly when at least
+		// one reader buffer fits. Keep the staging area small so more of
+		// the bytes near each chunk boundary can bypass it.
+		c.textConn.R = bufio.NewReaderSize(transitReader{c}, 16<<10)
 	}
 }
 
@@ -166,10 +183,10 @@ func (c *ClientConnection) readCommandLine() (string, error) {
 // dot-stuffing and splits it at the first empty line into head and body lines.
 // Every byte including CRLF counts against maxBytes (<= 0: DefaultMaxArticleBytes)
 // except the terminator and the stuffing dots this function strips, so the limit
-// measures the article as it is stored and fed on (common.WireArticleSize), the same
-// octets as a peer's in_max_size and a group's max_art_size (plan e2e-gap-tests,
-// item (c)); maxArticleDrainBytes keeps counting the raw wire volume. 1024 head lines
-// and 16384 lines are a secondary bound. An article over either bound is read up to
+// matches WireArticleSize for CRLF input. Bare LF consumes one less byte per
+// line than normalized group policy counts. maxArticleDrainBytes includes
+// stuffing and the terminator. Header and article line caps apply separately.
+// An article over either bound is read up to
 // its terminator and discarded (ErrArticleTooLarge, the connection stays usable);
 // past maxArticleDrainBytes(maxBytes) it stops at once with ErrArticleDrainLimit.
 // The read deadline is refreshed before every line, so a slow but steady upload is
@@ -178,32 +195,74 @@ func (c *ClientConnection) readArticleBlock(maxBytes int64) (headLines, bodyLine
 	return c.readBlock(maxBytes, nil)
 }
 
-// A pure relay retains one normalized wire buffer. Other intake paths
-// continue to receive separate, unstuffed body lines.
+// A pure relay retains normalized wire chunks and uses the fetcher's
+// ARTICLE line limit. Other paths keep the lower cap on separate line strings.
 func (c *ClientConnection) readBlock(maxBytes int64, wire **models.TransitBody) (headLines, bodyLines []string, err error) {
+	const maxHead = 1024
+	maxLines := 16384
 	if c.server == nil || !c.server.PureTransit {
 		wire = nil
+	} else if wire != nil {
+		maxLines = MaxReadLinesArticle
 	}
 	var packed *models.TransitBody
-	const maxHead, maxLines = 1024, 16384
 	if maxBytes <= 0 {
 		maxBytes = DefaultMaxArticleBytes
 	}
 	drainLimit := maxArticleDrainBytes(maxBytes)
 	var total, stuffing int64 // raw wire octets, and the stuffing dots stripped from them
 	tooLarge := false
+	// Return chunks as soon as the article is rejected. Draining the
+	// remaining wire data can take much longer than processing it.
+	discard := func() {
+		tooLarge = true
+		packed.Recycle()
+		packed, headLines, bodyLines = nil, nil, nil
+	}
 	inHeaders := true
 	headCount, lineCount := 0, 0
+	r := c.textConn.R
 
 	for {
-		if c.conn != nil && (wire == nil || c.textConn.R.Size() <= commandLineHardLimit) {
+		// Once the first body line is packed, copy runs of ordinary wire
+		// lines directly from the current socket buffer. Never read ahead
+		// to fill a batch. Let ReadSlice handle the next boundary below.
+		if packed != nil && !tooLarge && r.Size() > commandLineHardLimit {
+			// Conservatively count all buffered dots toward the byte
+			// limit until the scanner identifies the stuffed ones.
+			n := min(int64(r.Buffered()), maxBytes-(total-stuffing), drainLimit-total)
+			if n > 0 {
+				// Both operations stay within Buffered(), so neither needs I/O.
+				buf, _ := r.Peek(int(n))
+				used, lines, dots := packed.AppendWireBatch(buf, maxLines-lineCount)
+				_, _ = r.Discard(used)
+				total += int64(used)
+				stuffing += int64(dots)
+				lineCount += lines
+			}
+			if c.conn != nil && len(c.transitTail) == 0 && c.transitErr == nil {
+				budget := min(maxBytes-(total-stuffing), drainLimit-total)
+				used, lines, dots, rest, e := packed.ReadWireBatch(r, budget, maxLines-lineCount)
+				// Includes incomplete lines, the terminator and pipelined
+				// commands. They must survive both appends and recycling.
+				if len(rest) > cap(c.transitTail) {
+					c.transitTail = make([]byte, 0, len(rest))
+				}
+				c.transitTail = append(c.transitTail[:0], rest...)
+				c.transitErr = e
+				total += int64(used)
+				stuffing += int64(dots)
+				lineCount += lines
+			}
+		}
+		if c.conn != nil && (wire == nil || r.Size() <= commandLineHardLimit) {
 			_ = c.conn.SetReadDeadline(time.Now().Add(c.ioTimeout()))
 		}
 		var raw, last []byte
 		long := false // the line spanned more than one buffer fill
 		first := true // the chunk that starts this line
 		for {
-			chunk, rerr := c.textConn.R.ReadSlice('\n')
+			chunk, rerr := r.ReadSlice('\n')
 			total += int64(len(chunk))
 			if first {
 				first = false
@@ -214,6 +273,7 @@ func (c *ClientConnection) readBlock(maxBytes int64, wire **models.TransitBody) 
 				}
 			}
 			if total > drainLimit {
+				packed.Recycle()
 				return nil, nil, ErrArticleDrainLimit
 			}
 			if rerr == nil {
@@ -221,11 +281,12 @@ func (c *ClientConnection) readBlock(maxBytes int64, wire **models.TransitBody) 
 				break
 			}
 			if !errors.Is(rerr, bufio.ErrBufferFull) {
+				packed.Recycle()
 				return nil, nil, fmt.Errorf("failed to read article line: %w", rerr)
 			}
 			long = true
-			if total-stuffing > maxBytes {
-				tooLarge = true
+			if !tooLarge && total-stuffing > maxBytes {
+				discard()
 			}
 			if tooLarge {
 				raw = nil
@@ -238,16 +299,15 @@ func (c *ClientConnection) readBlock(maxBytes int64, wire **models.TransitBody) 
 		if !long && (bytes.Equal(last, []byte(".\r\n")) || bytes.Equal(last, []byte(".\n"))) {
 			break
 		}
-		if total-stuffing > maxBytes {
-			tooLarge = true
+		if !tooLarge && total-stuffing > maxBytes {
+			discard()
 		}
 		if tooLarge {
-			headLines, bodyLines = nil, nil
 			continue
 		}
 
 		// ReadSlice already holds the complete line in the common case.
-		// Copy it once into the retained string before the next read.
+		// Copy it into a retained string or wire chunk before the next read.
 		if long {
 			raw = append(raw, last...)
 		} else {
@@ -276,8 +336,7 @@ func (c *ClientConnection) readBlock(maxBytes int64, wire **models.TransitBody) 
 		}
 		lineCount++
 		if headCount > maxHead || lineCount > maxLines {
-			tooLarge = true
-			headLines, bodyLines = nil, nil
+			discard()
 		}
 	}
 	if tooLarge {

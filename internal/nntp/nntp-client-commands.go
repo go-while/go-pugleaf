@@ -7,7 +7,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"log"
+	"net"
 	"net/textproto"
 	"strconv"
 	"strings"
@@ -1630,6 +1632,73 @@ func (c *BackendConn) SendCheckMultiple(messageIDs []*string, readCHECKResponses
 	return checksSent, nil
 }
 
+// StreamCheckBatch bounds the work a rolling sender does before checking
+// for replies again. The command count and byte windows can limit it further.
+const StreamCheckBatch = 32
+
+// CheckFlushError includes every command in the failed flush. Some bytes
+// may have reached the peer even though the group was never registered.
+type CheckFlushError struct {
+	err       error
+	attempted int
+}
+
+func (e *CheckFlushError) Error() string  { return "flush CHECK batch: " + e.err.Error() }
+func (e *CheckFlushError) Unwrap() error  { return e.err }
+func (e *CheckFlushError) Attempted() int { return e.attempted }
+
+// SendCheckBatch writes a burst for a single rolling MODE STREAM writer.
+// The caller reserves space in both the request and response queues. Only
+// flushed groups are registered. A write failure retires the connection.
+func (c *BackendConn) SendCheckBatch(ids []*string, requests chan *ReadRequest, job *CHTTJob, demux *ResponseDemuxer) (int, error) {
+	if len(ids) == 0 || len(ids) > StreamCheckBatch || len(ids) > cap(requests)-len(requests) {
+		return 0, fmt.Errorf("CHECK batch of %d exceeds available window or is empty", len(ids))
+	}
+	for _, id := range ids {
+		if id == nil {
+			return 0, fmt.Errorf("CHECK: %w", ErrInvalidCommandArg)
+		}
+		if err := validMessageIDArg(*id); err != nil {
+			return 0, fmt.Errorf("CHECK: %w", err)
+		}
+	}
+	c.mux.Lock()
+	defer c.mux.Unlock()
+	if !c.IsConnected() || c.ModeReader {
+		return 0, fmt.Errorf("CHECK requires a connected non-reader socket")
+	}
+	c.lastUsed = time.Now()
+	tc := c.TextConn
+	var commands [StreamCheckBatch]uint
+	sent := 0
+	for i, id := range ids {
+		// Preserve the textproto request/response sequence used by TAKETHIS.
+		cmd := tc.Next()
+		commands[i] = cmd
+		tc.StartRequest(cmd)
+		// bufio.Writer retains the first error until Flush.
+		tc.W.WriteString("CHECK ")
+		tc.W.WriteString(*id)
+		tc.W.WriteString("\r\n")
+		tc.EndRequest(cmd)
+		if i+1 < len(ids) && tc.W.Available() >= len(*ids[i+1])+len("CHECK \r\n") {
+			continue
+		}
+		if err := tc.W.Flush(); err != nil {
+			return sent, &CheckFlushError{err: err, attempted: i + 1}
+		}
+		for j := sent; j <= i; j++ {
+			demux.RegisterCommand(commands[j], TYPE_CHECK)
+			requests <- GetReadRequest(commands[j], job, ids[j], j+1, len(ids))
+		}
+		job.Mux.Lock()
+		job.CheckSentCount += uint64(i + 1 - sent)
+		job.Mux.Unlock()
+		sent = i + 1
+	}
+	return sent, nil
+}
+
 // transferHeaders builds the header lines of an article for an outbound
 // transfer (TAKETHIS and IHAVE): relay the stored header block where it is
 // complete (RFC 5537 §3.6), rebuild it with ReconstructHeaders where it is
@@ -1765,7 +1834,7 @@ func (c *BackendConn) IHave(article *models.Article, nntphostname *string, newsg
 
 	// Send headers, separator, body (dot-stuffed, byte-exact) and terminator
 	writer := c.TextConn.W
-	tx, werr := writeTransfer(writer, headers, article.BodyText, article.Lines, article.TransitBody)
+	tx, werr := c.writeFeedTransfer(headers, article)
 	txBytes += tx
 	if werr != nil {
 		c.ForceCloseConn()
@@ -1857,7 +1926,7 @@ func (c *BackendConn) SendTakeThisArticleStreaming(article *models.Article, nntp
 	// Cmd flushed the command and the caller holds the connection lock
 	// through the transfer. Reuse its writer for the body.
 	writer := c.TextConn.W
-	tx, err := writeTransfer(writer, headers, article.BodyText, article.Lines, article.TransitBody)
+	tx, err := c.writeFeedTransfer(headers, article)
 	txBytes += tx
 	if err != nil {
 		c.ForceCloseConn()
@@ -2019,6 +2088,47 @@ func dotStuff(line string) string {
 // (the caller flushes).
 func writeArticleLines(w *bufio.Writer, headers []string, body string, lines int) (int, error) {
 	return writeTransfer(w, headers, body, lines, nil)
+}
+
+// writeFeedTransfer runs under the connection lock after IHAVE or TAKETHIS
+// has flushed the command. Keep TLS, compression and buffered data on the
+// normal writer. Only a bare TCP socket can gather the chunks with writev.
+func (c *BackendConn) writeFeedTransfer(headers []string, article *models.Article) (int, error) {
+	w, dc, body := c.TextConn.W, c.dconn, article.TransitBody
+	if body != nil && dc != nil && w.Buffered() == 0 {
+		if tcp, ok := dc.Conn.(*net.TCPConn); ok {
+			return dc.writeTransit(tcp, w.AvailableBuffer(), headers, body)
+		}
+	}
+	return writeTransfer(w, headers, article.BodyText, article.Lines, body)
+}
+
+var transitTerminator = []byte(DOT + CRLF)
+
+func (dc *deadlineConn) writeTransit(tcp *net.TCPConn, head []byte, headers []string, body *models.TransitBody) (int, error) {
+	if err := dc.armWriteDeadline(); err != nil {
+		return 0, err
+	}
+	for _, h := range headers {
+		head = append(head, dotStuff(h)...)
+		head = append(head, CRLF...)
+	}
+	head = append(head, CRLF...)
+	vec := append(dc.writeVec[:0], head)
+	vec = body.AppendBuffers(vec)
+	vec = append(vec, transitTerminator)
+	// WriteTo consumes the vector, including on partial writes. Retain the
+	// original slice to clear all references before the body is recycled.
+	dc.writeVec = vec
+	n, err := vec.WriteTo(tcp)
+	clear(dc.writeVec)
+	if dc.ctr != nil {
+		dc.count(&dc.ctr.txRaw, &dc.ctr.txWire, int(n))
+	}
+	if err == nil && int(n) != len(head)+body.Size()+len(transitTerminator) {
+		err = io.ErrShortWrite
+	}
+	return int(n), err
 }
 
 func writeTransfer(w *bufio.Writer, headers []string, body string, lines int, wire *models.TransitBody) (int, error) {

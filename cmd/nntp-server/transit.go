@@ -14,6 +14,7 @@ import (
 )
 
 type transitOptions struct {
+	pipeline        feed.TransitPipeline
 	enabled         bool
 	minutes, maxIDs int
 	total, peer     feed.TransitLimit
@@ -28,6 +29,10 @@ func (o *transitOptions) flags() {
 	flag.Int64Var(&o.total.Bytes, "transit-max-bytes", 256<<20, "total queued payload byte limit")
 	flag.IntVar(&o.peer.Articles, "transit-peer-articles", 10000, "queued article limit per peer")
 	flag.Int64Var(&o.peer.Bytes, "transit-peer-bytes", 64<<20, "queued payload byte limit per peer")
+	flag.IntVar(&o.pipeline.Takes, "transit-takethis-window", 0, fmt.Sprintf("rolling TAKETHIS slots per streaming connection (1..%d, 0 keeps batch delivery)", feed.MaxTransitWindow))
+	flag.IntVar(&o.pipeline.Checks, "transit-check-window", 500, fmt.Sprintf("CHECK slots per rolling connection, including wanted articles waiting to send (1..%d)", feed.MaxTransitWindow))
+	flag.Int64Var(&o.pipeline.Bytes, "transit-window-bytes", 8<<20, "estimated article bytes per rolling connection across both stages")
+	flag.BoolVar(&o.pipeline.Direct, "transit-direct", false, "skip CHECK on rolling connections, requires -transit-takethis-window")
 	flag.DurationVar(&o.drain, "transit-drain", 30*time.Second, "time to drain outstanding peer deliveries on shutdown")
 }
 
@@ -41,7 +46,7 @@ func (o transitOptions) validate(feedOut bool) error {
 	if o.minutes <= 0 || int64(o.minutes) > int64((1<<63-1)/time.Minute) || o.maxIDs <= 0 || o.total.Articles <= 0 || o.total.Bytes <= 0 || o.peer.Articles <= 0 || o.peer.Bytes <= 0 || o.drain < 0 {
 		return fmt.Errorf("pure transit limits and ID minutes must be positive, drain must be non-negative")
 	}
-	return nil
+	return o.pipeline.Validate()
 }
 
 type transitRelay struct {

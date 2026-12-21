@@ -99,7 +99,7 @@ func TestTransitCompactID(t *testing.T) {
 	q := NewTransitMemory(limit, limit, time.Minute, 10)
 	id := strings.TrimSpace(strings.Repeat(" ", 1<<20) + "<short@test.invalid>")
 	q.RememberReject(id, qEpoch)
-	for key := range q.seen {
+	for key := range q.shard(id).seen {
 		if unsafe.StringData(key) == unsafe.StringData(id) {
 			t.Fatal("short ID still pins the header")
 		}

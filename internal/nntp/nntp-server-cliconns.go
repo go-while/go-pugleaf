@@ -36,6 +36,9 @@ type ClientConnection struct {
 
 	// Hint only. Each body owns its buffer until all senders let it go.
 	transitHint   int
+	transitTail   []byte // unread suffix of a direct read, at most one body chunk
+	transitOffset int
+	transitErr    error
 	drainingReply bool // the close drain owns the read deadline
 	// pstats are the peer statistics of this connection, nil until it counts for a peer.
 	pstats *connPeerStats

@@ -172,6 +172,9 @@ func (c *ClientConnection) handleIHave(args []string) error {
 
 	var wire *models.TransitBody
 	head, body, err := c.readBlock(c.feedArticleBytes(), &wire)
+	if wire != nil {
+		defer func() { wire.Recycle() }()
+	}
 	switch {
 	case errors.Is(err, ErrArticleDrainLimit):
 		log.Printf("[NNTP] IHAVE %s: article too large to drain, closing the connection", messageID)
@@ -221,7 +224,7 @@ func (c *ClientConnection) handleIHave(args []string) error {
 	if !c.server.PureTransit {
 		groups = articleGroupNames(article)
 	}
-	code, perr := c.server.Processor.ProcessIncomingArticle(article)
+	code, perr := c.submitFeedArticle(article, &wire)
 	reply, text, closeConn := intakeReply(intakeIHave, code, perr, messageID)
 	if reply == 235 && !c.server.PureTransit {
 		c.server.noteArrival(messageID, groups)
@@ -305,7 +308,11 @@ func (c *ClientConnection) handleTakeThis(args []string) error {
 	var wire *models.TransitBody
 	head, body, err := c.readBlock(limit, &wire)
 	if !allowed {
+		wire.Recycle()
 		head, body, wire = nil, nil, nil // never keep an article this client may not send
+	}
+	if wire != nil {
+		defer func() { wire.Recycle() }()
 	}
 	reply := func(code int, text string) error {
 		if id == "" {
@@ -370,6 +377,9 @@ func (c *ClientConnection) handleTakeThis(args []string) error {
 		return reply(439, text)
 	case history.CaseRetry:
 		if c.server.PureTransit {
+			// A full queue can trigger a slow connection drain.
+			wire.Recycle()
+			wire = nil
 			c.peerStatsAdd(peerFeedCounters(offer, 400, size, false))
 			return c.closeAfterReply(400, "Service temporarily unavailable")
 		}
@@ -413,7 +423,7 @@ func (c *ClientConnection) handleTakeThis(args []string) error {
 	if !c.server.PureTransit {
 		groups = articleGroupNames(article)
 	}
-	code, perr := c.server.Processor.ProcessIncomingArticle(article)
+	code, perr := c.submitFeedArticle(article, &wire)
 	r, text, closeConn := intakeReply(intakeTakeThis, code, perr, id)
 	if r == 239 && !c.server.PureTransit {
 		c.server.noteArrival(id, groups)
@@ -425,6 +435,19 @@ func (c *ClientConnection) handleTakeThis(args []string) error {
 		return c.closeAfterReply(r, text)
 	}
 	return c.sendResponse(r, text)
+}
+
+// Until submission the command handler owns the wire body, including on
+// early refusals. Disarm its deferred cleanup before the processor can
+// publish to a worker. Only a confirmed failure leaves the body with us.
+func (c *ClientConnection) submitFeedArticle(article *models.Article, wire **models.TransitBody) (int, error) {
+	body := *wire
+	*wire = nil
+	code, err := c.server.Processor.ProcessIncomingArticle(article)
+	if code != history.CasePass || err != nil {
+		body.Recycle()
+	}
+	return code, err
 }
 
 // intakeDuplicate reports whether an intake result is an article the store already had

@@ -5,6 +5,18 @@ import (
 	"time"
 )
 
+func TestTransitDateZones(t *testing.T) {
+	for _, prefix := range []string{"Sat, 19 Dec 2026 23:34:56 ", "19 Dec 2026 23:34:56 ", "Sat, 19 Dec 60 23:34:56 ", "Sat, 19 Dec 2026 23:34:56.2 ", "Mon, 31 Feb 2026 10:11:12 "} {
+		want, valid := ParseNNTPDateStrict(prefix + "+0000")
+		for _, zone := range []string{"GMT", "UTC", "GMT (comment)", "utc"} {
+			got, ok := ParseNNTPDateStrict(prefix + zone)
+			if ok != valid || got != want {
+				t.Errorf("%s%s parsed as %v/%t, want %v/%t", prefix, zone, got, ok, want, valid)
+			}
+		}
+	}
+}
+
 // TestDateParseArchiveShapes pins ParseNNTPDateStrict on Date header shapes taken from
 // real archives (1986-2016: archive.org Atari groups, UAT exports, Japanese and European
 // sites). Every case was wrong or dropped before 2026-10-22: a day with a leading zero
