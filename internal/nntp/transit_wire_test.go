@@ -397,3 +397,25 @@ func TestTransitWriteVector(t *testing.T) {
 	}
 	checkReleased()
 }
+
+func TestTransitIntakeAndPolicyBytes(t *testing.T) {
+	const head = "Subject: test\r\n\r\n"
+	for _, ending := range []string{"\n", "\r\n"} {
+		input := head + "..x" + ending + ".\r\nNEXT\r\n"
+		c := &ClientConnection{server: &NNTPServer{PureTransit: true}, textConn: new(textproto.Conn)}
+		c.textConn.R = bufio.NewReader(strings.NewReader(input))
+		var wire *models.TransitBody
+		limit := int64(len(head) + 2 + len(ending))
+		h, b, err := c.readBlock(limit, &wire)
+		if err != nil || wire == nil {
+			t.Fatalf("at raw article limit %d: %v", limit, err)
+		}
+		if got := transitWireSize(h, b, wire); got != int64(len(head)+4) {
+			t.Fatalf("normalized size %d", got)
+		}
+		wire.Recycle()
+		if cmd, err := c.readCommandLine(); err != nil || cmd != "NEXT" {
+			t.Fatalf("next command %q %v", cmd, err)
+		}
+	}
+}

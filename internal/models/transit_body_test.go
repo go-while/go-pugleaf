@@ -65,7 +65,7 @@ func (w *transitCapture) Write(p []byte) (int, error) {
 
 func TestTransitBinarySequence(t *testing.T) {
 	for _, tc := range []struct{ size, capacity int }{
-		{512, 512}, {513, 736}, {736, 736}, {737, 800}, {800, 800}, {801, 1056},
+		{512, 512}, {513, 736}, {736, 736}, {737, 800}, {768, 800}, {800, 800}, {801, 1056},
 	} {
 		b := NewTransitBody(1 << 20)
 		payload := bytes.Repeat([]byte{1}, tc.size<<10)
@@ -74,6 +74,15 @@ func TestTransitBinarySequence(t *testing.T) {
 			t.Fatalf("size %d retained %d", tc.size, b.RetainedBytes())
 		}
 		b.Recycle()
+	}
+}
+
+func TestTransitColdCapacity(t *testing.T) {
+	b := NewTransitBody(0)
+	defer b.Recycle()
+	b.put(make([]byte, 9<<10))
+	if got := b.RetainedBytes(); got != 264<<10 {
+		t.Fatalf("cold 9 KiB retains %d bytes", got)
 	}
 }
 

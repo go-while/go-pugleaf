@@ -22,6 +22,15 @@ matching the fetcher's ARTICLE limit. This includes up to 1,024 header lines,
 the blank separator and the body. The terminating dot is excluded. The
 configured byte limits still apply independently.
 
+Intake counts the article's original line endings and excludes stuffing dots
+and the final dot line. Group size policy counts CRLF-normalized bytes. A
+nonstandard LF-only body at the intake limit can therefore exceed the group
+limit by one byte per line. A separate raw read bound includes all framing,
+stuffing and the dot line. It is four times the intake limit, clamped to
+1–64 MiB. Even an 80 MiB setting cannot receive a 70 MiB article. Once the
+raw bound is exceeded the server closes the connection to avoid treating
+body bytes as commands.
+
 ## Delivery and loss
 
 The relay checks incoming IHAVE and TAKETHIS articles against the usual peer,
@@ -37,7 +46,7 @@ can read straight into that chunk. Only complete, normalized lines count
 toward the body. The connection saves any remaining bytes, including
 pipelined commands, before the chunk can be sent or reused. This can use
 up to 256 KiB of scratch per active input connection in addition to its
-64 KiB reader, outside the queue limits.
+16 KiB reader, outside the queue limits.
 
 Intake handles partial lines, unusual line endings, unescaped leading dots
 and the final dot individually. It checks line lengths and NUL bytes. All interested
@@ -47,7 +56,9 @@ write. TLS, compression and pending buffered output use the buffered writer.
 
 Queue byte limits charge the stored headers and the full capacity of every
 body chunk, including unused space in the last one. A cold stream starts with
-an 8 KiB buffer. Warm binary streams allocate 256, 256, 224 and 64 KiB blocks
+an 8 KiB buffer. A cold 9 KiB body without a hint needs that block plus
+a 256 KiB chunk, so a 64 KiB per-peer queue refuses it even before headers.
+Warm binary streams allocate 256, 256, 224 and 64 KiB blocks
 as needed, then repeat 256 KiB for larger articles.
 For example, a 769 KiB body on a warmed binary stream occupies 800 KiB.
 The relay checks capacity for every selected peer before it accepts an article.
@@ -98,7 +109,12 @@ The rolling sender uses the returned Message-ID and the pending command for
 that article to handle reordered replies, even across CHECK and TAKETHIS.
 A reply without a Message-ID can be applied only when a single article is
 pending. An ambiguous, unknown or invalid reply closes the connection and
-leaves unfinished articles for retry.
+leaves unfinished articles for retry. With CHECK enabled, a lax-only Message-ID goes through
+CHECK alone so that an untagged 501 can be attributed safely. The sender
+settles the valid prefix of replies already read before a connection fails.
+After a split CHECK failure, a standby can take unattempted rows immediately.
+The per-reply timeout applies to outstanding commands, excluding locally
+queued bodies awaiting a TAKETHIS slot.
 
 Each CHECK reserves space for the article until a final reply. A 238 moves it
 to the wanted list, still using a CHECK slot until transmission. Sending the
@@ -118,8 +134,9 @@ For a large CHECK window, set `-transit-check-window 65536` and enable
 rolling delivery with a positive `-transit-takethis-window`. Each stage
 accepts up to 131,072 slots per connection. A slot is a ceiling on pending
 work. Filling 65,536 CHECK slots with distinct 768 KiB articles would pin
-48 GiB of bodies before headers and framing, even if the peer refuses them
-all. The default global and per-peer article limits also prevent that depth.
+48 GiB of payload. At 800 KiB per warmed body the retained capacity is
+50 GiB before headers, queue metadata and connection buffers.
+The default global and per-peer article limits also prevent that depth.
 Reserve bytes and article counts for the backlog you can afford. Connections
 allocate tracking buffers up front, bounded by the queue counts and the
 per-connection byte budget, with room for the ordinary batch sender.
@@ -129,6 +146,11 @@ TAKETHIS. This skips CHECK and counts each transmitted article as an offer.
 It can save a round trip but sends the full body even for duplicates and
 refused articles. It requires a positive TAKETHIS window. Leave it off when
 a peer needs CHECK or rejects significant traffic.
+
+Inbound statistics remember up to 131,072 distinct CHECK fingerprints per
+connection to count matching TAKETHIS once. Overflow evicts one entry, so
+a later transfer can count as a new offer. A 64-bit fingerprint collision
+could also skew that counter. Routing and duplicate checks use full IDs.
 
 ## Sizing and overload
 

@@ -183,10 +183,10 @@ func (c *ClientConnection) readCommandLine() (string, error) {
 // dot-stuffing and splits it at the first empty line into head and body lines.
 // Every byte including CRLF counts against maxBytes (<= 0: DefaultMaxArticleBytes)
 // except the terminator and the stuffing dots this function strips, so the limit
-// measures the article as it is stored and fed on (common.WireArticleSize), the same
-// octets as a peer's in_max_size and a group's max_art_size (plan e2e-gap-tests,
-// item (c)); maxArticleDrainBytes keeps counting the raw wire volume. 1024 head lines
-// and 16384 lines are a secondary bound. An article over either bound is read up to
+// matches WireArticleSize for CRLF input. Bare LF consumes one less byte per
+// line than normalized group policy counts. maxArticleDrainBytes includes
+// stuffing and the terminator. Header and article line caps apply separately.
+// An article over either bound is read up to
 // its terminator and discarded (ErrArticleTooLarge, the connection stays usable);
 // past maxArticleDrainBytes(maxBytes) it stops at once with ErrArticleDrainLimit.
 // The read deadline is refreshed before every line, so a slow but steady upload is
