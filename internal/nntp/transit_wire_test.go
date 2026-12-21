@@ -190,8 +190,8 @@ type transitInputConn struct {
 func (c *transitInputConn) Read(p []byte) (int, error) {
 	c.direct = c.direct || len(p) > 64<<10
 	n, err := c.src.Read(p)
-	if c.src.Len() == 0 {
-		err = io.EOF // including the final read with data
+	if n > 0 && c.src.Len() == 0 {
+		err = io.ErrUnexpectedEOF // a second read returns ordinary EOF
 	}
 	return n, err
 }
@@ -217,7 +217,7 @@ func TestTransitDirectInput(t *testing.T) {
 				t.Fatalf("pad %d command %q err=%v", pad, cmd, err)
 			}
 		}
-		if _, err := c.readCommandLine(); err != io.EOF {
+		if _, err := c.readCommandLine(); err != io.ErrUnexpectedEOF {
 			t.Fatalf("lost read error: %v", err)
 		}
 	}
