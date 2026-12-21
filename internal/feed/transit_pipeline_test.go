@@ -6,16 +6,23 @@ import (
 	"time"
 
 	"github.com/go-while/go-pugleaf/internal/models"
+	"github.com/go-while/go-pugleaf/internal/peerstats"
 	testkit "github.com/go-while/nntp-testkit"
 	"github.com/go-while/nntp-testkit/fakeserver"
 )
 
 func rollingSender(t *testing.T, server *fakeserver.Server, window TransitPipeline, ids ...string) (*Sender, *TransitMemory) {
 	t.Helper()
+	return rollingSenderWithStats(t, server, window, nil, ids...)
+}
+
+func rollingSenderWithStats(t *testing.T, server *fakeserver.Server, window TransitPipeline, stats peerstats.Collector, ids ...string) (*Sender, *TransitMemory) {
+	t.Helper()
 	limit := TransitLimit{32, 1 << 20}
 	q := NewTransitMemory(limit, limit, time.Minute, 100)
 	f := newSndFixture(t, func(c *Config) {
 		c.Queue, c.Articles, c.Dial, c.Pipeline = q, q, nil, window
+		c.Stats = stats
 		c.ReloadInterval = time.Hour
 	})
 	f.peers.set(sndRowFor(server, nil))
@@ -28,6 +35,72 @@ func rollingSender(t *testing.T, server *fakeserver.Server, window TransitPipeli
 		t.Fatal(err)
 	}
 	return f.s, q
+}
+
+// Some peers reject an ID before asking for the body, or notice a duplicate
+// only after receiving it. Each answer settles just that ID on the same socket.
+func TestTransitRollingLegacyRefusals(t *testing.T) {
+	const a, b, c = "<a@test.invalid>", "<b@test.invalid>", "<c@test.invalid>"
+	for _, direct := range []bool{false, true} {
+		cmd, replies := "CHECK", []string{"437 " + a, "439 " + b, "238 " + c}
+		if direct {
+			cmd, replies = "TAKETHIS", []string{"435 " + a, "438 " + b, "239 " + c}
+		}
+		t.Run(cmd, func(t *testing.T) {
+			srv := fakeserver.New(t, fakeserver.Options{Handler: func(conn *fakeserver.Conn) {
+				read := func(want string, body bool) bool {
+					if line, err := conn.ReadLine(); err != nil || line != want {
+						t.Errorf("want %q got %q (%v)", want, line, err)
+						return false
+					}
+					if body {
+						if _, err := conn.ReadDotBlock(); err != nil {
+							t.Error(err)
+							return false
+						}
+					}
+					return true
+				}
+				if !read("MODE STREAM", false) {
+					return
+				}
+				if err := conn.WriteLines("203 streaming"); err != nil {
+					t.Error(err)
+					return
+				}
+				for _, id := range []string{a, b, c} {
+					if !read(cmd+" "+id, direct) {
+						return
+					}
+				}
+				if err := conn.WriteLines(replies...); err != nil {
+					t.Error(err)
+					return
+				}
+				if !direct && read("TAKETHIS "+c, true) {
+					if err := conn.WriteLines("239 " + c); err != nil {
+						t.Error(err)
+					}
+				}
+			}})
+			col := newSpsCollector()
+			s, q := rollingSenderWithStats(t, srv, TransitPipeline{Checks: 3, Takes: 3, Bytes: 1 << 20, Direct: direct}, col, a, b, c)
+			testkit.WaitFor(t, sndWait, "three outcomes", func() bool {
+				got, _ := col.total(peerstats.Out)
+				return got.Offered == 3
+			})
+			s.Stop()
+			got, _ := col.total(peerstats.Out)
+			u, _ := q.Usage(1)
+			size := statsArticleBytes(Outgoing{Article: sndArticle(c, "test.one")})
+			if u.Articles != 0 || got.Accepted != 1 || got.AccBytes != size || len(col.connected()) != 1 {
+				t.Fatalf("remaining %+v, counters %+v", u, got)
+			}
+			if direct && (got.Refused != 2 || got.RejBytes != 2*size) || !direct && (got.Rejected != 2 || got.RejBytes != 0) {
+				t.Fatalf("refusal counters %+v", got)
+			}
+		})
+	}
 }
 
 // Withhold CHECK 2 until body 1, and the reply to body 1 until CHECK 3.

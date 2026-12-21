@@ -353,8 +353,10 @@ func (pf *peerFeed) sendWindow(t *streamTransport, owner batchOwner, first Outgo
 		}
 		r := Result{MessageID: id, Code: code, Transferred: take}
 		switch {
-		case !take && (code == 438 || code == 435), take && (code == 439 || code == 437):
 		case take && (code == 239 || code == 235):
+		case code == 438 || code == 435 || code == 439 || code == 437:
+			// Like batch mode, accept a rejection at CHECK or a late
+			// duplicate after TAKETHIS. The actual stage determines bytes.
 		case code == 431 || take && code == 436:
 			r.Outcome = OutcomeDefer
 			r.Err = fmt.Sprintf("stream reply %d", code)
