@@ -247,7 +247,7 @@ func newStreamTransport(conn *nntp.BackendConn, p *models.Peer, identity string,
 	}
 	// One batch has at most batch CHECKs and then batch TAKETHISs outstanding; the demuxer's
 	// own default buffers (DemuxerQueueDepth) are sized for a bulk transfer of a whole group.
-	t.demux = nntp.NewResponseDemuxerSize(conn, errChan, 2*batch+8)
+	t.demux = nntp.NewFeedResponseDemuxer(conn, errChan, 2*batch+8)
 	t.demux.Start()
 	return t
 }

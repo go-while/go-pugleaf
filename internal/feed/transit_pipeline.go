@@ -252,10 +252,76 @@ func (pf *peerFeed) sendWindow(t *streamTransport, owner batchOwner, first Outgo
 		}
 		return e
 	}
+	replies := t.demux.GetCheckResponseChan()
+	handle := func(rd *nntp.ResponseData) error {
+		code, line, readErr := rd.Code, rd.Line, rd.Err
+		nntp.RecycleResponseData(rd)
+		if readErr != nil {
+			return readErr
+		}
+		id := strings.TrimLeft(line, " \t")
+		if end := strings.IndexAny(id, " \t"); end >= 0 {
+			id = id[:end]
+		}
+		if !strings.HasPrefix(id, "<") && len(pending) == 1 {
+			// A legacy reply without an ID is unambiguous only here.
+			for id = range pending {
+			}
+		}
+		f, ok := pending[id]
+		if !ok || f.offered == 0 || f.stage == awaitBody {
+			return denied(code, fmt.Errorf("feed: peer %s sent unexpected reply %d for %q", t.peerName, code, id))
+		}
+		take := f.stage == awaitTake
+		if !take && code == 238 {
+			f.stage = awaitBody
+			pending[id] = f
+			wanted = append(wanted, id)
+			return nil
+		}
+		if take {
+			takes--
+		} else {
+			checks--
+		}
+		r := Result{MessageID: id, Code: code, Transferred: take}
+		switch {
+		case take && (code == 239 || code == 235):
+		case code == 438 || code == 435 || code == 439 || code == 437:
+			// Like batch mode, accept a rejection at CHECK or a late
+			// duplicate after TAKETHIS. The actual stage determines bytes.
+		case code == 431 || take && code == 436:
+			r.Outcome = OutcomeDefer
+			r.Err = fmt.Sprintf("stream reply %d", code)
+		case !take && laxRefusedByPeer(code, id):
+			refused++
+		default:
+			return denied(code, fmt.Errorf("feed: peer %s answered %d for %s", t.peerName, code, id))
+		}
+		settle(r, true)
+		return nil
+	}
+	broken := false
+	// Join the reader before deferring unresolved IDs. Only the valid
+	// prefix before a protocol error is attributable to this connection.
+	defer func() {
+		if err == nil {
+			return
+		}
+		t.Close()
+		t.demux.WaitFeedReader()
+		for len(replies) > 0 {
+			rd := <-replies
+			if broken {
+				nntp.RecycleResponseData(rd)
+			} else {
+				broken = handle(rd) != nil
+			}
+		}
+	}()
 	if e := start(flight{out: first, attempts: attempts}); e != nil {
 		return e
 	}
-	checkReplies, takeReplies := t.demux.GetCheckResponseChan(), t.demux.GetTakeThisResponseChan()
 	for len(pending) > 0 {
 		if pf.stopping() {
 			return errStopping
@@ -267,7 +333,7 @@ func (pf *peerFeed) sendWindow(t *streamTransport, owner batchOwner, first Outgo
 		now := sentAt
 		sentAt = time.Time{}
 		// Handle buffered responses before writing more, including a peer's 400.
-		if len(checkReplies) == 0 && len(takeReplies) == 0 {
+		if len(replies) == 0 {
 			if count != 0 {
 				flush(true)
 				now = time.Time{}
@@ -275,7 +341,7 @@ func (pf *peerFeed) sendWindow(t *streamTransport, owner batchOwner, first Outgo
 			select {
 			case <-t.errChan:
 				common.SignalErrChan(t.errChan)
-				if len(checkReplies)+len(takeReplies) > 0 {
+				if len(replies) > 0 {
 					continue
 				}
 				return errConnLost
@@ -288,7 +354,7 @@ func (pf *peerFeed) sendWindow(t *streamTransport, owner batchOwner, first Outgo
 			if err != nil {
 				// Settlement may have taken us past the deadline while
 				// the demuxer was queuing the outstanding reply.
-				if len(checkReplies)+len(takeReplies) > 0 {
+				if len(replies) > 0 {
 					continue
 				}
 				return err
@@ -321,60 +387,16 @@ func (pf *peerFeed) sendWindow(t *streamTransport, owner batchOwner, first Outgo
 			continue
 		case <-t.errChan:
 			common.SignalErrChan(t.errChan)
-			if len(checkReplies)+len(takeReplies) > 0 {
+			if len(replies) > 0 {
 				continue
 			}
 			return errConnLost
-		case rd = <-checkReplies:
-		case rd = <-takeReplies:
+		case rd = <-replies:
 		}
-		// The demuxer's channels reflect command order. A streaming
-		// reply identifies its actual request by Message-ID and stage.
-		code, line, readErr := rd.Code, rd.Line, rd.Err
-		nntp.RecycleResponseData(rd)
-		if readErr != nil {
-			return readErr
+		if e := handle(rd); e != nil {
+			broken = true
+			return e
 		}
-		id := strings.TrimLeft(line, " \t")
-		if end := strings.IndexAny(id, " \t"); end >= 0 {
-			id = id[:end]
-		}
-		if !strings.HasPrefix(id, "<") && len(pending) == 1 {
-			// A legacy reply without an ID is unambiguous only here.
-			for id = range pending {
-			}
-		}
-		f, ok := pending[id]
-		if !ok || f.stage == awaitBody {
-			return denied(code, fmt.Errorf("feed: peer %s sent unexpected reply %d for %q", t.peerName, code, id))
-		}
-		take := f.stage == awaitTake
-		if !take && code == 238 {
-			f.stage = awaitBody
-			pending[id] = f
-			wanted = append(wanted, id)
-			continue
-		}
-		if take {
-			takes--
-		} else {
-			checks--
-		}
-		r := Result{MessageID: id, Code: code, Transferred: take}
-		switch {
-		case take && (code == 239 || code == 235):
-		case code == 438 || code == 435 || code == 439 || code == 437:
-			// Like batch mode, accept a rejection at CHECK or a late
-			// duplicate after TAKETHIS. The actual stage determines bytes.
-		case code == 431 || take && code == 436:
-			r.Outcome = OutcomeDefer
-			r.Err = fmt.Sprintf("stream reply %d", code)
-		case !take && laxRefusedByPeer(code, id):
-			refused++
-		default:
-			return denied(code, fmt.Errorf("feed: peer %s answered %d for %s", t.peerName, code, id))
-		}
-		settle(r, true)
 	}
 	return nil
 }

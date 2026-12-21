@@ -1,11 +1,15 @@
 package feed
 
 import (
+	"bufio"
+	"bytes"
+	"io"
 	"testing"
 	"testing/synctest"
 	"time"
 
 	"github.com/go-while/go-pugleaf/internal/models"
+	"github.com/go-while/go-pugleaf/internal/nntp"
 	"github.com/go-while/go-pugleaf/internal/peerstats"
 	testkit "github.com/go-while/nntp-testkit"
 	"github.com/go-while/nntp-testkit/fakeserver"
@@ -540,7 +544,14 @@ func testRollingReplyExpiry(t *testing.T, buffered bool) {
 			case <-time.After(sndWait):
 				t.Fatal("waiting for sender to close the connection")
 			}
-			// Check before Stop can release the worker's claims.
+			// Closing the socket interrupts the reader. Wait for sender cleanup
+			// independently, before Stop can release any unfinished claims.
+			p := q.peers[1]
+			testkit.WaitFor(t, sndWait, "retry after reader exit", func() bool {
+				p.mu.Lock()
+				defer p.mu.Unlock()
+				return p.pending[a] != nil && p.pending[a].owner == nil
+			})
 			standby := &transitWorker{q: q}
 			defer standby.abandon()
 			items, err := standby.ClaimAny(1, 3, f.clock.Now().Add(2*time.Hour), 0)
@@ -581,4 +592,75 @@ func TestTransitRollingReplyTimer(t *testing.T) {
 			t.Fatal("missing TAKETHIS reply did not time out")
 		}
 	})
+}
+
+type failSecondTake struct {
+	writer *bufio.Writer
+	stream *streamTransport
+}
+
+func (w failSecondTake) Write(p []byte) (int, error) {
+	if bytes.HasPrefix(p, []byte("TAKETHIS <b@test.invalid>")) {
+		// The reader has already published A's reply as the writer loses B.
+		w.stream.demux.GetTakeThisResponseChan() <- nntp.GetResponseData(0, 239, "<a@test.invalid>", nil)
+		return 0, io.ErrClosedPipe
+	}
+	n, err := w.writer.Write(p)
+	if err == nil {
+		err = w.writer.Flush()
+	}
+	return n, err
+}
+
+func TestTransitRollingWriteFailure(t *testing.T) {
+	const a, b = "<a@test.invalid>", "<b@test.invalid>"
+	srv := fakeserver.New(t, fakeserver.Options{Handler: func(c *fakeserver.Conn) {
+		if l, e := c.ReadLine(); e != nil || l != "MODE STREAM" {
+			t.Errorf("mode %q %v", l, e)
+			return
+		}
+		if e := c.WriteLines("203 streaming"); e != nil {
+			t.Error(e)
+			return
+		}
+		for {
+			if _, e := c.ReadLine(); e != nil {
+				return
+			}
+		}
+	}})
+	tr := sndDialReal(t, srv, nil).(*streamTransport)
+	tr.conn.TextConn.W = bufio.NewWriter(failSecondTake{tr.conn.TextConn.W, tr})
+	limit := TransitLimit{32, 1 << 20}
+	q := NewTransitMemory(limit, limit, time.Minute, 100)
+	f := newSndFixture(t, func(cfg *Config) {
+		cfg.Queue, cfg.Articles = q, q
+		cfg.Dial = func(*models.Peer) (Transport, error) { return tr, nil }
+		cfg.Pipeline = TransitPipeline{Checks: 2, Takes: 2, Direct: true, Bytes: 1 << 20}
+		cfg.BackoffBase, cfg.BackoffMax = time.Hour, time.Hour
+	})
+	f.peers.set(sndRowFor(srv, nil))
+	for _, id := range []string{a, b} {
+		if err := q.Offer(sndArticle(id, "test.one"), transitItems(id, 1), f.clock.Now()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := f.s.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer f.s.Stop()
+	p := q.peers[1]
+	testkit.WaitFor(t, sndWait, "retry B", func() bool {
+		p.mu.Lock()
+		defer p.mu.Unlock()
+		return p.pending[b] != nil && p.pending[b].item.Attempts == 1
+	})
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.pending[a] != nil {
+		t.Fatal("retried acknowledged article")
+	}
+	if tr.demux.GetCheckResponseChan() != tr.demux.GetTakeThisResponseChan() {
+		t.Fatal("mixed replies can overtake one another")
+	}
 }
