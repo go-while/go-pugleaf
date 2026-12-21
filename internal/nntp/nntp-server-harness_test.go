@@ -155,6 +155,7 @@ type hServerOpts struct {
 	MaxConns    int
 	IdleTimeout time.Duration
 	ErrorDelay  time.Duration
+	PureTransit bool
 	TLS         *tls.Config
 	// Peers is the peer registry of this server (plan nntp-peering). nil means "no
 	// peers", so nothing may feed; it is never the shared database, so the peer rows
@@ -198,6 +199,7 @@ func newTestServer(t *testing.T, opts hServerOpts) *hServer {
 	s.ArticleCmdDelay = 0
 	s.GroupCmdDelay = 0
 	s.ErrorDelay = opts.ErrorDelay
+	s.PureTransit = opts.PureTransit
 	s.IdleTimeout = opts.IdleTimeout
 	s.Peers = opts.Peers // never the shared DB: see hServerOpts.Peers
 	hs.S = s

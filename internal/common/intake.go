@@ -55,8 +55,9 @@ const (
 
 // MaxLineOctets is the longest article line RFC 5322 §2.1.1 allows, without CRLF. A header
 // line (the Path field and its continuation lines excepted: the Path grows by our own
-// identity) or a body line longer than this refuses the article on every intake path and
-// makes a stored article unsendable; it is never truncated or split.
+// identity) or a body line longer than this refuses the article on POST and peer intake
+// (the bulk path of the fetcher and the importers takes it, go-while 2026-12-13) and makes a
+// stored article unsendable to peers; it is never truncated or split.
 const MaxLineOctets = 998
 
 // ErrLineTooLong is the intake refusal of an article with a line longer than MaxLineOctets.
@@ -301,8 +302,9 @@ func ParseNewsgroups(value string) ([]string, error) {
 	return names, nil
 }
 
-// HeaderBlockMode selects the rules of CheckHeaderBlock. Every mode refuses a line longer
-// than MaxLineOctets, the Path field excepted (rule 5 of CheckHeaderBlockDefects).
+// HeaderBlockMode selects the rules of CheckHeaderBlock. Strict and relay mode refuse a line
+// longer than MaxLineOctets, the Path field excepted; fetch mode has no line limit (rule 5 of
+// CheckHeaderBlockDefects).
 type HeaderBlockMode int
 
 const (
@@ -314,7 +316,7 @@ const (
 	// HeaderBlockFetch is used for fetched and imported articles (the bulk path): NUL and
 	// duplicate core headers reject, malformed lines are dropped (normalized), and a bare
 	// CR or LF is kept verbatim and counted (decision 2026-11-11, "Fetch = relay rules";
-	// the NUL of a fetched body is refused by the caller).
+	// the NUL of a fetched body is refused by the caller). No line length limit.
 	HeaderBlockFetch
 	// HeaderBlockRelay mirrors innd (INN): a peer whose header_check is "relay" (the
 	// default), so a relaying agent does not lose articles another server accepted. A bare
@@ -369,8 +371,10 @@ func CheckHeaderBlock(lines []string, mode HeaderBlockMode) ([]string, error) {
 //  4. a second copy (case-insensitive name) of Date, From, Message-ID, Newsgroups, Path,
 //     Subject rejects in every mode; strict and relay mode also reject a second References,
 //     Injection-Date, Injection-Info, Xref, Control, Supersedes or Approved.
-//  5. every mode: a line longer than MaxLineOctets (998) rejects with ErrLineTooLong, except
-//     the Path field line and its continuation lines. The server prepends its own Path
+//  5. strict and relay mode: a line longer than MaxLineOctets (998) rejects with
+//     ErrLineTooLong, except the Path field line and its continuation lines. Fetch mode has
+//     no length limit (go-while 2026-12-13: old archives hold long lines; the feed to peers
+//     skips such articles). The server prepends its own Path
 //     identity (feedPath on the feed path, injectProtoArticle on POST) before intake sees
 //     the block, so that length is not the sender's doing.
 //
@@ -387,6 +391,7 @@ func CheckHeaderBlockDefects(lines []string, mode HeaderBlockMode) ([]string, He
 	}
 	strict := mode == HeaderBlockStrict
 	dropsBadLines := mode == HeaderBlockFetch
+	lengthLimit := mode != HeaderBlockFetch // rule 5
 	unique := intakeStrictUniqueHeaders
 	if mode == HeaderBlockFetch {
 		unique = intakeFetchUniqueHeaders
@@ -440,7 +445,7 @@ func CheckHeaderBlockDefects(lines []string, mode HeaderBlockMode) ([]string, He
 		// rule 2
 		if line != "" && (line[0] == ' ' || line[0] == '\t') {
 			// rule 5 (a continuation of the Path field is exempt, see below)
-			if !inPathField && len(line) > MaxLineOctets {
+			if lengthLimit && !inPathField && len(line) > MaxLineOctets {
 				return nil, HeaderDefects{}, ErrLineTooLong
 			}
 			if !havePrevField || strings.Trim(line, " \t") == "" {
@@ -457,7 +462,7 @@ func CheckHeaderBlockDefects(lines []string, mode HeaderBlockMode) ([]string, He
 		colon := strings.IndexByte(line, ':')
 		if colon <= 0 || !validFieldName(line[:colon]) || !validColonSpacing(line, colon, mode) {
 			// rule 5 for a line that is no field line at all
-			if len(line) > MaxLineOctets {
+			if lengthLimit && len(line) > MaxLineOctets {
 				return nil, HeaderDefects{}, ErrLineTooLong
 			}
 			if !dropsBadLines {
@@ -473,7 +478,7 @@ func CheckHeaderBlockDefects(lines []string, mode HeaderBlockMode) ([]string, He
 		// rule 5: the Path line carries the identity this server prepended, so its length
 		// is never the sender's doing (plan e2e-gap-tests, review item 8)
 		inPathField = lname == "path"
-		if !inPathField && len(line) > MaxLineOctets {
+		if lengthLimit && !inPathField && len(line) > MaxLineOctets {
 			return nil, HeaderDefects{}, ErrLineTooLong
 		}
 		if _, ok := unique[lname]; ok {

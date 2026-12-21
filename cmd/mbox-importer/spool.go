@@ -13,7 +13,6 @@ import (
 	"io/fs"
 	"log"
 	"path"
-	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -35,18 +34,15 @@ const spoolMaxHeaderBytes = 1 << 20
 // spoolReadBufferSize is the read buffer over an mbox file inside a spool.
 const spoolReadBufferSize = 64 * 1024
 
-// spoolSizeSlack is how much of a one-article file is read past -max-article-size, so that
-// handleMessage sees the article is over the cap and counts it as too-big: one byte for the
-// empty line between the header block and the body, which its accounting of the cap leaves
-// out, and one more byte to be over it.
+// spoolSizeSlack is how much of a one-article file is read past twice -max-article-size
+// (readArticleFile), so that handleMessage sees the article is over the cap and counts it as
+// too-big: one byte for the empty line between the header block and the body, which its
+// accounting of the cap leaves out, and one more byte to be over it.
 const spoolSizeSlack = 2
 
 // spoolArtPrefix starts the name of an article file in the textusenet and gmane spools
 // (".art1", ".art10124"); the digits after it are the article number (spoolArticleNumber).
 const spoolArtPrefix = ".art"
-
-// spoolANewsID matches the first line of an A-news batch, "A<site>.<n>" (utzoo 1981-83).
-var spoolANewsID = regexp.MustCompile(`^A[A-Za-z0-9_.-]+\.[0-9]+$`)
 
 // spoolCtimeLayouts are the date forms line 4 of an A-news header may have:
 // "Mon Nov 23 23:44:52 1981", with or without a zone name.
@@ -302,14 +298,17 @@ func (w *spoolWalker) readOpened(name string, f io.Reader) error {
 
 // readArticleFile reads a file holding one article whole, then hands its header block and
 // body over: an article is never stored from a file a read error cut short. With
-// -max-article-size the file is read spoolSizeSlack bytes past the cap and the rest is
-// drained, so handleMessage counts the article as too-big; without the flag the file is
-// read whole (the articles of the discs are small).
+// -max-article-size the file is read up to twice the cap plus spoolSizeSlack bytes and the
+// rest is drained, so handleMessage counts the article as too-big. It budgets each header
+// line without its CR, and a CRLF file (the DOS-side copies) holds at most twice the bytes
+// of its LF form: cut at only the cap plus the slack, a CRLF article could stay under the
+// budget and be stored cut off. Without the flag the file is read whole (the articles of
+// the discs are small).
 func (w *spoolWalker) readArticleFile(name string, peek []byte, f io.Reader) {
 	w.art.Reset()
 	_, _ = w.art.Write(peek) // bytes.Buffer.Write never fails
 	if limit := w.opts.maxArticleSize; limit > 0 {
-		if left := limit + spoolSizeSlack - len(peek); left > 0 {
+		if left := 2*limit + spoolSizeSlack - len(peek); left > 0 {
 			if _, err := w.art.ReadFrom(io.LimitReader(f, int64(left))); err != nil {
 				w.fileError(name, "read", err)
 				return
@@ -343,7 +342,8 @@ func (w *spoolWalker) readMboxFile(name string, peek []byte, f io.Reader) error 
 	w.rest.reset(io.MultiReader(bytes.NewReader(peek), f))
 	defer w.countReadError(name)
 	w.br.Reset(&w.rest)
-	stream, err := mbox.CreateMboxStream(w.br)
+	lr := &lineReader{r: w.br}
+	stream, err := mbox.CreateMboxStream(lr)
 	if err != nil {
 		if w.rest.err == nil {
 			// the first line was a separator, so the file is truncated or holds a line the
@@ -362,7 +362,7 @@ func (w *spoolWalker) readMboxFile(name string, peek []byte, f io.Reader) error 
 	// in its name) can fail that way: for every other file the check, and the two flushes
 	// that make the pipeline wait, are left out.
 	if w.opts.group != "" || !foreignSkips(w.opts) {
-		return w.readMboxMessages(name, stream)
+		return w.readMboxMessages(name, stream, lr)
 	}
 	flushCounters(w.sink)
 	since := w.c.mark()
@@ -376,11 +376,11 @@ func (w *spoolWalker) readMboxFile(name string, peek []byte, f io.Reader) error 
 				w.c.Skipped[skipForeign]-since.foreign)
 		}
 	}()
-	return w.readMboxMessages(name, stream)
+	return w.readMboxMessages(name, stream, lr)
 }
 
 // readMboxMessages runs the per-message loop of readMboxFile over the opened mbox file.
-func (w *spoolWalker) readMboxMessages(name string, stream *mbox.MboxStream) error {
+func (w *spoolWalker) readMboxMessages(name string, stream *mbox.MboxStream, lr *lineReader) error {
 	lastErr := ""
 	for {
 		if w.stopped() {
@@ -403,11 +403,26 @@ func (w *spoolWalker) readMboxMessages(name string, stream *mbox.MboxStream) err
 			w.c.noteUnknown(1, w.opts)
 			unlock()
 			log.Printf("[MBOX-IMPORT] spool file=%q: mbox %q: parser skipped a message: %v", w.label, name, err)
+			if errors.Is(err, mbox.ErrLineTooLong) { // go on at the next message (readMbox)
+				next, rerr := resyncMbox(lr, lr)
+				if next == nil || rerr != nil {
+					if rerr != nil && w.rest.err == nil { // a read error is countReadError's
+						log.Printf("[MBOX-IMPORT] spool file=%q: mbox %q: no next message after the long line: %v",
+							w.label, name, rerr)
+						w.c.StoppedEarly = true
+					}
+					break
+				}
+				misses, _ := stream.NearMisses()
+				w.c.NearMisses += misses
+				stream, lastErr = next, ""
+			}
 			continue
 		}
 		lastErr = ""
 		w.c.Read++
-		if err := handleMessage(w.c, msg.Headers(), msg.BodyReader(), w.opts, w.sink); err != nil {
+		// a body line over mbox.MaxLineLength is counted as parser-skipped by the next ReadMessage
+		if err := handleMessage(w.c, msg.Headers(), msg.BodyReader(), w.opts, w.sink); err != nil && !errors.Is(err, mbox.ErrLineTooLong) {
 			if w.rest.err != nil {
 				return nil // countReadError records the damaged spool file once.
 			}
@@ -606,10 +621,11 @@ func spoolIsMboxStart(peek []byte) bool {
 }
 
 // spoolIsANewsStart reports whether peek starts an A-news batch: "A<site>.<n>",
-// newsgroups, path, and a ctime date as the fourth line.
+// newsgroups, path, and a ctime date as the fourth line. The id is matched as the A-news
+// parser matches it (anewsHeader): with the blanks around it trimmed.
 func spoolIsANewsStart(peek []byte) bool {
 	line, rest := spoolLine(peek)
-	if !spoolANewsID.Match(line) {
+	if !anewsIDRe.Match(bytes.TrimSpace(line)) {
 		return false
 	}
 	for i := 0; i < 2; i++ { // the newsgroups and the path line

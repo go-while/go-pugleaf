@@ -551,6 +551,28 @@ func ParseNNTPDateStrict(dateStr string) (time.Time, bool) {
 	if dateStr == "" {
 		return time.Time{}, false
 	}
+	// A standard four-digit year with numeric offset needs none of
+	// the legacy date and time zone rewrites. Keep all other formats
+	// (including comments and obsolete years) on the normal path.
+	if len(dateStr) == len(time.RFC1123Z) && dateStr[3] == ',' {
+		if t, err := time.Parse(time.RFC1123Z, dateStr); err == nil {
+			return t, true
+		}
+	}
+	// GMT and UTC normalize to +0000. Parse that same numeric offset
+	// directly for common four-digit dates, with or without a weekday.
+	// Leave obsolete years, comments and other zones to the full parser.
+	const noWeekday = "02 Jan 2006 15:04:05 MST"
+	if (len(dateStr) == len(time.RFC1123) || len(dateStr) == len(noWeekday)) &&
+		(strings.HasSuffix(dateStr, " GMT") || strings.HasSuffix(dateStr, " UTC")) {
+		layout := time.RFC1123Z
+		if len(dateStr) == len(noWeekday) {
+			layout = "02 Jan 2006 15:04:05 -0700"
+		}
+		if t, err := time.Parse(layout, dateStr[:len(dateStr)-3]+"+0000"); err == nil {
+			return t, true
+		}
+	}
 	// Remove trailing parenthesized timezone, e.g., " (NZDT)"
 	dateStr = parenRe.ReplaceAllString(dateStr, "")
 	dateStr = strings.TrimSpace(dateStr)

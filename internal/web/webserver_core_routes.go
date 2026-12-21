@@ -463,6 +463,7 @@ func (s *WebServer) setupRoutes() {
 	s.Router.POST("/admin/hierarchies/update", s.adminUpdateHierarchies)
 	s.Router.POST("/admin/hierarchies/restore-descriptions", s.adminRestoreHierarchyDescriptions)
 	s.Router.POST("/admin/settings", s.adminUpdateSettings)
+	s.Router.POST("/admin/settings/copy-xref-mode", s.adminEnableCopyXrefMode)
 	s.Router.POST("/admin/crons/create", s.adminCreateCronJob)
 	s.Router.POST("/admin/crons/update", s.adminUpdateCronJob)
 	s.Router.POST("/admin/crons/toggle", s.adminToggleCronJob)

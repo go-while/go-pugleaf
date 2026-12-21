@@ -334,11 +334,12 @@ func TestIntakeCommonCheckHeaderBlock(t *testing.T) {
 		// rule 5
 		{name: "strict-998", mode: HeaderBlockStrict, in: with("X-Long: " + strings.Repeat("a", 990)), wantSame: true},
 		{name: "strict-999", mode: HeaderBlockStrict, in: with("X-Long: " + strings.Repeat("a", 991)), wantErr: true, wantLong: true},
-		// the 998-octet limit holds in every mode (go-while, 2026-12-11): no line over 998
-		// octets is taken in or sent on, whatever INN's relaying agent accepts
+		// strict and relay mode keep the 998-octet limit; fetch mode has none (go-while
+		// 2026-12-13: old archives hold long lines, the feed to peers skips such articles)
 		{name: "fetch-998", mode: HeaderBlockFetch, in: with("X-Long: " + strings.Repeat("a", 990)), wantSame: true},
-		{name: "fetch-999", mode: HeaderBlockFetch, in: with("X-Long: " + strings.Repeat("a", 991)), wantErr: true, wantLong: true},
-		{name: "fetch-999-dropped-line", mode: HeaderBlockFetch, in: with("junk " + strings.Repeat("a", 994)), wantErr: true, wantLong: true},
+		{name: "fetch-999", mode: HeaderBlockFetch, in: with("X-Long: " + strings.Repeat("a", 991)), wantSame: true},
+		{name: "fetch-fold-20000", mode: HeaderBlockFetch, in: with("X-Other: v", " "+strings.Repeat("a", 20000)), wantSame: true},
+		{name: "fetch-999-dropped-line", mode: HeaderBlockFetch, in: with("junk " + strings.Repeat("a", 994)), want: base, wantFresh: true},
 		{name: "relay-998", mode: HeaderBlockRelay, in: with("X-Long: " + strings.Repeat("a", 990)), wantSame: true},
 		{name: "relay-999", mode: HeaderBlockRelay, in: with("X-Long: " + strings.Repeat("a", 991)), wantErr: true, wantLong: true},
 		{name: "relay-very-long", mode: HeaderBlockRelay, in: with("X-Long: " + strings.Repeat("a", 20000)), wantErr: true, wantLong: true},
@@ -672,7 +673,7 @@ func FuzzIntakeCommonCheckHeaderBlock(f *testing.F) {
 		if !icTestDupFree(got, icTestFetchUnique) {
 			t.Fatalf("duplicate core header in %q", got)
 		}
-		if HasLongHeaderLine(got) {
+		if mode != HeaderBlockFetch && HasLongHeaderLine(got) {
 			t.Fatalf("success with a line over %d octets outside Path in %q", MaxLineOctets, got)
 		}
 		for _, l := range got {

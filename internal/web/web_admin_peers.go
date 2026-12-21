@@ -569,6 +569,7 @@ func peerFromForm(c *Context, peer *models.Peer) error {
 	peer.OutUsername = strings.TrimSpace(c.PostForm("out_username"))
 	peer.OutPatterns = strings.TrimSpace(c.PostForm("out_patterns"))
 	peer.OutFlags = strings.TrimSpace(c.PostForm("out_flags"))
+	peer.OutExcludes = strings.TrimSpace(c.PostForm("out_excludes"))
 	if maxConnsGiven {
 		peer.MaxConns = maxConns
 	}
@@ -579,6 +580,12 @@ func peerFromForm(c *Context, peer *models.Peer) error {
 	} else if peer.ID == 0 {
 		peer.MaxConnsIn = database.DefaultPeerMaxConnsIn
 	}
+	// Empty or absent means 0 (no standby), like every other field the edit form submits.
+	standbyFor, _, err := peerFormInt(c, "standby_for", "Standby for")
+	if err != nil {
+		return err
+	}
+	peer.StandbyFor = int64(standbyFor)
 	peer.Enabled = peerFormBool(c, "enabled")
 	peer.Notes = strings.TrimSpace(c.PostForm("notes"))
 	return nil

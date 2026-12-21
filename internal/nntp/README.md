@@ -146,11 +146,14 @@ accept loops and the local430 cleanup, `Stop` ends all of them (the caller's Wai
   being the number the next stored article gets (`NNTPGroupNextArticleNum`): `211 0 1 0` for a
   never-used group, `211 0 6 5` after articles 1..5 were all expired or hidden. It has no current
   article (STAT/NEXT/LAST without a number give 420); LISTGROUP sends the same line and an empty list.
-- **Article reader.** `readArticleBlock(maxBytes)` counts every byte, keeps the 1024-head-line and
-  16384-line caps, drains an oversized article up to its terminator (`ErrArticleTooLarge`, the
+- **Article reader.** Intake allows 1,024 header lines and 16,384 total lines.
+  Pure-transit IHAVE and TAKETHIS allow 262,144 total lines (`MaxReadLinesArticle`)
+  with the same header cap. The reader enforces the byte limit independently
+  and drains an oversized article up to its terminator (`ErrArticleTooLarge`, the
   connection stays usable) and gives up past max(4 x limit, 1 MiB), at most 64 MiB
   (`ErrArticleDrainLimit`, the caller closes). The read deadline is refreshed per article line.
-- **Error delay.** `ErrorDelay` is slept before every 412, 420, 423, 430, 481 and 482 reply, before
+- **Error delay.** In pure transit mode only AUTHINFO errors use `ErrorDelay`.
+  Otherwise the server waits before every 412, 420, 423, 430, 481 and 482 reply, before
   most 501 replies (not the IHAVE/TAKETHIS argument checks), before 500 for unknown and empty
   commands, before the intake rejections for "too large" and "invalid" (441, IHAVE 437, TAKETHIS
   439 for too large or a bad message-id) and the IHAVE 436 history error, and before the 480/502 of

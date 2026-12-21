@@ -44,7 +44,8 @@ func (c *ClientConnection) handleModeStream(args []string) error {
 // argument count, peer permission (plan nntp-peering), message-id syntax, then one
 // history lookup. Every reply except the 501 carries the message-id when exactly
 // one argument was given, so a streaming peer can match pipelined replies by id.
-// Only 500 and 501 are delayed; 238/431/438/480/502 are normal streaming answers.
+// Outside pure transit only 500 and 501 are delayed. Normal streaming replies
+// (238/431/438/480/502) are always immediate.
 // CHECK never reads from the connection.
 func (c *ClientConnection) handleCheck(args []string) error {
 	id := ""

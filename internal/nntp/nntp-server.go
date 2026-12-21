@@ -23,6 +23,8 @@ import (
 // Forward declaration to avoid circular imports
 // Processor interface for article processing
 type ArticleProcessor interface {
+	// Only (history.CasePass, nil) takes ownership of an incoming TransitBody.
+	// On any other return the caller may recycle the body immediately.
 	ProcessIncomingArticle(article *models.Article) (int, error)
 	// ProcessPostedArticle is ProcessIncomingArticle for POST: when the article was accepted
 	// (history.CasePass) it also waits until the batch writer committed it to its groups, at
@@ -98,6 +100,7 @@ func ParsePlaintextAuthPolicy(s string) (PlaintextAuthPolicy, error) {
 
 // NNTPServer represents the main NNTP server
 type NNTPServer struct {
+	PureTransit bool // peer commands only, no reader or posting service
 	Config      *config.ServerConfig
 	DB          *database.Database
 	Listener    net.Listener

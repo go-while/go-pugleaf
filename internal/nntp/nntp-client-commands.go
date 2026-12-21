@@ -7,7 +7,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"log"
+	"net"
 	"net/textproto"
 	"strconv"
 	"strings"
@@ -56,8 +58,9 @@ func authRequiredErr(cmd string, code int, message string) error {
 // and the pool closes it.
 var ErrStrayReply = errors.New("nntp: stray reply lines on the connection")
 
-// ErrWrongGroup: in the fetcher's listing (Pool.XHdrFetchRangeStats) the 211 to GROUP named
-// another group than the one asked for (a name that differs only in case is accepted). An
+// ErrWrongGroup: in SelectGroup, XOver or the fetcher's listing
+// (Pool.XHdrFetchRangeStats) the 211 to GROUP named another group than the one asked for (a
+// name that differs only in case is accepted). An
 // XHDR under that selection would list the other group, and an empty answer would let the
 // fetcher pass the numbers of the requested one. The pool closes the connection.
 //
@@ -81,6 +84,10 @@ func (c *BackendConn) selectedIs(groupName string) bool {
 // 423 (RFC 3977 §8.3.2: no articles in that range). The response line was read
 // completely; callers may treat the range as empty.
 var ErrNoArticlesInRange = errors.New("no articles in range")
+
+// ErrXoverUnsupported is wrapped into the XOver error when the server answers the XOVER
+// command itself with 500 or 501 (not the GROUP before it).
+var ErrXoverUnsupported = errors.New("XOVER not supported")
 
 // StatArticle checks if an article exists on the server
 func (c *BackendConn) StatArticle(messageID string) (bool, error) {
@@ -354,6 +361,8 @@ func (c *BackendConn) ListGroups() ([]GroupInfo, error) {
 // SelectGroup selects a newsgroup for operation. It always sends GROUP: the caller asks for
 // the group's current counts (the fetcher's check of a group). Commands that only need the
 // group selected use selectGroupFor, which reuses the connection's selected group.
+// A 211 that names another group (case aside, as in the fetcher's listing) is ErrWrongGroup:
+// its counts are the other group's, and the fetcher would start the group at its First.
 func (c *BackendConn) SelectGroup(groupName string) (*GroupInfo, int, error) {
 	if err := validGroupArg(groupName); err != nil {
 		return nil, 0, err
@@ -364,7 +373,11 @@ func (c *BackendConn) SelectGroup(groupName string) (*GroupInfo, int, error) {
 	if !c.IsConnected() {
 		return nil, 0, fmt.Errorf("not connected")
 	}
-	return c.selectGroupLocked(groupName)
+	gi, code, err := c.selectGroupLocked(groupName)
+	if err == nil && !c.selectedIs(groupName) {
+		return nil, code, fmt.Errorf("%w: GROUP %s answered for %q", ErrWrongGroup, groupName, c.selectedAs)
+	}
+	return gi, code, err
 }
 
 // selectGroupFor makes groupName the selected group of this connection for a command on
@@ -573,14 +586,21 @@ func (c *BackendConn) XOver(groupName string, start, end int64, enforceLimit boo
 	if end <= 0 {
 		need = start
 	}
-	groupInfo, code, err := c.selectGroupFor(groupName, need)
+	_, code, err := c.selectGroupFor(groupName, need)
 	if err != nil {
 		if code == 411 {
 			return nil, fmt.Errorf("XOVER group '%s': %w", groupName, ErrNewsgroupNotFound)
 		}
 		return nil, fmt.Errorf("failed to select group '%s': code=%d err=%w", groupName, code, err)
 	}
-	_ = groupInfo // groupInfo is not used further, but we keep it for clarity
+	// A fresh GROUP on a pooled connection can disagree with the initial
+	// selection. Never use another group's dates or sizes for this range.
+	c.mux.Lock()
+	ok, as := c.selectedIs(groupName), c.selectedAs
+	c.mux.Unlock()
+	if !ok {
+		return nil, fmt.Errorf("%w: GROUP %s answered for %q, XOVER %d-%d not sent", ErrWrongGroup, groupName, as, start, end)
+	}
 	defer c.settleGroup(&err)
 	c.lastUsed = time.Now()
 
@@ -611,6 +631,9 @@ func (c *BackendConn) XOver(groupName string, start, end int64, enforceLimit boo
 		}
 		if code == AuthRequired {
 			return nil, authRequiredErr("XOVER", code, message)
+		}
+		if code == 500 || code == 501 {
+			return nil, fmt.Errorf("failed to read XOVER response: %w: %w", err, ErrXoverUnsupported)
 		}
 		return nil, fmt.Errorf("failed to read XOVER response: %w", err)
 	}
@@ -1431,7 +1454,9 @@ func ParseHeaders(article *models.Article, headerLines []string) error {
 			continue
 		}
 		switch strings.ToLower(headerName) {
-		case "newsgroups", "date", "references", "subject", "from", "path":
+		case "newsgroups", "date", "references", "subject", "from", "path",
+			// the bulk paths' fallback dates (processor fallbackDateHeaders: issues.md #9)
+			"posted", "date-received", "nntp-posting-date", "injection-date", "x-original-date":
 			//pass
 		default:
 			// not needed
@@ -1607,6 +1632,73 @@ func (c *BackendConn) SendCheckMultiple(messageIDs []*string, readCHECKResponses
 	return checksSent, nil
 }
 
+// StreamCheckBatch bounds the work a rolling sender does before checking
+// for replies again. The command count and byte windows can limit it further.
+const StreamCheckBatch = 32
+
+// CheckFlushError includes every command in the failed flush. Some bytes
+// may have reached the peer even though the group was never registered.
+type CheckFlushError struct {
+	err       error
+	attempted int
+}
+
+func (e *CheckFlushError) Error() string  { return "flush CHECK batch: " + e.err.Error() }
+func (e *CheckFlushError) Unwrap() error  { return e.err }
+func (e *CheckFlushError) Attempted() int { return e.attempted }
+
+// SendCheckBatch writes a burst for a single rolling MODE STREAM writer.
+// The caller reserves space in both the request and response queues. Only
+// flushed groups are registered. A write failure retires the connection.
+func (c *BackendConn) SendCheckBatch(ids []*string, requests chan *ReadRequest, job *CHTTJob, demux *ResponseDemuxer) (int, error) {
+	if len(ids) == 0 || len(ids) > StreamCheckBatch || len(ids) > cap(requests)-len(requests) {
+		return 0, fmt.Errorf("CHECK batch of %d exceeds available window or is empty", len(ids))
+	}
+	for _, id := range ids {
+		if id == nil {
+			return 0, fmt.Errorf("CHECK: %w", ErrInvalidCommandArg)
+		}
+		if err := validMessageIDArg(*id); err != nil {
+			return 0, fmt.Errorf("CHECK: %w", err)
+		}
+	}
+	c.mux.Lock()
+	defer c.mux.Unlock()
+	if !c.IsConnected() || c.ModeReader {
+		return 0, fmt.Errorf("CHECK requires a connected non-reader socket")
+	}
+	c.lastUsed = time.Now()
+	tc := c.TextConn
+	var commands [StreamCheckBatch]uint
+	sent := 0
+	for i, id := range ids {
+		// Preserve the textproto request/response sequence used by TAKETHIS.
+		cmd := tc.Next()
+		commands[i] = cmd
+		tc.StartRequest(cmd)
+		// bufio.Writer retains the first error until Flush.
+		tc.W.WriteString("CHECK ")
+		tc.W.WriteString(*id)
+		tc.W.WriteString("\r\n")
+		tc.EndRequest(cmd)
+		if i+1 < len(ids) && tc.W.Available() >= len(*ids[i+1])+len("CHECK \r\n") {
+			continue
+		}
+		if err := tc.W.Flush(); err != nil {
+			return sent, &CheckFlushError{err: err, attempted: i + 1}
+		}
+		for j := sent; j <= i; j++ {
+			demux.RegisterCommand(commands[j], TYPE_CHECK)
+			requests <- GetReadRequest(commands[j], job, ids[j], j+1, len(ids))
+		}
+		job.Mux.Lock()
+		job.CheckSentCount += uint64(i + 1 - sent)
+		job.Mux.Unlock()
+		sent = i + 1
+	}
+	return sent, nil
+}
+
 // transferHeaders builds the header lines of an article for an outbound
 // transfer (TAKETHIS and IHAVE): relay the stored header block where it is
 // complete (RFC 5537 §3.6), rebuild it with ReconstructHeaders where it is
@@ -1632,7 +1724,7 @@ func transferHeaders(article *models.Article, nntphostname *string, newsgroup st
 	}
 	// RFC 5322 §2.1.1: never send a line over 998 octets (the Path line excepted: it grows
 	// by our own identity); such an article is skipped like an unsafe stored block
-	if common.HasLongHeaderLine(headers) || common.HasLongBodyLine(nil, article.BodyText) {
+	if common.HasLongHeaderLine(headers) || common.HasLongBodyLine(nil, article.BodyText) || (article.TransitBody != nil && article.TransitBody.LongestLine() > common.MaxLineOctets) {
 		return nil, fmt.Errorf("%w: line longer than %d octets", common.ErrRelayHeadersInvalid, common.MaxLineOctets)
 	}
 	return headers, nil
@@ -1741,8 +1833,8 @@ func (c *BackendConn) IHave(article *models.Article, nntphostname *string, newsg
 	}
 
 	// Send headers, separator, body (dot-stuffed, byte-exact) and terminator
-	writer := bufio.NewWriter(c.conn)
-	tx, werr := writeArticleLines(writer, headers, article.BodyText)
+	writer := c.TextConn.W
+	tx, werr := c.writeFeedTransfer(headers, article)
 	txBytes += tx
 	if werr != nil {
 		c.ForceCloseConn()
@@ -1821,13 +1913,6 @@ func (c *BackendConn) SendTakeThisArticleStreaming(article *models.Article, nntp
 		log.Printf("[NNTP-CLIENT] Newsgroup: '%s' | skip TAKETHIS: %v", newsgroup, err)
 		return 0, 0, err, true
 	}
-	//writer := bufio.NewWriterSize(c.conn, c.GetBufSize(article.Bytes)) // Slightly larger buffer than article size for headers
-	writer := bufio.NewWriter(c.conn)
-
-	//c.mux.Lock()
-	//defer c.mux.Unlock()
-
-	//startSend := time.Now()
 	// Send TAKETHIS command
 	cmdID, err = c.sendCmd("TAKETHIS %s", article.MessageID)
 	if errors.Is(err, ErrInvalidCommandArg) {
@@ -1838,8 +1923,10 @@ func (c *BackendConn) SendTakeThisArticleStreaming(article *models.Article, nntp
 		return 0, 0, fmt.Errorf("failed SendTakeThisArticleStreaming command: %w", err), false
 	}
 
-	// Send headers, separator, body (dot-stuffed, byte-exact) and terminator
-	tx, err := writeArticleLines(writer, headers, article.BodyText)
+	// Cmd flushed the command and the caller holds the connection lock
+	// through the transfer. Reuse its writer for the body.
+	writer := c.TextConn.W
+	tx, err := c.writeFeedTransfer(headers, article)
 	txBytes += tx
 	if err != nil {
 		c.ForceCloseConn()
@@ -1965,7 +2052,7 @@ func (c *BackendConn) PostArticleContext(ctx context.Context, article *models.Ar
 
 	// Send headers, separator, body (dot-stuffed, byte-exact) and terminator
 	writer := bufio.NewWriter(c.conn)
-	if _, err := writeArticleLines(writer, headers, article.BodyText); err != nil {
+	if _, err := writeTransfer(writer, headers, article.BodyText, article.Lines, article.TransitBody); err != nil {
 		return 0, fmt.Errorf("failed to write article: %w", err)
 	}
 
@@ -1995,30 +2082,64 @@ func dotStuff(line string) string {
 	return line
 }
 
-// wireBodyLines splits a stored body into its wire lines: the exact inverse of
-// the parser's strings.Join(lines, "\n"), so a final empty line is kept. One
-// trailing "\r" per line is removed (CRLF is added on the wire). An empty body
-// has no lines.
-func wireBodyLines(body string) []string {
-	if body == "" {
-		return nil
-	}
-	lines := strings.Split(body, "\n")
-	for i, l := range lines {
-		lines[i] = strings.TrimSuffix(l, "\r")
-	}
-	return lines
-}
-
 // writeArticleLines writes an article in the POST/TAKETHIS wire format: every
-// header line dot-stuffed + CRLF, an empty line, every wireBodyLines(body)
+// header line dot-stuffed + CRLF, an empty line, every stored body
 // line dot-stuffed + CRLF, then "." CRLF. It returns the bytes written into w
 // (the caller flushes).
-func writeArticleLines(w *bufio.Writer, headers []string, body string) (int, error) {
+func writeArticleLines(w *bufio.Writer, headers []string, body string, lines int) (int, error) {
+	return writeTransfer(w, headers, body, lines, nil)
+}
+
+// writeFeedTransfer runs under the connection lock after IHAVE or TAKETHIS
+// has flushed the command. Keep TLS, compression and buffered data on the
+// normal writer. Only a bare TCP socket can gather the chunks with writev.
+func (c *BackendConn) writeFeedTransfer(headers []string, article *models.Article) (int, error) {
+	w, dc, body := c.TextConn.W, c.dconn, article.TransitBody
+	if body != nil && dc != nil && w.Buffered() == 0 {
+		if tcp, ok := dc.Conn.(*net.TCPConn); ok {
+			return dc.writeTransit(tcp, w.AvailableBuffer(), headers, body)
+		}
+	}
+	return writeTransfer(w, headers, article.BodyText, article.Lines, body)
+}
+
+var transitTerminator = []byte(DOT + CRLF)
+
+func (dc *deadlineConn) writeTransit(tcp *net.TCPConn, head []byte, headers []string, body *models.TransitBody) (int, error) {
+	if err := dc.armWriteDeadline(); err != nil {
+		return 0, err
+	}
+	for _, h := range headers {
+		head = append(head, dotStuff(h)...)
+		head = append(head, CRLF...)
+	}
+	head = append(head, CRLF...)
+	vec := append(dc.writeVec[:0], head)
+	vec = body.AppendBuffers(vec)
+	vec = append(vec, transitTerminator)
+	// WriteTo consumes the vector, including on partial writes. Retain the
+	// original slice to clear all references before the body is recycled.
+	dc.writeVec = vec
+	n, err := vec.WriteTo(tcp)
+	clear(dc.writeVec)
+	if dc.ctr != nil {
+		dc.count(&dc.ctr.txRaw, &dc.ctr.txWire, int(n))
+	}
+	if err == nil && int(n) != len(head)+body.Size()+len(transitTerminator) {
+		err = io.ErrShortWrite
+	}
+	return int(n), err
+}
+
+func writeTransfer(w *bufio.Writer, headers []string, body string, lines int, wire *models.TransitBody) (int, error) {
 	total := 0
 	for _, h := range headers {
-		n, err := w.WriteString(dotStuff(h) + CRLF)
+		n, err := w.WriteString(dotStuff(h))
 		total += n
+		if err == nil {
+			n, err = w.WriteString(CRLF)
+			total += n
+		}
 		if err != nil {
 			return total, fmt.Errorf("write header line: %w", err)
 		}
@@ -2028,11 +2149,34 @@ func writeArticleLines(w *bufio.Writer, headers []string, body string) (int, err
 	if err != nil {
 		return total, fmt.Errorf("write header/body separator: %w", err)
 	}
-	for _, l := range wireBodyLines(body) {
-		n, err := w.WriteString(dotStuff(l) + CRLF)
-		total += n
+	// Keep trailing empty lines and strip one CR per line. Splitting into
+	// a slice and building a new string per line multiplied allocations by
+	// the number of receiving peers for large binary articles.
+	// A single blank line and zero lines both join to the empty string.
+	if wire != nil {
+		written, err := wire.WriteTo(w)
+		total += int(written)
 		if err != nil {
-			return total, fmt.Errorf("write body line: %w", err)
+			return total, fmt.Errorf("write transit body: %w", err)
+		}
+	} else if body != "" || lines == 1 {
+		for line := range strings.SplitSeq(body, "\n") {
+			if strings.HasPrefix(line, ".") {
+				if err := w.WriteByte('.'); err != nil {
+					return total, fmt.Errorf("write stuffing dot: %w", err)
+				}
+				total++
+			}
+			n, err := w.WriteString(strings.TrimSuffix(line, "\r"))
+			total += n
+			if err != nil {
+				return total, fmt.Errorf("write body line: %w", err)
+			}
+			n, err = w.WriteString(CRLF)
+			total += n
+			if err != nil {
+				return total, fmt.Errorf("write body line: %w", err)
+			}
 		}
 	}
 	n, err = w.WriteString(DOT + CRLF)

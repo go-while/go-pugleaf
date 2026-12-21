@@ -18,20 +18,24 @@ const NNTPListGroupChunk = 10000
 
 // NNTPArticleByNum returns the visible (hide = 0) article num of groupDB with DBArtNum,
 // ArticleNums and NewsgroupsPtr set. It returns sql.ErrNoRows when the article is absent
-// or hidden. NULL text columns are read as empty strings.
+// or hidden. A NULL body marks an overview-only row. Keep its advertised line count
+// for OVER and HDR even though there is no body to serve.
 func (db *Database) NNTPArticleByNum(groupDB *GroupDB, num int64) (*models.Article, error) {
 	const query = `SELECT article_num, message_id, COALESCE(subject, ''), COALESCE(from_header, ''), date_sent,
 		COALESCE(date_string, ''), COALESCE("references", ''), COALESCE(bytes, 0), COALESCE(lines, 0),
-		COALESCE(reply_count, 0), COALESCE(path, ''), COALESCE(headers_json, ''), COALESCE(body_text, ''), imported_at
+		COALESCE(reply_count, 0), COALESCE(path, ''), COALESCE(headers_json, ''), body_text, imported_at
 		FROM articles WHERE article_num = ? AND hide = 0`
 	var a models.Article
+	var body sql.NullString
 	var artnum int64
 	var dateSent, importedAt sql.NullTime
 	if err := RetryableQueryRowScan(groupDB.DB, query, []interface{}{num},
 		&artnum, &a.MessageID, &a.Subject, &a.FromHeader, &dateSent, &a.DateString, &a.References,
-		&a.Bytes, &a.Lines, &a.ReplyCount, &a.Path, &a.HeadersJSON, &a.BodyText, &importedAt); err != nil {
+		&a.Bytes, &a.Lines, &a.ReplyCount, &a.Path, &a.HeadersJSON, &body, &importedAt); err != nil {
 		return nil, err
 	}
+	a.BodyText = body.String
+	a.BodyMissing = !body.Valid
 	a.DateSent = dateSent.Time
 	a.ImportedAt = importedAt.Time
 	a.DBArtNum = artnum

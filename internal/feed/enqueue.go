@@ -16,6 +16,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/go-while/go-pugleaf/internal/common"
 	"github.com/go-while/go-pugleaf/internal/database"
 	"github.com/go-while/go-pugleaf/internal/models"
 	"github.com/go-while/go-pugleaf/internal/nntp"
@@ -108,6 +109,7 @@ type outPeer struct {
 	token    string // path_token: a Path that names it means the peer has the article
 	patterns string // out_patterns, as stored (INN newsfeeds(5) wildmat list)
 	flags    Flags
+	excludes []string // out_excludes: a Path naming one of them is not fed (INN newsfeeds exclude)
 }
 
 // moderationEntry is one cached newsgroup status. known is false for a group the main DB
@@ -147,6 +149,7 @@ type Enqueuer struct {
 	peersAt      time.Time
 	peersFailed  bool
 	peersLoading bool
+	peersReady   bool
 	// peerGen is bumped by InvalidatePeers: a read that was already in flight when it
 	// ran may have seen the table before the edit, so its result is dropped instead of
 	// restarting the TTL with stale peers.
@@ -355,6 +358,8 @@ func (e *Enqueuer) write(batch []Item) []Item {
 //   - its path_token is an element of the article's Path: the peer already has the article
 //     (and that also covers the peer the article came from, because the inbound Path
 //     rewrite of plan nntp-peering writes the peer's token into the Path);
+//   - one of its out_excludes is an element of the article's Path (INN newsfeeds
+//     "sitename/exclude");
 //   - its out_patterns do not want the article (INN newsfeeds(5) semantics, including the
 //     "@group" poison that refuses the whole article);
 //   - its out_flags refuse the article (size, Path hops, newsgroup count), or Nm/Nu leave
@@ -367,13 +372,58 @@ func (e *Enqueuer) write(batch []Item) []Item {
 // still reaches an Nm peer, for the moderated group.
 func (e *Enqueuer) Select(a Snapshot) []Item {
 	peers := e.outPeers()
+	return e.selectPeers(e.withModeration(peers, a), peers)
+}
+
+// NewTransitSelector warms the initial peer list before the listener opens.
+// Otherwise the first connection can be loading it while other first offers
+// see "not ready" and have to disconnect and retry. No submit worker runs.
+func NewTransitSelector(store Store) *Enqueuer {
+	e := NewEnqueuer(nil, store, EnqueuerConfig{QueueSize: 1})
+	e.outPeers()
+	return e
+}
+
+// SelectTransit distinguishes a successfully loaded empty peer list from
+// an initial list that failed or is still loading on another connection.
+func (e *Enqueuer) SelectTransit(a Snapshot, policy ...*database.IntakeGroup) ([]Item, bool) {
+	peers := e.outPeers()
+	if len(peers) == 0 {
+		e.peerMu.Lock()
+		ready := e.peersReady
+		peers = e.peers
+		e.peerMu.Unlock()
+		if !ready {
+			return nil, false
+		}
+	}
+	// Intake already read each group, and failed lookups stop admission.
+	// Use that same decision for Nm/Nu, never the disk enqueuer's cache.
+	if a.Moderated == nil {
+		for _, p := range peers {
+			if !p.flags.NeedsModeration() {
+				continue
+			}
+			if len(policy) == 0 {
+				return nil, false
+			}
+			a.Moderated = make(map[string]bool, len(policy))
+			for _, g := range policy {
+				a.Moderated[g.Name] = g.Status == "m"
+			}
+			break
+		}
+	}
+	return e.selectPeers(a, peers), true
+}
+
+func (e *Enqueuer) selectPeers(a Snapshot, peers []*outPeer) []Item {
 	if len(peers) == 0 || a.MessageID == "" {
 		return nil
 	}
-	a = e.withModeration(peers, a)
 	var items []Item
 	for _, p := range peers {
-		if nntp.PathHasElement(a.Path, p.token) {
+		if nntp.PathHasElement(a.Path, p.token) || pathHasAny(a.Path, p.excludes) {
 			continue
 		}
 		res := nntp.MatchNewsgroupPatterns(p.patterns, a.Newsgroups)
@@ -499,6 +549,7 @@ func (e *Enqueuer) outPeers() []*outPeer {
 	}
 	e.peersFailed = false
 	usable, skipped := parseOutPeers(loaded)
+	e.peersReady = true
 	e.peers = usable
 	if names := outPeerNames(usable); names != e.peerNames {
 		e.peerNames = names
@@ -543,9 +594,20 @@ func parseOutPeers(peers []*models.Peer) (usable []*outPeer, skipped []string) {
 			token:    token,
 			patterns: p.OutPatterns,
 			flags:    flags,
+			excludes: common.ParsePathExcludes(p.OutExcludes),
 		})
 	}
 	return usable, skipped
+}
+
+// pathHasAny reports whether one of hosts is an element of path.
+func pathHasAny(path string, hosts []string) bool {
+	for _, h := range hosts {
+		if nntp.PathHasElement(path, h) {
+			return true
+		}
+	}
+	return false
 }
 
 // outPeerNames joins the peer names for the log line of outPeers.

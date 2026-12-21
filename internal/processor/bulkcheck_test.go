@@ -73,11 +73,11 @@ func TestBulkCheckSameReasonsAsProcessArticle(t *testing.T) {
 	}{
 		{name: "good"},
 		{name: "nul in body", body: "a\x00b", reason: "article contains NUL"},
-		// RFC 5322 §2.1.1 in fetch mode too: a line over 998 octets refuses, Path excepted
+		// no 998-octet line limit on the bulk path (go-while 2026-12-13)
 		{name: "body line 998", body: strings.Repeat("b", 998)},
-		{name: "body line 999", body: strings.Repeat("b", 999), reason: "line longer than 998 octets"},
+		{name: "body line 5000", body: strings.Repeat("b", 5000)},
 		{name: "header line 998", extra: []string{"X-Long: " + strings.Repeat("h", 990)}},
-		{name: "header line 999", extra: []string{"X-Long: " + strings.Repeat("h", 991)}, reason: "line longer than 998 octets"},
+		{name: "header line 5000", extra: []string{"X-Long: " + strings.Repeat("h", 4992)}},
 		{name: "path line 1200", replace: map[string]string{"Path": strings.Repeat("p", 1200)}},
 		{name: "duplicate subject", extra: []string{"Subject: second subject"}, reason: "invalid header block"},
 		{name: "message-id header differs", replace: map[string]string{"Message-ID": "<other@test.invalid>"}, reason: "invalid message-id"},
@@ -145,16 +145,25 @@ func TestBulkCheckPassingArticleStored(t *testing.T) {
 		replace  map[string]string
 		extra    []string
 		headers  map[string]string // put into the parsed header map (the parser keeps only a few)
+		wire     bool              // split the article from wire text as the rslight importer does
 		wantDate string            // date_sent as stored (UTC)
 	}{
 		{name: "date header", wantDate: "2026-10-11 12:00:00"},
 		{name: "date fallback", replace: map[string]string{"Date": "garbage"},
 			headers: map[string]string{"nntp-posting-date": "Mon, 12 Oct 2026 08:30:00 +0000"}, wantDate: "2026-10-12 08:30:00"},
 		{name: "dropped junk line", extra: []string{"junk line without a colon"}, wantDate: "2026-10-11 12:00:00"},
+		// issues.md #9: the parser keeps the fallback date headers of the raw article
+		{name: "future date, parsed date-received", replace: map[string]string{"Date": "Thu, 01 Jan 2099 00:00:00 +0000"},
+			extra: []string{"Date-Received: Mon, 12 Oct 2026 08:30:00 +0000"}, wantDate: "2026-10-12 08:30:00"},
+		{name: "1969 date, parsed injection-date", replace: map[string]string{"Date": "Wed, 31 Dec 1969 18:59:59 -0500"},
+			extra: []string{"Injection-Date: Tue, 13 Oct 2026 09:00:00 +0000"}, wire: true, wantDate: "2026-10-13 09:00:00"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			msgid := fmt.Sprintf("<bc-pass-%d@test.invalid>", time.Now().UnixNano())
 			lines := bcLines(msgid, group, tc.replace, tc.extra, "stored body")
+			if tc.wire {
+				lines, _ = parseArticleTextToSlice(strings.Join(lines, "\r\n") + "\r\n.\r\n")
+			}
 			build := func() *models.Article {
 				art := bcArticle(t, msgid, lines)
 				for k, v := range tc.headers {

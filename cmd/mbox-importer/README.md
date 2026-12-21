@@ -1102,7 +1102,7 @@ database) is stored in the `log` table of that database as well.
   the non-zero counts per reason in parentheses, `-` when none); `rejected`: refused by the
   processor's bulk checks (each logged as `rejected msgid=… group=…: error`); `errors`: temporary or
   database errors (each logged as `error msgid=… group=…: error`)
-- `parser-skipped`: malformed messages the parser stepped over (the rest of the file is still read)
+- `parser-skipped`: malformed messages the parser stepped over, and messages with a line over 1 MiB (the rest of the file is still read)
 - `near-misses`: see [Near-misses](#near-misses)
 - `stopped-early=true`: the parser lost its place before the end of the file
 - `unread=true`: the stream ended before the underlying file did

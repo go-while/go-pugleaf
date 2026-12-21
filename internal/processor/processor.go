@@ -13,6 +13,7 @@ import (
 	"regexp"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/go-while/go-pugleaf/internal/common"
@@ -24,9 +25,19 @@ import (
 
 const DebugProcessorHeaders bool = false // flag for legacy header processing
 
+// Transit accepts validated peer articles in place of the batch writer.
+// Admission must atomically recheck the ID before publishing deliveries.
+type Transit interface {
+	CheckMessageID(string) int
+	RememberReject(string)
+	Accept(*models.Article, []string, []*database.IntakeGroup) (int, error)
+}
+
 type Processor struct {
-	DB   *database.Database
-	Pool *nntp.Pool
+	Transit       Transit
+	transitGroups transitGroupCache
+	DB            *database.Database
+	Pool          *nntp.Pool
 	// Cache         *MsgTmpCache // REMOVED: Migrated to MsgIdCache
 	ThreadCounter *Counter
 	LegacyCounter *Counter // Counter for legacy imports, if needed
@@ -38,6 +49,9 @@ type Processor struct {
 	// cache (<AnalyzeDataDir>/cache/<host>/). Empty: DB.GetDataDir() is used; with
 	// neither set the cache functions return an error (no cwd-relative fallback).
 	AnalyzeDataDir string
+	// CopyXrefMode (main DB key CopyXrefMode, read once by NewProcessorE): intake keeps the
+	// received Xref in the stored header block instead of stripping it (docs/copy-xref-mode.md).
+	CopyXrefMode bool
 
 	// xrefMiss remembers group IDs of history tokens that the main DB does not know (a
 	// deleted group), so XrefLocations does not query and log them on every served article.
@@ -152,6 +166,13 @@ func NewProcessorE(db *database.Database, nntpPool *nntp.Pool, useShortHashLen i
 	if err := db.Migrate(); err != nil {
 		log.Printf("Warning: Failed to ensure main database setup: %v", err)
 	}
+	copyXref, err := db.IsCopyXrefMode()
+	if err != nil {
+		return nil, fmt.Errorf("config %s: %w", database.CFG_KEY_COPYXREFMODE, err)
+	}
+	if copyXref {
+		log.Printf("[PROCESSOR] copy/xref mode on: intake keeps the received Xref in the stored headers")
+	}
 
 	// Initialize history system with 16-DB sharding
 	hist, err := history.NewHistory(HistoryConfigFor(db.GetDataDir(), useShortHashLen), db.WG)
@@ -170,6 +191,7 @@ func NewProcessorE(db *database.Database, nntpPool *nntp.Pool, useShortHashLen i
 		History:       hist,
 		MsgIdCache:    history.NewMsgIdItemCache(),
 		BridgeManager: nil, // Initialize as nil (disabled by default)
+		CopyXrefMode:  copyXref,
 	}
 
 	proc.DB.Batch.SetProcessor(proc) // Set the processor in the database instance for threading checks
@@ -204,6 +226,10 @@ func (proc *Processor) AddArticleToHistory(messageID string, groupID, articleNum
 // another connection is processing right now (CaseLock/CaseWrite) is left alone.
 // The history part is a no-op if history is disabled.
 func (proc *Processor) RememberReject(messageID string) {
+	if proc.Transit != nil {
+		proc.Transit.RememberReject(messageID)
+		return
+	}
 	if messageID == "" {
 		return
 	}
@@ -245,6 +271,10 @@ func (proc *Processor) Close() error {
 	return nil
 }
 
+// testBatchPoll, when set (tests only), gets every result of the idle check of
+// WaitForBatchCompletion.
+var testBatchPoll atomic.Pointer[func(idle bool)]
+
 // WaitForBatchCompletion waits for all pending batch operations to complete
 // This should be called before closing the processor to ensure all articles are processed
 func (proc *Processor) WaitForBatchCompletion() {
@@ -259,7 +289,11 @@ func (proc *Processor) WaitForBatchCompletion() {
 	startTime := time.Now()
 
 	for {
-		if proc.DB.Batch.CheckNoMoreWorkInMaps() {
+		idle := proc.DB.Batch.CheckNoMoreWorkInMaps()
+		if hook := testBatchPoll.Load(); hook != nil {
+			(*hook)(idle) // tests only
+		}
+		if idle {
 			log.Printf("[PROCESSOR] All batch processing completed")
 			return
 		}
@@ -285,6 +319,9 @@ func (proc *Processor) WaitForBatchCompletion() {
 // history.CaseDupes if it is known, history.CaseError on a history error and history.CasePass if it is new.
 // It never changes the state of the cache item.
 func (proc *Processor) CheckMessageID(messageID string) int {
+	if proc.Transit != nil {
+		return proc.Transit.CheckMessageID(messageID)
+	}
 	if messageID == "" {
 		return history.CaseError
 	}
@@ -441,8 +478,10 @@ func (proc *Processor) ProcessIncomingArticle(article *models.Article) (int, err
 
 	// Use the primary newsgroup for processing
 	// The article will be available in all cross-posted groups
-	log.Printf("Processing incoming article with Message-ID: %s for primary newsgroup %s (cross-posted to %d groups)",
-		article.MessageID, *article.NewsgroupsPtr[0], len(article.NewsgroupsPtr))
+	if proc.Transit == nil {
+		log.Printf("Processing incoming article with Message-ID: %s for primary newsgroup %s (cross-posted to %d groups)",
+			article.MessageID, *article.NewsgroupsPtr[0], len(article.NewsgroupsPtr))
+	}
 
 	bulkmode := false
 	// read before the call: once it returned, the batch goroutine may own the article

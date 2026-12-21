@@ -4,9 +4,15 @@ import (
 	"time"
 )
 
-// Helper functions
+// A delayed reply stalls every subsequent command in a pipelined feed.
 func (c *ClientConnection) rateLimitOnError() {
-	// Delay after an error response; per-server so tests can run without it.
+	if c.server != nil && !c.server.PureTransit {
+		c.delayErrorReply()
+	}
+}
+
+// AUTHINFO uses this directly so login failures still pay the configured delay.
+func (c *ClientConnection) delayErrorReply() {
 	if c.server == nil {
 		return
 	}

@@ -305,11 +305,10 @@ func (fs *FileScanner) scanDirectory(headDir, bodyDir string, articles chan<- *A
 		}
 		return nil
 	}
-	if _, err := os.Stat(bodyDir); os.IsNotExist(err) {
-		if *verbose {
-			log.Printf("Body directory doesn't exist: %s", bodyDir)
-		}
-		return nil
+	// A missing body directory is no early return: every head file below then
+	// counts as skipped (missing body), like a single missing body file.
+	if _, err := os.Stat(bodyDir); os.IsNotExist(err) && *verbose {
+		log.Printf("Body directory doesn't exist: %s", bodyDir)
 	}
 
 	// Read head files
