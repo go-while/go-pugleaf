@@ -15,6 +15,7 @@ package nntp
 import (
 	"context"
 	"errors"
+	"hash/maphash"
 	"log"
 	"net"
 	"strings"
@@ -559,17 +560,19 @@ func (c *ClientConnection) peerName() string {
 // Only the connection's own goroutine touches connPeerStats, so it needs no lock, and the
 // collector is called without holding any lock of this package.
 
-// peerStatsCheckedMax bounds the set of message-ids a connection CHECKed, so a long
-// streaming session cannot grow it without end. When the set is dropped, the TAKETHIS that
-// follows its CHECK counts as an offer of its own.
-const peerStatsCheckedMax = 4096
+// Match the maximum CHECK window. Keep only keyed fingerprints for
+// statistics so a long ID cannot pin its whole command buffer. No delivery
+// or duplicate decision depends on this best-effort accounting.
+const peerStatsCheckedMax = 1 << 17
+
+var offerSeed = maphash.MakeSeed()
 
 // connPeerStats are the peer statistics of one client connection.
 type connPeerStats struct {
 	ref     peerstats.PeerRef
 	total   peerstats.Counters  // everything counted on this connection, for Closed
 	started time.Time           // when the connection began to count for ref
-	checked map[string]struct{} // ids CHECKed here and not transferred yet
+	checked map[uint64]struct{} // ids CHECKed here and not transferred yet
 }
 
 // peerStatsCollector is the server's collector, peerstats.Nop when there is none.
@@ -705,22 +708,25 @@ func (c *ClientConnection) peerStatsOffer(check bool, messageID string) bool {
 	if messageID == "" {
 		return true
 	}
+	id := maphash.String(offerSeed, messageID)
 	if check {
 		if ps.checked == nil {
-			ps.checked = make(map[string]struct{})
+			ps.checked = make(map[uint64]struct{})
 		}
-		if len(ps.checked) >= peerStatsCheckedMax {
-			// A peer that CHECKs this many ids without transferring them: start over
-			// instead of growing. Only an offer that straddles the reset counts twice.
-			clear(ps.checked)
+		if _, seen := ps.checked[id]; !seen && len(ps.checked) >= peerStatsCheckedMax {
+			// Outside the supported window, lose one match, not every offer.
+			for old := range ps.checked {
+				delete(ps.checked, old)
+				break
+			}
 		}
-		ps.checked[messageID] = struct{}{}
+		ps.checked[id] = struct{}{}
 		return true
 	}
-	if _, ok := ps.checked[messageID]; ok {
+	if _, ok := ps.checked[id]; ok {
 		// The transfer of a CHECKed id: the CHECK counted the offer, and the next CHECK
 		// of the same id starts a new one.
-		delete(ps.checked, messageID)
+		delete(ps.checked, id)
 		return false
 	}
 	return true
