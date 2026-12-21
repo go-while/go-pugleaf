@@ -109,6 +109,11 @@ func (w *transitWorker) claimNext(peer int64, now time.Time, space int64) (fligh
 	return flight{out: row.outgoing(), attempts: row.item.Attempts}, true
 }
 
+// A strict peer can reject a lax-only CHECK with an untagged 501.
+func isolateTransitID(id string) bool {
+	return common.LaxMessageID() && laxOnlyMessageID(id)
+}
+
 // sendWindow is the only writer. The existing demuxer reads concurrently.
 // The first article is already claimed and may exceed the byte budget alone.
 // Every other reservation covers both phases, even while waiting for a 238.
@@ -118,6 +123,7 @@ func (pf *peerFeed) sendWindow(t *streamTransport, owner batchOwner, first Outgo
 	// goroutine consumes them too, so it must never block pushing into one.
 	cfg.Checks = min(cfg.Checks, cap(t.rrCheck))
 	cfg.Takes = min(cfg.Takes, cap(t.rrTake))
+	isolated := isolateTransitID(first.Article.MessageID)
 	w := owner.queue.(*transitWorker)
 	pending := make(map[string]flight)
 	var wanted []string
@@ -212,7 +218,7 @@ func (pf *peerFeed) sendWindow(t *streamTransport, owner batchOwner, first Outgo
 			}
 			ids[n] = &f.out.Article.MessageID
 			n++
-			if n == len(ids) || checks+n == cfg.Checks || used >= cfg.Bytes {
+			if isolated || n == len(ids) || checks+n == cfg.Checks || used >= cfg.Bytes {
 				break
 			}
 			next, ok := w.claimNext(owner.peer, pf.s.now(), cfg.Bytes-used)
@@ -287,7 +293,7 @@ func (pf *peerFeed) sendWindow(t *streamTransport, owner batchOwner, first Outgo
 				}
 				continue
 			}
-			if used < cfg.Bytes && ((cfg.Direct && takes < cfg.Takes) || (!cfg.Direct && checks < cfg.Checks)) {
+			if !isolated && used < cfg.Bytes && ((cfg.Direct && takes < cfg.Takes) || (!cfg.Direct && checks < cfg.Checks)) {
 				if f, ok := w.claimNext(owner.peer, now, cfg.Bytes-used); ok {
 					if e := start(f); e != nil {
 						return e

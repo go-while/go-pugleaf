@@ -114,6 +114,11 @@ func (p *transitPeer) take(w *transitWorker, now time.Time, standby bool, space 
 	if row == nil || space >= 0 && int64(row.outgoing().wireSize()) > space {
 		return nil
 	}
+	// Only a rolling extension passes a byte budget. Leave a lax-only
+	// ID unclaimed until it can start a window of its own.
+	if space >= 0 && isolateTransitID(row.item.MessageID) {
+		return nil
+	}
 	if h != nil {
 		heap.Pop(h)
 	} else {
