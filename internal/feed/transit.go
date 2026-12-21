@@ -192,13 +192,14 @@ func (q *TransitMemory) shard(id string) *transitShard {
 // Only a full history needs to reclaim space from other shards before
 // admitting a new ID. Cache the earliest expiry to avoid a scan per CHECK
 // while an overloaded relay is refusing traffic.
-func (q *TransitMemory) reclaim(now time.Time) {
+func (q *TransitMemory) reclaim(now time.Time) bool {
 	if q.ids.Load() < q.maxIDs {
-		return
+		return true
 	}
 	if at := q.nextPrune.Load(); at == nil || !now.Before(*at) {
 		q.Prune(now)
 	}
+	return q.ids.Load() < q.maxIDs
 }
 
 func (s *transitShard) expire(q *TransitMemory, now time.Time) {
@@ -263,11 +264,14 @@ func (s *transitShard) known(id string) bool {
 
 // Keep exact shared limits without partitioning spare capacity. The high
 // water mark preserves the window for callers arriving out of timestamp order.
-func (q *TransitMemory) reserve(now time.Time, payload bool, size int64) (time.Time, bool) {
+func (q *TransitMemory) reserve(now time.Time, payload bool, size int64) (time.Time, error) {
 	q.accounting.Lock()
 	defer q.accounting.Unlock()
-	if q.ids.Load() >= q.maxIDs || payload && !q.used.fits(q.total, size) {
-		return now, false
+	if payload && !q.used.fits(q.total, size) {
+		return now, ErrTransitFull
+	}
+	if q.ids.Load() >= q.maxIDs {
+		return now, errHistoryFull
 	}
 	if payload {
 		q.used.Articles++
@@ -277,27 +281,34 @@ func (q *TransitMemory) reserve(now time.Time, payload bool, size int64) (time.T
 	if q.ids.Add(1) == 1 || now.After(q.latest) {
 		q.latest = now
 	}
-	return q.latest, true
+	return q.latest, nil
 }
+
+var errHistoryFull = errors.New("transit history full")
 
 // Check includes queued IDs even after the deduplication window expires.
 func (q *TransitMemory) Check(id string, now time.Time) error {
-	q.reclaim(now)
 	s := q.shard(id)
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	s.expire(q, now)
-	if s.known(id) {
+	known := s.known(id)
+	s.mu.Unlock()
+	if known {
 		return ErrTransitDuplicate
 	}
-	if q.draining.Load() || q.ids.Load() >= q.maxIDs || q.full.Load() {
+	if q.draining.Load() || q.full.Load() || (q.ids.Load() >= q.maxIDs && !q.reclaim(now)) {
 		return ErrTransitFull
 	}
 	return nil
 }
 
 func (q *TransitMemory) RememberReject(id string, now time.Time) {
-	q.reclaim(now)
+	if !q.tryRemember(id, now) && q.reclaim(now) {
+		q.tryRemember(id, now)
+	}
+}
+
+func (q *TransitMemory) tryRemember(id string, now time.Time) bool {
 	q.mu.RLock()
 	defer q.mu.RUnlock()
 	s := q.shard(id)
@@ -305,10 +316,13 @@ func (q *TransitMemory) RememberReject(id string, now time.Time) {
 	defer s.mu.Unlock()
 	s.expire(q, now)
 	if !s.known(id) {
-		if at, ok := q.reserve(now, false, 0); ok {
-			s.remember(q, id, at)
+		at, err := q.reserve(now, false, 0)
+		if err != nil {
+			return false
 		}
+		s.remember(q, id, at)
 	}
+	return true
 }
 
 // Only the first admission to a new destination needs a registry write.
@@ -330,9 +344,21 @@ func (q *TransitMemory) lockPeers(items []Item) bool {
 // success. The caller must not read or reuse them after admission.
 // Empty selection still records the ID. A failure publishes nothing.
 func (q *TransitMemory) Offer(a *models.Article, items []Item, now time.Time) error {
+	// Only the reservation knows whether another shard took the final slot.
+	// Prune outside all admission locks, then revalidate once from scratch.
+	err := q.tryOffer(a, items, now)
+	if err == errHistoryFull && q.reclaim(now) {
+		err = q.tryOffer(a, items, now)
+	}
+	if err == errHistoryFull {
+		return ErrTransitFull
+	}
+	return err
+}
+
+func (q *TransitMemory) tryOffer(a *models.Article, items []Item, now time.Time) error {
 	id := a.MessageID
 	size := int64(len(a.HeadersJSON)) + int64(len(a.BodyText)) + int64(a.TransitBody.RetainedBytes())
-	q.reclaim(now)
 	byPeer := func(a, b Item) int { return cmp.Compare(a.PeerID, b.PeerID) }
 	if len(items) > 1 && !slices.IsSortedFunc(items, byPeer) {
 		items = slices.Clone(items)
@@ -379,9 +405,9 @@ func (q *TransitMemory) Offer(a *models.Article, items []Item, now time.Time) er
 		}
 		refs++
 	}
-	at, ok := q.reserve(now, len(items) != 0, size)
-	if !ok {
-		return ErrTransitFull
+	at, err := q.reserve(now, len(items) != 0, size)
+	if err != nil {
+		return err
 	}
 	s.remember(q, id, at)
 	if len(items) == 0 {

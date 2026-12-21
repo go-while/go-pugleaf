@@ -2,6 +2,7 @@ package feed
 
 import (
 	"fmt"
+	"runtime"
 	"sync"
 	"testing"
 	"time"
@@ -255,6 +256,66 @@ func TestTransitConcurrentAdmission(t *testing.T) {
 		for _, peer := range []int64{1, 2} {
 			if all, p := q.Usage(peer); all.Articles != count || p != all {
 				t.Fatalf("partial fanout to %d: %+v %+v", peer, all, p)
+			}
+		}
+	}
+}
+
+// Pause the last reservation after its cheap capacity check. Model a
+// concurrent reservation on another shard while accounting is locked.
+func TestTransitHistoryLastSlot(t *testing.T) {
+	for _, reject := range []bool{false, true} {
+		limit := TransitLimit{4, 1 << 20}
+		q := NewTransitMemory(limit, limit, time.Minute, 2)
+		now := qEpoch.Add(time.Minute)
+		old, winner, next := "expired", "live", "next"
+		for q.shard(old) == q.shard(next) {
+			old += "x"
+		}
+		for q.shard(winner) == q.shard(next) || q.shard(winner) == q.shard(old) {
+			winner += "x"
+		}
+		q.RememberReject(old, qEpoch)
+		q.accounting.Lock()
+		done := make(chan error, 1)
+		go func() {
+			if reject {
+				q.RememberReject(next, now)
+				done <- nil
+				return
+			}
+			done <- q.Offer(sndArticle(next, "test.one"), transitItems(next, 1, 2), now)
+		}()
+		s := q.shard(next)
+		guard := time.NewTimer(sndWait)
+		for s.mu.TryLock() {
+			s.mu.Unlock()
+			select {
+			case <-guard.C:
+				q.accounting.Unlock()
+				t.Fatal("reservation did not reach accounting")
+			default:
+				runtime.Gosched()
+			}
+		}
+		guard.Stop()
+		other := q.shard(winner)
+		other.mu.Lock()
+		q.ids.Add(1)
+		q.latest = now
+		other.remember(q, winner, now)
+		other.mu.Unlock()
+		q.accounting.Unlock()
+		if err := <-done; err != nil || q.Check(next, now) != ErrTransitDuplicate || q.Check(winner, now) != ErrTransitDuplicate {
+			t.Fatalf("reject=%v: stale capacity, admission=%v", reject, err)
+		}
+		if q.ids.Load() != 2 || q.Check("extra", now) != ErrTransitFull {
+			t.Fatal("live history limit lost")
+		}
+		for _, peer := range []int64{1, 2} {
+			total, p := q.Usage(peer)
+			if total != p || (!reject && p.Articles != 1) || (reject && p.Articles != 0) {
+				t.Fatalf("charge %v %v", total, p)
 			}
 		}
 	}
