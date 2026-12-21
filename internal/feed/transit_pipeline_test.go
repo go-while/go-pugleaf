@@ -411,8 +411,8 @@ func TestTransitRollingCheckDisconnect(t *testing.T) {
 	}
 }
 
-// The first reply never arrives. Completing the second request advances
-// the sender clock before it can refill that slot with the third article.
+// Settling b advances the clock past a's deadline. A reply for a that
+// arrived during settlement must keep this connection usable for c.
 func TestTransitRollingMissingReply(t *testing.T) {
 	testRollingReplyExpiry(t, false)
 }
@@ -432,7 +432,8 @@ func testRollingReplyExpiry(t *testing.T, buffered bool) {
 		t.Run(cmd[:len(cmd)-1], func(t *testing.T) {
 			limit := TransitLimit{32, 1 << 20}
 			q := NewTransitMemory(limit, limit, time.Minute, 100)
-			settling, resume, delivered := make(chan struct{}), make(chan struct{}), make(chan struct{})
+			settling, resume := make(chan struct{}), make(chan struct{})
+			delivered, exchanged := make(chan struct{}), make(chan struct{})
 			var stream *streamTransport
 			f := newSndFixture(t, func(cfg *Config) {
 				cfg.Queue, cfg.Articles, cfg.Dial = q, q, nil
@@ -441,9 +442,15 @@ func testRollingReplyExpiry(t *testing.T, buffered bool) {
 				cfg.ReadTimeout = time.Minute
 				clock := cfg.Clock.(*sndClock)
 				cfg.Delivered = func(ids []string) {
-					if buffered && len(ids) == 1 && ids[0] == a {
-						close(delivered)
-						return
+					if buffered && len(ids) == 1 {
+						switch ids[0] {
+						case a:
+							close(delivered)
+							return
+						case c:
+							close(exchanged)
+							return
+						}
 					}
 					if len(ids) != 1 || ids[0] != b {
 						t.Errorf("unexpected settlement %v", ids)
@@ -499,18 +506,32 @@ func testRollingReplyExpiry(t *testing.T, buffered bool) {
 					}
 					if err := conn.WriteLines(reply + a); err != nil {
 						t.Error(err)
+						return
 					}
+					// Teardown can still settle a buffered reply. Only another
+					// exchange on this same socket rules out a spurious timeout.
+					if l, err := conn.ReadLine(); err != nil || l != cmd+c {
+						t.Errorf("expected %s%s on original connection, got %q %v", cmd, c, l, err)
+						return
+					}
+					if direct {
+						if _, err := conn.ReadDotBlock(); err != nil {
+							t.Error(err)
+							return
+						}
+					}
+					if err := conn.WriteLines(reply + c); err != nil {
+						t.Error(err)
+					}
+					conn.ReadLine() // keep the socket open until Stop
+					return
 				}
 				if l, err := conn.ReadLine(); err == nil {
 					t.Errorf("refilled after unanswered %s expired: %q", a, l)
 				}
 			}})
 			f.peers.set(sndRowFor(srv, nil))
-			ids := []string{a, b}
-			if !buffered {
-				ids = append(ids, c)
-			}
-			for _, id := range ids {
+			for _, id := range []string{a, b, c} {
 				if err := q.Offer(sndArticle(id, "test.one"), transitItems(id, 1), f.clock.Now()); err != nil {
 					t.Fatal(err)
 				}
@@ -532,11 +553,16 @@ func testRollingReplyExpiry(t *testing.T, buffered bool) {
 					})
 				}()
 				select {
-				case <-delivered:
+				case <-exchanged:
+					select {
+					case <-delivered:
+					default:
+						t.Fatal("third reply settled before buffered reply")
+					}
 				case <-closed:
 					t.Fatal("timed out despite buffered reply")
 				case <-time.After(sndWait):
-					t.Fatal("waiting for buffered reply")
+					t.Fatal("waiting for exchange following buffered reply")
 				}
 				return
 			}
