@@ -53,6 +53,7 @@ type transitPeer struct {
 	mu                 sync.Mutex
 	id                 int64
 	pending            map[string]*transitDelivery
+	wake               chan struct{}
 	first, last        *transitDelivery
 	deferred, released transitRetries
 	usage              TransitLimit
@@ -81,8 +82,16 @@ func (p *transitPeer) enqueue(row *transitDelivery) {
 	p.last = row
 }
 
+func (p *transitPeer) notify() {
+	select {
+	case p.wake <- struct{}{}:
+	default:
+	}
+}
+
 func (p *transitPeer) requeue(row *transitDelivery) {
 	row.owner = nil
+	defer p.notify()
 	switch {
 	case row.released:
 		heap.Push(&p.released, row)
@@ -396,7 +405,7 @@ func (q *TransitMemory) tryOffer(a *models.Article, items []Item, now time.Time)
 		}
 		p := q.peers[it.PeerID]
 		if p == nil {
-			p = &transitPeer{id: it.PeerID, pending: make(map[string]*transitDelivery)}
+			p = &transitPeer{id: it.PeerID, wake: q.wake[it.PeerID], pending: make(map[string]*transitDelivery)}
 		}
 		p.mu.Lock()
 		peers = append(peers, p)
@@ -433,12 +442,7 @@ func (q *TransitMemory) tryOffer(a *models.Article, items []Item, now time.Time)
 		p.enqueue(row)
 		p.usage.Articles++
 		p.usage.Bytes += size
-		if ch := q.wake[it.PeerID]; ch != nil {
-			select {
-			case ch <- struct{}{}:
-			default:
-			}
-		}
+		p.notify()
 	}
 	return nil
 }
@@ -476,6 +480,7 @@ type transitWorker struct {
 	// Only the rolling writer uses these, across successive windows.
 	replyBase  time.Time
 	replyTimer *time.Timer
+	retryTimer *time.Timer
 	replyCheck time.Time
 }
 
@@ -741,6 +746,11 @@ func (q *TransitMemory) ready(peer int64) <-chan struct{} {
 	defer q.mu.Unlock()
 	if q.wake[peer] == nil {
 		q.wake[peer] = make(chan struct{}, 1)
+		if p := q.peers[peer]; p != nil {
+			p.mu.Lock()
+			p.wake = q.wake[peer]
+			p.mu.Unlock()
+		}
 	}
 	return q.wake[peer]
 }

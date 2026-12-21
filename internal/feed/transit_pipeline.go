@@ -109,6 +109,25 @@ func (w *transitWorker) claimNext(peer int64, now time.Time, space int64) (fligh
 	return flight{out: row.outgoing(), attempts: row.item.Attempts}, true
 }
 
+// An underfilled window can miss a shared wake if another worker has
+// less byte credit. Poll only while waiting, sooner for a known retry.
+func (w *transitWorker) retryAlarm(now time.Time, wait time.Duration) <-chan time.Time {
+	p := w.peer
+	p.mu.Lock()
+	for _, h := range [...]transitRetries{p.deferred, p.released} {
+		if len(h) > 0 && h[0].next.After(now) {
+			wait = min(wait, h[0].next.Sub(now))
+		}
+	}
+	p.mu.Unlock()
+	if w.retryTimer == nil {
+		w.retryTimer = time.NewTimer(wait)
+	} else {
+		w.retryTimer.Reset(wait)
+	}
+	return w.retryTimer.C
+}
+
 // A strict peer can reject a lax-only CHECK with an untagged 501.
 func isolateTransitID(id string) bool {
 	return common.LaxMessageID() && laxOnlyMessageID(id)
@@ -305,6 +324,9 @@ func (pf *peerFeed) sendWindow(t *streamTransport, owner batchOwner, first Outgo
 	// Join the reader before deferring unresolved IDs. Only the valid
 	// prefix before a protocol error is attributable to this connection.
 	defer func() {
+		if w.retryTimer != nil {
+			w.retryTimer.Stop()
+		}
 		if err == nil {
 			return
 		}
@@ -327,7 +349,7 @@ func (pf *peerFeed) sendWindow(t *streamTransport, owner batchOwner, first Outgo
 			return errStopping
 		}
 		var wake <-chan struct{}
-		var alarm <-chan time.Time
+		var alarm, poll <-chan time.Time
 		// Reuse a post-write sample only on the immediately following
 		// turn, before any settlement callback or wait can intervene.
 		now := sentAt
@@ -376,12 +398,15 @@ func (pf *peerFeed) sendWindow(t *streamTransport, owner batchOwner, first Outgo
 					continue
 				}
 				wake = ready
+				poll = w.retryAlarm(now, pf.s.cfg.PollInterval)
 			}
 		}
 		var rd *nntp.ResponseData
 		select {
 		case <-alarm:
 			w.replyCheck = time.Time{}
+			continue
+		case <-poll:
 			continue
 		case <-wake:
 			continue

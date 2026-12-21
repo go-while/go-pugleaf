@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"io"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -663,4 +664,87 @@ func TestTransitRollingWriteFailure(t *testing.T) {
 	if tr.demux.GetCheckResponseChan() != tr.demux.GetTakeThisResponseChan() {
 		t.Fatal("mixed replies can overtake one another")
 	}
+}
+
+// Advance just after the writer samples the send time. Its first claim
+// still sees the old clock. No further article or response wakes it.
+type advanceOnSend struct {
+	*sndClock
+	calls atomic.Int32
+}
+
+func (c *advanceOnSend) Now() time.Time {
+	now := c.sndClock.Now()
+	if c.calls.Add(-1) == 0 {
+		c.Advance(time.Second)
+	}
+	return now
+}
+
+func TestTransitRollingDueRetry(t *testing.T) {
+	const a, b = "<a@test.invalid>", "<b@test.invalid>"
+	limit := TransitLimit{32, 1 << 20}
+	q := NewTransitMemory(limit, limit, time.Minute, 100)
+	f := newSndFixture(t, func(cfg *Config) {
+		cfg.Queue, cfg.Articles, cfg.Dial = q, q, nil
+		cfg.Pipeline = TransitPipeline{Checks: 2, Takes: 2, Direct: true, Bytes: 1 << 20}
+		cfg.ReloadInterval = time.Hour
+	})
+	clock := &advanceOnSend{sndClock: f.clock}
+	f.s.cfg.Clock = clock
+	dial := f.s.cfg.Dial
+	f.s.cfg.Dial = func(p *models.Peer) (Transport, error) {
+		tr, err := dial(p)
+		clock.calls.Store(2) // statsConnected and sendTake
+		return tr, err
+	}
+	seen := make(chan struct{})
+	srv := fakeserver.New(t, fakeserver.Options{Handler: func(c *fakeserver.Conn) {
+		if l, e := c.ReadLine(); e != nil || l != "MODE STREAM" {
+			t.Errorf("mode %q %v", l, e)
+			return
+		}
+		if e := c.WriteLines("203 streaming"); e != nil {
+			t.Error(e)
+			return
+		}
+		for _, id := range []string{a, b} {
+			if l, e := c.ReadLine(); e != nil || l != "TAKETHIS "+id {
+				t.Errorf("expected %s, got %q %v", id, l, e)
+				return
+			}
+			if _, e := c.ReadDotBlock(); e != nil {
+				t.Error(e)
+				return
+			}
+		}
+		close(seen)
+		if err := c.WriteLines("239 "+b, "239 "+a); err != nil {
+			t.Error(err)
+		}
+	}})
+	f.peers.set(sndRowFor(srv, nil))
+	now := f.clock.Now()
+	for _, id := range []string{b, a} {
+		if err := q.Offer(sndArticle(id, "test.one"), transitItems(id, 1), now); err != nil {
+			t.Fatal(err)
+		}
+	}
+	other := &transitWorker{q: q}
+	if items, err := other.Claim(1, 1, now, 0); err != nil || len(items) != 1 || items[0].MessageID != b {
+		t.Fatal(items, err)
+	}
+	if err := other.Defer(1, b, "431", now.Add(time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.s.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer f.s.Stop()
+	select {
+	case <-seen:
+	case <-time.After(sndWait):
+		t.Fatal("due retry stuck behind first reply")
+	}
+	testkit.WaitFor(t, sndWait, "both settled", func() bool { n, _ := q.Depth(1); return n == 0 })
 }
