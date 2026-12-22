@@ -7,7 +7,6 @@ import (
 	"time"
 
 	"github.com/go-while/go-pugleaf/internal/models"
-	"github.com/go-while/go-pugleaf/internal/nntp"
 )
 
 // TestTransferNoWorkersFailsRun: a batch that finds no check queue fails the run
@@ -39,19 +38,5 @@ func TestTransferNoWorkersFailsRun(t *testing.T) {
 		}
 	case <-time.After(txIHaveWait):
 		t.Fatal("runTransfer did not finish")
-	}
-}
-
-// TestTransferSkipsBodyMissing: overview-only rows are dropped and booked as skipped.
-func TestTransferSkipsBodyMissing(t *testing.T) {
-	full := &models.Article{MessageID: "<full@tx.invalid>", BodyText: "body"}
-	over := &models.Article{MessageID: "<over@tx.invalid>", Lines: 1, BodyMissing: true}
-	progress := &nntp.NewsgroupTransferProgress{}
-	got := skipBodyMissing([]*models.Article{full, over, nil}, &nntp.CHTTJob{NGTProgress: progress})
-	if len(got) != 2 || got[0] != full || got[1] != nil {
-		t.Fatalf("kept %v, want the full article and the nil entry", got)
-	}
-	if progress.Skipped != 1 {
-		t.Fatalf("skipped = %d, want 1", progress.Skipped)
 	}
 }

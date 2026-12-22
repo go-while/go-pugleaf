@@ -1868,22 +1868,6 @@ func processBatch(ttMode *nntp.TakeThisMode, messageIDs []*string, redisCli *red
 	return job.GetResponseChan(), nil
 } // end func processBatch
 
-// skipBodyMissing drops overview-only rows (models.Article.BodyMissing: no stored body)
-// instead of sending them with a blank body; they are booked as skipped on job.
-func skipBodyMissing(articles []*models.Article, job *nntp.CHTTJob) []*models.Article {
-	kept := articles[:0]
-	for _, a := range articles {
-		if a != nil && a.BodyMissing {
-			if job != nil && job.NGTProgress != nil {
-				job.NGTProgress.Increment(nntp.IncrFLAG_SKIPPED, 1)
-			}
-			continue
-		}
-		kept = append(kept, a)
-	}
-	return kept
-}
-
 // sendArticlesBatchViaTakeThis sends multiple articles via TAKETHIS in streaming mode
 // Sends all TAKETHIS commands and queues ReadRequests for concurrent processing
 func sendArticlesBatchViaTakeThis(conn *nntp.BackendConn, articles []*models.Article, job *nntp.CHTTJob, newsgroup string, redisCli *redis.Client, demuxer *nntp.ResponseDemuxer, readTAKETHISResponsesChan chan *nntp.ReadRequest) (redis_cached uint64, err error) {
@@ -2976,7 +2960,6 @@ func CHTTWorker(db *database.Database, workerID int, conn *nntp.BackendConn, rs 
 				continue
 			}
 			wantedArticles = copyXrefFilter(db, wantedArticles, job)
-			wantedArticles = skipBodyMissing(wantedArticles, job)
 
 			if len(wantedArticles) == 0 {
 				log.Printf("Newsgroup: '%s' | TTworker (%d): No valid wanted articles found in ArticleMap for job #%d", *job.Newsgroup, workerID, job.JobID)
