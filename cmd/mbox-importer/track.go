@@ -19,7 +19,6 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
-	"syscall"
 	"time"
 
 	"github.com/go-while/go-pugleaf/internal/config"
@@ -428,19 +427,6 @@ func trackProcStart(pid int) int64 {
 		return 0
 	}
 	return v
-}
-
-// trackPidAlive reports whether a process with this pid exists (signal 0). It cannot tell a
-// recycled pid apart: only trackProcAlive's identity test can.
-func trackPidAlive(pid int) bool {
-	if pid <= 0 {
-		return false
-	}
-	p, err := os.FindProcess(pid)
-	if err != nil {
-		return false
-	}
-	return p.Signal(syscall.Signal(0)) == nil
 }
 
 // pruneLog deletes the log rows of all but the newest keepRuns runs (0: keep everything).
