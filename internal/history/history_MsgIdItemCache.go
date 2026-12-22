@@ -209,10 +209,17 @@ func (c *MsgIdItemCache) CleanExpiredEntries() int {
 			continue
 		}
 
-		// delete only entries that still map to the checked item
+		// delete only entries that still map to the checked item and are still expired:
+		// a claim made since the check above keeps its item (lock order: shard, then item)
 		s.mu.Lock()
 		for _, e := range expired {
-			if s.m[e.key] == e.item {
+			e.item.Mux.RLock()
+			due := e.item.CachedEntryExpires
+			if e.item.Response == CaseLock || e.item.Response == CaseWrite {
+				due = due.Add(StuckEntryMaxAge)
+			}
+			e.item.Mux.RUnlock()
+			if s.m[e.key] == e.item && now.After(due) {
 				delete(s.m, e.key)
 				evicted++
 				if e.stuck {
