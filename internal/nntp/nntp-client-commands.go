@@ -701,9 +701,14 @@ func (c *BackendConn) XHdr(groupName, field string, start, end int64) (_ []Heade
 	defer c.settleGroup(&err)
 	c.lastUsed = time.Now()
 	log.Printf("XHdr group '%s' field '%s' start=%d end=%d", groupName, field, start, end)
+	// No more rows than numbers asked for, as in XOver.
 	var id uint
+	var maxRows int64 = 1
 	if end > 0 {
 		id, err = c.sendCmd("XHDR %s %d-%d", field, start, end)
+		if end >= start {
+			maxRows = end - start + 1
+		}
 	} else {
 		id, err = c.sendCmd("XHDR %s %d", field, start)
 	}
@@ -727,7 +732,7 @@ func (c *BackendConn) XHdr(groupName, field string, start, end int64) (_ []Heade
 	}
 
 	// Use your existing readMultilineResponse function!
-	lines, err := c.readMultilineResponse("xhdr")
+	lines, err := c.readMultilineResponseMax("xhdr", maxRows)
 	if err != nil {
 		return nil, fmt.Errorf("failed to read XHDR data: %w", err)
 	}
