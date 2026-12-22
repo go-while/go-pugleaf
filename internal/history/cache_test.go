@@ -2,6 +2,8 @@ package history
 
 import (
 	"fmt"
+	"runtime"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -160,6 +162,64 @@ func TestCacheCleanExpiredEntries(t *testing.T) {
 	}
 }
 
+// cacheTestWaitSweepBlockedRLock waits until a goroutine in CleanExpiredEntries is blocked in RWMutex.RLock
+func cacheTestWaitSweepBlockedRLock(t *testing.T) {
+	t.Helper()
+	buf := make([]byte, 1<<20)
+	deadline := time.Now().Add(testWait)
+	for {
+		n := runtime.Stack(buf, true)
+		for _, g := range strings.Split(string(buf[:n]), "\n\n") {
+			if strings.Contains(g, "[sync.RWMutex.RLock") && strings.Contains(g, "(*MsgIdItemCache).CleanExpiredEntries") {
+				return
+			}
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("CleanExpiredEntries never blocked on the item lock")
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
+// TestCacheSweepKeepsClaimAfterCheck: an item claimed after the sweep found it expired,
+// but before the sweep deletes it, must stay cached (one item per message-id while claimed).
+func TestCacheSweepKeepsClaimAfterCheck(t *testing.T) {
+	c := newMsgIdItemCache()
+	id := "<claim-race@t>"
+	item := cacheTestSetState(c, id, CaseDupes, time.Now().Add(-time.Second))
+	s := c.shard(id)
+
+	// hold the item so the sweep stops after its snapshot, before it reads the item state
+	item.Mux.Lock()
+	done := make(chan int, 1)
+	go func() { done <- c.CleanExpiredEntries() }()
+	cacheTestWaitSweepBlockedRLock(t)
+
+	// keep the sweep out of its delete step, let it read the expired state, then claim
+	s.mu.Lock()
+	item.Mux.Unlock()
+	item.Mux.Lock() // the waiting sweep reader goes first
+	item.Response = CaseLock
+	item.CachedEntryExpires = time.Now().Add(TmpCacheTTL)
+	item.Mux.Unlock()
+	s.mu.Unlock()
+
+	select {
+	case n := <-done:
+		if n != 0 {
+			t.Errorf("CleanExpiredEntries evicted %d want 0", n)
+		}
+	case <-time.After(testWait):
+		t.Fatal("CleanExpiredEntries did not return")
+	}
+	if !cacheTestHas(c, id) {
+		t.Fatal("claimed item was evicted")
+	}
+	if c.GetORCreate(id) != item {
+		t.Fatal("GetORCreate returned a new item while the old one is claimed")
+	}
+}
+
 func TestCacheZeroExpiresGetsTTL(t *testing.T) {
 	c := newMsgIdItemCache()
 	item := cacheTestSetState(c, "<zero@t>", CaseDupes, time.Time{})
@@ -267,5 +327,26 @@ func TestCacheStats(t *testing.T) {
 	c.Clear()
 	if _, occupied, items, _, _ = c.DetailedStats(); occupied != 0 || items != 0 {
 		t.Fatalf("after Clear occupied=%d items=%d", occupied, items)
+	}
+}
+
+// TestCacheLockLiveSkipsEvicted: a caller that got an entry from GetORCreate before the sweep
+// evicted it must not claim that detached entry; LockLive hands out the live one instead, so
+// two claims of one message-id always meet on the same item.
+func TestCacheLockLiveSkipsEvicted(t *testing.T) {
+	c := newMsgIdItemCache()
+	id := "<lock-live@t>"
+	old := cacheTestSetState(c, id, CaseDupes, time.Now().Add(-time.Second))
+	if n := c.CleanExpiredEntries(); n != 1 {
+		t.Fatalf("CleanExpiredEntries = %d, want 1", n)
+	}
+	item := c.LockLive(id)
+	item.Response = CaseLock
+	item.Mux.Unlock()
+	if item == old {
+		t.Fatal("LockLive returned the evicted item")
+	}
+	if got := c.GetORCreate(id); got != item {
+		t.Fatal("the claimed item is not the cached one: a second claim would not see it")
 	}
 }
