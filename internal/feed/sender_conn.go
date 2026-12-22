@@ -420,13 +420,19 @@ func failResults(res []Result, idx []int, reason error) {
 
 // readResult pairs the next command of rrChan with the next answer of respChan (the demuxer
 // keeps both in command order) and returns the answer. Both pooled structs are recycled.
+// After errChan an answer the demuxer queued before the connection broke is still paired:
+// the peer acknowledged that article, so it must not come back as deferred.
 func (t *streamTransport) readResult(rrChan chan *nntp.ReadRequest, respChan chan *nntp.ResponseData) (msgID string, code int, line string, err error) {
 	var rr *nntp.ReadRequest
 	select {
 	case rr = <-rrChan:
 	case <-t.errChan:
 		common.SignalErrChan(t.errChan)
-		return "", 0, "", errConnLost
+		select {
+		case rr = <-rrChan:
+		default:
+			return "", 0, "", errConnLost
+		}
 	}
 	if rr == nil || rr.MsgID == nil {
 		return "", 0, "", fmt.Errorf("feed: peer %s: empty read request", t.peerName)
@@ -438,8 +444,12 @@ func (t *streamTransport) readResult(rrChan chan *nntp.ReadRequest, respChan cha
 	case rd = <-respChan:
 	case <-t.errChan:
 		common.SignalErrChan(t.errChan)
-		rr.ClearReadRequest(nil)
-		return msgID, 0, "", errConnLost
+		select {
+		case rd = <-respChan:
+		default:
+			rr.ClearReadRequest(nil)
+			return msgID, 0, "", errConnLost
+		}
 	}
 	return t.pairResult(rr, rd)
 }

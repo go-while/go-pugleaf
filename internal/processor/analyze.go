@@ -1234,14 +1234,14 @@ func printAnalysisResults(analysis *GroupAnalysis, exportFormat string, outDir s
 	if analysis.CountsFromCache {
 		fmt.Printf("Group Size (cached): %s articles (cached range %d - %d)\n", formatNumberWithCommas(analysis.TotalArticles), analysis.FirstArticle, analysis.LastArticle)
 	} else {
-		fmt.Printf("Group Size: %s articles (range %d - %d)\n", formatNumberWithCommas(analysis.TotalArticles), analysis.FirstArticle, analysis.LastArticle)
+		fmt.Printf("Group Size (server estimate): %s articles (range %d - %d)\n", formatNumberWithCommas(analysis.TotalArticles), analysis.FirstArticle, analysis.LastArticle)
 	}
 	fmt.Printf("Analyzed Articles: %s\n", formatNumberWithCommas(analysis.CachedArticles))
 
 	// Show warning if analysis was limited
 	if analysis.CachedArticles < analysis.TotalArticles {
 		missing := analysis.TotalArticles - analysis.CachedArticles
-		fmt.Printf("⚠ Analysis processed %s of %s articles (%s missing/unavailable)\n",
+		fmt.Printf("⚠ Analysis processed %s of an estimated %s articles (%s missing/unavailable)\n",
 			formatNumberWithCommas(analysis.CachedArticles),
 			formatNumberWithCommas(analysis.TotalArticles),
 			formatNumberWithCommas(missing))

@@ -110,7 +110,8 @@ func (proc *Processor) processArticle(article *models.Article, legacyNewsgroup s
 	if !bulkmode && !transit { // rslight legacy importer runs in bulkmode! so we skip history checks here!!!
 
 		// claim the message-id first, then check history: only one goroutine can hold the claim
-		msgIdItem.Mux.Lock()
+		// (LockLive: never an entry the cache sweep dropped meanwhile)
+		msgIdItem = history.MsgIdCache.LockLive(article.MessageID)
 		switch msgIdItem.Response {
 		case history.CaseLock, history.CaseWrite:
 			// being processed by another goroutine: the sender may retry later (INT-2)
