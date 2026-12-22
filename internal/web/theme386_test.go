@@ -23,6 +23,13 @@ func TestTheme386(t *testing.T) {
 	if !strings.Contains(string(js), "pref !== '386'") {
 		t.Error("theme-init.js does not accept the stored theme '386': it falls back to auto")
 	}
+	cycle, err := EmbeddedStaticFS.ReadFile("static/js/pugleaf.js")
+	if err != nil {
+		t.Fatalf("read pugleaf.js: %v", err)
+	}
+	if !strings.Contains(string(cycle), "var THEMES = ['auto', 'light', 'dark', '386'];") {
+		t.Error("pugleaf.js: the theme button does not cycle through '386'")
+	}
 
 	_, admin := w0NewUser(t, true)
 	for _, page := range []w0Req{{Path: "/"}, {Path: "/admin?tab=users", Cookies: []*http.Cookie{admin}}} {

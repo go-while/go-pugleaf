@@ -164,3 +164,6 @@ html[data-pl-theme="386"] :is(.pl-spam, .pl-art-spam-badge) { color: #840000; }
     html[data-pl-theme="386"] :is(.pl-brand span, .pl-page-head h1)::after { animation: none; }
     html[data-pl-theme="386"] :is(.pl-btn, .pl-pager a):active { transform: none; }
 }
+
+/* A hovered subject on the selected row keeps the row's yellow: the accent would be blue on blue. */
+html[data-pl-theme="386"] .pl-row.is-selected a.pl-subject:hover { color: var(--pl-selected-text); }
