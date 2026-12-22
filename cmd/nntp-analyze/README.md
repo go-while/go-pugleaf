@@ -140,7 +140,7 @@ Each range shows the count and the percentage of all analyzed articles.
 === Analysis Results ===
 Group: alt.binaries.movies
 Provider: news.example.com
-Group Size: 15,432 articles (range 1001 - 16432)
+Group Size (server estimate): 15,432 articles (range 1001 - 16432)
 Analyzed Articles: 15,432
 Total Bytes: 2.3 GB
 Date Range: 2024-01-15 to 2024-12-28
