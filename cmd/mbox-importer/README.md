@@ -777,7 +777,7 @@ mbox-importer -data /path/to/data -drop-empty-groups empty-groups.txt
 - `-dry-run` opens the main and group databases read-only and only lists (`would delete
   group=…`, `would remove the files of group=…`).
 - One summary line: `[MBOX-IMPORT] drop-empty-groups done: listed=… empty=… deleted=…
-  file-only=… files-removed=… skipped=… check-errors=… file-errors=… dry-run=…`. Exit code 0
+  file-only=… file-only-removed=… skipped=… check-errors=… file-errors=… dry-run=…`. Exit code 0
   (skipped groups included), 1 when the list or a database could not be read, a group's check
   or a chunk's delete failed, a file could not be removed, or an import run is unfinished.
 - `-data` must be given explicitly (exit 2 otherwise), and a `-data` without
