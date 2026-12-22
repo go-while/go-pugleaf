@@ -240,6 +240,7 @@ func ihaveJob(db *database.Database, workerID int, conn *nntp.BackendConn, rs *R
 		return false, err
 	}
 	articles = copyXrefFilter(db, articles, job)
+	articles = skipBodyMissing(articles, job)
 	if len(articles) == 0 {
 		log.Printf("Newsgroup: '%s' | IHaveWorker (%d): no articles found for job #%d", newsgroup, workerID, job.JobID)
 		return false, nil
