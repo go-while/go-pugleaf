@@ -330,23 +330,75 @@ func TestCacheStats(t *testing.T) {
 	}
 }
 
-// TestCacheLockLiveSkipsEvicted: a caller that got an entry from GetORCreate before the sweep
-// evicted it must not claim that detached entry; LockLive hands out the live one instead, so
+// TestCacheLockLiveSkipsEvicted: LockLive got the entry from GetORCreate and waits for its
+// Mux while the sweep evicts it; it must not return that detached entry but the live one, so
 // two claims of one message-id always meet on the same item.
 func TestCacheLockLiveSkipsEvicted(t *testing.T) {
 	c := newMsgIdItemCache()
 	id := "<lock-live@t>"
-	old := cacheTestSetState(c, id, CaseDupes, time.Now().Add(-time.Second))
+	old := c.GetORCreate(id)
+	s := c.shard(id)
+
+	old.Mux.Lock() // LockLive will block on this after GetORCreate handed out old
+	got := make(chan *MessageIdItem, 1)
+	go func() {
+		item := c.LockLive(id)
+		item.Mux.Unlock()
+		got <- item
+	}()
+	cacheTestWaitBlocked(t, "[sync.RWMutex.Lock", "(*MsgIdItemCache).LockLive")
+
+	// what the sweep does to an expired entry: drop it and mark it, under both locks
+	s.mu.Lock()
+	delete(s.m, id)
+	old.evicted = true
+	s.mu.Unlock()
+	old.Mux.Unlock()
+
+	var item *MessageIdItem
+	select {
+	case item = <-got:
+	case <-time.After(testWait):
+		t.Fatal("LockLive did not return")
+	}
+	if item == old {
+		t.Fatal("LockLive returned the evicted item: a claim on it is invisible to other peers")
+	}
+	if c.GetORCreate(id) != item {
+		t.Fatal("the item LockLive returned is not the cached one")
+	}
+}
+
+// TestCacheSweepMarksEvicted: the sweep marks what it drops, so a holder of the old pointer
+// can tell.
+func TestCacheSweepMarksEvicted(t *testing.T) {
+	c := newMsgIdItemCache()
+	old := cacheTestSetState(c, "<marked@t>", CaseDupes, time.Now().Add(-time.Second))
 	if n := c.CleanExpiredEntries(); n != 1 {
 		t.Fatalf("CleanExpiredEntries = %d, want 1", n)
 	}
-	item := c.LockLive(id)
-	item.Response = CaseLock
-	item.Mux.Unlock()
-	if item == old {
-		t.Fatal("LockLive returned the evicted item")
+	old.Mux.RLock()
+	defer old.Mux.RUnlock()
+	if !old.evicted {
+		t.Fatal("the sweep did not mark the evicted item")
 	}
-	if got := c.GetORCreate(id); got != item {
-		t.Fatal("the claimed item is not the cached one: a second claim would not see it")
+}
+
+// cacheTestWaitBlocked waits until a goroutine whose stack holds fn is blocked in state
+func cacheTestWaitBlocked(t *testing.T, state, fn string) {
+	t.Helper()
+	buf := make([]byte, 1<<20)
+	deadline := time.Now().Add(testWait)
+	for {
+		n := runtime.Stack(buf, true)
+		for _, g := range strings.Split(string(buf[:n]), "\n\n") {
+			if strings.Contains(g, state) && strings.Contains(g, fn) {
+				return
+			}
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("no goroutine in %s blocked in %s", fn, state)
+		}
+		time.Sleep(time.Millisecond)
 	}
 }
