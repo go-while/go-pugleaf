@@ -21,7 +21,6 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
 )
 
@@ -286,7 +285,7 @@ func unpackDisc(image, dir, sevenZip string, stop <-chan struct{}) error {
 	cmd := exec.Command(prog, "x", "-y", "-bd", "-bso0", "-bsp0", "-o"+dir, "--", image)
 	cmd.Stdout = io.Discard
 	cmd.Stderr = stderr
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	setProcessGroup(cmd)
 	cmd.WaitDelay = 10 * time.Second // Wait must not hang on children keeping the pipes open
 	if err := cmd.Start(); err != nil {
 		return fmt.Errorf("7z: %w", err)
@@ -468,12 +467,12 @@ func (s *sevenZipErrors) detail() string {
 }
 
 // killGroup kills the process group of a started command (so its children go too), or the
-// process alone when the group cannot be signalled.
+// process alone when the group cannot be signalled (always on Windows: disc_windows.go).
 func killGroup(cmd *exec.Cmd) {
 	if cmd.Process == nil {
 		return
 	}
-	if err := syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL); err == nil {
+	if err := killProcessGroup(cmd); err == nil {
 		return
 	}
 	if err := cmd.Process.Kill(); err != nil && !errors.Is(err, os.ErrProcessDone) {
