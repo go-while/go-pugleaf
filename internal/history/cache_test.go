@@ -346,7 +346,7 @@ func TestCacheLockLiveSkipsEvicted(t *testing.T) {
 		item.Mux.Unlock()
 		got <- item
 	}()
-	cacheTestWaitBlocked(t, "[sync.RWMutex.Lock", "(*MsgIdItemCache).LockLive")
+	cacheTestWaitBlocked(t, "[sync.", "(*MsgIdItemCache).LockLive") // RWMutex.Lock waits as [sync.Mutex.Lock]
 
 	// what the sweep does to an expired entry: drop it and mark it, under both locks
 	s.mu.Lock()
