@@ -2198,12 +2198,12 @@ forever:
 			}
 
 			returnSignals[workerID] = returnSignal
-			// assign checkQueue by openConns counter
-			// so restarted workers get same channels to read from
+			// the worker reads the queues of its slot, so a worker started again after a
+			// failed connect serves the queue that has no reader (not the loop index)
 			if usingIHave() {
-				go IHaveWorker(db, workerID, conn, returnSignal)
+				go IHaveWorker(db, slotID, conn, returnSignal)
 			} else {
-				go CHTTWorker(db, workerID, conn, returnSignal)
+				go CHTTWorker(db, slotID, conn, returnSignal)
 			}
 			newConns++
 		}
