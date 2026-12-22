@@ -329,3 +329,24 @@ func TestCacheStats(t *testing.T) {
 		t.Fatalf("after Clear occupied=%d items=%d", occupied, items)
 	}
 }
+
+// TestCacheLockLiveSkipsEvicted: a caller that got an entry from GetORCreate before the sweep
+// evicted it must not claim that detached entry; LockLive hands out the live one instead, so
+// two claims of one message-id always meet on the same item.
+func TestCacheLockLiveSkipsEvicted(t *testing.T) {
+	c := newMsgIdItemCache()
+	id := "<lock-live@t>"
+	old := cacheTestSetState(c, id, CaseDupes, time.Now().Add(-time.Second))
+	if n := c.CleanExpiredEntries(); n != 1 {
+		t.Fatalf("CleanExpiredEntries = %d, want 1", n)
+	}
+	item := c.LockLive(id)
+	item.Response = CaseLock
+	item.Mux.Unlock()
+	if item == old {
+		t.Fatal("LockLive returned the evicted item")
+	}
+	if got := c.GetORCreate(id); got != item {
+		t.Fatal("the claimed item is not the cached one: a second claim would not see it")
+	}
+}

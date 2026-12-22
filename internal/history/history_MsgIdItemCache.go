@@ -91,6 +91,20 @@ func (c *MsgIdItemCache) GetORCreate(messageId string) *MessageIdItem {
 	return item
 }
 
+// LockLive returns the cache entry of messageId with its Mux held. It never returns an entry
+// the sweep has evicted since GetORCreate handed it out: a claim on such an entry would not be
+// seen by the next GetORCreate of the same message-id. The caller unlocks Mux.
+func (c *MsgIdItemCache) LockLive(messageId string) *MessageIdItem {
+	for {
+		item := c.GetORCreate(messageId)
+		item.Mux.Lock()
+		if !item.evicted {
+			return item
+		}
+		item.Mux.Unlock()
+	}
+}
+
 // Stats returns cache statistics for monitoring and debugging.
 // buckets = number of shards, items = total items, maxChainLength = item count of the largest shard
 func (c *MsgIdItemCache) Stats() (buckets, items, maxChainLength int) {
@@ -151,8 +165,8 @@ type msgIdCacheEntry struct {
 // CleanExpiredEntries evicts expired entries and returns the number of evicted entries.
 // Terminal/unset states are evicted once CachedEntryExpires has passed;
 // in-progress states (CaseLock, CaseWrite) only after CachedEntryExpires + StuckEntryMaxAge.
-// Eviction only removes the map entry: evicted items are never modified,
-// other goroutines may still hold them.
+// Eviction removes the map entry and marks the item evicted under its Mux; other goroutines
+// may still hold the item, and LockLive never hands one out for a claim.
 func (c *MsgIdItemCache) CleanExpiredEntries() int {
 	start := time.Now()
 	evicted := 0
@@ -213,19 +227,20 @@ func (c *MsgIdItemCache) CleanExpiredEntries() int {
 		// a claim made since the check above keeps its item (lock order: shard, then item)
 		s.mu.Lock()
 		for _, e := range expired {
-			e.item.Mux.RLock()
+			e.item.Mux.Lock()
 			due := e.item.CachedEntryExpires
 			if e.item.Response == CaseLock || e.item.Response == CaseWrite {
 				due = due.Add(StuckEntryMaxAge)
 			}
-			e.item.Mux.RUnlock()
 			if s.m[e.key] == e.item && now.After(due) {
 				delete(s.m, e.key)
+				e.item.evicted = true
 				evicted++
 				if e.stuck {
 					stuck++
 				}
 			}
+			e.item.Mux.Unlock()
 		}
 		s.mu.Unlock()
 	}
