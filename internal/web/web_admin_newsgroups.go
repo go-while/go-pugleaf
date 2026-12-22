@@ -576,9 +576,9 @@ func (s *WebServer) handleBulkNewsgroupAction(c *Context, activeStatus bool, act
 	c.Redirect(http.StatusSeeOther, buildNewsgroupAdminRedirectURL(c))
 }
 
-// adminBulkSettingsMaxNames bounds the selection of one bulk settings POST. A page of the
-// newsgroups tab lists 50 groups, so the admin form never comes near it.
-const adminBulkSettingsMaxNames = 1000
+// adminBulkSettingsMaxNames bounds the selection of one bulk settings POST: the largest page
+// of the newsgroups tab (adminNewsgroupPageSizes), so "Select All" on any page fits.
+const adminBulkSettingsMaxNames = 5000
 
 // adminBulkSelectedNames trims the selected newsgroup names and drops empty ones and
 // duplicates, keeping the order of their first appearance.
