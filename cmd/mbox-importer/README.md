@@ -932,7 +932,8 @@ image behind it. Mount the next image somewhere else (or `-reimport` it), or the
 "already imported"; a per-image mount point such as `/mnt/nn-1992-16` keeps the rows apart and
 readable in `-status`.
 
-**7z runs in its own process group.** Ctrl-C therefore does not reach it directly: the importer
+**7z runs in its own process group** (not on Windows: there the importer kills 7z alone, not
+processes 7z started). Ctrl-C therefore does not reach it directly: the importer
 kills it (and its children), removes the unpack directory and ends the input as stopped, exit code
 130. A process that is killed outright (`SIGKILL`, a crash, a power cut) cannot clean up, so a
 `mbox-importer-disc-*` tree is left under `-tmpdir`: no later run removes it, delete it by hand.
