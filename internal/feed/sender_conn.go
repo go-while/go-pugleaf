@@ -91,11 +91,12 @@ type Dialer func(p *models.Peer) (Transport, error)
 
 // DialOptions are the knobs of DialPeer.
 type DialOptions struct {
-	Identity       string        // our Path identity
-	ConnectTimeout time.Duration // whole setup through MODE STREAM
-	ReadTimeout    time.Duration // 0: the client default, < 0: none
-	WriteTimeout   time.Duration // 0: the client default, < 0: none
-	Batch          int           // the in-flight bound of one streaming batch
+	Identity        string        // our Path identity
+	ConnectTimeout  time.Duration // whole setup through MODE STREAM
+	ReadTimeout     time.Duration // 0: the client default, < 0: none
+	WriteTimeout    time.Duration // 0: the client default, < 0: none
+	Batch           int           // the in-flight bound of one streaming batch
+	SendBufferBytes int           // optional TCP send buffer request per connection
 }
 
 // DialPeer connects to a peer's out_host/out_port with its TLS and AUTHINFO settings and
@@ -121,13 +122,14 @@ func dialPeer(ctx context.Context, p *models.Peer, o DialOptions) (Transport, er
 		batch = DefaultBatch
 	}
 	conn := nntp.NewConn(&nntp.BackendConfig{
-		Host:         p.OutHost,
-		Port:         port,
-		SSL:          p.OutTLS,
-		Username:     p.OutUsername,
-		Password:     p.OutPassword,
-		ReadTimeout:  o.ReadTimeout,
-		WriteTimeout: o.WriteTimeout,
+		Host:            p.OutHost,
+		Port:            port,
+		SSL:             p.OutTLS,
+		Username:        p.OutUsername,
+		Password:        p.OutPassword,
+		ReadTimeout:     o.ReadTimeout,
+		WriteTimeout:    o.WriteTimeout,
+		SendBufferBytes: o.SendBufferBytes,
 		// The sender has its own backoff: never sleep inside Connect (it would hold up Stop).
 		AuthFailureBackoff: -1,
 		ConnectTimeout:     o.ConnectTimeout,

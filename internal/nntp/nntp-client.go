@@ -147,6 +147,21 @@ type BackendConn struct {
 	sock    net.Conn
 }
 
+// Set the buffer once per dial. The kernel may cap or round the request.
+func setTCPWriteBuffer(conn net.Conn, size int) error {
+	if size < 1 || size > 1<<31-1 {
+		return fmt.Errorf("invalid size %d", size)
+	}
+	if secure, ok := conn.(*tls.Conn); ok {
+		conn = secure.NetConn()
+	}
+	tcp, ok := conn.(*net.TCPConn)
+	if !ok {
+		return fmt.Errorf("expected a TCP connection, got %T", conn)
+	}
+	return tcp.SetWriteBuffer(size)
+}
+
 // setSock remembers the dialed socket for CloseNow.
 func (c *BackendConn) setSock(s net.Conn) {
 	c.sockMux.Lock()
@@ -204,6 +219,9 @@ type BackendConfig struct {
 	ReadTimeout time.Duration
 	// WriteTimeout is the idle timeout per Write after connect; 0 = DefaultClientWriteTimeout, <0 = none.
 	WriteTimeout time.Duration
+	// SendBufferBytes requests SO_SNDBUF on the outgoing TCP socket. Zero
+	// leaves the OS policy in effect, including tuning for high latency links.
+	SendBufferBytes int
 	// ArticleTimeout bounds one ARTICLE exchange in total (ReadTimeout only bounds each Read);
 	// 0 = derived (ArticleDeadline), <0 = none.
 	ArticleTimeout time.Duration
@@ -520,6 +538,12 @@ func (c *BackendConn) ConnectContext(ctx context.Context) error {
 
 	// Until the connection is ready, every Read/Write (greeting, AUTHINFO) is
 	// bounded by ConnectTimeout; the idle timeouts are set at the end.
+	if size := c.Backend.SendBufferBytes; size != 0 {
+		if err := setTCPWriteBuffer(conn, size); err != nil {
+			_ = conn.Close()
+			return fmt.Errorf("NNTP send buffer: %w", err)
+		}
+	}
 	c.setSock(conn) // for CloseNow, which must not wait for c.mux
 	if err := ctx.Err(); err != nil {
 		// cancelled while dialing: a watcher that ran before setSock closed nothing

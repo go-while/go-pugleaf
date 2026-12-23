@@ -32,6 +32,7 @@ func (o *transitOptions) flags() {
 	flag.IntVar(&o.pipeline.Takes, "transit-takethis-window", 0, fmt.Sprintf("rolling TAKETHIS slots per streaming connection (1..%d, 0 keeps batch delivery)", feed.MaxTransitWindow))
 	flag.IntVar(&o.pipeline.Checks, "transit-check-window", 500, fmt.Sprintf("CHECK slots per rolling connection, including wanted articles waiting to send (1..%d)", feed.MaxTransitWindow))
 	flag.Int64Var(&o.pipeline.Bytes, "transit-window-bytes", 8<<20, "estimated article bytes per rolling connection across both stages")
+	flag.IntVar(&o.pipeline.SendBufferBytes, "transit-send-buffer", 0, "requested TCP send buffer bytes per rolling feed socket (0 keeps OS autotuning, requires -transit-takethis-window)")
 	flag.BoolVar(&o.pipeline.Direct, "transit-direct", false, "skip CHECK on rolling connections, requires -transit-takethis-window")
 	flag.DurationVar(&o.drain, "transit-drain", 30*time.Second, "time to drain outstanding peer deliveries on shutdown")
 }

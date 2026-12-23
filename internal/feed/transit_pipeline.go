@@ -15,12 +15,19 @@ const MaxTransitWindow = 1 << 17
 // TransitPipeline controls one rolling MODE STREAM connection. Zero Takes
 // retains the batch sender. Checks includes wanted articles awaiting a slot.
 type TransitPipeline struct {
-	Checks, Takes int
-	Bytes         int64
-	Direct        bool
+	Checks, Takes   int
+	Bytes           int64
+	Direct          bool
+	SendBufferBytes int // SO_SNDBUF request, independent of the application window
 }
 
 func (p TransitPipeline) Validate() error {
+	if p.SendBufferBytes < 0 || p.SendBufferBytes > 1<<31-1 {
+		return fmt.Errorf("transit send buffer must fit a non-negative signed 32-bit socket option")
+	}
+	if p.SendBufferBytes != 0 && p.Takes == 0 {
+		return fmt.Errorf("-transit-send-buffer requires -transit-takethis-window")
+	}
 	if p.Takes == 0 && !p.Direct {
 		return nil
 	}

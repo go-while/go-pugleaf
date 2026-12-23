@@ -5,7 +5,10 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"net"
+	"os"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/go-while/go-pugleaf/internal/models"
@@ -110,17 +113,29 @@ func (r transitReader) Read(p []byte) (int, error) {
 	if !r.c.drainingReply {
 		r.c.UpdateDeadlines()
 	}
+	if b := r.c.pipeBody; b != nil {
+		if tcp, ok := r.c.conn.(*net.TCPConn); ok {
+			return b.PipeRead(tcp, p)
+		}
+	}
 	return r.c.conn.Read(p)
 }
 
 // Called only on a fresh connection, including immediately after STARTTLS.
+var readerSize = map[string]int{"4": 4097, "8": 8192, "16": 16384}[os.Getenv("PUG_READER")]
+var carryBytes atomic.Int64
+
 func (c *ClientConnection) setupTransitReader() {
 	if c.server != nil && c.server.PureTransit {
 		c.transitTail, c.transitOffset, c.transitErr = nil, 0, nil
 		// ReadWireBatch can fill article storage directly when at least
 		// one reader buffer fits. Keep the staging area small so more of
 		// the bytes near each chunk boundary can bypass it.
-		c.textConn.R = bufio.NewReaderSize(transitReader{c}, 16<<10)
+		size := readerSize
+		if size == 0 {
+			size = 16 << 10
+		}
+		c.textConn.R = bufio.NewReaderSize(transitReader{c}, size)
 	}
 }
 
@@ -183,10 +198,10 @@ func (c *ClientConnection) readCommandLine() (string, error) {
 // dot-stuffing and splits it at the first empty line into head and body lines.
 // Every byte including CRLF counts against maxBytes (<= 0: DefaultMaxArticleBytes)
 // except the terminator and the stuffing dots this function strips, so the limit
-// matches WireArticleSize for CRLF input. Bare LF consumes one less byte per
-// line than normalized group policy counts. maxArticleDrainBytes includes
-// stuffing and the terminator. Header and article line caps apply separately.
-// An article over either bound is read up to
+// measures the article as it is stored and fed on (common.WireArticleSize), the same
+// octets as a peer's in_max_size and a group's max_art_size (plan e2e-gap-tests,
+// item (c)); maxArticleDrainBytes keeps counting the raw wire volume. 1024 head lines
+// and 16384 lines are a secondary bound. An article over either bound is read up to
 // its terminator and discarded (ErrArticleTooLarge, the connection stays usable);
 // past maxArticleDrainBytes(maxBytes) it stops at once with ErrArticleDrainLimit.
 // The read deadline is refreshed before every line, so a slow but steady upload is
@@ -242,11 +257,16 @@ func (c *ClientConnection) readBlock(maxBytes int64, wire **models.TransitBody) 
 			}
 			if c.conn != nil && len(c.transitTail) == 0 && c.transitErr == nil {
 				budget := min(maxBytes-(total-stuffing), drainLimit-total)
+				c.pipeBody = packed
 				used, lines, dots, rest, e := packed.ReadWireBatch(r, budget, maxLines-lineCount)
+				c.pipeBody = nil
 				// Includes incomplete lines, the terminator and pipelined
 				// commands. They must survive both appends and recycling.
 				if len(rest) > cap(c.transitTail) {
 					c.transitTail = make([]byte, 0, len(rest))
+				}
+				if len(rest) > 0 {
+					carryBytes.Add(int64(len(rest)))
 				}
 				c.transitTail = append(c.transitTail[:0], rest...)
 				c.transitErr = e
@@ -315,7 +335,7 @@ func (c *ClientConnection) readBlock(maxBytes int64, wire **models.TransitBody) 
 		}
 		if wire != nil && !inHeaders {
 			if packed == nil {
-				packed = models.NewTransitBody(min(c.transitHint, int(min(maxBytes, 1<<20))))
+				packed = models.NewSpanBody(min(c.transitHint, int(min(maxBytes, 1<<20))))
 			}
 			packed.AppendWireLine(raw)
 		} else {

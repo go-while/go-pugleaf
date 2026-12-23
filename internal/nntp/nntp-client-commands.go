@@ -2119,6 +2119,17 @@ func (dc *deadlineConn) writeTransit(tcp *net.TCPConn, head []byte, headers []st
 		head = append(head, CRLF...)
 	}
 	head = append(head, CRLF...)
+	if fd, segments, ok := body.PipeSpan(); ok {
+		n, err := emitSpan(tcp, head, body, fd, segments)
+		if dc.ctr != nil {
+			dc.count(&dc.ctr.txRaw, &dc.ctr.txWire, n)
+		}
+		if err == nil && n != len(head)+body.Size()+len(transitTerminator) {
+			err = io.ErrShortWrite
+		}
+		return n, err
+	}
+
 	vec := append(dc.writeVec[:0], head)
 	vec = body.AppendBuffers(vec)
 	vec = append(vec, transitTerminator)

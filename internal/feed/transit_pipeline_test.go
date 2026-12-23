@@ -305,6 +305,18 @@ func TestTransitRollingLimits(t *testing.T) {
 	}
 }
 
+func TestTransitSendBuffer(t *testing.T) {
+	for _, p := range []TransitPipeline{{SendBufferBytes: -1}, {SendBufferBytes: 1}} {
+		if p.Validate() == nil {
+			t.Fatalf("accepted invalid buffer settings %+v", p)
+		}
+	}
+	p := TransitPipeline{Checks: 1, Takes: 1, Bytes: 1, SendBufferBytes: 128 << 10}
+	if err := p.Validate(); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestTransitRollingDepth(t *testing.T) {
 	q := &TransitMemory{total: TransitLimit{100000, 1 << 30}, perPeer: TransitLimit{65536, 1 << 30}}
 	p := TransitPipeline{Checks: 131072, Takes: 500, Bytes: 1 << 30}

@@ -238,11 +238,12 @@ func NewSender(cfg Config) (*Sender, error) {
 	}
 	if s.cfg.Dial == nil {
 		opts := DialOptions{
-			Identity:       cfg.Hostname,
-			ConnectTimeout: cfg.ConnectTimeout,
-			ReadTimeout:    cfg.ReadTimeout,
-			WriteTimeout:   cfg.WriteTimeout,
-			Batch:          max(cfg.Batch, depth),
+			Identity:        cfg.Hostname,
+			ConnectTimeout:  cfg.ConnectTimeout,
+			ReadTimeout:     cfg.ReadTimeout,
+			WriteTimeout:    cfg.WriteTimeout,
+			Batch:           max(cfg.Batch, depth),
+			SendBufferBytes: cfg.Pipeline.SendBufferBytes,
 		}
 		s.cfg.Dial = func(p *models.Peer) (Transport, error) {
 			s.mu.Lock()

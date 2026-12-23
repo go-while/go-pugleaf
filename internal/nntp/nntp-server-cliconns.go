@@ -36,6 +36,7 @@ type ClientConnection struct {
 
 	// Hint only. Each body owns its buffer until all senders let it go.
 	transitHint   int
+	pipeBody      *models.TransitBody
 	transitTail   []byte // unread suffix of a direct read, at most one body chunk
 	transitOffset int
 	transitErr    error
