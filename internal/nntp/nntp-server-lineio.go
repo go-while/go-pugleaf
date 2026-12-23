@@ -115,6 +115,9 @@ func (r transitReader) Read(p []byte) (int, error) {
 	}
 	if b := r.c.pipeBody; b != nil {
 		if tcp, ok := r.c.conn.(*net.TCPConn); ok {
+			if ohMeasure {
+				defer ohRecord(ohPipe, time.Now())
+			}
 			return b.PipeRead(tcp, p)
 		}
 	}
@@ -128,6 +131,23 @@ var carryBytes atomic.Int64
 func (c *ClientConnection) setupTransitReader() {
 	if c.server != nil && c.server.PureTransit {
 		c.transitTail, c.transitOffset, c.transitErr = nil, 0, nil
+		if tcp, ok := c.conn.(*net.TCPConn); ok {
+			mode := os.Getenv("OH_OPT")
+			n := 0
+			switch {
+			case strings.Contains(mode, "d"):
+				n = 128 << 10
+			case strings.Contains(mode, "n"):
+				n = 512 << 10
+			case strings.Contains(mode, "o"):
+				n = 2 << 20
+			}
+			if n > 0 {
+				if err := tcp.SetReadBuffer(n); err != nil {
+					panic(err)
+				}
+			}
+		}
 		// ReadWireBatch can fill article storage directly when at least
 		// one reader buffer fits. Keep the staging area small so more of
 		// the bytes near each chunk boundary can bypass it.
@@ -149,13 +169,22 @@ func readBoundedCommand(r *bufio.Reader) ([]byte, error) {
 	for {
 		n := min(r.Buffered(), commandLineHardLimit-len(prefix))
 		if n == 0 {
-			n = 1
+			if _, err := r.Peek(1); err != nil {
+				return nil, err
+			}
+			n = min(r.Buffered(), commandLineHardLimit-len(prefix))
 		}
 		data, err := r.Peek(n)
 		if err != nil {
 			return nil, err
 		}
 		i := bytes.IndexByte(data, '\n')
+		if i >= 0 && len(prefix) == 0 {
+			// The slice is valid until the next reader call. Materialize
+			// the command string in readCommandLine before then.
+			raw, e := r.ReadSlice('\n')
+			return raw, e
+		}
 		if i >= 0 {
 			data = data[:i+1]
 		}
@@ -213,6 +242,9 @@ func (c *ClientConnection) readArticleBlock(maxBytes int64) (headLines, bodyLine
 // A pure relay retains normalized wire chunks and uses the fetcher's
 // ARTICLE line limit. Other paths keep the lower cap on separate line strings.
 func (c *ClientConnection) readBlock(maxBytes int64, wire **models.TransitBody) (headLines, bodyLines []string, err error) {
+	if ohMeasure {
+		defer ohRecord(ohBlock, time.Now())
+	}
 	const maxHead = 1024
 	maxLines := 16384
 	if c.server == nil || !c.server.PureTransit {

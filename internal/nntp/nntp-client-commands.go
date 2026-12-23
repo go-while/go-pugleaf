@@ -1918,8 +1918,18 @@ func (c *BackendConn) SendTakeThisArticleStreaming(article *models.Article, nntp
 		log.Printf("[NNTP-CLIENT] Newsgroup: '%s' | skip TAKETHIS: %v", newsgroup, err)
 		return 0, 0, err, true
 	}
-	// Send TAKETHIS command
-	cmdID, err = c.sendCmd("TAKETHIS %s", article.MessageID)
+	// Experimental single writev for validated, bare TCP relay traffic.
+	var stream *net.TCPConn
+	if combined && article.TransitBody != nil && c.dconn != nil && c.TextConn.W.Buffered() == 0 &&
+		len("TAKETHIS ")+len(article.MessageID) <= maxClientCommandLine && !strings.ContainsAny(article.MessageID, "\r\n\x00") {
+		stream, _ = c.dconn.Conn.(*net.TCPConn)
+	}
+	if stream != nil {
+		cmdID = c.TextConn.Next()
+		c.TextConn.StartRequest(cmdID)
+	} else {
+		cmdID, err = c.sendCmd("TAKETHIS %s", article.MessageID)
+	}
 	if errors.Is(err, ErrInvalidCommandArg) {
 		return 0, 0, err, true // refused before writing: the connection is healthy
 	}
@@ -1931,7 +1941,17 @@ func (c *BackendConn) SendTakeThisArticleStreaming(article *models.Article, nntp
 	// Cmd flushed the command and the caller holds the connection lock
 	// through the transfer. Reuse its writer for the body.
 	writer := c.TextConn.W
-	tx, err := c.writeFeedTransfer(headers, article)
+	var tx int
+	if stream != nil {
+		prefix := append(writer.AvailableBuffer(), "TAKETHIS "...)
+		prefix = append(prefix, article.MessageID...)
+		prefix = append(prefix, '\r', '\n')
+		tx, err = c.dconn.writeTransit(stream, prefix, headers, article.TransitBody)
+		c.TextConn.EndRequest(cmdID)
+		tx = max(tx-len(prefix), 0)
+	} else {
+		tx, err = c.writeFeedTransfer(headers, article)
+	}
 	txBytes += tx
 	if err != nil {
 		c.ForceCloseConn()

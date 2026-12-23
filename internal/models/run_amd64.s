@@ -1,0 +1,268 @@
+#include "textflag.h"
+
+// Validate the prefix of 128-byte payload lines with optional extra
+// escape bytes. Stop before any line needing ordinary dot or CR handling.
+TEXT ·runBW(SB),NOSPLIT,$0-56
+ MOVQ p_base+0(FP), SI
+ MOVQ p_len+8(FP), DX
+ MOVQ limit+24(FP), R8
+ XORQ AX, AX
+ XORQ R9, R9
+ MOVL $10, CX
+ VPBROADCASTB CX, Z0
+ VPXORD Z1, Z1, Z1
+loop:
+ CMPQ AX, R8
+ JGE done
+ CMPQ DX, $130
+ JL done
+ CMPB (SI), $46
+ JE done
+ VMOVDQU8 (SI), Z2
+ VMOVDQU8 64(SI), Z3
+ VPCMPEQB Z0, Z2, K1
+ VPCMPEQB Z0, Z3, K2
+ VPMINUB Z2, Z3, Z2
+ VPCMPEQB Z1, Z2, K3
+ KORQ K1, K2, K1
+ KORTESTQ K1, K3
+ JNZ done
+ MOVQ $128, CX
+ CMPW 128(SI), $0x0a0d
+ JE found
+extra:
+ MOVBLZX (SI)(CX*1), BX
+ TESTL BX, BX
+ JE done
+ CMPL BX, $10
+ JE done
+ INCQ CX
+ CMPQ CX, $136
+ JG done
+ LEAQ 2(CX), BX
+ CMPQ BX, DX
+ JG done
+ CMPW (SI)(CX*1), $0x0a0d
+ JNE extra
+found:
+ CMPB -1(SI)(CX*1), $13
+ JE done
+ CMPQ CX, R9
+ CMOVQGT CX, R9
+ ADDQ $2, CX
+ ADDQ CX, SI
+ SUBQ CX, DX
+ INCQ AX
+ JMP loop
+done:
+ VZEROUPPER
+ SUBQ p_base+0(FP), SI
+ MOVQ SI, used+32(FP)
+ MOVQ AX, lines+40(FP)
+ MOVQ R9, width+48(FP)
+ RET
+
+TEXT ·runVar(SB),NOSPLIT,$0-56
+ MOVQ p_base+0(FP), SI
+ MOVQ p_len+8(FP), DX
+ MOVQ limit+24(FP), R8
+ XORQ AX, AX
+ XORQ R9, R9
+	MOVL $0x0a0a0a0a, CX
+	VMOVD CX, X0
+	VPBROADCASTD X0, Y0
+	VPXOR Y1, Y1, Y1
+loop:
+ CMPQ AX, R8
+ JGE done
+ CMPQ DX, $130
+ JL done
+ CMPB (SI), $46
+ JE done
+VMOVDQU (SI), Y2
+	VMOVDQU 32(SI), Y3
+	VMOVDQU 64(SI), Y4
+	VMOVDQU 96(SI), Y5
+	VPCMPEQB Y0, Y2, Y6
+	VPCMPEQB Y0, Y3, Y7
+	VPCMPEQB Y0, Y4, Y8
+	VPCMPEQB Y0, Y5, Y9
+	// The unsigned minimum is zero iff any input byte is zero.
+	VPMINUB Y2, Y3, Y2
+	VPMINUB Y4, Y5, Y4
+	VPOR Y6, Y7, Y6
+	VPOR Y8, Y9, Y8
+	VPMINUB Y2, Y4, Y2
+	VPOR Y6, Y8, Y6
+	VPCMPEQB Y1, Y2, Y2
+	VPOR Y6, Y2, Y2
+	VPTEST Y2, Y2
+	JNZ done
+ MOVQ $128, CX
+ CMPW 128(SI), $0x0a0d
+ JE found
+extra:
+ MOVBLZX (SI)(CX*1), BX
+ TESTL BX, BX
+ JE done
+ CMPL BX, $10
+ JE done
+ INCQ CX
+ CMPQ CX, $136
+ JG done
+ LEAQ 2(CX), BX
+ CMPQ BX, DX
+ JG done
+ CMPW (SI)(CX*1), $0x0a0d
+ JNE extra
+found:
+ CMPB -1(SI)(CX*1), $13
+ JE done
+ CMPQ CX, R9
+ CMOVQGT CX, R9
+ ADDQ $2, CX
+ ADDQ CX, SI
+ SUBQ CX, DX
+ INCQ AX
+ JMP loop
+done:
+ VZEROUPPER
+ SUBQ p_base+0(FP), SI
+ MOVQ SI, used+32(FP)
+ MOVQ AX, lines+40(FP)
+ MOVQ R9, width+48(FP)
+ RET
+
+
+TEXT ·runPair(SB),NOSPLIT,$0-56
+ MOVQ p_base+0(FP), SI
+ MOVQ p_len+8(FP), DX
+ MOVQ limit+24(FP), R8
+ XORQ AX, AX
+ XORQ R9, R9
+	MOVL $0x0a0a0a0a, CX
+	VMOVD CX, X0
+	VPBROADCASTD X0, Y0
+	VPXOR Y1, Y1, Y1
+ LEAQ -1(R8), R10
+loop:
+ // In the paired path the LF checks also rule out any earlier CRLF.
+ CMPQ AX, R10
+ JGE single
+ CMPQ DX, $260
+ JL single
+ CMPW 128(SI), $0x0a0d
+ JNE single
+ CMPW 258(SI), $0x0a0d
+ JNE single
+ CMPB (SI), $46
+ JE done
+ CMPB 130(SI), $46
+ JE single
+ CMPB 127(SI), $13
+ JE done
+ CMPB 257(SI), $13
+ JE single
+ VMOVDQU (SI), Y2
+ VMOVDQU 32(SI), Y3
+ VMOVDQU 64(SI), Y4
+ VMOVDQU 96(SI), Y5
+ VPCMPEQB Y0, Y2, Y6
+ VPCMPEQB Y0, Y3, Y7
+ VPCMPEQB Y0, Y4, Y8
+ VPCMPEQB Y0, Y5, Y9
+ VPMINUB Y2, Y3, Y10
+ VPMINUB Y4, Y5, Y11
+ VPOR Y6, Y7, Y12
+ VPOR Y8, Y9, Y13
+ VMOVDQU 130(SI), Y2
+ VMOVDQU 162(SI), Y3
+ VMOVDQU 194(SI), Y4
+ VMOVDQU 226(SI), Y5
+ VPCMPEQB Y0, Y2, Y6
+ VPCMPEQB Y0, Y3, Y7
+ VPCMPEQB Y0, Y4, Y8
+ VPCMPEQB Y0, Y5, Y9
+ VPMINUB Y10, Y11, Y10
+ VPOR Y12, Y13, Y12
+ VPMINUB Y2, Y3, Y2
+ VPMINUB Y4, Y5, Y4
+ VPOR Y6, Y7, Y6
+ VPOR Y8, Y9, Y8
+ VPMINUB Y2, Y4, Y2
+ VPOR Y6, Y8, Y6
+ VPMINUB Y10, Y2, Y2
+ VPOR Y12, Y6, Y6
+ VPCMPEQB Y1, Y2, Y2
+ VPOR Y6, Y2, Y2
+ VPTEST Y2, Y2
+ JNZ single
+ MOVQ $128, CX
+ CMPQ CX, R9
+ CMOVQGT CX, R9
+ ADDQ $260, SI
+ SUBQ $260, DX
+ ADDQ $2, AX
+ JMP loop
+single:
+ CMPQ AX, R8
+ JGE done
+ CMPQ DX, $130
+ JL done
+ CMPB (SI), $46
+ JE done
+VMOVDQU (SI), Y2
+	VMOVDQU 32(SI), Y3
+	VMOVDQU 64(SI), Y4
+	VMOVDQU 96(SI), Y5
+	VPCMPEQB Y0, Y2, Y6
+	VPCMPEQB Y0, Y3, Y7
+	VPCMPEQB Y0, Y4, Y8
+	VPCMPEQB Y0, Y5, Y9
+	// The unsigned minimum is zero iff any input byte is zero.
+	VPMINUB Y2, Y3, Y2
+	VPMINUB Y4, Y5, Y4
+	VPOR Y6, Y7, Y6
+	VPOR Y8, Y9, Y8
+	VPMINUB Y2, Y4, Y2
+	VPOR Y6, Y8, Y6
+	VPCMPEQB Y1, Y2, Y2
+	VPOR Y6, Y2, Y2
+	VPTEST Y2, Y2
+	JNZ done
+ MOVQ $128, CX
+ CMPW 128(SI), $0x0a0d
+ JE found
+extra:
+ MOVBLZX (SI)(CX*1), BX
+ TESTL BX, BX
+ JE done
+ CMPL BX, $10
+ JE done
+ INCQ CX
+ CMPQ CX, $136
+ JG done
+ LEAQ 2(CX), BX
+ CMPQ BX, DX
+ JG done
+ CMPW (SI)(CX*1), $0x0a0d
+ JNE extra
+found:
+ CMPB -1(SI)(CX*1), $13
+ JE done
+ CMPQ CX, R9
+ CMOVQGT CX, R9
+ ADDQ $2, CX
+ ADDQ CX, SI
+ SUBQ CX, DX
+ INCQ AX
+ JMP loop
+done:
+ VZEROUPPER
+ SUBQ p_base+0(FP), SI
+ MOVQ SI, used+32(FP)
+ MOVQ AX, lines+40(FP)
+ MOVQ R9, width+48(FP)
+ RET
+
+

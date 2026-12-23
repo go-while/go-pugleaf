@@ -2,6 +2,7 @@ package nntp
 
 import (
 	"log"
+	"os"
 
 	"github.com/go-while/go-pugleaf/internal/common"
 	"github.com/go-while/go-pugleaf/internal/history"
@@ -77,7 +78,10 @@ func (c *ClientConnection) handleCheck(args []string) error {
 	// A CHECK is one offer; the TAKETHIS of the same id does not count a second one.
 	offer := c.peerStatsOffer(true, messageID)
 
-	switch c.server.Processor.CheckMessageID(messageID) {
+	if c.server.PureTransit && os.Getenv("HIST_SOCKET") != "" {
+		return c.ohQueue(messageID, offer)
+	}
+	switch c.ohDecision(messageID, false) {
 	case history.CasePass:
 		c.peerStatsAdd(peerFeedCounters(offer, 238, 0, false))
 		return c.sendResponse(238, id+"Send article")

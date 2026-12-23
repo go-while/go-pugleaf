@@ -45,7 +45,7 @@ var singleBodies = newBodyPool(12)
 // The previous article is a sizing hint only. The limits and line scanner
 // still use actual received bytes, including any fallback tail chunks.
 func NewSpanBody(hint int) *TransitBody {
-	if firstBlock != 0 && hint >= 384<<10 {
+	if firstBlock != 0 && (hint >= 384<<10 || keepBlock && hint > 0) {
 		return &TransitBody{data: getBodyBlock(singleBodies, firstBlock)}
 	}
 	return NewTransitBody(hint)
@@ -135,6 +135,8 @@ func (b *TransitBody) put(p []byte) {
 		// its small allocation before charging a whole binary chunk.
 		if b.prefix < smallBodyBytes {
 			b.data = getBodyBlock(smallBodies, smallBodyBytes-b.prefix)
+		} else if multiPipe && b.capture != nil && firstBlock != 0 && b.prefix >= 512<<10 {
+			b.data = getBodyBlock(singleBodies, firstBlock)
 		} else if b.prefix == 512<<10 {
 			// Cover common binary sizes at 736 and 800 KiB without
 			// copying a partially filled block after the dot arrives.
@@ -178,6 +180,7 @@ func (b *TransitBody) ReadWireBatch(r *bufio.Reader, budget int64, maxLines int)
 	b.start = b.Size() + prefix
 	before := 0
 	if cp := b.capture; cp != nil {
+		cp.room(n - prefix)
 		before = cp.stored
 	}
 	for {
@@ -192,7 +195,8 @@ func (b *TransitBody) ReadWireBatch(r *bufio.Reader, budget int64, maxLines int)
 			if cp := b.capture; cp != nil && cp.stored > before {
 				valid := max(0, min(cp.stored-before, b.Size()-b.start))
 				if valid > 0 {
-					cp.segs = append(cp.segs, Span{Offset: b.start, Amount: valid, Drop: before - cp.sentEnd})
+					last := endSpan && valid == b.Size()-b.start && cp.stored-before >= valid+3 && len(rest) >= 3 && rest[0] == '.' && rest[1] == '\r' && rest[2] == '\n'
+					cp.segs = append(cp.segs, Span{ReadFD: cp.p.rd, Offset: b.start, Amount: valid, Drop: before - cp.sentEnd, Final: last})
 					cp.sentEnd = before + valid
 				}
 			}
@@ -209,7 +213,25 @@ func (b *TransitBody) scanWireBatch(raw []byte, maxLines int, inPlace bool) (con
 		line := raw[consumed:]
 		// The fast path proves each line is an ordinary NUL-free
 		// 128-byte line. Handle every exception with the regular parser.
-		if n := binaryRun(line, maxLines-lines); n != 0 {
+		if wideScan || varScan {
+			if len(line) >= 130 {
+				var used, n, width int
+				if pairScan {
+					used, n, width = runPair(line, maxLines-lines)
+				} else if varScan {
+					used, n, width = runVar(line, maxLines-lines)
+				} else {
+					used, n, width = runBW(line, maxLines-lines)
+				}
+				consumed += used
+				lines += n
+				longest = max(longest, width)
+				if consumed == len(raw) || lines >= maxLines {
+					break
+				}
+				line = raw[consumed:]
+			}
+		} else if n := binaryRun(line, maxLines-lines); n != 0 {
 			consumed += n * 130
 			lines += n
 			longest = max(longest, 128)
@@ -309,7 +331,7 @@ func (b *TransitBody) RetainedBytes() int {
 		return 0
 	}
 	if b.capture != nil {
-		return b.prefix + cap(b.data) + wideSize
+		return b.prefix + cap(b.data) + (1+len(b.capture.prior))*wideSize
 	}
 	return b.prefix + cap(b.data)
 }

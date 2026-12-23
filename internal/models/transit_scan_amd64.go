@@ -2,7 +2,11 @@
 
 package models
 
-import "golang.org/x/sys/cpu"
+import (
+	"golang.org/x/sys/cpu"
+	"os"
+	"strings"
+)
 
 var binaryScan = cpu.X86.HasAVX2
 
@@ -15,3 +19,18 @@ func binaryRun(raw []byte, limit int) int {
 	}
 	return binaryRunAVX2(raw[:130*min(len(raw)/130, limit)])
 }
+
+var wideScan = binaryScan && cpu.X86.HasAVX512BW && strings.Contains(os.Getenv("OH_OPT"), "s")
+
+//go:noescape
+func runBW(p []byte, limit int) (used, lines, width int)
+
+var varScan = binaryScan && strings.Contains(os.Getenv("OH_OPT"), "v")
+
+//go:noescape
+func runVar(p []byte, limit int) (used, lines, width int)
+
+var pairScan = binaryScan && strings.Contains(os.Getenv("OH_OPT"), "t")
+
+//go:noescape
+func runPair(p []byte, limit int) (used, lines, width int)

@@ -9,7 +9,9 @@ import (
 	"errors"
 	"fmt"
 	"net/mail"
+	"os"
 	"strings"
+	"time"
 
 	"github.com/go-while/go-pugleaf/internal/models"
 )
@@ -63,6 +65,9 @@ func RelayHeaders(article *models.Article, localHost string) ([]string, error) {
 // relayHeaders is RelayHeaders with the X-Goo* and copy/xref switches as
 // arguments (tests use it, so the package flags are never mutated).
 func relayHeaders(article *models.Article, localHost string, ignoreGoogle, keepXref bool) ([]string, error) {
+	if fastOH {
+		return compactRelayHeaders(article, localHost, ignoreGoogle, keepXref)
+	}
 	// relayField is one header field of the stored block: the field line and
 	// its continuation lines, and its lower-case name ("" when malformed).
 	type relayField struct {
@@ -204,6 +209,203 @@ func relayHeaders(article *models.Article, localHost string, ignoreGoogle, keepX
 		out = append(out, pathLine)
 	}
 	for _, f := range fields {
+		switch {
+		case f == pathField:
+			out = append(out, pathLine)
+		case f.name == "xref" && !keepXref:
+			// dropped (RFC 5537 §3.6 allows it; Xref is local to the sender)
+		case ignoreGoogle && strings.HasPrefix(f.name, "x-goo"):
+			// dropped (-ignore-google-headers)
+		case f == dateField && dateLine != "":
+			out = append(out, dateLine)
+		default:
+			out = append(out, f.lines...)
+		}
+	}
+	return out, nil
+}
+
+var fastOH = strings.Contains(os.Getenv("OH_OPT"), "h")
+
+func quickDate(s string) bool {
+	if len(s) == len(time.RFC1123) && (strings.HasSuffix(s, " UTC") || strings.HasSuffix(s, " GMT")) {
+		if _, err := time.Parse(time.RFC1123, s); err == nil {
+			return true
+		}
+	}
+	if len(s) != len(time.RFC1123Z) {
+		if _, err := mail.ParseDate(s); err == nil {
+			return true
+		}
+	}
+	return isRFCdate(s)
+}
+func compactRelayHeaders(article *models.Article, localHost string, ignoreGoogle, keepXref bool) ([]string, error) {
+	// relayField is one header field of the stored block: the field line and
+	// its continuation lines, and its lower-case name ("" when malformed).
+	type relayField struct {
+		lines []string
+		name  string // lower-case field name; "" for a malformed field line
+		colon int    // index of ':' in lines[0]
+	}
+	// value returns the unfolded field value (CRLF removed), trimmed.
+	value := func(f *relayField) string {
+		if f.name == "" {
+			return ""
+		}
+		if len(f.lines) == 1 {
+			return strings.TrimSpace(f.lines[0][f.colon+1:])
+		}
+		var b strings.Builder
+		b.WriteString(f.lines[0][f.colon+1:])
+		for _, l := range f.lines[1:] {
+			b.WriteString(l)
+		}
+		return strings.TrimSpace(b.String())
+	}
+
+	raw := strings.Split(article.HeadersJSON, "\n")
+	for len(raw) > 0 && strings.TrimSuffix(raw[len(raw)-1], "\r") == "" {
+		raw = raw[:len(raw)-1] // trailing empty lines are not part of the block
+	}
+
+	// Pass 1: unsafe bytes, grouping into fields; malformed lines are noted.
+	var local [16]relayField
+	fields := local[:0]
+	incomplete := ""
+	for i, l := range raw {
+		l = strings.TrimSuffix(l, "\r")
+		// LF would split the line on the wire and NUL is refused on every intake path, so
+		// such a block is never relayable. A bare CR is relayed verbatim: intake accepts it
+		// from a peer under the relay rules (plan e2e-gap-tests, D1, as innd does) and it
+		// survives CRLF framing, so refusing it here would drop the queue row of an article
+		// we accepted (review item 3).
+		if strings.ContainsAny(l, "\n\x00") {
+			return nil, fmt.Errorf("%w: LF or NUL inside header line %d", ErrRelayHeadersInvalid, i+1)
+		}
+		if l != "" && (l[0] == ' ' || l[0] == '\t') {
+			if len(fields) == 0 {
+				if incomplete == "" {
+					incomplete = "first line is a continuation"
+				}
+				fields = append(fields, relayField{})
+			}
+			f := &fields[len(fields)-1]
+			f.lines = append(f.lines, l)
+			continue
+		}
+		raw[i] = l
+		fields = append(fields, relayField{lines: raw[i : i+1 : i+1]})
+		f := &fields[len(fields)-1]
+		colon := strings.IndexByte(l, ':')
+		if colon < 0 {
+			if incomplete == "" {
+				incomplete = fmt.Sprintf("header line %d has no colon", i+1)
+			}
+			continue
+		}
+		name := l[:colon]
+		bad := name == ""
+		for j := 0; j < len(name) && !bad; j++ {
+			if name[j] <= 0x20 || name[j] == 0x7f {
+				bad = true
+			}
+		}
+		if bad {
+			if incomplete == "" {
+				incomplete = fmt.Sprintf("header line %d has an invalid field name", i+1)
+			}
+			continue
+		}
+		switch name {
+		case "Date":
+			f.name = "date"
+		case "Message-ID", "Message-Id":
+			f.name = "message-id"
+		case "From":
+			f.name = "from"
+		case "Subject":
+			f.name = "subject"
+		case "Newsgroups":
+			f.name = "newsgroups"
+		case "Path":
+			f.name = "path"
+		case "Xref":
+			f.name = "xref"
+		default:
+			f.name = strings.ToLower(name)
+		}
+		f.colon = colon
+	}
+
+	// Pass 2: unsafe field content (before any completeness check).
+	count := make(map[string]int)
+	var pathField, dateField *relayField
+	for i := range fields {
+		f := &fields[i]
+		switch f.name {
+		case "date", "from", "message-id", "newsgroups", "subject", "path":
+			count[f.name]++
+			if count[f.name] > 1 {
+				return nil, fmt.Errorf("%w: %s present more than once", ErrRelayHeadersInvalid, f.name)
+			}
+		}
+		switch f.name {
+		case "message-id":
+			id := value(f)
+			if id != strings.TrimSpace(article.MessageID) {
+				return nil, fmt.Errorf("%w: Message-ID %q differs from the article's %q", ErrRelayHeadersInvalid, id, article.MessageID)
+			}
+			if !ValidMessageID(id) {
+				return nil, fmt.Errorf("%w: invalid Message-ID %q", ErrRelayHeadersInvalid, id)
+			}
+		case "path":
+			pathField = f
+		case "date":
+			dateField = f
+		}
+	}
+
+	// Pass 3: completeness (Path is inserted when absent).
+	if incomplete != "" {
+		return nil, fmt.Errorf("%w: %s", ErrRelayHeadersIncomplete, incomplete)
+	}
+	for _, name := range []string{"date", "from", "message-id", "newsgroups", "subject"} {
+		if count[name] == 0 {
+			return nil, fmt.Errorf("%w: missing %s", ErrRelayHeadersIncomplete, name)
+		}
+	}
+
+	// Pass 4: build the outbound block.
+	pathValue := article.Path
+	if pathValue == "" && pathField != nil {
+		pathValue = value(pathField)
+	}
+	pathValue = EnsureLocalPathPrefix(pathValue, localHost)
+	if pathValue == "" {
+		pathValue = "not-for-mail" // never an empty Path (RFC 5536 §3.1.5)
+	}
+	pathLine := "Path: " + pathValue
+	// The stored Date is relayed as is unless it is no date at all: isRFCdate
+	// knows only six layouts, net/mail.ParseDate accepts the RFC 5322 forms
+	// (comments, no weekday, no seconds, 2-digit years, obsolete zones).
+	var dateLine string
+	if dv := value(dateField); !quickDate(dv) {
+		if _, perr := mail.ParseDate(dv); perr != nil {
+			d, err := outboundDate(article)
+			if err != nil {
+				return nil, err
+			}
+			dateLine = "Date: " + d
+		}
+	}
+
+	out := make([]string, 0, len(raw)+1)
+	if pathField == nil {
+		out = append(out, pathLine)
+	}
+	for i := range fields {
+		f := &fields[i]
 		switch {
 		case f == pathField:
 			out = append(out, pathLine)

@@ -5,6 +5,7 @@ import (
 	"container/heap"
 	"errors"
 	"hash/maphash"
+	"os"
 	"slices"
 	"strings"
 	"sync"
@@ -146,9 +147,28 @@ func (row *transitDelivery) outgoing() Outgoing {
 	return Outgoing{Article: &row.article.article, Newsgroup: row.item.Newsgroup}
 }
 
+// Benchmark only. The history service is authoritative for CHECK,
+// reservations and expiry. Keep active articles and all queue budgets.
+var externalOnly = os.Getenv("HIST_SOCKET") != "" && strings.Contains(os.Getenv("OH_OPT"), "y")
+
+var inlineIDs = strings.Contains(os.Getenv("OH_OPT"), "j")
+
+// Store short identifiers verbatim, including length. Long and empty
+// identifiers stay in the string map, addressed by the stable FIFO slot.
+type idKey [64]byte
+
+func compactKey(id string) (k idKey, ok bool) {
+	if !inlineIDs || len(id) == 0 || len(id) >= len(k) {
+		return k, false
+	}
+	k[0] = byte(len(id))
+	copy(k[1:], id)
+	return k, true
+}
+
 type transitID struct {
-	id string
-	at time.Duration // monotonic offset from the shard's first live ID
+	key idKey
+	at  time.Duration // monotonic offset from the shard's first live ID
 }
 
 // A Message-ID and its active article always live under the same lock.
@@ -157,6 +177,8 @@ type transitShard struct {
 	mu       sync.Mutex
 	articles map[string]*transitArticle
 	seen     map[string]struct{}
+	short    map[idKey]struct{}
+	long     map[*transitID]string
 	expiry   [][]transitID
 	origin   time.Time
 }
@@ -191,6 +213,8 @@ func NewTransitMemory(total, perPeer TransitLimit, window time.Duration, maxIDs 
 		s := &q.shards[i]
 		s.articles = make(map[string]*transitArticle)
 		s.seen = make(map[string]struct{})
+		s.short = make(map[idKey]struct{})
+		s.long = make(map[*transitID]string)
 	}
 	return q
 }
@@ -221,13 +245,18 @@ func (s *transitShard) expire(q *TransitMemory, now time.Time) {
 		return
 	}
 	cutoff := elapsed - q.window
-	before := len(s.seen)
+	before := len(s.seen) + len(s.short)
 	for len(s.expiry) > 0 {
 		block := s.expiry[0]
 		if block[0].at > cutoff {
 			break
 		}
-		delete(s.seen, block[0].id)
+		if block[0].key[0] != 0 {
+			delete(s.short, block[0].key)
+		} else {
+			delete(s.seen, s.long[&block[0]])
+			delete(s.long, &block[0])
+		}
 		block[0] = transitID{}
 		if len(block) == 1 {
 			s.expiry[0] = nil
@@ -236,7 +265,7 @@ func (s *transitShard) expire(q *TransitMemory, now time.Time) {
 			s.expiry[0] = block[1:]
 		}
 	}
-	if removed := before - len(s.seen); removed != 0 {
+	if removed := before - len(s.seen) - len(s.short); removed != 0 {
 		q.ids.Add(-int64(removed))
 	}
 }
@@ -261,13 +290,23 @@ func (s *transitShard) remember(q *TransitMemory, id string, now time.Time) {
 		tail = make([]transitID, 0, min(512, int(q.maxIDs)))
 		s.expiry = append(s.expiry, tail)
 	}
-	// A trimmed ID can share storage with an entire rejected header.
-	id = strings.Clone(id)
-	s.seen[id] = struct{}{}
-	s.expiry[len(s.expiry)-1] = append(tail, transitID{id, at})
+	key, ok := compactKey(id)
+	tail = append(tail, transitID{key, at})
+	s.expiry[len(s.expiry)-1] = tail
+	if ok {
+		s.short[key] = struct{}{}
+	} else {
+		id = strings.Clone(id)
+		s.long[&tail[len(tail)-1]] = id
+		s.seen[id] = struct{}{}
+	}
 }
 
 func (s *transitShard) known(id string) bool {
+	if key, ok := compactKey(id); ok {
+		_, present := s.short[key]
+		return present || s.articles[id] != nil
+	}
 	_, seen := s.seen[id]
 	return seen || s.articles[id] != nil
 }
@@ -287,6 +326,9 @@ func (q *TransitMemory) reserve(now time.Time, payload bool, size int64) (time.T
 		q.used.Articles++
 		q.used.Bytes += size
 		q.full.Store(!q.used.fits(q.total, 1))
+	}
+	if externalOnly && payload {
+		return now, nil
 	}
 	if q.ids.Add(1) == 1 || now.After(q.latest) {
 		q.latest = now
@@ -383,7 +425,7 @@ func (q *TransitMemory) tryOffer(a *models.Article, items []Item, now time.Time)
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.expire(q, now)
-	if s.known(id) {
+	if s.articles[id] != nil || (os.Getenv("HIST_SOCKET") == "" && s.known(id)) {
 		return ErrTransitDuplicate
 	}
 	if q.draining.Load() {
@@ -419,7 +461,9 @@ func (q *TransitMemory) tryOffer(a *models.Article, items []Item, now time.Time)
 	if err != nil {
 		return err
 	}
-	s.remember(q, id, at)
+	if !externalOnly || len(items) == 0 {
+		s.remember(q, id, at)
+	}
 	if len(items) == 0 {
 		a.TransitBody.Recycle()
 		return nil

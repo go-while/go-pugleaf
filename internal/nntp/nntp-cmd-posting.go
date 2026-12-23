@@ -366,7 +366,7 @@ func (c *ClientConnection) handleTakeThis(args []string) error {
 	}
 
 	// Check if we want this article
-	switch c.server.Processor.CheckMessageID(id) {
+	switch c.ohDecision(id, true) {
 	case history.CasePass:
 		// wanted
 	case history.CaseDupes:
@@ -425,6 +425,18 @@ func (c *ClientConnection) handleTakeThis(args []string) error {
 	}
 	code, perr := c.submitFeedArticle(article, &wire)
 	r, text, closeConn := intakeReply(intakeTakeThis, code, perr, id)
+	if c.oh.sock != nil {
+		if r != 239 || c.oh.id != id {
+			return c.closeAfterReply(400, "history admission failed")
+		}
+		if overlapCommit && !closeConn && c.ohBuffered() {
+			// The next complete CHECK is already present. Write C and Q in
+			// order before consuming either reply. No additional input wait.
+			c.oh.ack = text
+		} else {
+			c.oh.finish()
+		}
+	}
 	if r == 239 && !c.server.PureTransit {
 		c.server.noteArrival(id, groups)
 	}
@@ -434,6 +446,16 @@ func (c *ClientConnection) handleTakeThis(args []string) error {
 	if closeConn {
 		return c.closeAfterReply(r, text)
 	}
+	if c.oh.ack != "" {
+		return nil
+	}
+	// Commit already succeeded. Only defer flushing when the next complete
+	// CHECK is already buffered. ohFlush or sendResponse flushes both.
+	if flushWithCheck && r == 239 && c.oh.sock != nil && c.ohBuffered() {
+		c.setWriteDeadline()
+		_, err := c.textConn.W.WriteString("239 " + text + "\r\n")
+		return err
+	}
 	return c.sendResponse(r, text)
 }
 
@@ -441,6 +463,9 @@ func (c *ClientConnection) handleTakeThis(args []string) error {
 // early refusals. Disarm its deferred cleanup before the processor can
 // publish to a worker. Only a confirmed failure leaves the body with us.
 func (c *ClientConnection) submitFeedArticle(article *models.Article, wire **models.TransitBody) (int, error) {
+	if ohMeasure {
+		defer ohRecord(ohSubmit, time.Now())
+	}
 	body := *wire
 	*wire = nil
 	code, err := c.server.Processor.ProcessIncomingArticle(article)

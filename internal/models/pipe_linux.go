@@ -6,7 +6,9 @@ import (
 	"net"
 	"os"
 	"runtime"
+	"strings"
 	"sync/atomic"
+	"unsafe"
 )
 
 const wideSize = 1 << 20
@@ -47,7 +49,7 @@ func takePair() *pair {
 func (p *pair) release() {
 	// Drain the part beyond the scanned span, or an entire abandoned send.
 	defer runtime.KeepAlive(p)
-	var tmp [16384]byte
+	var tmp [512]byte
 	for {
 		n, e := unix.Read(p.rd, tmp[:])
 		if e == unix.EINTR {
@@ -66,8 +68,17 @@ func (p *pair) release() {
 	}
 }
 
-type Span struct{ Offset, Amount, Drop int }
+var keepBlock = strings.Contains(os.Getenv("OH_OPT"), "b")
+var multiPipe = strings.Contains(os.Getenv("OH_OPT"), "m")
+
+type Span struct {
+	ReadFD               int
+	Offset, Amount, Drop int
+	Final                bool
+}
 type capture struct {
+	prior           []*pair
+	base            int
 	p               *pair
 	stored, sentEnd int
 	segs            []Span
@@ -75,7 +86,33 @@ type capture struct {
 	taken           atomic.Bool
 }
 
-func (cp *capture) drop() { cp.p.release() }
+func (cp *capture) drop() {
+	for _, p := range cp.prior {
+		p.release()
+	}
+	cp.p.release()
+}
+
+// Switch only between batches. A validated span is always in exactly
+// one pipe. Previous suffixes stay in their original pipes until release.
+func (cp *capture) room(n int) {
+	if !multiPipe || cp.ended || len(cp.segs) >= 8 || cp.stored-cp.base+n <= wideSize-16384 {
+		return
+	}
+	if len(cp.prior) >= 7 {
+		cp.ended = true
+		return
+	}
+	next := takePair()
+	if next == nil {
+		cp.ended = true
+		return
+	}
+	cp.prior = append(cp.prior, cp.p)
+	cp.p = next
+	cp.base = cp.stored
+	cp.sentEnd = cp.stored
+}
 func (b *TransitBody) PipeSpan() (int, []Span, bool) {
 	cp := b.capture
 	if cp == nil || len(cp.segs) == 0 || cp.sentEnd < 16384 || !cp.taken.CompareAndSwap(false, true) {
@@ -84,6 +121,9 @@ func (b *TransitBody) PipeSpan() (int, []Span, bool) {
 	return cp.p.rd, cp.segs, true
 }
 func (b *TransitBody) PipeRead(c *net.TCPConn, dst []byte) (int, error) {
+	if cutRead > 0 && len(dst) > cutRead {
+		dst = dst[:cutRead]
+	}
 	if (pipeMode != "tee" && pipeMode != "peek") || len(dst) < 16384 {
 		return c.Read(dst)
 	}
@@ -117,7 +157,17 @@ func (b *TransitBody) PipeRead(c *net.TCPConn, dst []byte) (int, error) {
 		out := cp.p.wr
 		want := len(dst)
 		if temp == nil {
-			want, _, op = unix.Recvfrom(int(fd), dst, unix.MSG_PEEK|unix.MSG_DONTWAIT)
+			if leanRecv {
+				got, _, errno := recvCall(unix.SYS_RECVFROM, fd, uintptr(unsafe.Pointer(&dst[0])), uintptr(len(dst)), unix.MSG_PEEK|unix.MSG_DONTWAIT, 0, 0)
+				runtime.KeepAlive(dst)
+				want = int(got)
+				op = nil
+				if errno != 0 {
+					op = errno
+				}
+			} else {
+				want, _, op = unix.Recvfrom(int(fd), dst, unix.MSG_PEEK|unix.MSG_DONTWAIT)
+			}
 			if op == unix.EAGAIN {
 				return false
 			}
@@ -128,7 +178,7 @@ func (b *TransitBody) PipeRead(c *net.TCPConn, dst []byte) (int, error) {
 			out = temp.wr
 		}
 		var m int64
-		m, op = unix.Splice(int(fd), nil, out, nil, want, unix.SPLICE_F_NONBLOCK)
+		m, op = SpliceSpan(int(fd), nil, out, nil, want, unix.SPLICE_F_NONBLOCK)
 		n = int(m)
 		// The tee scratch pipe is empty. EAGAIN here means no socket
 		// data. The peek variant may have a full destination pipe.
@@ -164,4 +214,67 @@ func (b *TransitBody) PipeRead(c *net.TCPConn, dst []byte) (int, error) {
 		pos += k
 	}
 	return n, err
+}
+
+var cutRead int
+var endSpan = strings.Contains(os.Getenv("OH_OPT"), "e")
+var rawIO = strings.Contains(os.Getenv("OH_OPT"), "z")
+var recvCall = unix.Syscall6
+
+func init() {
+	if rawIO {
+		recvCall = unix.RawSyscall6
+	}
+}
+
+// Both ends here are nonblocking, and the length is bounded by the pipe.
+func SpliceSpan(from int, _ *int64, to int, _ *int64, n, flags int) (int64, error) {
+	if !rawIO {
+		return unix.Splice(from, nil, to, nil, n, flags)
+	}
+	got, _, errno := unix.RawSyscall6(unix.SYS_SPLICE, uintptr(from), 0, uintptr(to), 0, uintptr(n), uintptr(flags))
+	if errno != 0 {
+		return -1, errno
+	}
+	return int64(got), nil
+}
+
+var leanRecv = strings.Contains(os.Getenv("OH_OPT"), "r")
+var aligned = strings.Contains(os.Getenv("OH_OPT"), "a")
+
+func init() {
+	mode := os.Getenv("OH_OPT")
+	if strings.Contains(mode, "g") {
+		firstBlock = 832 << 10
+	}
+	if strings.Contains(mode, "x") {
+		firstBlock = 768 << 10
+	}
+	if strings.Contains(mode, "k") {
+		cutRead = 128 << 10
+	}
+	if strings.Contains(mode, "q") {
+		cutRead = 256 << 10
+	}
+	if strings.Contains(mode, "u") && firstBlock != 0 {
+		const size = 64 << 20
+		b, e := unix.Mmap(-1, 0, size, unix.PROT_READ|unix.PROT_WRITE, unix.MAP_PRIVATE|unix.MAP_ANONYMOUS)
+		if e != nil {
+			panic(e)
+		}
+		if e := unix.Madvise(b, unix.MADV_HUGEPAGE); e != nil {
+			panic(e)
+		}
+		for j := 0; j < len(b); j += 4096 {
+			b[j] = 1
+		}
+		singleBodies = newBodyPool(size / firstBlock)
+		stride := firstBlock
+		if aligned {
+			stride = 1 << 20
+		}
+		for i := 0; i+firstBlock <= size; i += stride {
+			singleBodies.put(b[i : i+firstBlock : i+firstBlock])
+		}
+	}
 }

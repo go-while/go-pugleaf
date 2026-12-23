@@ -19,6 +19,7 @@ var DefaultNNTPcliconnTimeout = 3 * time.Minute
 
 // ClientConnection represents a client connection to the NNTP server
 type ClientConnection struct {
+	oh             ohHistory
 	conn           net.Conn
 	textConn       *textproto.Conn
 	server         *NNTPServer
@@ -70,6 +71,10 @@ func (c *ClientConnection) UpdateDeadlines() {
 // (QUIT, client EOF, closed by Stop, overlong line closed with 400) and the
 // error otherwise.
 func (c *ClientConnection) Handle() error {
+	defer c.oh.close()
+	if pin && c.server != nil && c.server.PureTransit {
+		defer pinIngress()()
+	}
 	// Evaluated at the end, not now: STARTTLS replaces c.textConn, and closing the
 	// current one sends the TLS close_notify (T-rfc-commands-2).
 	defer func() { _ = c.textConn.Close() }()
@@ -118,7 +123,11 @@ func (c *ClientConnection) Handle() error {
 			}
 			return fmt.Errorf("failed to read command: %w", err)
 		}
-		c.UpdateDeadlines()
+		// transitReader refreshes on every actual read, including
+		// partial reads. A buffered CHECK needs no extra timer update.
+		if !c.server.PureTransit || c.oh.sock == nil {
+			c.UpdateDeadlines()
+		}
 
 		// A handler error (usually a failed write) ends the connection without a 500.
 		err = c.handleCommand(line)
@@ -153,7 +162,24 @@ func (c *ClientConnection) sendWelcome() error {
 
 // handleCommand parses and dispatches a command
 func (c *ClientConnection) handleCommand(line string) error {
-	parts := strings.Fields(line)
+	var parts []string
+	var pair [2]string
+	if overlapCommit && len(line) == 52 && strings.HasPrefix(line, "CHECK <") && line[51] == '>' {
+		valid := true
+		for i := 7; i < 51; i++ {
+			if line[i] <= 32 || line[i] >= 127 {
+				valid = false
+				break
+			}
+		}
+		if valid {
+			pair = [2]string{"CHECK", line[6:]}
+			parts = pair[:]
+		}
+	}
+	if parts == nil {
+		parts = strings.Fields(line)
+	}
 	if len(parts) == 0 {
 		c.rateLimitOnError()
 		return c.sendResponse(500, "Empty command")
@@ -265,6 +291,15 @@ func (c *ClientConnection) handleCommand(line string) error {
 
 // sendResponse sends a single-line response
 func (c *ClientConnection) sendResponse(code int, message string) error {
+	// A buffered CHECK may have failed a normal gate before ohQueue.
+	if c.oh.count != 0 {
+		if err := c.ohFlush(); err != nil {
+			return err
+		}
+	}
+	if err := c.flushCommit(); err != nil {
+		return err
+	}
 	c.setWriteDeadline()
 	return c.textConn.PrintfLine("%d %s", code, message)
 }

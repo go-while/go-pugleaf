@@ -9,12 +9,16 @@ import (
 	"os"
 	"runtime"
 	"sync/atomic"
+	"time"
 )
 
-var spanRanges, spanBytes, spanSends atomic.Int64
+var spanRanges, spanBytes, spanSends, spanFinal atomic.Int64
 var spanLog = os.Getenv("PUG_SPAN_LOG")
 
 func emitSpan(tcp *net.TCPConn, head []byte, body *models.TransitBody, fd int, segs []models.Span) (int, error) {
+	if ohMeasure {
+		defer ohRecord(ohEmit, time.Now())
+	}
 	defer runtime.KeepAlive(body)
 	var scratch [12][]byte
 	all := body.AppendBuffers(scratch[:0])
@@ -24,7 +28,9 @@ func emitSpan(tcp *net.TCPConn, head []byte, body *models.TransitBody, fd int, s
 	}
 	total, saved, pos := 0, 0, 0
 	var op error
-	for _, seg := range segs {
+	final := false
+	for idx, seg := range segs {
+		fd = seg.ReadFD
 		prefix := net.Buffers{}
 		if pos == 0 {
 			prefix = append(prefix, head)
@@ -65,6 +71,12 @@ func emitSpan(tcp *net.TCPConn, head []byte, body *models.TransitBody, fd int, s
 			drop -= n
 		}
 		left := seg.Amount
+		flags := unix.SPLICE_F_NONBLOCK | unix.SPLICE_F_MORE
+		if seg.Final && idx == len(segs)-1 && pos == body.Size() {
+			left += 3
+			flags = unix.SPLICE_F_NONBLOCK
+			final = true
+		}
 		err = rc.Write(func(sock uintptr) bool {
 			for len(prefix) > 0 || left > 0 {
 				var n int
@@ -82,7 +94,7 @@ func emitSpan(tcp *net.TCPConn, head []byte, body *models.TransitBody, fd int, s
 					}
 				} else {
 					var m int64
-					m, op = unix.Splice(fd, nil, int(sock), nil, left, unix.SPLICE_F_NONBLOCK|unix.SPLICE_F_MORE)
+					m, op = models.SpliceSpan(fd, nil, int(sock), nil, left, flags)
 					n = int(m)
 					if n > 0 {
 						left -= n
@@ -116,13 +128,19 @@ func emitSpan(tcp *net.TCPConn, head []byte, body *models.TransitBody, fd int, s
 		}
 		saved += seg.Amount
 	}
-	tail := net.Buffers(append(all, transitTerminator))
-	n, e := tail.WriteTo(tcp)
+	var n int64
+	var e error
+	if final {
+		spanFinal.Add(1)
+	} else {
+		tail := net.Buffers(append(all, transitTerminator))
+		n, e = tail.WriteTo(tcp)
+	}
 	if e == nil {
 		spanRanges.Add(int64(len(segs)))
 		spanBytes.Add(int64(saved))
 		if k := spanSends.Add(1); k%10000 == 0 && spanLog != "" {
-			if err := os.WriteFile(spanLog, []byte(fmt.Sprintf("SPAN %d %d\nDETAIL %d %d %d %s %s\n", k, spanBytes.Load(), k, spanRanges.Load(), carryBytes.Load(), os.Getenv("PUG_READER"), os.Getenv("PUG_BLOCK"))), 0600); err != nil {
+			if err := os.WriteFile(spanLog, []byte(fmt.Sprintf("SPAN %d %d\nDETAIL %d %d %d %s %s\nFINAL %d\n", k, spanBytes.Load(), k, spanRanges.Load(), carryBytes.Load(), os.Getenv("PUG_READER"), os.Getenv("PUG_BLOCK"), spanFinal.Load())), 0600); err != nil {
 				panic(err)
 			}
 		}

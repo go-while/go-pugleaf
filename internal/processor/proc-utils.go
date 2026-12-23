@@ -3,6 +3,7 @@ package processor
 import (
 	"fmt"
 	"log"
+	"os"
 	"regexp"
 	"sort"
 	"strconv"
@@ -547,6 +548,8 @@ func ParseNNTPDate(dateStr string) time.Time {
 // match or a brute-force result whose year and month were both found in the string;
 // otherwise the returned time is the lenient result (possibly zero) and ok is false.
 // Non-bulk intake rejects dates with !ok (D10).
+var shortOH = strings.Contains(os.Getenv("OH_OPT"), "h")
+
 func ParseNNTPDateStrict(dateStr string) (time.Time, bool) {
 	if dateStr == "" {
 		return time.Time{}, false
@@ -582,6 +585,11 @@ func ParseNNTPDateStrict(dateStr string) (time.Time, bool) {
 	}
 
 	dateStr = normalizeDateString(dateStr)
+	if shortOH && len(dateStr) == len("Mon, 02 Jan 06 15:04:05 -0700") && dateStr[3] == ',' && dateStr[14] == ' ' && (dateStr[24] == '+' || dateStr[24] == '-') {
+		if t, e := time.Parse("Mon, 02 Jan 06 15:04:05 -0700", dateStr); e == nil {
+			return t, true
+		}
+	}
 
 	// Try a list of common NNTP date layouts
 	for _, layout := range NNTPDateLayouts {
