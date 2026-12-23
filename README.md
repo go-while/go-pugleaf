@@ -96,6 +96,31 @@ Budget extra memory for IDs, connections and delivery metadata.
 On shutdown the relay allows 30 seconds for queued deliveries. Choose custom limits
 to change the drain time in whole seconds (0 skips the wait). Upgrades keep these settings.
 
+**Optional rolling delivery.** Pure Transit uses batches by default. With a supporting
+server such as v0.6.49, setup asks
+whether to enable rolling delivery on primary MODE STREAM connections. Press Enter to
+keep batches. Existing installs and upgrades keep their previous delivery mode.
+
+To change it later, stop the relay and run these commands using the updated installer.
+Answer **no** to rolling delivery and confirm to return to batches.
+
+```bash
+./setup.sh --configure-streaming
+~/.local/share/go-pugleaf/setup.sh --start
+```
+
+| Setting | Suggested after opting in | Meaning |
+|---|---:|---|
+| `-transit-takethis-window` | 500 | Outstanding article transfers per connection, 1–131072 |
+| `-transit-check-window` | 500 | CHECK slots per connection, 1–131072 |
+| `-transit-window-bytes` | 8388608 | Estimated bytes shared by both stages per connection (8 MiB) |
+| `-transit-direct` | off | Skip CHECK on every primary rolling connection |
+
+Use direct mode only when **all** primary streaming peers accept unsolicited TAKETHIS.
+Even duplicate articles are transmitted in full. One article larger than the connection
+budget can travel alone. The relay's global and per-peer queue limits still apply.
+See [Pure Transit sizing and delivery](docs/pure-transit.md) for examples.
+
 NNTP uses port 1119 and Reader web uses port 11980. Reader asks about public access separately for
 each listener. The on-demand Transit peer console also uses port 11980 by default. A
 loopback listener is the default for both. Setup searches next to the script and in `keys/`,

@@ -328,6 +328,21 @@ PURE_FIELDS = {
     "drain": ("Seconds to drain on shutdown (0 skips the wait)", 30, 0, 1_000_000_000),
 }
 PURE_DEFAULTS = {key: default for key, (_, default, _, _) in PURE_FIELDS.items()}
+STREAM_FLAGS = {"-transit-takethis-window", "-transit-check-window", "-transit-window-bytes", "-transit-direct"}
+STREAM_FIELDS = {
+    # Prompt, suggested value after opt-in, maximum (feed.MaxTransitWindow or int64).
+    "takes": ("TAKETHIS slots per connection", 500, 131072),
+    "checks": ("CHECK slots per connection", 500, 131072),
+    "bytes": ("Shared byte budget per connection (8 MiB = 8388608 bytes)", 8388608, 2**63 - 1),
+}
+
+
+def ask_number(prompt, default, minimum, maximum):
+    while True:
+        raw = answer(prompt, str(default))
+        if re.fullmatch(r"[0-9]{1,19}", raw) and minimum <= int(raw) <= maximum:
+            return int(raw)
+        print(f"Enter a whole number from {minimum} to {maximum}.")
 
 
 def pure_options(settings):
@@ -358,13 +373,7 @@ def pure_prompt():
             print("10,000 articles / 64 MiB per peer and 30 seconds to drain on shutdown.")
             if yes("Use the default queue limits and drain time?", default=True):
                 break
-        maximum = (2**63 - 1) // unit
-        while True:
-            raw = answer(prompt, str(default))
-            if re.fullmatch(r"[0-9]{1,19}", raw) and minimum <= int(raw) <= maximum:
-                values[key] = int(raw)
-                break
-            print(f"Enter a whole number from {minimum} to {maximum}.")
+        values[key] = ask_number(prompt, default, minimum, (2**63 - 1) // unit)
     if values["article_mib"] > min(values["max_mib"], values["peer_mib"]):
         print(f"Warning: The {values['article_mib']} MiB incoming limit exceeds a queue limit "
               f"({values['max_mib']} MiB total, {values['peer_mib']} MiB per peer).")
@@ -373,7 +382,53 @@ def pure_prompt():
     return values
 
 
-def pure_flags(binary, settings=None):
+def streaming_options(settings):
+    # Absence means legacy batch delivery. Never silently discard a saved opt-in.
+    if "streaming" not in settings:
+        return None
+    options = settings["streaming"]
+    require(isinstance(options, dict) and type(options.get("direct")) is bool,
+            "Invalid Pure Transit streaming settings.")
+    for key, (_, _, maximum) in STREAM_FIELDS.items():
+        value = options.get(key)
+        require(type(value) is int and 1 <= value <= maximum, f"Invalid Pure Transit streaming setting {key}.")
+    return options
+
+
+def streaming_prompt(settings, flags):
+    previous = streaming_options(settings)
+    if not STREAM_FLAGS <= flags:
+        require(not previous, "This server lacks the saved Pure Transit streaming options.")
+        print("This server supports batch delivery only.")
+        return
+    print("Rolling delivery keeps sending as replies arrive on primary MODE STREAM connections.")
+    if not yes("Enable rolling delivery instead of batches?", default=bool(previous)):
+        settings.pop("streaming", None)
+        return
+    print("Each stage accepts 1 to 131072 slots. Both stages share the byte budget on each connection.")
+    print("One larger article can travel alone. Global and per-peer queue limits still apply.")
+    current = previous or {}
+    values = {key: ask_number(prompt, current.get(key, default), 1, maximum)
+              for key, (prompt, default, maximum) in STREAM_FIELDS.items()}
+    print("Direct mode sends full articles, even duplicates. Use only if all primary streaming peers accept unsolicited TAKETHIS.")
+    values["direct"] = yes("Skip CHECK on all primary streaming feeds?", default=current.get("direct", False))
+    settings["streaming"] = values
+
+
+def show_streaming(settings):
+    options = streaming_options(settings)
+    if options:
+        checks = "skip CHECK" if options["direct"] else f"CHECK {options['checks']}"
+        print(f"Rolling delivery per connection: TAKETHIS {options['takes']}, {checks}, {options['bytes']:,} bytes.")
+    else:
+        print("Batch delivery. Rolling delivery is off.")
+
+
+def nntp_flags(binary):
+    return cli_flags(help_text(binary / "pugleaf-nntp-server"))
+
+
+def pure_flags(flags, settings=None):
     # Check the bundled server before asking for limits and again at launch or upgrade.
     values = PURE_DEFAULTS if settings is None else pure_options(settings)
     args = ["-pure-transit", "-feed=true", f"-transit-id-minutes={values['id_minutes']}",
@@ -382,7 +437,13 @@ def pure_flags(binary, settings=None):
             f"-transit-peer-bytes={values['peer_mib'] * MIB}", f"-transit-drain={values['drain']}s"]
     if values["article_mib"]:
         args.append(f"-maxartsize={values['article_mib'] * MIB}")
-    missing = {arg.partition("=")[0] for arg in args} - cli_flags(help_text(binary / "pugleaf-nntp-server"))
+    stream = streaming_options(settings) if settings is not None else None
+    if stream:
+        args += [f"-transit-takethis-window={stream['takes']}", f"-transit-check-window={stream['checks']}",
+                 f"-transit-window-bytes={stream['bytes']}"]
+        if stream["direct"]:
+            args.append("-transit-direct")
+    missing = {arg.partition("=")[0] for arg in args} - flags
     require(not missing, f"This release lacks Pure Transit support. Missing {', '.join(sorted(missing))}.")
     return args
 
@@ -392,7 +453,7 @@ def drain_seconds(settings):
 
 
 def check_transit_release(binary, settings, previous=None):
-    flags = cli_flags(help_text(binary / "pugleaf-nntp-server"))
+    flags = nntp_flags(binary)
     required = {"-disable-webserver-post-threads", "-readauth", "-history", "-feed"}
     require(required <= flags, f"Release NNTP is missing Transit options: {', '.join(sorted(required - flags))}.")
     trim, peer_cutoff = expiry_capabilities(binary)
@@ -747,7 +808,7 @@ def commands(root, settings):
     if settings["nntps_port"]:
         nntp += ["-nntptlsport", str(settings["nntps_port"])]
     if deployment_profile(settings) == PURE:
-        return [("nntp", nntp + pure_flags(binary, settings))], None
+        return [("nntp", nntp + pure_flags(nntp_flags(binary), settings))], None
     if deployment_profile(settings) == TRANSIT:
         nntp += ["-disable-webserver-post-threads", "-readauth", "-history=true", "-feed=true"]
         periodic = None
@@ -1085,10 +1146,11 @@ def install_fresh(root, script, release, arch, args):
     binary = None
     if profile == PURE:
         binary = stage_release(root, release, arch, require_usermgr=True)
-        pure_flags(binary)
+        flags = nntp_flags(binary)
+        pure_flags(flags)
         settings["pure"] = pure_prompt()
-        if settings["pure"]["article_mib"]:
-            pure_flags(binary, settings)
+        streaming_prompt(settings, flags)
+        pure_flags(flags, settings)
     print("1. Name your server")
     settings["hostname"] = hostname_prompt()
     print("2. Choose how clients connect")
@@ -1182,7 +1244,7 @@ def upgrade(root, script, settings, release, arch, args):
     if new["profile"] == TRANSIT:
         check_transit_release(binary, new, settings)
     elif new["profile"] == PURE:
-        pure_flags(binary, new)
+        pure_flags(nntp_flags(binary), new)
     stop_timeout = 110 + drain_seconds(settings)
     backup = None
     migration_started = False
@@ -1333,10 +1395,30 @@ def connection_info(root, settings):
             print(f"Message-IDs: {p['id_minutes']} min, up to {p['max_ids']:,} IDs. Article limit: {limit}.")
             print(f"Queue: {p['max_articles']:,} articles / {p['max_mib']} MiB total, "
                   f"{p['peer_articles']:,} articles / {p['peer_mib']} MiB per peer. Drain: {p['drain']}s.")
+            show_streaming(settings)
+            print("To change delivery, stop the relay and run setup.sh --configure-streaming.")
         else:
             print("Transit starts NNTP with authenticated reader commands, persistent history and outbound feeding.")
             show_transit_retention(settings)
     print(f"NNTP: {settings['hostname']}:{settings['nntp_port']} (bind {settings['nntp_bind']})")
+
+
+def configure_streaming(root, script):
+    require(root.is_dir(), "Pugleaf is not installed for this user.")
+    with lock(root / "install.lock"), lock(root / "runtime.lock"):
+        settings = read_state(root)
+        check_install_ready(settings)
+        require(deployment_profile(settings) == PURE, "Rolling delivery requires a Pure Transit installation.")
+        flags = nntp_flags(root / "releases" / settings["version"])
+        require(STREAM_FLAGS <= flags, "Update the server to configure rolling delivery.")
+        streaming_prompt(settings, flags)
+        pure_flags(flags, settings)
+        show_streaming(settings)
+        if yes("Save these delivery settings?"):
+            # A pre-streaming installed launcher would ignore the new options.
+            atomic_write(root / "setup.sh", script.read_bytes(), 0o700)
+            save_state(root, settings)
+            print("Delivery settings saved. Run setup.sh --start to start the relay.")
 
 
 def setup_peers(root, web_port):
@@ -1407,7 +1489,7 @@ def start_installation(root, settings):
         connection_info(root, settings)
         return
     if deployment_profile(settings) == PURE:
-        pure_flags(root / "releases" / settings["version"], settings)
+        pure_flags(nntp_flags(root / "releases" / settings["version"]), settings)
     connection_info(root, settings)
     if systemd_usable():
         try:
@@ -1435,6 +1517,7 @@ def main():
     mode.add_argument("--start", action="store_true", help="start the installed instance without a network check")
     mode.add_argument("--run", action="store_true", help="run the installed services in the foreground")
     mode.add_argument("--configure-peers", action="store_true", help="open the stopped Transit instance's loopback peer console")
+    mode.add_argument("--configure-streaming", action="store_true", help="change delivery on a stopped Pure Transit relay")
     mode.add_argument("--rollback", action="store_true", help="restore the backup from an interrupted or failed upgrade")
     parser.add_argument("--version", metavar="TAG", help="select a published stable release")
     parser.add_argument("--data-dir", type=Path, help="absolute or relative path for an empty data directory")
@@ -1458,6 +1541,10 @@ def main():
         return
     if args.configure_peers:
         setup_peers(root, args.web_port)
+        return
+    if args.configure_streaming:
+        require(sys.stdin.isatty(), "Configure streaming from a terminal.")
+        configure_streaming(root, script)
         return
     if args.rollback:
         require(root.is_dir(), "Pugleaf is not installed for this user.")
