@@ -34,3 +34,12 @@ var pairScan = binaryScan && strings.Contains(os.Getenv("OH_OPT"), "t")
 
 //go:noescape
 func runPair(p []byte, limit int) (used, lines, width int)
+
+//go:noescape
+func runAhead(p []byte, limit int) (used, lines, width int)
+
+//go:noescape
+func runTwinBW(p []byte, limit int) (used, lines, width int)
+
+var aheadScan = strings.Contains(os.Getenv("OH_FAST"), "a")
+var twinScan = cpu.X86.HasAVX512BW && strings.Contains(os.Getenv("OH_FAST"), "z")

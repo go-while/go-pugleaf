@@ -24,7 +24,17 @@ func TestOhioPair(t *testing.T) {
 	}
 	check := func(s []byte, limit int) {
 		u, n, w := runVar(s, limit)
-		a, b, c := runPair(s, limit)
+		a, b, c := runAhead(s, limit)
+		if u != a || n != b || w != c {
+			t.Fatal("ahead mismatch", len(s), limit)
+		}
+		if cpu.X86.HasAVX512BW {
+			a, b, c = runTwinBW(s, limit)
+			if u != a || n != b || w != c {
+				t.Fatal("twin mismatch", len(s), limit)
+			}
+		}
+		a, b, c = runPair(s, limit)
 		if u != a || n != b || w != c {
 			t.Fatalf("input len=%d limit=%d ref %d/%d/%d pair %d/%d/%d", len(s), limit, u, n, w, a, b, c)
 		}
@@ -58,7 +68,10 @@ func BenchmarkOhioScanLines(b *testing.B) {
 		for _, scanner := range []struct {
 			name string
 			fn   func([]byte, int) (int, int, int)
-		}{{"base", runVar}, {"pair", runPair}} {
+		}{{"base", runVar}, {"pair", runPair}, {"ahead", runAhead}, {"twin", runTwinBW}} {
+			if scanner.name == "twin" && !cpu.X86.HasAVX512BW {
+				continue
+			}
 			b.Run(p.name+"/"+scanner.name, func(b *testing.B) {
 				b.SetBytes(int64(len(data)))
 				for i := 0; i < b.N; i++ {

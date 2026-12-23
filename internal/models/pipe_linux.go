@@ -46,11 +46,28 @@ func takePair() *pair {
 	runtime.AddCleanup(p, closePair, *p)
 	return p
 }
+
+var rawDrain = strings.Contains(os.Getenv("OH_FAST"), "r")
+
 func (p *pair) release() {
 	// Drain the part beyond the scanned span, or an entire abandoned send.
 	defer runtime.KeepAlive(p)
 	var tmp [512]byte
 	for {
+		if rawDrain {
+			got, _, errno := unix.RawSyscall(unix.SYS_READ, uintptr(p.rd), uintptr(unsafe.Pointer(&tmp[0])), uintptr(len(tmp)))
+			runtime.KeepAlive(&tmp)
+			if errno == unix.EAGAIN {
+				break
+			}
+			if errno == unix.EINTR {
+				continue
+			}
+			if errno != 0 || got == 0 {
+				return
+			}
+			continue
+		}
 		n, e := unix.Read(p.rd, tmp[:])
 		if e == unix.EINTR {
 			continue
@@ -249,6 +266,22 @@ func init() {
 	}
 	if strings.Contains(mode, "x") {
 		firstBlock = 768 << 10
+	}
+	fast := os.Getenv("OH_FAST")
+	if strings.Contains(fast, "t") {
+		cutRead = 320 << 10
+	}
+	if strings.Contains(fast, "s") {
+		cutRead = 448 << 10
+	}
+	if strings.Contains(fast, "m") {
+		cutRead = 384 << 10
+	}
+	if strings.Contains(fast, "n") {
+		cutRead = 512 << 10
+	}
+	if strings.Contains(fast, "o") {
+		cutRead = 640 << 10
 	}
 	if strings.Contains(mode, "k") {
 		cutRead = 128 << 10

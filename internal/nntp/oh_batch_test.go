@@ -63,3 +63,32 @@ func TestOhioBoundedCommands(t *testing.T) {
 		}
 	}
 }
+
+func TestOhioBufferedChecks(t *testing.T) {
+	id := "<" + strings.Repeat("x", 31) + "@test.invalid>"
+	good := "CHECK " + id + "\r\n"
+	if len(good) != 54 {
+		t.Fatal(len(good))
+	}
+	for _, tail := range []string{"", good[:53], good[:31], strings.Replace(good, "x", " ", 1), strings.Replace(good, "@", "x", 1), strings.Replace(good, "x", "\n", 1), "QUIT\r\n", "TAKETHIS " + id + "\r\n"} {
+		for n := 0; n < 11; n++ {
+			input := strings.Repeat(good, n) + tail
+			r := bufio.NewReader(strings.NewReader(input))
+			_, _ = r.Peek(len(input))
+			var got [7]string
+			k := copyChecks(r, got[:])
+			if k != min(n, 7) {
+				t.Fatalf("got %d want %d", k, min(n, 7))
+			}
+			for _, v := range got[:k] {
+				if v != id {
+					t.Fatal("wrong id")
+				}
+			}
+			rest, err := io.ReadAll(r)
+			if err != nil || string(rest) != input[k*54:] {
+				t.Fatal("tail changed")
+			}
+		}
+	}
+}

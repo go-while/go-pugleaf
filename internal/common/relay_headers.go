@@ -8,9 +8,11 @@ package common
 import (
 	"errors"
 	"fmt"
+	"hash/maphash"
 	"net/mail"
 	"os"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/go-while/go-pugleaf/internal/models"
@@ -227,7 +229,31 @@ func relayHeaders(article *models.Article, localHost string, ignoreGoogle, keepX
 
 var fastOH = strings.Contains(os.Getenv("OH_OPT"), "h")
 
+type cachedStamp struct {
+	text string
+}
+
+var stamps [8192]atomic.Pointer[cachedStamp]
+var stampSeed = maphash.MakeSeed()
+var rememberStamp = strings.Contains(os.Getenv("OH_FAST"), "d")
+
+// Only cache successful parses. Re-evaluate the age limits at admission.
 func quickDate(s string) bool {
+	key := s
+	if !rememberStamp || len(key) > 80 || key == "" {
+		return uncachedStamp(key)
+	}
+	bucket := &stamps[maphash.String(stampSeed, key)%uint64(len(stamps))]
+	if e := bucket.Load(); e != nil && e.text == key {
+		return true
+	}
+	ok := uncachedStamp(key)
+	if ok {
+		bucket.Store(&cachedStamp{text: strings.Clone(key)})
+	}
+	return ok
+}
+func uncachedStamp(s string) bool {
 	if len(s) == len(time.RFC1123) && (strings.HasSuffix(s, " UTC") || strings.HasSuffix(s, " GMT")) {
 		if _, err := time.Parse(time.RFC1123, s); err == nil {
 			return true
@@ -280,7 +306,7 @@ func compactRelayHeaders(article *models.Article, localHost string, ignoreGoogle
 		// from a peer under the relay rules (plan e2e-gap-tests, D1, as innd does) and it
 		// survives CRLF framing, so refusing it here would drop the queue row of an article
 		// we accepted (review item 3).
-		if strings.ContainsAny(l, "\n\x00") {
+		if strings.IndexByte(l, 0) >= 0 {
 			return nil, fmt.Errorf("%w: LF or NUL inside header line %d", ErrRelayHeadersInvalid, i+1)
 		}
 		if l != "" && (l[0] == ' ' || l[0] == '\t') {
@@ -339,17 +365,29 @@ func compactRelayHeaders(article *models.Article, localHost string, ignoreGoogle
 	}
 
 	// Pass 2: unsafe field content (before any completeness check).
-	count := make(map[string]int)
+	var present uint8
 	var pathField, dateField *relayField
 	for i := range fields {
 		f := &fields[i]
+		var bit uint8
 		switch f.name {
-		case "date", "from", "message-id", "newsgroups", "subject", "path":
-			count[f.name]++
-			if count[f.name] > 1 {
-				return nil, fmt.Errorf("%w: %s present more than once", ErrRelayHeadersInvalid, f.name)
-			}
+		case "date":
+			bit = 1
+		case "from":
+			bit = 2
+		case "message-id":
+			bit = 4
+		case "newsgroups":
+			bit = 8
+		case "subject":
+			bit = 16
+		case "path":
+			bit = 32
 		}
+		if present&bit != 0 {
+			return nil, fmt.Errorf("%w: %s present more than once", ErrRelayHeadersInvalid, f.name)
+		}
+		present |= bit
 		switch f.name {
 		case "message-id":
 			id := value(f)
@@ -370,8 +408,8 @@ func compactRelayHeaders(article *models.Article, localHost string, ignoreGoogle
 	if incomplete != "" {
 		return nil, fmt.Errorf("%w: %s", ErrRelayHeadersIncomplete, incomplete)
 	}
-	for _, name := range []string{"date", "from", "message-id", "newsgroups", "subject"} {
-		if count[name] == 0 {
+	for idx, name := range []string{"date", "from", "message-id", "newsgroups", "subject"} {
+		if present&(1<<idx) == 0 {
 			return nil, fmt.Errorf("%w: missing %s", ErrRelayHeadersIncomplete, name)
 		}
 	}

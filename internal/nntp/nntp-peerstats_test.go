@@ -582,7 +582,87 @@ func TestPeerStatsLargeCheckWindow(t *testing.T) {
 	for i := 0; i <= peerStatsCheckedMax; i++ {
 		c.peerStatsOffer(true, id(i))
 	}
-	if len(c.pstats.checked) != peerStatsCheckedMax || c.peerStatsOffer(false, id(peerStatsCheckedMax)) {
+	if c.pstats.checkedCount() != peerStatsCheckedMax || c.peerStatsOffer(false, id(peerStatsCheckedMax)) {
 		t.Fatal("overflow must retain a bounded window including the latest offer")
+	}
+}
+
+func TestOhioOffers(t *testing.T) {
+	var w offerWindow
+	ref := make(map[uint64]bool)
+	check := func(id uint64, insert bool) {
+		if insert {
+			w.add(id)
+			ref[id] = true
+		} else {
+			got := w.remove(id)
+			if got != ref[id] {
+				t.Fatalf("id=%d present=%v want=%v", id, got, ref[id])
+			}
+			delete(ref, id)
+		}
+		if w.count != len(ref) {
+			t.Fatalf("count=%d want %d", w.count, len(ref))
+		}
+	}
+	// Long clusters, including wraparound, missing keys and the zero hash.
+	for i := range 96 {
+		check(uint64(i*1024+1023), true)
+	}
+	for i := 95; i >= 0; i -= 3 {
+		check(uint64(i*1024+1023), false)
+	}
+	for _, id := range []uint64{0, 0, ^uint64(0), 13} {
+		check(id, true)
+	}
+	var state uint64 = 48263
+	for range 500000 {
+		state = state*6364136223846793005 + 1442695040888963407
+		check((state>>12)&65535, state>>63 != 0)
+	}
+	for k := range ref {
+		check(k, false)
+	}
+	if w.count != 0 {
+		t.Fatal(w.count)
+	}
+	// Reach saturation and churn without allowing the allocation to grow.
+	for i := 1; i <= peerStatsCheckedMax*3; i++ {
+		k := uint64(i) * 11400714819323198485
+		w.add(k)
+		w.add(k)
+		if i >= peerStatsCheckedMax && w.count != peerStatsCheckedMax {
+			t.Fatal(i, w.count)
+		}
+	}
+	w.add(0)
+	if w.count != peerStatsCheckedMax || len(w.slots) != 2*peerStatsCheckedMax || !w.remove(0) || w.remove(0) {
+		t.Fatal("saturated zero")
+	}
+}
+
+func BenchmarkOhioOffers(b *testing.B) {
+	for _, mode := range []bool{false, true} {
+		b.Run(fmt.Sprintf("flat=%v", mode), func(b *testing.B) {
+			old := flatOffers
+			flatOffers = mode
+			defer func() { flatOffers = old }()
+			c := ClientConnection{pstats: &connPeerStats{}}
+			ids := make([]string, 1<<18)
+			for i := range ids {
+				ids[i] = fmt.Sprintf("<%032d@test.invalid>", i)
+			}
+			for _, id := range ids[:1<<17] {
+				c.peerStatsOffer(true, id)
+			}
+			b.ResetTimer()
+			for i := range b.N {
+				id := ids[(i+(1<<17))&(len(ids)-1)]
+				c.peerStatsOffer(true, id)
+				if i%5 == 4 && c.peerStatsOffer(false, id) {
+					b.Fatal("miss")
+				}
+			}
+		})
 	}
 }

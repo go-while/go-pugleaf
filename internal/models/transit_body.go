@@ -216,7 +216,11 @@ func (b *TransitBody) scanWireBatch(raw []byte, maxLines int, inPlace bool) (con
 		if wideScan || varScan {
 			if len(line) >= 130 {
 				var used, n, width int
-				if pairScan {
+				if pairScan && twinScan {
+					used, n, width = runTwinBW(line, maxLines-lines)
+				} else if pairScan && aheadScan {
+					used, n, width = runAhead(line, maxLines-lines)
+				} else if pairScan {
 					used, n, width = runPair(line, maxLines-lines)
 				} else if varScan {
 					used, n, width = runVar(line, maxLines-lines)

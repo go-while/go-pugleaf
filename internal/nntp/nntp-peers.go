@@ -18,6 +18,7 @@ import (
 	"hash/maphash"
 	"log"
 	"net"
+	"os"
 	"strings"
 	"sync"
 	"time"
@@ -570,8 +571,9 @@ var offerSeed = maphash.MakeSeed()
 // connPeerStats are the peer statistics of one client connection.
 type connPeerStats struct {
 	ref     peerstats.PeerRef
-	total   peerstats.Counters  // everything counted on this connection, for Closed
-	started time.Time           // when the connection began to count for ref
+	total   peerstats.Counters // everything counted on this connection, for Closed
+	started time.Time          // when the connection began to count for ref
+	recent  offerWindow
 	checked map[uint64]struct{} // ids CHECKed here and not transferred yet
 }
 
@@ -709,6 +711,13 @@ func (c *ClientConnection) peerStatsOffer(check bool, messageID string) bool {
 		return true
 	}
 	id := maphash.String(offerSeed, messageID)
+	if flatOffers {
+		if check {
+			ps.recent.add(id)
+			return true
+		}
+		return !ps.recent.remove(id)
+	}
 	if check {
 		if ps.checked == nil {
 			ps.checked = make(map[uint64]struct{})
@@ -928,4 +937,105 @@ func (c *ClientConnection) feedCheck(head []string) string {
 		return "no newsgroup accepted from this peer"
 	}
 	return ""
+}
+
+// Benchmark candidate. The same keyed 64-bit fingerprints remain private
+// to this connection. They never influence article or history decisions.
+var flatOffers = strings.Contains(os.Getenv("OH_FAST"), "f")
+
+type offerWindow struct {
+	slots []uint64
+	count int
+	zero  bool
+}
+
+func (ps *connPeerStats) checkedCount() int {
+	return len(ps.checked) + ps.recent.count
+}
+
+// Load at most one half, so each probe terminates at a vacant slot.
+// Zero is a possible hash and needs its own presence bit.
+func (w *offerWindow) find(id uint64) int {
+	mask := len(w.slots) - 1
+	i := int(id) & mask
+	for w.slots[i] != 0 && w.slots[i] != id {
+		i = (i + 1) & mask
+	}
+	return i
+}
+
+func (w *offerWindow) add(id uint64) {
+	if id == 0 && w.zero {
+		return
+	}
+	if w.count*2 >= len(w.slots) && w.count < peerStatsCheckedMax {
+		old := w.slots
+		w.slots = make([]uint64, max(64, len(old)*2))
+		for _, k := range old {
+			if k != 0 {
+				w.slots[w.find(k)] = k
+			}
+		}
+	}
+	i := 0
+	if id != 0 {
+		i = w.find(id)
+		if w.slots[i] != 0 {
+			return
+		}
+	}
+	if w.count == peerStatsCheckedMax {
+		// Above the supported CHECK window evict one arbitrary older entry.
+		// Use independent high bits so this doesn't favor the probe cluster.
+		mask := len(w.slots) - 1
+		victim := int(id>>32) & mask
+		for w.slots[victim] == 0 {
+			victim = (victim + 1) & mask
+		}
+		w.erase(victim)
+		if id != 0 {
+			i = w.find(id)
+		}
+	}
+	if id == 0 {
+		w.zero = true
+	} else {
+		w.slots[i] = id
+	}
+	w.count++
+}
+
+func (w *offerWindow) remove(id uint64) bool {
+	if w.count == 0 {
+		return false
+	}
+	if id == 0 {
+		if !w.zero {
+			return false
+		}
+		w.zero = false
+		w.count--
+		return true
+	}
+	i := w.find(id)
+	if w.slots[i] == 0 {
+		return false
+	}
+	w.erase(i)
+	return true
+}
+
+// Backshift exactly those entries whose probe crossed the hole. No
+// tombstones accumulate on a continuously saturated connection.
+func (w *offerWindow) erase(hole int) {
+	mask := len(w.slots) - 1
+	for next := (hole + 1) & mask; w.slots[next] != 0; next = (next + 1) & mask {
+		home := int(w.slots[next]) & mask
+		if (hole-home)&mask < (next-home)&mask {
+			w.slots[hole] = w.slots[next]
+			hole = next
+		}
+	}
+	w.slots[hole] = 0
+	w.count--
 }

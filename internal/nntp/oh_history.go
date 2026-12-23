@@ -12,7 +12,9 @@ import (
 	"strings"
 	"time"
 
+	"github.com/go-while/go-pugleaf/internal/common"
 	"github.com/go-while/go-pugleaf/internal/history"
+	"github.com/go-while/go-pugleaf/internal/peerstats"
 )
 
 // Test-only hook. A service fault invalidates the run, including any
@@ -127,6 +129,32 @@ func (c *ClientConnection) ohBuffered() bool {
 	return true
 }
 
+var readBurst = strings.Contains(os.Getenv("OH_FAST"), "c")
+
+// Only take complete, valid commands already in the reader. A short,
+// malformed or different next line belongs to the normal dispatcher.
+func copyChecks(r *bufio.Reader, dst []string) int {
+	const line = 54
+	n := min(len(dst), r.Buffered()/line)
+	if n == 0 {
+		return 0
+	}
+	raw, _ := r.Peek(n * line)
+	frame := string(raw)
+	k := 0
+	for ; k < n; k++ {
+		v := frame[k*line:][:line]
+		if v[:6] != "CHECK " || v[52:] != "\r\n" || !common.ValidMessageID(v[6:52]) {
+			break
+		}
+		dst[k] = v[6:52]
+	}
+	if k > 0 {
+		_, _ = r.Discard(k * line)
+	}
+	return k
+}
+
 func (c *ClientConnection) ohQueue(id string, offer bool) error {
 	h := &c.oh
 	if len(id) != 46 {
@@ -135,6 +163,20 @@ func (c *ClientConnection) ohQueue(id string, offer bool) error {
 	h.checks[h.count] = id
 	h.offers[h.count] = offer
 	h.count++
+	if readBurst && c.feedAllowed() && c.readGateOK("CHECK") && c.argCountOK("CHECK", []string{id}) {
+		n := copyChecks(c.textConn.R, h.checks[h.count:])
+		if n > 0 {
+			s := c.server.Stats
+			s.mux.Lock()
+			s.commandCounts["CHECK"] += int64(n)
+			s.mux.Unlock()
+			for i := 0; i < n; i++ {
+				h.offers[h.count] = c.peerStatsOffer(true, h.checks[h.count])
+				h.count++
+			}
+		}
+		return c.ohFlush()
+	}
 	if h.count < len(h.checks) && c.ohBuffered() {
 		return nil
 	}
@@ -207,6 +249,8 @@ func (c *ClientConnection) ohFlush() error {
 	}
 	c.setWriteDeadline()
 	w := c.textConn.W
+	var totals peerstats.Counters
+	defer func() { c.peerStatsAdd(totals) }()
 	for i, id := range h.checks[:h.count] {
 		part, tail, more := strings.Cut(rest, ",")
 		if more != (i+1 < h.count) {
@@ -225,7 +269,7 @@ func (c *ClientConnection) ohFlush() error {
 		default:
 			return errors.New("invalid history status")
 		}
-		c.peerStatsAdd(peerFeedCounters(h.offers[i], code, 0, false))
+		totals.Add(peerFeedCounters(h.offers[i], code, 0, false))
 		if flushWithCheck {
 			b := strconv.AppendInt(w.AvailableBuffer(), int64(code), 10)
 			b = append(b, ' ')

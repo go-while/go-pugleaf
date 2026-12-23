@@ -51,9 +51,12 @@ func (c *ClientConnection) handleModeStream(args []string) error {
 func (c *ClientConnection) handleCheck(args []string) error {
 	id := ""
 	if len(args) == 1 {
-		id = args[0] + " "
+		id = args[0]
 	}
 	if c.server.Processor == nil {
+		if len(args) == 1 {
+			id += " "
+		}
 		c.rateLimitOnError()
 		return c.sendResponse(500, id+"CHECK not supported on this server")
 	}
@@ -65,15 +68,15 @@ func (c *ClientConnection) handleCheck(args []string) error {
 		code := c.feedDeniedCode()
 		c.peerStatsDenied(code) // plan peering-stats
 		if code == 480 {
-			return c.sendResponse(480, id+"Transfer permission denied")
+			return c.sendResponse(480, id+" Transfer permission denied")
 		}
-		return c.sendResponse(502, id+"Transfer not permitted (peers only)")
+		return c.sendResponse(502, id+" Transfer not permitted (peers only)")
 	}
 	messageID := args[0]
 	if !common.ValidMessageID(messageID) {
 		// An offer the peer cannot repeat with TAKETHIS: the id is not remembered.
 		c.peerStatsAdd(peerFeedCounters(c.peerStatsOffer(true, ""), 438, 0, false))
-		return c.sendResponse(438, id+"Rejected (invalid message-id)")
+		return c.sendResponse(438, id+" Rejected (invalid message-id)")
 	}
 	// A CHECK is one offer; the TAKETHIS of the same id does not count a second one.
 	offer := c.peerStatsOffer(true, messageID)
@@ -84,16 +87,16 @@ func (c *ClientConnection) handleCheck(args []string) error {
 	switch c.ohDecision(messageID, false) {
 	case history.CasePass:
 		c.peerStatsAdd(peerFeedCounters(offer, 238, 0, false))
-		return c.sendResponse(238, id+"Send article")
+		return c.sendResponse(238, id+" Send article")
 	case history.CaseDupes:
 		c.peerStatsAdd(peerFeedCounters(offer, 438, 0, false))
-		return c.sendResponse(438, id+"Not wanted")
+		return c.sendResponse(438, id+" Not wanted")
 	case history.CaseRetry:
 		c.peerStatsAdd(peerFeedCounters(offer, 431, 0, false))
-		return c.sendResponse(431, id+"Retry later")
+		return c.sendResponse(431, id+" Retry later")
 	default: // history.CaseError: temporary history trouble
 		log.Printf("[NNTP] CHECK history error for %s", messageID)
 		c.peerStatsAdd(peerFeedCounters(offer, 431, 0, false))
-		return c.sendResponse(431, id+"Retry later")
+		return c.sendResponse(431, id+" Retry later")
 	}
 }

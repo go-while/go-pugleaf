@@ -2,12 +2,14 @@ package processor
 
 import (
 	"fmt"
+	"hash/maphash"
 	"log"
 	"os"
 	"regexp"
 	"sort"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/go-while/go-pugleaf/internal/common"
@@ -550,7 +552,32 @@ func ParseNNTPDate(dateStr string) time.Time {
 // Non-bulk intake rejects dates with !ok (D10).
 var shortOH = strings.Contains(os.Getenv("OH_OPT"), "h")
 
+type cachedStamp struct {
+	text  string
+	value time.Time
+}
+
+var stamps [8192]atomic.Pointer[cachedStamp]
+var stampSeed = maphash.MakeSeed()
+var rememberStamp = strings.Contains(os.Getenv("OH_FAST"), "d")
+
+// Only cache successful parses. Re-evaluate the age limits at admission.
 func ParseNNTPDateStrict(dateStr string) (time.Time, bool) {
+	key := dateStr
+	if !rememberStamp || len(key) > 80 || key == "" || RunRSLIGHTImport {
+		return uncachedStamp(key)
+	}
+	bucket := &stamps[maphash.String(stampSeed, key)%uint64(len(stamps))]
+	if e := bucket.Load(); e != nil && e.text == key {
+		return e.value, true
+	}
+	v, ok := uncachedStamp(key)
+	if ok {
+		bucket.Store(&cachedStamp{text: strings.Clone(key), value: v})
+	}
+	return v, ok
+}
+func uncachedStamp(dateStr string) (time.Time, bool) {
 	if dateStr == "" {
 		return time.Time{}, false
 	}
