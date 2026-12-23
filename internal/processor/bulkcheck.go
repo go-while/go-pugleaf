@@ -4,12 +4,19 @@ import (
 	"fmt"
 	"log"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/go-while/go-pugleaf/internal/common"
 	"github.com/go-while/go-pugleaf/internal/config"
 	"github.com/go-while/go-pugleaf/internal/models"
 )
+
+// AcceptControl makes the bulk (fetcher/importer) path store a control message as an
+// ordinary article in its group instead of refusing it (nntp-fetcher -accept-control: an
+// archive keeps control.cancel and the other control groups). The message is never carried
+// out: go-pugleaf processes no control messages. NNTP intake (peers, POST) still refuses them.
+var AcceptControl atomic.Bool
 
 // bulkChecked is what the article-only checks of the bulk path (bulkArticleChecks) hand back
 // to ProcessArticle for an article that passed them.
@@ -79,7 +86,9 @@ func (proc *Processor) bulkArticleChecks(article *models.Article, legacyNewsgrou
 	// D3 and decision 6 of plan nntp-peering: the bulk (fetcher/importer) path refuses a
 	// control message exactly like NNTP intake does (validateIntakeHeaders), logs it once
 	// per group per run and remembers it as rejected. A Supersedes header stays ignored.
-	if ctl := bulkControlHeader(article, res.lines); ctl != "" {
+	// With AcceptControl (nntp-fetcher -accept-control, for archives) it is stored as an
+	// ordinary article in its group instead; it is never carried out.
+	if ctl := bulkControlHeader(article, res.lines); ctl != "" && !AcceptControl.Load() {
 		if verbose && controlRefusals.first(legacyNewsgroup) {
 			log.Printf("[INTAKE] control message %s (%s) in '%s' refused: control messages are not processed (logged once per group)",
 				article.MessageID, ctl, legacyNewsgroup)
