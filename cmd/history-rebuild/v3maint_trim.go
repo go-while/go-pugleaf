@@ -970,9 +970,9 @@ func (s *v3TrimStats) PrintFinal(interrupted bool, err error) {
 	fmt.Printf("Scan Time:            %v (without final flush)\n", s.EndTime.Sub(s.StartTime).Truncate(time.Millisecond))
 }
 
-// checkValidatePaths: -validate-only on a v3 index needs the main DB file (opened read-write
+// checkV3ValidatePaths: -validate-only on a v3 index needs the main DB file (opened read-write
 // by the database layer, never created here); the group DB directory may be missing or empty
-func checkValidatePaths(dataDir string) error {
+func checkV3ValidatePaths(dataDir string) error {
 	catalog := filepath.Join(dataDir, "cfg", "pugleaf.sq3")
 	info, err := os.Stat(catalog)
 	if err != nil {
@@ -1006,7 +1006,7 @@ func v3TrimMain(dataDir, historyDir, tmpDir, memStr string, validate, verbose, f
 	// group DB directory); -validate-only is read-only: it needs the main DB file only and
 	// reports an empty catalog or group DB directory in its counts
 	if validate {
-		if err := checkValidatePaths(dataDir); err != nil {
+		if err := checkV3ValidatePaths(dataDir); err != nil {
 			log.Print(err)
 			return 1
 		}
