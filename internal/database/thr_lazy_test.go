@@ -435,3 +435,59 @@ func TestThrLazyCandidateKeepsReferenceWindow(t *testing.T) {
 		t.Errorf("-thread-pending: reply_count of the parent = %d, want 1", got)
 	}
 }
+
+// TestThrLazyRefsDropOverlongToken (review lazy-thread-setting r1 finding 1): a reference token
+// longer than a message-id can be (threadPendingMaxRefLen) is dropped, so a chunk keeps at most
+// threadIntakeMaxRefs * threadPendingMaxRefLen bytes of references per article; a token of
+// exactly the limit stays.
+func TestThrLazyRefsDropOverlongToken(t *testing.T) {
+	edge := "<" + strings.Repeat("e", threadPendingMaxRefLen-4) + "@x>"
+	huge := "<" + strings.Repeat("h", 512*1024) + "@x>"
+	got := threadPendingRefs("<a@x> " + huge + " " + edge + " <b@x>")
+	want := []string{"<a@x>", edge, "<b@x>"}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("threadPendingRefs kept %d tokens (lengths %v), want %v", len(got), thrLazyLens(got), thrLazyLens(want))
+	}
+}
+
+func thrLazyLens(refs []string) []int {
+	lens := make([]int, len(refs))
+	for i, ref := range refs {
+		lens[i] = len(ref)
+	}
+	return lens
+}
+
+// TestThrLazyUpperBoundLeavesRowsPending (review lazy-thread-setting r1 finding 2): the batch
+// writer's pass threads only up to its batch's highest number; pending articles above the bound
+// stay pending for a later pass, and an unbounded call (recover-db -thread-pending) takes them.
+func TestThrLazyUpperBoundLeavesRowsPending(t *testing.T) {
+	db, group := thrLazyUnthreaded(t, newThrLazyIDs()) // articles 1-10, none threaded
+	groupDB, err := db.GetGroupDB(group)
+	if err != nil {
+		t.Fatalf("GetGroupDB: %v", err)
+	}
+	defer groupDB.Return()
+
+	threaded, err := db.ThreadPendingArticles(groupDB, 0, 5, 3)
+	if err != nil {
+		t.Fatalf("ThreadPendingArticles up to 5: %v", err)
+	}
+	rows := thrIntakeThreads(t, db, group)
+	for _, row := range rows {
+		if row.child > 5 {
+			t.Errorf("article %d above the bound 5 was threaded", row.child)
+		}
+	}
+	if threaded != 5 || len(rows) != 5 {
+		t.Fatalf("up to 5: threaded %d, %d threads rows, want 5 and 5: %v", threaded, len(rows), rows)
+	}
+
+	threaded, err = db.ThreadPendingArticles(groupDB, 0, 0, 3)
+	if err != nil {
+		t.Fatalf("ThreadPendingArticles unbounded: %v", err)
+	}
+	if rows := thrIntakeThreads(t, db, group); threaded != 5 || len(rows) != 10 {
+		t.Errorf("unbounded: threaded %d, %d threads rows, want 5 and 10", threaded, len(rows))
+	}
+}
