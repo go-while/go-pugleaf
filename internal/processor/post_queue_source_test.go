@@ -1,6 +1,7 @@
 package processor
 
 import (
+	"context"
 	"strings"
 	"testing"
 	"time"
@@ -79,5 +80,37 @@ func TestPostQueueSourceIsAStoredCopy(t *testing.T) {
 	}
 	if source := postQueueQueue(t, proc, "queue-stored"); source != postCommitGroupB {
 		t.Fatalf("post queued from %q, want %q (the only stored copy)", source, postCommitGroupB)
+	}
+}
+
+// TestPostQueueSourceWhileFirstWriteWaits (review r2 finding 1): a long write holds the first
+// newsgroup's database (BEGIN IMMEDIATE on a connection of its own) while the post queue
+// stores a web crosspost. That group's batch write waits; the second group's write must not
+// wait behind it, so the post is queued from the second newsgroup, whose copy is stored.
+func TestPostQueueSourceWhileFirstWriteWaits(t *testing.T) {
+	proc := postCommitSetup(t)
+	orig := postQueueSourceWait
+	t.Cleanup(func() { postQueueSourceWait = orig })
+	postQueueSourceWait = 2 * time.Second // the first group's write stays held all that time
+	gdb, err := proc.DB.GetGroupDB(postCommitGroupA)
+	if err != nil {
+		t.Fatalf("GetGroupDB %s: %v", postCommitGroupA, err)
+	}
+	t.Cleanup(gdb.Return)
+	ctx := context.Background()
+	conn, err := gdb.DB.Conn(ctx)
+	if err != nil {
+		t.Fatalf("Conn: %v", err)
+	}
+	t.Cleanup(func() { _ = conn.Close() })
+	if _, err := conn.ExecContext(ctx, "BEGIN IMMEDIATE"); err != nil {
+		t.Fatalf("BEGIN IMMEDIATE: %v", err)
+	}
+	source := postQueueQueue(t, proc, "queue-held")
+	if _, err := conn.ExecContext(ctx, "ROLLBACK"); err != nil {
+		t.Fatalf("ROLLBACK: %v", err)
+	}
+	if source != postCommitGroupB {
+		t.Fatalf("post queued from %q, want %q (the copy that was not held)", source, postCommitGroupB)
 	}
 }

@@ -13,8 +13,9 @@ import (
 )
 
 // postQueueSourceWait bounds how long the post queue waits for the newsgroups that took a
-// web post to commit it before it records the newsgroup to post it from (storedSource).
-const postQueueSourceWait = 10 * time.Second
+// web post to commit it before it records the newsgroup to post it from (storedSource; a
+// var for tests).
+var postQueueSourceWait = 10 * time.Second
 
 // PostQueueWorker processes articles from the web posting queue
 type PostQueueWorker struct {
@@ -172,6 +173,9 @@ func (w *PostQueueWorker) pre_processArticle(article *models.Article) error {
 // commit: the post queue gives fresh posts time to appear.
 func (w *PostQueueWorker) storedSource(took []string, marks map[string]database.CommitMark, messageID string) string {
 	deadline := time.Now().Add(postQueueSourceWait)
+	// all in one tick of the batch writer: a group whose write waits for its database (a long
+	// maintenance write) must not keep the others from being written while it is waited for
+	w.processor.DB.Batch.RequestFlush(took...)
 	for _, group := range took {
 		if remaining := time.Until(deadline); remaining > 0 {
 			// a timeout, stop or drop answers nothing here: the row does
