@@ -119,9 +119,12 @@ func gsItem(name string, count int64) groupSearchItem {
 	return groupSearchItem{name: name, lower: strings.ToLower(name), messageCount: count}
 }
 
+// gsIndex returns an index on f with the result cache off, so these tests see the snapshot
+// (group_search_cache_test.go tests the cache).
 func gsIndex(f *gsFake) *groupSearchIndex {
 	x := newGroupSearchIndex(f.load)
 	x.now = f.clock
+	x.cache.setLimits(0, 0)
 	return x
 }
 

@@ -3814,7 +3814,8 @@ const query_getArticlesBatchWithDateFilter_orderby = " ORDER BY date_sent ASC LI
 // SQLite's bound on host parameters (nntp-transfer's -batch-check goes up to 100000).
 const getArticlesByIDsChunk = sqliteMaxVariables
 
-// GetArticlesByIDs retrieves articles by their message IDs, ordered by date_sent
+// GetArticlesByIDs retrieves articles by their message IDs, ordered by date_sent.
+// An overview-only row (NULL body_text, no article stored yet) comes back with BodyMissing set.
 func (db *Database) GetArticlesByIDs(newsgroup *string, wantedIDs []*string) ([]*models.Article, error) {
 	if len(wantedIDs) == 0 {
 		return nil, nil
@@ -3864,6 +3865,7 @@ func queryArticlesByIDs(groupDB *GroupDB, wantedIDs []*string, articles []*model
 
 	for rows.Next() {
 		article := &models.Article{}
+		var headers, body sql.NullString
 		if err := rows.Scan(
 			&article.DBArtNum,
 			&article.MessageID,
@@ -3874,8 +3876,8 @@ func queryArticlesByIDs(groupDB *GroupDB, wantedIDs []*string, articles []*model
 			&article.References,
 			&article.Bytes,
 			&article.Lines,
-			&article.HeadersJSON,
-			&article.BodyText,
+			&headers,
+			&body,
 			&article.Path,
 			&article.ImportedAt,
 			&article.Spam,
@@ -3883,6 +3885,9 @@ func queryArticlesByIDs(groupDB *GroupDB, wantedIDs []*string, articles []*model
 		); err != nil {
 			return nil, fmt.Errorf("failed to scan article: %w", err)
 		}
+		article.HeadersJSON = headers.String
+		article.BodyText = body.String
+		article.BodyMissing = !body.Valid
 		articles = append(articles, article)
 	}
 

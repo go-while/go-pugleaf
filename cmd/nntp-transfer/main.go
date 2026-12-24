@@ -1990,6 +1990,27 @@ func sendArticlesBatchViaTakeThis(conn *nntp.BackendConn, articles []*models.Art
 	return redis_cached, nil
 } // end func sendArticlesBatchViaTakeThis
 
+// dropOverviewOnly removes the overview-only rows (no body stored yet) from articles: they are
+// not sent, and each is booked as retry, so the progress DB keeps the group open for the next run.
+func dropOverviewOnly(articles []*models.Article, job *nntp.CHTTJob) []*models.Article {
+	kept := articles[:0]
+	var missing uint64
+	for _, a := range articles {
+		if a != nil && a.BodyMissing {
+			missing++
+			continue
+		}
+		kept = append(kept, a)
+	}
+	if missing > 0 {
+		log.Printf("Newsgroup: '%s' | job #%d: %d overview-only article(s) without a body not sent, retry later", *job.Newsgroup, job.JobID, missing)
+		if job.NGTProgress != nil {
+			job.NGTProgress.Increment(nntp.IncrFLAG_RETRY, missing)
+		}
+	}
+	return kept
+}
+
 var jobRequeueMutex sync.RWMutex
 var jobRequeue = make(map[*string][]*nntp.CHTTJob)
 
@@ -2959,6 +2980,7 @@ func CHTTWorker(db *database.Database, workerID int, conn *nntp.BackendConn, rs 
 				job.Response(false, err)
 				continue
 			}
+			wantedArticles = dropOverviewOnly(wantedArticles, job)
 			wantedArticles = copyXrefFilter(db, wantedArticles, job)
 
 			if len(wantedArticles) == 0 {

@@ -260,6 +260,10 @@ func (s *WebServer) adminUpdateNewsgroup(c *Context) {
 		return
 	}
 
+	// /groups?q= shows the change at once, not after the snapshot TTL, also a partial one when a
+	// later write fails.
+	defer s.groupSearch.invalidate()
+
 	// Update newsgroup fields
 	err = s.DB.UpdateNewsgroupDescription(name, description)
 	if err != nil {
@@ -306,7 +310,6 @@ func (s *WebServer) adminUpdateNewsgroup(c *Context) {
 		}
 	}
 
-	s.groupSearch.invalidate() // /groups?q= shows the change at once, not after the snapshot TTL
 	session.SetSuccess("Newsgroup updated successfully")
 	c.Redirect(http.StatusSeeOther, buildNewsgroupAdminRedirectURL(c))
 }
