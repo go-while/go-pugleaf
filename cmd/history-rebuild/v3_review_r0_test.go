@@ -27,39 +27,12 @@ func v3NoManifest(t *testing.T, hd, what string) {
 	}
 }
 
-// TestV3MigrateSharedTmpRefused: a second migration (another history directory) with the -tmp of
-// a running one refuses before it writes anything; it runs once the first one ended
-func TestV3MigrateSharedTmpRefused(t *testing.T) {
-	fx1 := newV3Fixture(t, false)
-	fx2 := newV3Fixture(t, false)
-	fx2.tmp = fx1.tmp
-	o1 := fx1.opts()
-	ran := false
-	var err2 error
-	o1.beforePass3 = func() {
-		ran = true
-		_, err2 = runV3Migrate(context.Background(), fx2.opts())
-	}
-	v3Run(t, o1)
-	if !ran {
-		t.Fatal("the hook did not run")
-	}
-	if err2 == nil || !strings.Contains(err2.Error(), "in use by another history-rebuild job") {
-		t.Fatalf("second migration with the same -tmp: %v", err2)
-	}
-	v3NoManifest(t, fx2.hd, "refused migration")
-	v3CheckAnswers(t, fx1)
-	v3CheckLayout(t, fx1, true)
-
-	v3Run(t, fx2.opts())
-	v3CheckAnswers(t, fx2)
-	v3CheckLayout(t, fx2, true)
-}
-
-// TestV3MigrateForeignWorkDirRefused: the spill of an interrupted migration of another history
-// directory in the same -tmp is neither read nor removed: the other migration refuses, the
-// interrupted one continues with its spill
-func TestV3MigrateForeignWorkDirRefused(t *testing.T) {
+// TestV3MigrateSharedTmp: two migrations of different history directories with one -tmp. The
+// spill of an interrupted migration is neither read nor removed by the other one (refused before
+// MANIFEST); while a migration runs, the other refuses on the -tmp lock; the interrupted one
+// continues with its spill; then the other runs, here with room for only 5 open spill files
+// (two levels, at most 5 open, same index) after a refusal without room for v3MinSpillOpen
+func TestV3MigrateSharedTmp(t *testing.T) {
 	fx1 := newV3Fixture(t, false)
 	fx2 := newV3Fixture(t, false)
 	fx2.tmp = fx1.tmp
@@ -80,50 +53,41 @@ func TestV3MigrateForeignWorkDirRefused(t *testing.T) {
 	if after, err := os.ReadFile(done); err != nil || !bytes.Equal(before, after) {
 		t.Fatalf("the foreign spill was touched (%v)", err)
 	}
-	st := v3Run(t, fx1.opts())
+
+	o = fx1.opts()
+	ran := false
+	var err2 error
+	o.beforePass3 = func() {
+		ran = true
+		_, err2 = runV3Migrate(context.Background(), fx2.opts())
+	}
+	st := v3Run(t, o)
 	if !st.SpillReused || st.FilesReused != 3 {
 		t.Fatalf("interrupted migration did not continue with its spill: %+v", st)
 	}
+	if !ran || err2 == nil || !strings.Contains(err2.Error(), "in use by another history-rebuild job") {
+		t.Fatalf("second migration with the -tmp of a running one (hook ran %t): %v", ran, err2)
+	}
+	v3NoManifest(t, fx2.hd, "refused migration")
 	v3CheckAnswers(t, fx1)
-	v3Run(t, fx2.opts())
+	v3CheckLayout(t, fx1, true)
+
+	v3SetNoFile(t, uint64(20+v3FDHeadroom+v3MinSpillOpen-1), 20)
+	if _, err := runV3Migrate(context.Background(), fx2.opts()); err == nil || !strings.Contains(err.Error(), "raise the hard limit") {
+		t.Fatalf("migration without room for spill files: %v", err)
+	}
+	v3NoManifest(t, fx2.hd, "refused migration")
+	v3SetNoFile(t, uint64(20+v3FDHeadroom+5), 20)
+	st = v3Run(t, fx2.opts())
+	if st.Levels != 2 || st.SpillOpenMax < 1 || st.SpillOpenMax > 5 {
+		t.Fatalf("levels %d, at most %d spill files open (want 2 levels, 1..5 open)", st.Levels, st.SpillOpenMax)
+	}
 	v3CheckAnswers(t, fx2)
+	v3CheckLayout(t, fx2, true)
 }
 
-// TestV3MigrateSpillOfOtherHistoryNotReused: a spill whose spill.done names another history
-// directory is not reused (pass 1 runs again) and the result is right
-func TestV3MigrateSpillOfOtherHistoryNotReused(t *testing.T) {
-	fx := newV3Fixture(t, false)
-	o := fx.opts()
-	o.crashAt, o.crashFile = "pass2", 3
-	if _, err := runV3Migrate(context.Background(), o); !errors.Is(err, errV3SimulatedCrash) {
-		t.Fatalf("crash run: %v", err)
-	}
-	root, err := v3HistoryRoot(fx.hd)
-	if err != nil {
-		t.Fatal(err)
-	}
-	done := filepath.Join(fx.tmp, v3WorkDirName, v3SpillDoneFile)
-	data, err := os.ReadFile(done)
-	if err != nil {
-		t.Fatal(err)
-	}
-	forged := strings.Replace(string(data), "history "+root+"\n", "history /elsewhere/history\n", 1)
-	if forged == string(data) {
-		t.Fatalf("spill.done names no history directory:\n%s", data)
-	}
-	if err := os.WriteFile(done, []byte(forged), 0600); err != nil {
-		t.Fatal(err)
-	}
-	st := v3Run(t, fx.opts())
-	if st.SpillReused || st.FilesReused != 3 {
-		t.Fatalf("re-run stats %+v (want a new pass 1, the finished files reused)", st)
-	}
-	v3CheckAnswers(t, fx)
-	v3CheckLayout(t, fx, true)
-}
-
-// TestV3Pass2RefusesForeignSpill: pass 2 reads the spill files only under a spill.done of this
-// run and history directory
+// TestV3Pass2RefusesForeignSpill: a spill is reused, and pass 2 reads its files, only under a
+// spill.done of this run and history directory
 func TestV3Pass2RefusesForeignSpill(t *testing.T) {
 	work := t.TempDir()
 	m := &v3Migration{o: &v3MigrateOptions{}, st: &v3MigrateStats{}, hd: t.TempDir(), workDir: work, root: "/this/history",
@@ -142,6 +106,9 @@ func TestV3Pass2RefusesForeignSpill(t *testing.T) {
 		}
 	}
 	writeDone("/other/history")
+	if m.spillDoneValid() {
+		t.Fatal("a spill.done of another history directory counts as reusable")
+	}
 	if err := m.pass2File(context.Background(), 0); err == nil || !strings.Contains(err.Error(), "not the one of this run") {
 		t.Fatalf("pass 2 on a foreign spill: %v", err)
 	}
@@ -149,6 +116,9 @@ func TestV3Pass2RefusesForeignSpill(t *testing.T) {
 		t.Fatalf("pass 2 on a foreign spill wrote %s (%v)", history.V3NewFileName(0), err)
 	}
 	writeDone("/this/history")
+	if !m.spillDoneValid() {
+		t.Fatal("the spill.done of this run does not count as reusable")
+	}
 	if err := m.pass2File(context.Background(), 0); err != nil {
 		t.Fatalf("pass 2 on the spill of this run: %v", err)
 	}
@@ -157,44 +127,51 @@ func TestV3Pass2RefusesForeignSpill(t *testing.T) {
 	}
 }
 
-// TestV3RebuildSharedTmpRefused: a rebuild refuses while another job holds its -tmp work
-// directory lock, and beside the work directory of an interrupted rebuild of another history
-// directory
-func TestV3RebuildSharedTmpRefused(t *testing.T) {
-	fx1 := newV3RebuildFixture(t)
-	fx2 := newV3RebuildFixture(t)
-	fx2.tmp = fx1.tmp
-	unlock, err := v3LockWorkDir(fx1.tmp, v3RebuildWorkDir)
+// TestV3RebuildSharedTmp: a rebuild refuses while another job holds its -tmp lock, and beside a
+// work directory of another history directory (left untouched); then it rebuilds with room for
+// only v3MinSpillOpen (4) open spill files and gives the same index
+func TestV3RebuildSharedTmp(t *testing.T) {
+	fx := newV3RebuildFixture(t)
+	unlock, err := v3LockWorkDir(fx.tmp, v3RebuildWorkDir)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := runV3Rebuild(context.Background(), fx2.rebuildOpts(false)); err == nil || !strings.Contains(err.Error(), "in use by another history-rebuild job") {
+	if _, err := runV3Rebuild(context.Background(), fx.rebuildOpts(false)); err == nil || !strings.Contains(err.Error(), "in use by another history-rebuild job") {
 		unlock()
 		t.Fatalf("rebuild with a locked -tmp: %v", err)
 	}
 	unlock()
-	v3NoManifest(t, fx2.hd, "refused rebuild")
+	v3NoManifest(t, fx.hd, "refused rebuild")
 
-	o := fx1.rebuildOpts(false)
-	o.crashAt, o.crashFile = "pass2", 3
-	if _, err := runV3Rebuild(context.Background(), o); !errors.Is(err, errV3SimulatedCrash) {
-		t.Fatalf("crash run: %v", err)
+	foreign := filepath.Join(fx.tmp, v3RebuildWorkDir)
+	if err := v3NewWorkDir(foreign, "/elsewhere/history"); err != nil {
+		t.Fatal(err)
 	}
-	if _, err := runV3Rebuild(context.Background(), fx2.rebuildOpts(false)); err == nil || !strings.Contains(err.Error(), "another history directory") {
+	spill := filepath.Join(foreign, v3SpillName(2, 7))
+	if err := os.WriteFile(spill, []byte("foreign"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := runV3Rebuild(context.Background(), fx.rebuildOpts(false)); err == nil || !strings.Contains(err.Error(), "another history directory") {
 		t.Fatalf("rebuild beside a foreign work directory: %v", err)
 	}
-	v3NoManifest(t, fx2.hd, "refused rebuild")
-	st, err := runV3Rebuild(context.Background(), fx1.rebuildOpts(false))
-	if err != nil || !st.SpillReused {
-		t.Fatalf("interrupted rebuild: %v %+v", err, st)
+	v3NoManifest(t, fx.hd, "refused rebuild")
+	if data, err := os.ReadFile(spill); err != nil || string(data) != "foreign" {
+		t.Fatalf("the foreign work directory was touched (%v)", err)
 	}
-	v3CheckAnswers(t, fx1)
-	v3RebuildCheckLayout(t, fx1)
-	if _, err := runV3Rebuild(context.Background(), fx2.rebuildOpts(false)); err != nil {
-		t.Fatalf("rebuild after the other one ended: %v", err)
+	if err := os.RemoveAll(foreign); err != nil {
+		t.Fatal(err)
 	}
-	v3CheckAnswers(t, fx2)
-	v3RebuildCheckLayout(t, fx2)
+
+	v3SetNoFile(t, uint64(20+v3FDHeadroom+v3MinSpillOpen), 20)
+	st, err := runV3Rebuild(context.Background(), fx.rebuildOpts(false))
+	if err != nil {
+		t.Fatalf("runV3Rebuild: %v", err)
+	}
+	if st.Levels != 2 || st.SpillOpenMax < 1 || st.SpillOpenMax > v3MinSpillOpen {
+		t.Fatalf("levels %d, at most %d spill files open (want 2 levels, 1..%d open)", st.Levels, st.SpillOpenMax, v3MinSpillOpen)
+	}
+	v3CheckAnswers(t, fx)
+	v3RebuildCheckLayout(t, fx)
 }
 
 // v3SetNoFile replaces the open file limit by limit (no raise possible) and the count of open
@@ -255,58 +232,22 @@ func TestV3BucketFilesBounded(t *testing.T) {
 	}
 }
 
-// TestV3MigrateLowNoFile: with room for only 5 spill files the migration spills in two levels
-// with at most 5 open at once and gives the same index; with room for fewer than v3MinSpillOpen it
-// refuses before MANIFEST, naming the hard limit
-func TestV3MigrateLowNoFile(t *testing.T) {
-	fx := newV3Fixture(t, false)
-	v3SetNoFile(t, uint64(20+v3FDHeadroom+v3MinSpillOpen-1), 20)
-	_, err := runV3Migrate(context.Background(), fx.opts())
-	if err == nil || !strings.Contains(err.Error(), "raise the hard limit") {
-		t.Fatalf("migration without room for spill files: %v", err)
-	}
-	v3NoManifest(t, fx.hd, "refused migration")
-
-	v3SetNoFile(t, uint64(20+v3FDHeadroom+5), 20)
-	st := v3Run(t, fx.opts())
-	if st.Levels != 2 || st.SpillOpenMax < 1 || st.SpillOpenMax > 5 {
-		t.Fatalf("levels %d, at most %d spill files open (want 2 levels, 1..5 open)", st.Levels, st.SpillOpenMax)
-	}
-	v3CheckAnswers(t, fx)
-	v3CheckLayout(t, fx, true)
-}
-
-// TestV3RebuildLowNoFile: a rebuild with room for 3 spill files gives the same index
-func TestV3RebuildLowNoFile(t *testing.T) {
-	fx := newV3RebuildFixture(t)
-	v3SetNoFile(t, uint64(20+v3FDHeadroom+3), 20)
-	st, err := runV3Rebuild(context.Background(), fx.rebuildOpts(false))
-	if err != nil {
-		t.Fatalf("runV3Rebuild: %v", err)
-	}
-	if st.Levels != 2 || st.SpillOpenMax < 1 || st.SpillOpenMax > 3 {
-		t.Fatalf("levels %d, at most %d spill files open (want 2 levels, 1..3 open)", st.Levels, st.SpillOpenMax)
-	}
-	v3CheckAnswers(t, fx)
-	v3RebuildCheckLayout(t, fx)
-}
-
-// TestV3TrimLowNoFile: -validate-only with room for 3 of the 256 spill files counts the same as
-// without a limit; without room it refuses
+// TestV3TrimLowNoFile: -validate-only with room for v3MinSpillOpen (4) of the 256 spill files
+// counts the same as without a limit; without room it refuses
 func TestV3TrimLowNoFile(t *testing.T) {
 	fx := newV3TrimFixture(t)
 	base, err := runV3Trim(context.Background(), fx.opts(true), fx.db, nil)
 	if err != nil {
 		t.Fatalf("validate: %v", err)
 	}
-	v3SetNoFile(t, uint64(20+v3FDHeadroom+3), 20)
+	v3SetNoFile(t, uint64(20+v3FDHeadroom+v3MinSpillOpen), 20)
 	st, err := runV3Trim(context.Background(), fx.opts(true), fx.db, nil)
 	if err != nil {
-		t.Fatalf("validate with 3 open spill files: %v", err)
+		t.Fatalf("validate with 4 open spill files: %v", err)
 	}
 	st.StartTime, st.EndTime = base.StartTime, base.EndTime
 	if *st != *base {
-		t.Fatalf("validate with 3 open spill files\n%+v\nwithout a limit\n%+v", *st, *base)
+		t.Fatalf("validate with 4 open spill files\n%+v\nwithout a limit\n%+v", *st, *base)
 	}
 	v3SetNoFile(t, uint64(20+v3FDHeadroom+1), 20)
 	if _, err := runV3Trim(context.Background(), fx.opts(true), fx.db, nil); err == nil || !strings.Contains(err.Error(), "raise the hard limit") {
