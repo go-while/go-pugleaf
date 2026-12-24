@@ -264,3 +264,97 @@ func TestThrLazyThreadPendingSkipsMissingGroup(t *testing.T) {
 		t.Errorf("ThreadPendingGroup created the database of '%s'", group)
 	}
 }
+
+// thrLazyExec runs one statement on the group database of group.
+func thrLazyExec(t *testing.T, db *Database, group, query string, args ...interface{}) {
+	t.Helper()
+	groupDB, err := db.GetGroupDB(group)
+	if err != nil {
+		t.Fatalf("GetGroupDB: %v", err)
+	}
+	defer groupDB.Return()
+	if _, err := RetryableExec(groupDB.DB, query, args...); err != nil {
+		t.Fatalf("%s: %v", query, err)
+	}
+}
+
+// TestThrLazyReplyCountAfterRootExpiry (review r1 finding 1): expire-news deletes every threads
+// row of a thread whose root expired, and the surviving replies keep their reply_count. When
+// -thread-pending threads them again, B (a reply with one reply of its own) becomes a root
+// with C under it: its reply_count must be 1, not the stale 1 plus a bump, also after a rerun.
+func TestThrLazyReplyCountAfterRootExpiry(t *testing.T) {
+	db := fuBatchIsolatedDB(t)
+	group := w0Name("thrlazy.expiry")
+	task := db.Batch.GetOrCreateTasksMapKey(group)
+	a, b, c := thrIntakeMsgID("a"), thrIntakeMsgID("b"), thrIntakeMsgID("c")
+	thrIntakeRun(t, db, task,
+		thrIntakeArticle(a, 1, nil, task),
+		thrIntakeArticle(b, 2, []string{a}, task),
+		thrIntakeArticle(c, 3, []string{a, b}, task),
+	)
+	numA, numB, numC := thrIntakeNum(t, db, group, a), thrIntakeNum(t, db, group, b), thrIntakeNum(t, db, group, c)
+	if got := thrIntakeReplyCount(t, db, group, b); got != 1 {
+		t.Fatalf("inline: reply_count of B = %d, want 1", got)
+	}
+
+	// What expire-news does when A expires (cmd/expire-news, deleteArticleBatch).
+	thrLazyExec(t, db, group, "DELETE FROM articles WHERE article_num = ?", numA)
+	thrLazyExec(t, db, group, "DELETE FROM threads WHERE root_article = ? OR child_article = ?", numA, numA)
+	thrLazyExec(t, db, group, "DELETE FROM thread_cache WHERE thread_root = ?", numA)
+
+	for run := 1; run <= 2; run++ {
+		if _, _, err := db.ThreadPendingGroup(group, 0); err != nil {
+			t.Fatalf("run %d: ThreadPendingGroup: %v", run, err)
+		}
+		wantRoot(t, db, group, numB, "B after its root expired")
+		wantReply(t, db, group, numC, numB, numB, 1, "C under B")
+		if got := thrIntakeReplyCount(t, db, group, b); got != 1 {
+			t.Errorf("run %d: reply_count of B = %d, want 1 (its one reply C)", run, got)
+		}
+		if got := thrIntakeReplyCount(t, db, group, c); got != 0 {
+			t.Errorf("run %d: reply_count of C = %d, want 0", run, got)
+		}
+	}
+}
+
+// TestThrLazyReferencesSplitLikeIntake (review r1 finding 2): the lazy threader splits the
+// stored References header as intake does (every token, bare ones included), so the window of
+// the nearest threadIntakeMaxRefs references holds the same tokens and the article lands where
+// inline threading puts it. Here the parent is one token outside intake's window, behind a bare
+// token: inline makes the reply a root, and so must -thread-pending.
+func TestThrLazyReferencesSplitLikeIntake(t *testing.T) {
+	parent := thrIntakeMsgID("parent")
+	reply := thrIntakeMsgID("reply")
+	refs := []string{parent}
+	for i := 0; i < threadIntakeMaxRefs-1; i++ {
+		refs = append(refs, thrIntakeMsgID("absent"))
+	}
+	refs = append(refs, "bare-token") // no angle brackets
+	if len(refs) != threadIntakeMaxRefs+1 {
+		t.Fatalf("fixture: %d references, want %d", len(refs), threadIntakeMaxRefs+1)
+	}
+
+	intake := func(db *Database, group string) {
+		task := db.Batch.GetOrCreateTasksMapKey(group)
+		thrIntakeRun(t, db, task, thrIntakeArticle(parent, 1, nil, task))
+		thrIntakeRun(t, db, task, thrIntakeArticle(reply, 2, refs, task))
+	}
+	inlineDB := fuBatchIsolatedDB(t)
+	inlineGroup := w0Name("thrlazy.refs.inline")
+	intake(inlineDB, inlineGroup)
+	replyNum := thrIntakeNum(t, inlineDB, inlineGroup, reply)
+	wantRoot(t, inlineDB, inlineGroup, replyNum, "inline: parent outside the reference window")
+
+	db := fuBatchIsolatedDB(t)
+	group := w0Name("thrlazy.refs.pending")
+	db.dbconfig.DisableThreading = true
+	intake(db, group)
+	db.dbconfig.DisableThreading = false
+	if _, _, err := db.ThreadPendingGroup(group, 0); err != nil {
+		t.Fatalf("ThreadPendingGroup: %v", err)
+	}
+	wantRoot(t, db, group, thrIntakeNum(t, db, group, reply), "-thread-pending: parent outside the reference window")
+	if got := thrIntakeReplyCount(t, db, group, parent); got != 0 {
+		t.Errorf("-thread-pending: reply_count of the parent = %d, want 0 as inline", got)
+	}
+}

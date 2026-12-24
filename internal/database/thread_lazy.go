@@ -4,6 +4,8 @@ import (
 	"database/sql"
 	"fmt"
 	"log"
+
+	"github.com/go-while/go-pugleaf/internal/utils"
 )
 
 // thread_lazy.go: the lazy threader (plan lazy-threader). It threads the articles of a group
@@ -59,8 +61,12 @@ const query_threadPendingRows = `SELECT a.article_num, a.message_id, a."referenc
 const query_threadPendingRootCache = `INSERT INTO thread_cache (thread_root, root_date, message_count, child_articles, last_child_number, last_activity) VALUES (?, ?, 1, '', ?, ?)
 	ON CONFLICT(thread_root) DO UPDATE SET root_date = excluded.root_date, last_child_number = excluded.last_child_number, last_activity = excluded.last_activity`
 
-// query_threadPendingReplyCount bumps a parent's reply_count by the direct replies a chunk adds.
-const query_threadPendingReplyCount = `UPDATE articles SET reply_count = reply_count + ? WHERE message_id = ?`
+// query_threadPendingReplyCount sets an article's reply_count to its direct replies in the
+// threads table, and writes the row only when that changes. It is not a bump: an article that
+// is pending again kept the count of a thread it was in before (expire-news deletes the threads
+// rows of an expired root's whole thread, its surviving replies keep their counts), so a bump
+// on top of that would count its replies twice.
+const query_threadPendingReplyCount = `UPDATE articles SET reply_count = (SELECT COUNT(*) FROM threads WHERE parent_article = ?) WHERE article_num = ? AND reply_count != (SELECT COUNT(*) FROM threads WHERE parent_article = ?)`
 
 // ThreadMark returns the highest article number of the group that is in a thread (0: none).
 func (db *Database) ThreadMark(groupDB *GroupDB) (int64, error) {
@@ -186,16 +192,23 @@ func (db *Database) threadPendingChunk(groupDB *GroupDB, lo, hi int64) (int64, e
 				return err
 			}
 		}
-		if len(plan.parentCounts) > 0 {
-			stmt, err := tx.Prepare(query_threadPendingReplyCount)
-			if err != nil {
-				return fmt.Errorf("prepare reply_count update: %w", err)
-			}
-			defer stmt.Close()
-			for messageID, count := range plan.parentCounts {
-				if _, err := stmt.Exec(count, messageID); err != nil {
-					return fmt.Errorf("reply_count of %s: %w", messageID, err)
-				}
+		// reply_count of the chunk's articles (a stale count from an earlier thread) and of the
+		// parents its replies were placed under, recomputed from the threads rows written above.
+		stmt, err := tx.Prepare(query_threadPendingReplyCount)
+		if err != nil {
+			return fmt.Errorf("prepare reply_count update: %w", err)
+		}
+		defer stmt.Close()
+		recount := make(map[int64]struct{}, len(candidates)+len(plan.replies))
+		for _, c := range candidates {
+			recount[c.articleNum] = struct{}{}
+		}
+		for _, row := range plan.replies {
+			recount[row.parent] = struct{}{}
+		}
+		for num := range recount {
+			if _, err := stmt.Exec(num, num, num); err != nil {
+				return fmt.Errorf("reply_count of article %d: %w", num, err)
 			}
 		}
 		placed = int64(len(plan.roots) + len(plan.replies))
@@ -213,8 +226,9 @@ func (db *Database) threadPendingChunk(groupDB *GroupDB, lo, hi int64) (int64, e
 }
 
 // threadPendingCandidates reads the unthreaded articles numbered lo..hi inside tx, with the
-// fields the placement rule needs. References are parsed as the rebuild parses them; a
-// date_sent that cannot be read becomes the zero time, as in the rebuild.
+// fields the placement rule needs. References are split as intake splits them
+// (utils.ParseReferences, every token), so the nearest-references window of the placement rule
+// sees the same list; a date_sent that cannot be read becomes the zero time, as in the rebuild.
 func (db *Database) threadPendingCandidates(tx *sql.Tx, lo, hi int64) ([]threadIntakeCandidate, error) {
 	rows, err := tx.Query(query_threadPendingRows, lo, hi)
 	if err != nil {
@@ -229,7 +243,7 @@ func (db *Database) threadPendingCandidates(tx *sql.Tx, lo, hi int64) ([]threadI
 		if err := rows.Scan(&c.articleNum, &c.messageID, &refs, &dateSent); err != nil {
 			return nil, fmt.Errorf("scan article: %w", err)
 		}
-		c.refs = db.parseReferences(refs.String)
+		c.refs = utils.ParseReferences(refs.String)
 		c.dateSent, _ = threadRebuildDate(dateSent)
 		out = append(out, c)
 	}
