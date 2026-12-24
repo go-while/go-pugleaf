@@ -185,7 +185,8 @@ step() { # step <want exit> <label> <command...>
 }
 q "INSERT INTO peers(name,path_token,hosts,in_patterns,max_conns,enabled) VALUES('z-restricted','z.example','192.0.2.0/24','comp.*',4,1),
    ('a-same-name-other','x.example','198.51.100.1','*',4,1)"
-step 0 check st bash "$S" check
+step 0 check st ACTIVE="$R/active" MISSING_OUT="$R/missing.txt" bash "$S" check
+grep -qx unknown.group "$R/missing.txt" || { echo "S7 check: missing-groups file lacks unknown.group"; s7=1; }
 step 1 "apply refused: overlap with z-restricted" st bash "$S" apply
 q "DELETE FROM peers WHERE name = 'z-restricted'"
 step 2 "apply refused: MAX_CONNS_IN=4.5" st MAX_CONNS_IN=4.5 bash "$S" apply
@@ -195,6 +196,10 @@ step 1 "apply refused: name of another peer" st PEER_NAME=a-same-name-other PEER
 step 1 "undo refused: not this setup's row" st PEER_NAME=a-same-name-other PEER_HOSTS=198.51.100.1 bash "$S" undo
 step 0 apply st bash "$S" apply
 step 0 "apply again: already applied" st bash "$S" apply
+q "UPDATE peers SET enabled = 0 WHERE name = 'web-can1-cfcompare'"
+step 1 "apply refused: row disabled by an admin" st bash "$S" apply
+step 1 "undo refused: row disabled by an admin" st bash "$S" undo
+q "UPDATE peers SET enabled = 1 WHERE name = 'web-can1-cfcompare'"
 step 1 "undo refused: other values" st MAX_CONNS_IN=5 bash "$S" undo
 step 0 undo st bash "$S" undo
 left=$(q "SELECT group_concat(name) FROM peers WHERE name IN ('web-can1-cfcompare','a-same-name-other')")
@@ -202,15 +207,16 @@ left=$(q "SELECT group_concat(name) FROM peers WHERE name IN ('web-can1-cfcompar
 	fail "S7 setup-arc1-ca.sh (rows left: $left; see $R/setup.log)"
 
 # ---- S8: the Perl harness refuses a non-empty or linked scratch dir
-mkdir -p "$R/s8-busy" && touch "$R/s8-busy/x" && ln -s "$R/s8-busy" "$R/s8-link"
+# the link points at an independent empty dir, so only the link check can refuse it
+mkdir -p "$R/s8-busy" "$R/s8-empty" && touch "$R/s8-busy/x" && ln -s "$R/s8-empty" "$R/s8-link"
 if ! perl "$T/cfperl-judge.pl" "$CF" "$R/etc" "$R/s8-busy" </dev/null >/dev/null 2>"$R/s8.err" &&
 	! perl "$T/cfperl-judge.pl" "$CF" "$R/etc" "$R/s8-link" </dev/null >/dev/null 2>>"$R/s8.err" &&
-	[ "$(ls "$R/s8-busy")" = x ]; then
+	[ "$(ls "$R/s8-busy")" = x ] && [ -z "$(ls -A "$R/s8-empty")" ] && grep -q 'symbolic link' "$R/s8.err"; then
 	pass "S8 harness refuses a non-empty and a linked scratch dir"
 else
 	fail "S8 harness scratch dir checks ($(cat "$R/s8.err"))"
 fi
-rm -rf "$R/s8-busy" "$R/s8-link"
+rm -rf "$R/s8-busy" "$R/s8-link" "$R/s8-empty"
 
 echo "--- report-live/report.md (head)"
 head -40 "$R/report-live/report.md"

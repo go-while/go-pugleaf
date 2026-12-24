@@ -236,7 +236,9 @@ def cmd_report(a):
             D["go_reject"] += 1
         if g and g["audit"]:
             go_audit[g["audit"]] += 1
-        if p and not judged and pd in ("accept", "audit"):
+        if gd == "parse-error":
+            k = "stored here, Go parse-error (not judged)"
+        elif p and not judged and pd in ("accept", "audit"):
             k = "Perl accepted, not captured" + (" (refused at capture)" if note else "")
             lists["not_captured"].write(line)
         elif prej and not judged:

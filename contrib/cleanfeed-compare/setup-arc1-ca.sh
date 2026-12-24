@@ -62,7 +62,7 @@ validate() {
 row_where() {
 	echo "name = $(sq "$PEER_NAME") AND path_token = $(sq "$PEER_TOKEN") AND hosts = $(sq "$PEER_HOSTS")
 	  AND in_patterns = '*' AND in_max_size = $IN_MAX_SIZE AND header_check = 'relay' AND max_conns_in = $MAX_CONNS_IN
-	  AND in_username = '' AND out_enabled = 0 AND standby_for = 0 AND notes = $(sq "$MARKER")"
+	  AND in_username = '' AND out_enabled = 0 AND standby_for = 0 AND enabled = 1 AND notes = $(sq "$MARKER")"
 }
 
 # overlap: refuse when PEER_HOSTS (IPs/CIDRs only) shares an address with any existing peer's
@@ -132,11 +132,11 @@ check)
 		missing=$(comm -23 <(awk '{print $1}' "$ACTIVE" | LC_ALL=C sort -u) \
 			<(ro "SELECT name FROM newsgroups WHERE active = 1" | LC_ALL=C sort -u))
 		echo "web-can1 groups: $(awk '{print $1}' "$ACTIVE" | sort -u | wc -l), not carried (or inactive) here: $(printf '%s' "$missing" | grep -c .) (articles only in those are refused: 'no valid newsgroup')"
-		printf '%s\n' "$missing" | head -20 | sed '/^$/d; s/^/  missing: /'
 		if [ -n "${MISSING_OUT:-}" ]; then
 			printf '%s\n' "$missing" >"$MISSING_OUT"
 			echo "full list: $MISSING_OUT"
 		fi
+		sed -n '/^$/d; s/^/  missing: /p; 20q' <<<"$missing" # no pipe: head would SIGPIPE under pipefail
 	fi
 	;;
 apply)

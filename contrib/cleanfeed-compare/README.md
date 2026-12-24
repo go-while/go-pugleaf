@@ -49,8 +49,12 @@ is updated.
     python3 -I cfreport.py report --perl perl.tsv --go go-range.tsv go-lookup.tsv go-sent.tsv \
         --capture-log capture-artlog --codes cleanfeed-ng/docs/REASON-CODES.md --out report-2026-12-25
 
-Memory: cfjudge streams the articles (one in memory at a time) and keeps one md5 key per judged
-message-id for the crosspost dedup, about 50 bytes each (1 M articles ~ 50 MB per run).
+Memory: cfjudge streams the articles (one in memory at a time) and keeps one md5 key per distinct
+message-id it reads in the window (judged or skipped as not via the feeder) for the crosspost
+dedup, about 50 bytes each (1 M message-ids ~ 50 MB per run).
+setup-arc1-ca.sh's address-overlap check resolves host names in existing peers once, when it
+runs (a DNS snapshot); nntp-server resolves them again later, so re-run `check` with PEER_HOSTS
+after DNS changes.
 cfperl-judge.pl wants a new or empty scratch dir (not a link) and runs the filter with the
 caller's permissions: run it as an unprivileged user.
 
