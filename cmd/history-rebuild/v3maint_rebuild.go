@@ -520,29 +520,36 @@ func (r *v3Rebuild) buildSources() (text, hash string, err error) {
 }
 
 // checkGroupDBsPresent: -new-salt builds the index from the group DBs alone and replaces the old
-// one, so a group DB missing for a group the main DB counts articles for (an unmounted dataset)
-// would lose all its locations. Refused unless -force (then logged).
+// one, so a group the main DB counts articles for whose group DB is missing, has no articles
+// table or no article (an unmounted dataset, or an empty DB a service created meanwhile) would
+// lose all its locations. Refused unless -force (then every such group is logged).
 func (r *v3Rebuild) checkGroupDBsPresent() error {
 	if !r.o.NewSalt {
 		return nil // the index rows stay the first source: a missing group DB loses nothing
 	}
 	var missing []string
 	for i, g := range r.mig.groups {
-		if i < len(r.mig.groupFP) && r.mig.groupFP[i].missing && g.Articles > 0 {
+		if i >= len(r.mig.groupFP) || g.Articles <= 0 {
+			continue
+		}
+		if fp := r.mig.groupFP[i]; fp.missing || fp.noArticles || fp.max <= 0 {
 			missing = append(missing, g.Name)
 		}
 	}
 	if len(missing) == 0 {
 		return nil
 	}
-	shown := missing[:min(len(missing), 5)]
 	if r.o.Force {
-		log.Printf("%s WARNING: -force: %d groups with articles in the main DB have no group DB file (%s): their locations are not in the new index",
-			v3Log, len(missing), strings.Join(shown, ", "))
+		log.Printf("%s WARNING: -force: %d groups with articles in the main DB have no group DB file or no article in it: their locations are not in the new index:",
+			v3Log, len(missing))
+		for _, name := range missing {
+			log.Printf("%s   no group DB articles: %s", v3Log, name)
+		}
 		return nil
 	}
-	return fmt.Errorf("-new-salt: %d groups with articles in the main DB have no group DB file (%s): is the group DB dataset mounted? "+
-		"The new index is built from the group DBs alone and would lose their locations; -force builds it anyway", len(missing), strings.Join(shown, ", "))
+	shown := missing[:min(len(missing), 5)]
+	return fmt.Errorf("-new-salt: %d groups with articles in the main DB have no group DB file or no article in it (%s): is the group DB dataset mounted? "+
+		"The new index is built from the group DBs alone and would lose their locations; -force builds it anyway (and logs every such group)", len(missing), strings.Join(shown, ", "))
 }
 
 // checkSpace refuses when the history or -tmp filesystem lacks the space the remaining work needs

@@ -330,3 +330,48 @@ func TestCaseMergeRefusesUncheckableHistory(t *testing.T) {
 		t.Fatalf("the refused merge changed the newsgroups rows:\n%v\nwant\n%v", after, before)
 	}
 }
+
+// A v2 history index without its first file (hashdb_0) is still found: the merge updates the
+// locations in the other files instead of skipping the history.
+func TestCaseMergeFindsV2HistoryWithoutShard0(t *testing.T) {
+	db := adfOptOpenDB(t)
+	dir := db.GetDataDir()
+	ids := cmGroups(t, db, map[string]bool{"net.general": true, "NET.general": true})
+	mid := ""
+	for i := 0; mid == ""; i++ {
+		if c := fmt.Sprintf("<v2-%d@cm>", i); history.ComputeMessageIDHash(c)[0] != '0' {
+			mid = c
+		}
+	}
+	cmInsert(t, db, "NET.general", 1, mid, "", "v")
+	history.ENABLE_HISTORY = true
+	cfg := history.DefaultConfig()
+	cfg.HistoryDir = filepath.Join(dir, "history")
+	cfg.Format = history.HistoryFormatV2
+	h, err := history.NewHistory(cfg, nil)
+	if err != nil {
+		t.Fatalf("NewHistory: %v", err)
+	}
+	h.AddArticleAt(mid, ids["NET.general"], 1)
+	if err := h.Close(); err != nil {
+		t.Fatalf("history close: %v", err)
+	}
+	for _, suffix := range []string{"", "-wal", "-shm"} {
+		if err := os.Remove(filepath.Join(cfg.HistoryDir, history.V2FileName(0)+suffix)); err != nil && !os.IsNotExist(err) {
+			t.Fatal(err)
+		}
+	}
+	if code := runCaseMergeMode(db, dir, "$all", true, false); code != 0 {
+		t.Fatalf("exit code %d", code)
+	}
+	nums, _ := cmArticles(t, db, "net.general")
+	h, err = history.NewHistory(cfg, nil)
+	if err != nil {
+		t.Fatalf("NewHistory: %v", err)
+	}
+	defer h.Close()
+	locs, err := h.LookupLocations(mid)
+	if want := []history.Location{{GroupID: ids["net.general"], ArticleNum: nums[mid]}}; err != nil || !reflect.DeepEqual(locs, want) {
+		t.Fatalf("history of %s = %v (%v), want %v", mid, locs, err, want)
+	}
+}

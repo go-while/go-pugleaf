@@ -874,7 +874,11 @@ func v3CheckTmpDir(tmp, dataDir, hd string) error {
 		}
 	}
 	within := func(p, dir string) bool {
-		return p == dir || strings.HasPrefix(p, dir+string(filepath.Separator))
+		prefix := dir
+		if !strings.HasSuffix(prefix, string(filepath.Separator)) { // "/" stays "/"
+			prefix += string(filepath.Separator)
+		}
+		return p == dir || strings.HasPrefix(p, prefix)
 	}
 	check := func(t string) error {
 		for _, d := range protected {
@@ -887,6 +891,15 @@ func v3CheckTmpDir(tmp, dataDir, hd string) error {
 	if err := check(absT); err != nil {
 		return err
 	}
+	// the resolved path (symbolic links of the existing part) is checked before anything is
+	// created, and again once -tmp exists
+	partT, err := v3ResolveExisting(absT)
+	if err != nil {
+		return err
+	}
+	if err := check(partT); err != nil {
+		return err
+	}
 	if err := os.MkdirAll(absT, 0700); err != nil {
 		return fmt.Errorf("-tmp: %w", err)
 	}
@@ -895,6 +908,27 @@ func v3CheckTmpDir(tmp, dataDir, hd string) error {
 		return err
 	}
 	return check(realT)
+}
+
+// v3ResolveExisting resolves the symbolic links of the longest existing ancestor of the absolute
+// path p and appends the missing rest
+func v3ResolveExisting(p string) (string, error) {
+	rest := ""
+	for {
+		r, err := filepath.EvalSymlinks(p)
+		if err == nil {
+			return filepath.Join(r, rest), nil
+		}
+		if !errors.Is(err, os.ErrNotExist) {
+			return "", err
+		}
+		parent := filepath.Dir(p)
+		if parent == p {
+			return filepath.Join(p, rest), nil
+		}
+		rest = filepath.Join(filepath.Base(p), rest)
+		p = parent
+	}
 }
 
 // checkSpace refuses when the history or -tmp filesystem lacks the space the remaining work needs

@@ -306,8 +306,9 @@ history-rebuild -data /path/to/data -v3-rebuild -tmp /scratch/pugleaf-tmp [-mem 
   the message-ids). **Remembered rejects and expired-not-trimmed "seen" entries are lost**, so
   peers can offer those message-ids again and they are accepted. This is the rotation path for
   the salt. Back up the history directory first. The run refuses when a group the main DB counts
-  articles for has no group DB file (an unmounted group DB dataset would give an empty index);
-  `-force` builds anyway and logs the groups whose locations are lost.
+  articles for has no group DB file, or one without articles (an unmounted group DB dataset, or
+  an empty DB created meanwhile, would give an empty index); `-force` builds anyway and logs
+  every group whose locations are lost.
 - Free space: the new files (about the size of the current ones) on the history filesystem
   while the old ones stay, plus the spill (about 32 bytes per location and group DB row) on
   `-tmp`.

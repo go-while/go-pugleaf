@@ -91,13 +91,21 @@ func runCaseMergeMode(db *database.Database, dataDir, groupArg string, force, ve
 		return 0
 	}
 	histDir := filepath.Join(dataDir, "history")
-	_, v2err := os.Stat(filepath.Join(histDir, "hashdb_0.sqlite3"))
-	_, v3err := os.Stat(filepath.Join(histDir, history.V3VersionFile))
-	// only a history that is really absent is skipped: a probe that fails otherwise (no
-	// permission, I/O error) would merge without updating the index and leave its entries
-	// pointing at the removed variants; refused before any group database is opened
-	for _, perr := range []error{v2err, v3err} {
-		if perr != nil && !errors.Is(perr, os.ErrNotExist) {
+	// a history index exists when VERSION (v3) or any of the 16 v2 files does (as the history
+	// backend decides); only a history that is really absent is skipped: a probe that fails
+	// otherwise (no permission, I/O error) would merge without updating the index and leave its
+	// entries pointing at the removed variants; refused before any group database is opened
+	probes := []string{history.V3VersionFile}
+	for i := 0; i < 16; i++ {
+		probes = append(probes, history.V2FileName(i))
+	}
+	haveHistory := false
+	for _, name := range probes {
+		_, perr := os.Stat(filepath.Join(histDir, name))
+		switch {
+		case perr == nil:
+			haveHistory = true
+		case !errors.Is(perr, os.ErrNotExist):
 			log.Printf("[RECOVER] -merge-case-variants: cannot check the history index in %s: %v: refused, nothing was changed", histDir, perr)
 			return 1
 		}
@@ -128,7 +136,7 @@ func runCaseMergeMode(db *database.Database, dataDir, groupArg string, force, ve
 
 	var hist *history.History
 	var before history.HistoryStats
-	if v2err == nil || v3err == nil {
+	if haveHistory {
 		history.ENABLE_HISTORY = true
 		cfg := history.DefaultConfig()
 		cfg.HistoryDir = histDir

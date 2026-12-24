@@ -154,10 +154,51 @@ func TestV3RebuildTmpWorkDirAndMissingGroupDBs(t *testing.T) {
 	if _, err := os.Lstat(filepath.Join(fx.hd, history.V3ManifestFile)); err == nil {
 		t.Fatal("MANIFEST written by a refused -new-salt rebuild")
 	}
+	// r2: an existing group DB without an articles table, or with an empty one (made by a service
+	// while the dataset was unmounted), is refused the same way
+	for name, schema := range map[string]string{
+		"no articles table":    "CREATE TABLE other (x INTEGER)",
+		"empty articles table": "CREATE TABLE articles (article_num INTEGER PRIMARY KEY, message_id TEXT)",
+	} {
+		_ = os.Remove(gdb)
+		empty, err := sql.Open("sqlite3", gdb)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := empty.Exec(schema); err != nil {
+			t.Fatal(err)
+		}
+		if err := empty.Close(); err != nil {
+			t.Fatal(err)
+		}
+		_, err = runV3Rebuild(context.Background(), fx.rebuildOpts(true))
+		v3R1WantRefusal(t, "-new-salt with a group DB with "+name, err, "v3mig.g05")
+	}
 	o = fx.rebuildOpts(true)
 	o.Force = true
 	st, err := runV3Rebuild(context.Background(), o)
 	if err != nil || !st.Done {
 		t.Fatalf("-new-salt -force: %v %+v", err, st)
+	}
+}
+
+// TestV3CheckTmpDirRootAndSymlink (r2 notes): "/" contains everything and is refused; a missing
+// -tmp below a symbolic link to the db directory is refused before anything is created
+func TestV3CheckTmpDirRootAndSymlink(t *testing.T) {
+	data := t.TempDir()
+	hd := filepath.Join(data, "history")
+	for _, d := range []string{hd, filepath.Join(data, "db"), filepath.Join(data, "cfg")} {
+		if err := os.MkdirAll(d, 0755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	v3R1WantRefusal(t, "-tmp /", v3CheckTmpDir("/", data, hd), "overlaps")
+	link := filepath.Join(t.TempDir(), "dblink")
+	if err := os.Symlink(filepath.Join(data, "db"), link); err != nil {
+		t.Fatal(err)
+	}
+	v3R1WantRefusal(t, "-tmp below a link to db", v3CheckTmpDir(filepath.Join(link, "new", "scratch"), data, hd), "overlaps")
+	if _, err := os.Lstat(filepath.Join(data, "db", "new")); !os.IsNotExist(err) {
+		t.Fatalf("a refused -tmp was created below the db directory (%v)", err)
 	}
 }
