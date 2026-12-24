@@ -52,3 +52,20 @@ func TestAddRejectsConflictingMapping(t *testing.T) {
 		t.Fatalf("config file changed (%v):\n%s", err, got)
 	}
 }
+
+// TestAddAfterLastLineWithoutNewline: a valid file whose last line has no newline keeps
+// loading after -add (the new entry starts a line of its own).
+func TestAddAfterLastLineWithoutNewline(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "tor.cfg")
+	if err := os.WriteFile(path, []byte("127.0.0.1:11119:sample.onion:119"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	addEntryToConfigFile(path, "127.0.0.1", 11120, "other.onion:119", false)
+	configs, _, err := parseConfigFile(path, "", "127.0.0.1", 9050, "", "")
+	if err != nil {
+		t.Fatalf("config does not load after -add: %v", err)
+	}
+	if len(configs) != 2 {
+		t.Fatalf("got %d listeners after reload, want 2", len(configs))
+	}
+}
