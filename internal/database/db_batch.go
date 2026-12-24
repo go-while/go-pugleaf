@@ -264,7 +264,7 @@ func (sq *SQ3batch) BatchCaptureOverviewForLater(newsgroupPtr *string, article *
 			log.Printf("[BATCH] capture after Shutdown dropped")
 		})
 		cancelHistoryReservations([]*models.Article{article})
-		sq.settleArticles(newsgroupPtr, 1, true) // commit barrier: never stored
+		sq.settleArticles(newsgroupPtr, []*models.Article{article}, true) // commit barrier: never stored
 	}
 }
 
@@ -1052,7 +1052,7 @@ retry1:
 	})
 	if err != nil {
 		cancelHistoryReservations(batches)
-		sq.settleArticles(task.Newsgroup, len(batches), true) // commit barrier: dropped
+		sq.settleArticles(task.Newsgroup, batches, true) // commit barrier: dropped
 		return
 	}
 
@@ -1068,7 +1068,7 @@ retry1:
 			log.Printf("[BATCH] dropping %d articles for '%s': insert still failing %v into shutdown (%d attempts): %v",
 				len(batches), *task.Newsgroup, insertGrace, insertAttempts, err)
 			cancelHistoryReservations(batches)
-			sq.settleArticles(task.Newsgroup, len(batches), true) // commit barrier: dropped
+			sq.settleArticles(task.Newsgroup, batches, true) // commit barrier: dropped
 			return
 		}
 		time.Sleep(time.Second)
@@ -1076,7 +1076,7 @@ retry1:
 	}
 	// The batch is committed (inserted or ignored as stored duplicates): release the waiters
 	// of the commit barrier before the threading and stats phases.
-	sq.settleArticles(task.Newsgroup, len(batches), false)
+	sq.settleArticles(task.Newsgroup, batches, false)
 
 	// Compute max article number for newsgroup stats. Only inserted articles got a number;
 	// ignored duplicates (message-id already in the group, or twice in this batch) keep 0.
@@ -2470,7 +2470,7 @@ func (sq *SQ3batch) BatchDivider() {
 				select {
 				case <-stop:
 					cancelHistoryReservations([]*models.Article{article})
-					sq.settleArticles(newsgroupPtr, 1, true) // commit barrier: never stored
+					sq.settleArticles(newsgroupPtr, []*models.Article{article}, true) // commit barrier: never stored
 					return
 				case <-time.After(16 * time.Millisecond):
 				}
@@ -2501,7 +2501,7 @@ func (sq *SQ3batch) BatchDivider() {
 				sq.queued--
 				sq.GMux.Unlock()
 				cancelHistoryReservations([]*models.Article{article})
-				sq.settleArticles(newsgroupPtr, 1, true) // commit barrier: never stored
+				sq.settleArticles(newsgroupPtr, []*models.Article{article}, true) // commit barrier: never stored
 				return
 			}
 		}

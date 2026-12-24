@@ -260,7 +260,7 @@ type articleSink interface {
 }
 
 // inputSink is the sink of one input: the dry run counts, the real run checks the article,
-// creates the group, takes the commit mark, looks the id up and calls ProcessArticle.
+// creates the group, looks the id up and calls ProcessArticle (commit barrier per input).
 // A Handle error wrapping errRejected counts as rejected, any other error as an error.
 type inputSink interface {
 	Handle(msgid string, art func() (*models.Article, error), group string) (stored, present bool, err error)
@@ -1232,11 +1232,11 @@ func (s *countingSink) beginInput() inputSink { return s }
 func (s *countingSink) endInput(time.Duration) error { return nil }
 
 // processorSink is the real run's sink: it creates each group once per run and hands out
-// one processorInput per input, which takes a commit mark per group, skips articles already
-// in the group and passes the rest to ProcessArticle in bulk mode (an article the bulk checks
-// refuse gets neither a group nor a lookup, see processorInput.Handle). Inputs may run at the
-// same time (-parallel): ProcessArticle and the batch writer are built for concurrent callers,
-// the per-run group set is locked here.
+// one processorInput per input, which tracks its articles for the commit barrier, skips
+// articles already in the group and passes the rest to ProcessArticle in bulk mode (an article
+// the bulk checks refuse gets neither a group nor a lookup, see processorInput.Handle). Inputs
+// may run at the same time (-parallel): ProcessArticle and the batch writer are built for
+// concurrent callers, the per-run group set is locked here.
 type processorSink struct {
 	db      *database.Database
 	proc    *processor.Processor
@@ -1251,7 +1251,7 @@ func newProcessorSink(db *database.Database, proc *processor.Processor, stop <-c
 }
 
 func (s *processorSink) beginInput() inputSink {
-	return &processorInput{sink: s, marks: make(map[string]database.CommitMark)}
+	return &processorInput{sink: s, barrier: s.db.Batch.NewInputBarrier()}
 }
 
 // ensure creates group once per run; concurrent inputs that meet the same new group wait
@@ -1269,11 +1269,10 @@ func (s *processorSink) ensure(group string) error {
 	return nil
 }
 
-// processorInput is the processorSink state of one input: its commit marks per group.
+// processorInput is the processorSink state of one input: the commit barrier of its articles.
 type processorInput struct {
-	sink  *processorSink
-	marks map[string]database.CommitMark // commit marks of this input
-	order []string                       // groups of this input, first sight order
+	sink    *processorSink
+	barrier *database.InputBarrier // the articles of this input handed to the batch writer
 }
 
 // Handle builds the article and runs the processor's article-only bulk checks first: an
@@ -1297,7 +1296,7 @@ func (p *processorInput) checkArticle(article *models.Article) error {
 }
 
 // handleChecked is Handle after the build, with checkErr the result of checkArticle: it
-// touches the shared state (the reject memory, the group, the commit mark, the lookup, the
+// touches the shared state (the reject memory, the group, the commit barrier, the lookup, the
 // history reservation and ProcessImportedArticle), so only one goroutine of an input calls it.
 func (p *processorInput) handleChecked(msgid string, article *models.Article, checkErr error, group string) (bool, bool, error) {
 	return p.handle(msgid, article, checkErr, group, nil)
@@ -1365,10 +1364,6 @@ func (p *processorInput) handle(msgid string, article *models.Article, checkErr 
 	if err := s.ensure(group); err != nil {
 		return false, false, fmt.Errorf("create newsgroup: %w", err)
 	}
-	if _, ok := p.marks[group]; !ok {
-		p.marks[group] = s.db.Batch.CommitMark(group)
-		p.order = append(p.order, group)
-	}
 
 	// while the group database is converted (-convert-pagesize, by another input or another
 	// process) the open or the lookup fails for a while: wait for it, not an article error
@@ -1395,8 +1390,11 @@ func (p *processorInput) handle(msgid string, article *models.Article, checkErr 
 	if err != nil {
 		return false, false, fmt.Errorf("reserve article history: %w", err)
 	}
-	// The capture goroutine owns the article and its slot after the call.
+	// The capture goroutine owns the article and its slot after the call; the barrier keeps
+	// the article only if it was captured.
+	p.barrier.Track(article, group)
 	res, err := s.proc.ProcessImportedArticle(article, group, slot)
+	p.barrier.Untrack(article, group)
 	switch {
 	case res == history.CasePass && err == nil:
 		return true, false, nil
@@ -1454,18 +1452,12 @@ func retryGroupDB(stop <-chan struct{}, group string, lookup func() (bool, error
 	}
 }
 
-// endInput waits for every commit mark of the input. stop is nil on purpose: a shutdown
-// signal still lets the committed count settle, bounded by timeout (0: no limit). The count
-// is per group, so with -parallel the wait also covers articles other inputs handed to the
-// same group before this call: a longer wait, never a shorter one.
+// endInput waits until every article of this input handed to the batch writer is committed.
+// A shutdown signal does not end the wait, bounded by timeout (0: no limit). The barrier
+// counts only this input's articles: with -parallel another input's articles of the same
+// group neither release nor fail it.
 func (p *processorInput) endInput(timeout time.Duration) error {
-	var errs []error
-	for _, group := range p.order {
-		if err := p.sink.db.Batch.WaitCommitted(p.marks[group], nil, timeout); err != nil {
-			errs = append(errs, err)
-		}
-	}
-	return errors.Join(errs...)
+	return p.barrier.Wait(timeout)
 }
 
 // newProcessor builds the processor for a real run; tests replace it. A nil pool is fine:
