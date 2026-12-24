@@ -188,6 +188,9 @@ func main() {
 			}
 		}
 		log.Printf("Completed: %d groups fixed, %d errors", fixed, failed)
+		if failed > 0 {
+			ftaExit(db, 1)
+		}
 	}
 	ftaExit(db, 0)
 }
@@ -267,19 +270,24 @@ func fixGroupThreadActivity(db *database.Database, groupName string) error {
 		var found bool
 
 		for _, articleNum := range articleNums {
-			var dateSent time.Time
+			// a time.Time, or NULL or text the driver could not parse as a date (skipped)
+			var dateValue any
 			var hide int
 			err := database.RetryableQueryRowScan(groupDB.DB, `
 				SELECT date_sent, hide
 				FROM articles
-				WHERE article_num = ?`, []interface{}{articleNum}, &dateSent, &hide)
+				WHERE article_num = ?`, []interface{}{articleNum}, &dateValue, &hide)
 
-			if err != nil {
-				continue // Article not found, skip
+			if errors.Is(err, sql.ErrNoRows) {
+				continue // Article not found (expired), skip
 			}
+			if err != nil {
+				return fmt.Errorf("read article %d of thread %d: %w", articleNum, thread.root, err)
+			}
+			dateSent, ok := dateValue.(time.Time)
 
-			// Skip hidden articles and obvious future posts
-			if hide != 0 || dateSent.UTC().After(time.Now().UTC().Add(25*time.Hour)) {
+			// Skip hidden articles, articles without a usable date and obvious future posts
+			if hide != 0 || !ok || dateSent.UTC().After(time.Now().UTC().Add(25*time.Hour)) {
 				continue
 			}
 
@@ -300,8 +308,7 @@ func fixGroupThreadActivity(db *database.Database, groupName string) error {
 				WHERE thread_root = ?`, utcTimeStr, thread.root)
 
 			if err != nil {
-				log.Printf("Failed to update thread %d: %v", thread.root, err)
-				continue
+				return fmt.Errorf("update thread %d: %w", thread.root, err)
 			}
 
 			updatedCount++

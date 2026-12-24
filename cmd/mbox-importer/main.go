@@ -89,7 +89,7 @@ func runWith(args []string, stopChan <-chan struct{}) (code int) {
 		maxBatch        = fs.Int("max-batch", 1000, fmt.Sprintf("articles the batch writer commits per group database transaction (%d-%d)", database.MinDBbatch, database.MaxDBbatchCap))
 		maxArtSize      = fs.Int("max-article-size", defaultMaxArticleSize, "skip articles larger than this many bytes, header and body, counted as too-big (0 = no limit)")
 		maxQueue        = fs.Int("max-queue", 0, "articles the batch writer may hold queued over all groups (16-100000; 0 = 2 x parallel x max-batch, at least 1280)")
-		noThreading     = fs.Bool("no-threading", false, "store articles without threading them (no threads, thread_cache or reply_count updates): faster bulk imports; the web view shows the new articles in threads only after recover-db -rebuild-threads (or -reorder-by-datesent) for each imported group")
+		noThreading     = fs.Bool("no-threading", false, "store articles without threading them (no threads, thread_cache or reply_count updates): faster bulk imports; the web view shows the new articles in threads only after recover-db -rebuild-threads (or -reorder-by-datesent) for each imported group, or recover-db -data DIR -force -thread-pending, which threads only the unthreaded articles")
 		trackDBFlag     = fs.String("trackdb", "", "import tracking database (\"\" = <data>/cfg/"+trackDBName+", \"off\" = no tracking); never opened in a dry run")
 		reimport        = fs.Bool("reimport", false, "import an input the tracking database knows as done again")
 		logDB           = fs.Bool("log-db", true, "write the log output of the run into the tracking database as well")

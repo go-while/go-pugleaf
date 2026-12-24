@@ -1,0 +1,79 @@
+{{template "base.html" .}}
+
+{{define "breadcrumb"}}
+<nav aria-label="Breadcrumb">
+    <ol class="breadcrumb">
+        <li class="breadcrumb-item"><a href="/">Home</a></li>
+        <li class="breadcrumb-item active" aria-current="page">From search</li>
+    </ol>
+</nav>
+{{end}}
+
+{{define "content"}}
+<div class="pl-page-head">
+    <div>
+        <h1>Search by From address</h1>
+        <p class="pl-page-sub">Usenet From lines are not verified: anyone can post with any address.</p>
+    </div>
+    {{- if .Allowed}}
+    <div class="pl-toolbar">
+        <form method="get" action="/search" role="search" class="d-flex gap-1">
+            <input type="search" name="from" value="{{.From}}" maxlength="320" class="form-control form-control-sm"
+                placeholder="address@example.com" aria-label="From address">
+            <button class="pl-btn pl-btn-sm" type="submit"><i class="bi bi-search me-1" aria-hidden="true"></i>Search</button>
+        </form>
+        <a href="/groups" class="pl-btn pl-btn-sm">Search group names</a>
+    </div>
+    {{- end}}
+</div>
+
+<section class="pl-panel" aria-label="From search results">
+    {{- if not .Allowed}}
+    <div class="pl-empty">
+        <i class="bi bi-lock d-block fs-3 mb-2" aria-hidden="true"></i>
+        The From search is for logged-in users. <a href="/login">Log in</a>
+    </div>
+    {{- else if not .Searched}}
+    <div class="pl-empty">
+        <i class="bi bi-search d-block fs-3 mb-2" aria-hidden="true"></i>
+        Enter a mail address to list the posts sent with it, newest first.
+    </div>
+    {{- else if .Results}}
+    {{- if .MoreGroups}}
+    <p class="pl-muted small px-3 pt-2 mb-0">This address may appear in more groups than one search reads; only the first ones (by name) were searched.</p>
+    {{- end}}
+    <div class="pl-table-wrap">
+        <table class="pl-table">
+            <thead>
+                <tr>
+                    <th scope="col">Date</th>
+                    <th scope="col">Newsgroup</th>
+                    <th scope="col">Subject</th>
+                </tr>
+            </thead>
+            <tbody>
+                {{- range .Results}}
+                <tr>
+                    <td class="text-nowrap">{{if not .Date.IsZero}}{{.Date.Format "2006-01-02 15:04"}}{{end}}</td>
+                    <td><a href="/groups/{{.Group}}/threads">{{.Group}}</a></td>
+                    <td><a href="/groups/{{.Group}}/message/{{.MessageID}}">{{if .Subject}}{{.Subject}}{{else}}(no subject){{end}}</a></td>
+                </tr>
+                {{- end}}
+            </tbody>
+        </table>
+    </div>
+    {{- if or .PrevPage .NextPage}}
+    <nav class="d-flex gap-2 p-3" aria-label="Pages">
+        {{- if .PrevPage}}<a class="pl-btn pl-btn-sm" href="/search?from={{.From}}&page={{.PrevPage}}">Newer</a>{{end}}
+        <span class="pl-muted small align-self-center">Page {{.Page}}</span>
+        {{- if .NextPage}}<a class="pl-btn pl-btn-sm" href="/search?from={{.From}}&page={{.NextPage}}">Older</a>{{end}}
+    </nav>
+    {{- end}}
+    {{- else}}
+    <div class="pl-empty">
+        <i class="bi bi-search d-block fs-3 mb-2" aria-hidden="true"></i>
+        No posts found{{if gt .Page 1}} on this page{{end}}.
+    </div>
+    {{- end}}
+</section>
+{{end}}

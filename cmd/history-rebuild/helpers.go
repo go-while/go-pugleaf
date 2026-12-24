@@ -4,6 +4,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"log"
 	"os"
 	"path/filepath"
 	"strings"
@@ -14,7 +15,12 @@ import (
 )
 
 // rebuildProgressFileName is written into the history directory after each fully processed group
-const rebuildProgressFileName = "rebuild.progress"
+// whose history adds are committed; a group that failed stops it
+const rebuildProgressFileName = "rebuild.committed"
+
+// legacyProgressFileName is the marker of older versions, which moved it past a group that
+// failed: a resuming run removes it unread
+const legacyProgressFileName = "rebuild.progress"
 
 // historyFilePath returns the path of history database file dbIndex (0-15)
 func historyFilePath(historyDir string, dbIndex int) string {
@@ -32,8 +38,14 @@ func groupDBFilePath(dataDir, groupName string) string {
 	return filepath.Join(dataDir, "db", database.MD5Hash(groupName), database.SanitizeGroupName(groupName)+".db")
 }
 
-// readRebuildProgress returns the last fully processed group name ("" if there is no progress file)
+// readRebuildProgress returns the last fully processed group name ("" if there is no progress
+// file). The marker of an older version is removed unread.
 func readRebuildProgress(historyDir string) (string, error) {
+	if err := os.Remove(filepath.Join(historyDir, legacyProgressFileName)); err == nil {
+		log.Printf("[REBUILD] removed %s of an older version unread (it can name a group after one that failed)", legacyProgressFileName)
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return "", err
+	}
 	data, err := os.ReadFile(filepath.Join(historyDir, rebuildProgressFileName))
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {

@@ -1,6 +1,6 @@
 # recover-db
 
-Checks and repairs the group databases (`-repair`, `-rebuild-threads`, `-parsedates` /
+Checks and repairs the group databases (`-repair`, `-rebuild-threads`, `-thread-pending`, `-parsedates` /
 `-rewritedates`, `-scan-out-of-order-overview`, `-reorder-by-datesent`, `-convert-pagesize`)
 and merges case-variant newsgroups (`-merge-case-variants`). Run `recover-db -h` for every
 flag. The write modes need `-force` and an explicit `-data`: always pass a scratch root such as
@@ -9,6 +9,22 @@ flag. The write modes need `-force` and an explicit `-data`: always pass a scrat
 `-reorder-by-datesent` writes a renumbered copy (`DIR/db.new/...`) for swapping in by hand with
 the services stopped. It refuses a group that has `spam` or `user_spam_flags` rows: they are keyed
 by article number and would mark other articles after the swap.
+
+## Threading what a -no-threading run stored (`-thread-pending`)
+
+```bash
+recover-db -data DIR -force -thread-pending [-group 'gmane.*'] [-thread-chunk 10000] [-max-par 2]
+```
+
+Threads only the articles that are in no thread yet (the ones a fetcher or importer stored with
+`-no-threading`), in article-number order, `-thread-chunk` articles per transaction: each chunk
+writes its threads rows, thread_cache rows and reply counts together. Existing threads are kept,
+and a stopped run goes on where it stopped when started again (an article counts as threaded
+once it has a threads row; there is no stored mark). It may run while a `-no-threading`
+fetcher or importer writes the same group, not while a writer that threads does (fetcher or
+importer without `-no-threading`, a server storing posts with threads). As at intake, a reply
+whose parent has a higher number in a later chunk stays a thread root; `-rebuild-threads` merges
+those. Groups without a database file are skipped.
 
 ## Merging case-variant newsgroups (`-merge-case-variants`)
 

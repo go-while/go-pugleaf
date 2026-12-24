@@ -57,7 +57,7 @@ again when the job is done.
 <data>/history/hashdb_0.sqlite3 ... hashdb_f.sqlite3   16 SQLite files
     tables _00 ... _ff                                 256 tables per file
         message_id TEXT PRIMARY KEY, newsgroups TEXT   newsgroups = "12:4711,345:88" or "r<day>"
-<data>/history/rebuild.progress                        last fully rebuilt group (resume)
+<data>/history/rebuild.committed                       last fully rebuilt group (resume)
 ```
 
 Each token is `groupID:articleNum`; rows written before the numbers were recorded hold a plain
@@ -120,7 +120,8 @@ of a lost index cannot come back; an existing v2 index is converted with `-v3-mi
 
 Exit code: 0 ok, 1 errors, 130 interrupted. Validation misses are reported but are not errors.
 `-analyze-only` exits 1 when one of the 16 files is missing (v3: also when rows do not decode);
-`-validate-only` and `-trim` exit 1 when `<data>/history` does not exist; `-convert-pagesize`
+`-validate-only` and `-trim` exit 1 when `<data>/history` does not exist, `-validate-only` on a
+v2 index also when the group catalog or one of the 16 files is missing; `-convert-pagesize`
 exits 1 when a file was not converted (busy, short of space, missing or failed).
 
 While a `MANIFEST` file names an unfinished job beside `VERSION` (an interrupted `-v3-rebuild`,
@@ -132,9 +133,11 @@ refuses with the reason.
 
 ## Top-up (v3) and rebuild (v2): resuming and idempotency
 
-- After each fully processed group its name is written to `rebuild.progress` (tmp file + rename).
-  A new run skips all groups up to and including that name. When the run reaches the end, the
-  file is removed. `-restart` ignores and removes it.
+- After each fully processed group its name is written to `rebuild.committed` (tmp file +
+  rename), once its history writes are committed; a group that failed stops the marker. A new
+  run skips all groups up to and including that name. When the run reaches the end, the file is
+  removed. `-restart` ignores and removes it. `rebuild.progress`, the marker of older versions,
+  is not used: a resuming run removes it.
 - Ctrl+C stops after the current range. Queued history writes are flushed before exit; the
   interrupted group is not marked done and is scanned again on the next run.
 - Adding is idempotent (a group is stored once; a numbered add replaces a missing or wrong
@@ -269,7 +272,7 @@ history-rebuild -data /path/to/data -v3-migrate -tmp /scratch/pugleaf-tmp [-mem 
 3. Move `v2-pre-migration/hashdb_X.sqlite3*` back into the history directory.
 4. Run a v2 top-up over every group with `-restart` (`history-rebuild -data ... -restart`, no mode
    flag) so the locations written in v3 mode come back from the group DBs. `-restart` is required:
-   a `rebuild.progress` left by an interrupted v3 top-up would make the v2 run skip the groups up
+   a `rebuild.committed` left by an interrupted v3 top-up would make the v2 run skip the groups up
    to its name, whose v3-period articles are not in the restored v2 files. Rejects remembered
    during the v3 period are lost.
 

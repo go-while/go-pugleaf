@@ -83,10 +83,10 @@ func main() {
 	var (
 		batchSize        = flag.Int("batch-size", 10000, "Article number range scanned per query")
 		progressInterval = flag.Int("progress", 100000, "Show progress every N articles")
-		validateOnly     = flag.Bool("validate-only", false, "Only check that every article of every group is in the history index (no writes)")
+		validateOnly     = flag.Bool("validate-only", false, "Only check that every article of every group is in the history index (adds no entries, creates no catalog or history files)")
 		analyzeOnly      = flag.Bool("analyze-only", false, "Only analyze the history database files (read-only row counts and groups-per-message-id histogram)")
 		trim             = flag.Bool("trim", false, "Remove history entries whose article no longer exists in the group DB (slow full sweep)")
-		restart          = flag.Bool("restart", false, "Rebuild: ignore and remove the rebuild.progress file and start with the first group")
+		restart          = flag.Bool("restart", false, "Rebuild: ignore and remove the rebuild.committed file and start with the first group")
 		verbose          = flag.Bool("verbose", false, "Enable verbose logging")
 		useShortHashLen  = flag.Int("useshorthashlen", 7, "No effect since Nov 2025 (history stores full message-ids), accepted for compatibility")
 		pprofAddr        = flag.String("pprof", "", "pprof HTTP server address, loopback only (e.g. 'localhost:6060'; ':6060' means 127.0.0.1:6060)")
@@ -311,18 +311,23 @@ func main() {
 			log.Fatal(err)
 		}
 	}
+	if *validateOnly {
+		if err := checkValidatePaths(*dataDir, historyDir); err != nil {
+			log.Fatal(err)
+		}
+	}
 	database.NO_CACHE_BOOT = true // prevents booting caches
 	dbConfig := database.DefaultDBConfig()
 	dbConfig.DataDir = *dataDir
-	dbConfig.RequireExistingMainDB = *trim
+	dbConfig.RequireExistingMainDB = *trim || *validateOnly
 	db, err := database.OpenDatabase(dbConfig)
 	if err != nil {
 		log.Fatalf("Failed to initialize database: %v", err)
 	}
 
-	if *trim && db.MainDBGetAllNewsgroupsCount() == 0 {
+	if (*trim || *validateOnly) && db.MainDBGetAllNewsgroupsCount() == 0 {
 		shutdownDatabase(db)
-		log.Fatal("[TRIM] refusing to trim without a readable, non-empty group catalog")
+		log.Fatal("[HISTORY-REBUILD] refusing to trim or validate without a readable, non-empty group catalog")
 	}
 	history.ENABLE_HISTORY = true
 	hcfg := history.DefaultConfig()
@@ -445,6 +450,40 @@ func runGroups(ctx context.Context, db *database.Database, h historyIndex, dataD
 	}
 	fmt.Printf("Found %d newsgroups to process\n\n", len(groups))
 
+	// The progress marker (resume point) names the last group whose history adds are
+	// committed, not only queued: the writer commits in queue order, so a group is durable
+	// once the ops that left the queue cover every add queued up to it. A failed group or a
+	// dropped history write freezes the marker before it; the rest of the run goes on.
+	type queuedGroup struct {
+		name  string
+		added int64 // history adds queued up to and including this group
+	}
+	var queued []queuedGroup
+	markerFrozen := false
+	markDone := func(group string) {
+		if validateOnly || markerFrozen {
+			return
+		}
+		hs := h.GetStats() // the only producer is this goroutine: TotalAdds is exact
+		if hs.Errors > 0 {
+			markerFrozen = true
+			return
+		}
+		queued = append(queued, queuedGroup{group, hs.TotalAdds})
+		left := hs.TotalAdds - hs.Pending // ops that left the queue
+		last := ""
+		for len(queued) > 0 && queued[0].added <= left {
+			last = queued[0].name
+			queued = queued[1:]
+		}
+		if last != "" {
+			if err := writeRebuildProgress(historyDir, last); err != nil {
+				log.Printf("Failed to write progress file: %v", err)
+				stats.Errors++
+			}
+		}
+	}
+
 	for _, group := range groups {
 		if ctx.Err() != nil {
 			break
@@ -458,12 +497,7 @@ func runGroups(ctx context.Context, db *database.Database, h historyIndex, dataD
 				log.Printf("[REBUILD] Skipping group '%s': no group DB file", group.Name)
 			}
 			stats.GroupsSkipped++
-			if !validateOnly {
-				if err := writeRebuildProgress(historyDir, group.Name); err != nil {
-					log.Printf("Failed to write progress file: %v", err)
-					stats.Errors++
-				}
-			}
+			markDone(group.Name)
 			continue
 		}
 
@@ -471,18 +505,14 @@ func runGroups(ctx context.Context, db *database.Database, h historyIndex, dataD
 		if err != nil {
 			log.Printf("Error processing group '%s': %v", group.Name, err)
 			stats.Errors++
+			markerFrozen = true // a resume must not skip this group
 			continue
 		}
 		if !completed {
 			break // interrupted inside the group: do not mark it done
 		}
 		stats.GroupsProcessed++
-		if !validateOnly {
-			if err := writeRebuildProgress(historyDir, group.Name); err != nil {
-				log.Printf("Failed to write progress file: %v", err)
-				stats.Errors++
-			}
-		}
+		markDone(group.Name)
 		stats.PrintProgress(h, validateOnly)
 	}
 
@@ -864,6 +894,27 @@ func checkTrimPaths(dataDir string) error {
 	defer dir.Close()
 	if _, err := dir.Readdirnames(1); err != nil {
 		return fmt.Errorf("[TRIM] cannot trim with an empty or unreadable group database directory %s: %w", groups, err)
+	}
+	return nil
+}
+
+// checkValidatePaths: -validate-only adds no history entries, so a data directory without the
+// group catalog or without one of the history files is refused instead of getting them created
+// empty (and every article reported missing, or none checked, with exit 0).
+func checkValidatePaths(dataDir, historyDir string) error {
+	catalog := filepath.Join(dataDir, "cfg", "pugleaf.sq3")
+	info, err := os.Stat(catalog)
+	if err != nil {
+		return fmt.Errorf("[VALIDATE] cannot access group catalog: %w", err)
+	}
+	if !info.Mode().IsRegular() || info.Size() == 0 {
+		return fmt.Errorf("[VALIDATE] %s must be a non-empty group catalog", catalog)
+	}
+	numDBs, _, _ := history.GetShardConfig(history.SHARD_16_256)
+	for dbIndex := 0; dbIndex < numDBs; dbIndex++ {
+		if _, err := os.Stat(historyFilePath(historyDir, dbIndex)); err != nil {
+			return fmt.Errorf("[VALIDATE] history file missing: %w", err)
+		}
 	}
 	return nil
 }

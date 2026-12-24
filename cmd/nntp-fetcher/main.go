@@ -104,7 +104,7 @@ func showUsageExamples() {
 	fmt.Println("                         later groups wait for a free worker: raise -download-max-par for big backlogs")
 	fmt.Println("  -max-batch-threads N   newsgroup batches processed concurrently, 1-1024 [4]")
 	fmt.Println("  -no-threading          store articles without threading them (no threads, thread_cache or reply_count")
-	fmt.Println("                         updates); run recover-db -rebuild-threads per group later [false]")
+	fmt.Println("                         updates); run recover-db -data DIR -force -thread-pending (or -rebuild-threads) later [false]")
 	fmt.Println("  -max-queue N           articles queued in db_batch over all groups; producers wait above 80 %; with")
 	fmt.Println("                         -batch-wait above 3s raised to 5/4 x -download-max-par x -max-batch [1280]")
 	fmt.Println("  -batch-wait D          longest a group's articles wait before they are written: each group is written")
@@ -139,7 +139,7 @@ func main() {
 	var newsgroups []*models.Newsgroup
 	var (
 		maxBatchThreads    = flag.Int("max-batch-threads", 4, "Limit how many newsgroup batches will be processed concurrently (1-1024); more can eat your memory and disk IO!")
-		noThreading        = flag.Bool("no-threading", false, "store articles without threading them (no threads, thread_cache or reply_count updates): less disk I/O during catch-up fetches; the web view shows the new articles in threads only after recover-db -rebuild-threads (or -reorder-by-datesent) for each fetched group")
+		noThreading        = flag.Bool("no-threading", false, "store articles without threading them (no threads, thread_cache or reply_count updates): less disk I/O during catch-up fetches; the web view shows the new articles in threads only after recover-db -rebuild-threads (or -reorder-by-datesent) for each fetched group, or recover-db -data DIR -force -thread-pending, which threads only the unthreaded articles")
 		maxBatch           = flag.Int("max-batch", 1000, "Maximum number of articles to fetch per group range (one range per group and run unless -fetch-articles-per-group) and to write in one batch (10-10000; values above 10000 are clamped to 10000; the database writes at least 100 per batch)")
 		perGroupFlag       = flag.Int("fetch-articles-per-group", 0, "at most N article NUMBERS of each group per run (numbers without an article count too), in ranges of at most -max-batch (each range is committed and writes its progress before the next starts): N above -max-batch fetches several ranges until N numbers are covered or the group is caught up, N below -max-batch caps the single range at N, 0 = until the group is caught up (a run, and a cron lock around it, can then stay busy for a long time); negative values are refused (default when not given: the value of -max-batch, one range per group and run, plus a second short range when an XHDR continuation limit cut the first one short)")
 		maxQueued          = flag.Int("max-queue", 1280, "Limit db_batch to have max N articles queued over all newsgroups (producers wait above 80 %; with -batch-wait above 3s raised to at least 5/4 x -download-max-par x -max-batch, at most 100000)")

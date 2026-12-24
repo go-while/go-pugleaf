@@ -115,6 +115,27 @@ func TestW1APIThreadsPaged(t *testing.T) {
 	}
 }
 
+// TestW1APIOverviewPastLastPage: a page behind the last article is empty and keeps its
+// page number; it is not the first page's articles under that number.
+func TestW1APIOverviewPastLastPage(t *testing.T) {
+	w1APIEnable(t)
+	db := w0DB(t)
+	_, token, err := db.CreateAPIToken("w1api-overview", 0, nil)
+	if err != nil {
+		t.Fatalf("CreateAPIToken: %v", err)
+	}
+	group := adfOptGroupWithArticles(t, w0Name("w1apioverview"),
+		[]string{fmt.Sprintf("<w1-api-overview-%d@test.invalid>", w0Seq.Add(1))}, []time.Time{time.Now().Add(-time.Hour)})
+	rec := w0Do(t, w0Req{Path: "/api/v1/groups/" + group + "/overview?page=5", Header: map[string]string{APIAuthHeader: token}})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status %d, body %s", rec.Code, rec.Body.String())
+	}
+	body := rec.Body.String()
+	if n := strings.Count(body, `"message_id"`); n != 0 || !strings.Contains(body, `"page":5`) {
+		t.Fatalf("page 5 of a one-article group: %d articles, body %s; want an empty page 5", n, body)
+	}
+}
+
 func TestW1APISectionTreeGroupNotInSection(t *testing.T) {
 	db := w0DB(t)
 	sectionName := fmt.Sprintf("w1apisec%d", w0Seq.Add(1))

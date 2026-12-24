@@ -1,7 +1,7 @@
 package main
 
 // Top-up in v3 mode (plan history-v3 section 9): the default mode (history-rebuild without a mode
-// flag) scans the group DBs as in v2 (runGroups, processGroup, processRange, rebuild.progress)
+// flag) scans the group DBs as in v2 (runGroups, processGroup, processRange, rebuild.committed)
 // and, per article_num range, looks the message-ids up in one batch and sends a key-level add
 // through the writer for every location the index lacks: the group is missing, or it holds
 // another or no article number (a numbered add is authoritative). Locations already present with
@@ -39,7 +39,7 @@ func v3IndexOf(h historyIndex) (v3KeyIndex, bool) {
 
 // v3TopUpRange sends the adds of one range. An error (lookup, closed index) ends the group:
 // runGroups counts it (exit 1) and goes on with the next group, whose progress entry passes it;
-// a run that is not interrupted removes rebuild.progress at its end, so the next run starts
+// a run that is not interrupted removes rebuild.committed at its end, so the next run starts
 // with the first group again and covers it.
 func v3TopUpRange(h v3KeyIndex, group *models.Newsgroup, arts []v3Article, stats *RebuildStats) error {
 	if len(arts) == 0 {

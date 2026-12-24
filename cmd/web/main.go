@@ -373,6 +373,7 @@ func main() {
 		db.WG.Add(1)
 	}
 	server.StartSessionCleanup() // stops on server.Shutdown
+	server.StartAuthorSearch()   // From search: only with <data>/cfg/author-bloom.bin; stops on server.Shutdown
 
 	// The boot is over: from here on sigChan is read by the select below. A signal that
 	// came during the boot goes straight to the shutdown sequence (the server never binds).

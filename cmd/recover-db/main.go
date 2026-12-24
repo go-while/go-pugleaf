@@ -161,11 +161,13 @@ func main() {
 		parseDates          = flag.Bool("parsedates", false, "Check and log date parsing differences between date_string and date_sent")
 		rewriteDates        = flag.Bool("rewritedates", false, "Rewrite incorrect dates (requires -parsedates)")
 		rebuildThreads      = flag.Bool("rebuild-threads", false, "Rebuild all thread relationships from scratch (destructive)")
-		maxPar              = flag.Int("max-par", 1, "use with -rebuild-threads to process N newsgroups")
+		threadPending       = flag.Bool("thread-pending", false, "Thread only the articles that are in no thread yet (stored by a -no-threading fetch or import), in article-number order, -thread-chunk articles per transaction; resumable, keeps existing threads; may run while a -no-threading fetcher or importer writes the group, not while a writer that threads (fetcher or importer without -no-threading, a server storing posts with threads) does")
+		threadChunk         = flag.Int("thread-chunk", database.LazyThreadDefaultChunk, "use with -thread-pending: articles per transaction")
+		maxPar              = flag.Int("max-par", 1, "use with -rebuild-threads or -thread-pending to process N newsgroups")
 		dataDir             = flag.String("data", "./data", "Data directory to open (the write modes require it given explicitly)")
 		scanOutOfOrderCheck = flag.Bool("scan-out-of-order-overview", false, "Scan newsgroups for articles with out-of-order date_sent values")
 		reorderByDateSent   = flag.Bool("reorder-by-datesent", false, "Reorder all articles by date_sent and write to new database file with .new extension")
-		force               = flag.Bool("force", false, "Required, together with an explicit -data (or the deprecated -db), by the write modes -repair, -rebuild-threads, -rewritedates, -reorder-by-datesent, -convert-pagesize; turns the -merge-case-variants dry run into the merge")
+		force               = flag.Bool("force", false, "Required, together with an explicit -data (or the deprecated -db), by the write modes -repair, -rebuild-threads, -thread-pending, -rewritedates, -reorder-by-datesent, -convert-pagesize; turns the -merge-case-variants dry run into the merge")
 		convertPageSize     = flag.Bool("convert-pagesize", false, "Rewrite the group databases of -group with the page size -sqlite-page-size (VACUUM; needs up to about twice the file size in extra disk space while it runs) and exit; a database another process has open is skipped (stop the web, NNTP server, fetcher and importers first)")
 		pageSize            = flag.Int("sqlite-page-size", database.DefaultSQLitePageSize, "SQLite page size for -convert-pagesize and for group databases created by this run (a power of two, 4096-65536)")
 		convertMaxMB        = flag.Int("convert-pagesize-max-mb", 0, "With -convert-pagesize: leave group databases larger than this many MiB as they are (0 = no limit)")
@@ -208,6 +210,10 @@ func main() {
 		log.SetFlags(log.LstdFlags | log.Lshortfile)
 	}
 
+	if *maxPar < 1 {
+		fmt.Fprintf(os.Stderr, "Error: -max-par %d must be at least 1\n", *maxPar)
+		os.Exit(2)
+	}
 	if !database.ValidSQLitePageSize(*pageSize) || *convertMaxMB < 0 || *convertMinMB < 0 {
 		fmt.Fprintf(os.Stderr, "Error: -sqlite-page-size %d must be a power of two in %d-%d, -convert-pagesize-min-mb %d / -max-mb %d must not be negative\n",
 			*pageSize, database.MinSQLitePageSize, database.MaxSQLitePageSize, *convertMinMB, *convertMaxMB)
@@ -218,6 +224,9 @@ func main() {
 	modes := recoverWriteModes(*repair, *rebuildThreads, *rewriteDates, *reorderByDateSent)
 	if *convertPageSize {
 		modes = append(modes, "-convert-pagesize")
+	}
+	if *threadPending {
+		modes = append(modes, "-thread-pending")
 	}
 	if *mergeCaseVariants {
 		if len(modes) > 0 || *parseDates || *scanOutOfOrderCheck {
@@ -318,43 +327,18 @@ func main() {
 		recoverExit(db, code)
 	}
 
-	parChan := make(chan struct{}, *maxPar)
-	var parMux sync.Mutex
-	var wg sync.WaitGroup
 	// If only thread rebuilding is requested, run that and exit
 	if *rebuildThreads {
-		start := time.Now()
-		fmt.Printf("🧵 Starting thread rebuild process...\n")
-		fmt.Printf("=====================================\n")
-		var totalArticles, totalThreadsRebuilt int64
-		for i, newsgroup := range newsgroups {
-			parChan <- struct{}{} // get lock
-			wg.Add(1)
-			go func(newsgroup *models.Newsgroup, wg *sync.WaitGroup) {
-				defer func(wg *sync.WaitGroup) {
-					<-parChan // release lock
-					wg.Done()
-				}(wg)
-				fmt.Printf("🧵 [%d/%d] Rebuilding threads for newsgroup: %s\n", i+1, len(newsgroups), newsgroup.Name)
-				report, err := db.RebuildThreadsFromScratch(newsgroup.Name, *verbose, nil)
-				if err != nil {
-					fmt.Printf("❌ Failed to rebuild threads for '%s': %v\n", newsgroup.Name, err)
-					return
-				}
-				report.PrintReport()
-				parMux.Lock()
-				totalArticles += report.TotalArticles
-				totalThreadsRebuilt += report.ThreadsRebuilt
-				parMux.Unlock()
-			}(newsgroup, &wg)
+		if failed := rebuildThreadsOf(db, newsgroups, *maxPar, *verbose); failed > 0 {
+			fmt.Printf("❌ Thread rebuild failed for %d newsgroups\n", failed)
+			recoverExit(db, 1)
 		}
-		wg.Wait()
-		parMux.Lock()
-		fmt.Printf("\n🧵 Thread rebuild completed (%d newsgroups) took: %d ms\n", len(newsgroups), time.Since(start).Milliseconds())
-		fmt.Printf("   Total articles processed: %d\n", totalArticles)
-		fmt.Printf("   Total threads rebuilt: %d\n", totalThreadsRebuilt)
-		parMux.Unlock()
 		recoverExit(db, 0)
+	}
+
+	// -thread-pending: thread what a -no-threading run left unthreaded and exit
+	if *threadPending {
+		recoverExit(db, runThreadPending(db, newsgroups, *threadChunk, *maxPar))
 	}
 
 	// If only date parsing is requested, run that and exit
@@ -362,16 +346,16 @@ func main() {
 		fmt.Printf("📅 Starting date parsing analysis...\n")
 		fmt.Printf("=====================================\n")
 		totals, err := checkAndFixDates(db, newsgroups, *rewriteDates, *verbose)
-		if err != nil {
-			log.Printf("Date parsing analysis failed: %v", err)
-			recoverExit(db, 1)
-		}
 		fmt.Printf("\n📅 Date parsing analysis completed:\n")
 		fmt.Printf("   Articles checked: %d\n", totals.Checked)
 		fmt.Printf("   Date mismatches found: %d\n", totals.Mismatches)
 		fmt.Printf("   Unparseable date strings: %d\n", totals.ParseFailures)
 		if *rewriteDates {
 			fmt.Printf("   Dates corrected: %d\n", totals.Fixed)
+		}
+		if err != nil {
+			log.Printf("Date parsing analysis failed: %v", err)
+			recoverExit(db, 1)
 		}
 		recoverExit(db, 0)
 	}
@@ -484,11 +468,17 @@ func main() {
 				fmt.Printf("🧵 Rebuilding thread relationships after repair...\n")
 				threadReport, err := db.RebuildThreadsFromScratch(newsgroup.Name, *verbose, nil)
 				if err != nil {
+					// the rebuild clears the thread tables first: a re-check would call the
+					// group consistent although its threads are gone
 					fmt.Printf("❌ Failed to rebuild threads: %v\n", err)
-				} else {
-					fmt.Printf("✅ Thread rebuild completed: %d threads rebuilt from %d articles\n",
-						threadReport.ThreadsRebuilt, threadReport.TotalArticles)
+					result.Status = "FAILED"
+					result.ErrorMessage = "thread rebuild after repair: " + err.Error()
+					results = append(results, result)
+					failedGroups++
+					continue
 				}
+				fmt.Printf("✅ Thread rebuild completed: %d threads rebuilt from %d articles\n",
+					threadReport.ThreadsRebuilt, threadReport.TotalArticles)
 			}
 
 			// Re-run consistency check after repair
@@ -557,6 +547,49 @@ func main() {
 	// Print comprehensive summary
 	code := printSummary(results, totalGroups, emptyGroups, cleanGroups, inconsistentGroups, repairedGroups, failedGroups, errorGroups, *repair)
 	recoverExit(db, code)
+}
+
+// rebuildThreadsOf rebuilds the threads of newsgroups, maxPar at once, and returns how
+// many newsgroups failed.
+func rebuildThreadsOf(db *database.Database, newsgroups []*models.Newsgroup, maxPar int, verbose bool) (failed int) {
+	start := time.Now()
+	fmt.Printf("🧵 Starting thread rebuild process...\n")
+	fmt.Printf("=====================================\n")
+	parChan := make(chan struct{}, maxPar)
+	var parMux sync.Mutex
+	var wg sync.WaitGroup
+	var totalArticles, totalThreadsRebuilt int64
+	for i, newsgroup := range newsgroups {
+		parChan <- struct{}{} // get lock
+		wg.Add(1)
+		go func(newsgroup *models.Newsgroup, wg *sync.WaitGroup) {
+			defer func(wg *sync.WaitGroup) {
+				<-parChan // release lock
+				wg.Done()
+			}(wg)
+			fmt.Printf("🧵 [%d/%d] Rebuilding threads for newsgroup: %s\n", i+1, len(newsgroups), newsgroup.Name)
+			report, err := db.RebuildThreadsFromScratch(newsgroup.Name, verbose, nil)
+			if err != nil {
+				fmt.Printf("❌ Failed to rebuild threads for '%s': %v\n", newsgroup.Name, err)
+				parMux.Lock()
+				failed++
+				parMux.Unlock()
+				return
+			}
+			report.PrintReport()
+			parMux.Lock()
+			totalArticles += report.TotalArticles
+			totalThreadsRebuilt += report.ThreadsRebuilt
+			parMux.Unlock()
+		}(newsgroup, &wg)
+	}
+	wg.Wait()
+	parMux.Lock()
+	defer parMux.Unlock()
+	fmt.Printf("\n🧵 Thread rebuild completed (%d newsgroups) took: %d ms\n", len(newsgroups), time.Since(start).Milliseconds())
+	fmt.Printf("   Total articles processed: %d\n", totalArticles)
+	fmt.Printf("   Total threads rebuilt: %d\n", totalThreadsRebuilt)
+	return failed
 }
 
 // repairDatabase attempts to repair detected inconsistencies
@@ -953,6 +986,7 @@ func (r *dateCheckResult) omittedParseFailures() int64 {
 // checkAndFixDates analyzes date_string vs date_sent mismatches and optionally fixes them
 func checkAndFixDates(db *database.Database, newsgroups []*models.Newsgroup, rewriteDates, verbose bool) (dateCheckResult, error) {
 	var totals dateCheckResult
+	failed := 0
 
 	for i, newsgroup := range newsgroups {
 		fmt.Printf("📅 [%d/%d] Checking dates in newsgroup: %s\n", i+1, len(newsgroups), newsgroup.Name)
@@ -960,6 +994,7 @@ func checkAndFixDates(db *database.Database, newsgroups []*models.Newsgroup, rew
 		groupDB, err := db.GetGroupDB(newsgroup.Name)
 		if err != nil {
 			fmt.Printf("   ❌ Failed to get group database: %v\n", err)
+			failed++
 			continue
 		}
 
@@ -967,6 +1002,7 @@ func checkAndFixDates(db *database.Database, newsgroups []*models.Newsgroup, rew
 		if err != nil {
 			fmt.Printf("   ❌ Failed to check dates: %v\n", err)
 			groupDB.Return()
+			failed++
 			continue
 		}
 
@@ -1005,6 +1041,9 @@ func checkAndFixDates(db *database.Database, newsgroups []*models.Newsgroup, rew
 		printDateProblemsSummary(totals.Problems, totals.omittedParseFailures(), rewriteDates)
 	}
 
+	if failed > 0 {
+		return totals, fmt.Errorf("%d of %d newsgroups could not be checked", failed, len(newsgroups))
+	}
 	return totals, nil
 }
 
@@ -1428,6 +1467,7 @@ func reorderArticlesByDateSent(db *database.Database, newsgroups []*models.Newsg
 	parChan := make(chan struct{}, maxPar)
 	var wg sync.WaitGroup
 	var totalArticles, totalNewsgroups int64
+	var failed int // a failed group's .new copy is incomplete: never swap it in
 	var mu sync.Mutex
 
 	for i, ng := range newsgroups {
@@ -1445,6 +1485,9 @@ func reorderArticlesByDateSent(db *database.Database, newsgroups []*models.Newsg
 			articleCount, err := reorderSingleNewsgroup(db, ng.Name, verbose)
 			if err != nil {
 				fmt.Printf("❌ [%d/%d] Failed to reorder %s: %v\n", index+1, len(newsgroups), ng.Name, err)
+				mu.Lock()
+				failed++
+				mu.Unlock()
 				return
 			}
 
@@ -1472,6 +1515,9 @@ func reorderArticlesByDateSent(db *database.Database, newsgroups []*models.Newsg
 	fmt.Printf("Total articles reordered: %d\n", totalArticles)
 	fmt.Printf("=====================================\n")
 
+	if failed > 0 {
+		return fmt.Errorf("%d newsgroups failed: their .new copies are incomplete", failed)
+	}
 	return nil
 }
 

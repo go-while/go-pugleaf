@@ -129,6 +129,10 @@ const (
 // Empty or missing = off.
 const CFG_KEY_PATHCLUSTER string = "PathCluster"
 
+// CFG_KEY_FROMSEARCH_PUBLIC decides who may use the From search (/search?from=): "true" =
+// everyone, anything else (the default) = logged-in users only.
+const CFG_KEY_FROMSEARCH_PUBLIC string = "FromSearchPublic"
+
 // Admin settings form field names
 const FORM_FIELD_HOSTNAME string = "local_nntp_hostname"
 const FORM_FIELD_WEBPOSTSIZE string = "web_post_size"
@@ -148,6 +152,7 @@ const FORM_FIELD_BADIPS string = "bad_ips"
 const FORM_FIELD_BLOCKBADIPS string = "block_bad_ips"
 const FORM_FIELD_API_ENABLED string = "api_toogle"
 const FORM_FIELD_PATHCLUSTER string = "path_cluster"
+const FORM_FIELD_FROMSEARCH_PUBLIC string = "from_search_public"
 
 // Config holds the main configuration for go-pugleaf
 type MainConfig struct {

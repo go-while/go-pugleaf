@@ -1421,7 +1421,7 @@ func (m *v3Migration) pass3() error {
 	if m.o.crashAt == "pass3-renamed" {
 		return errV3SimulatedCrash
 	}
-	// a v2 rebuild.progress would make the first v3 top-up skip groups up to its name; the
+	// a v2 rebuild.committed would make the first v3 top-up skip groups up to its name; the
 	// migration merged every group DB row, so the top-up starts with the first group
 	if err := removeRebuildProgress(hd); err != nil {
 		return err
