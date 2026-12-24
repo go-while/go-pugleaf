@@ -159,8 +159,13 @@ const query_authorConvertSpamRows = `SELECT
 // only its keys are read ("already"); a crash before step 5 leaves the old file as it was, so a
 // second run converts it again. No other process may have the group database open: the old
 // file is switched to journal mode DELETE first, which fails while another connection holds it.
-// The main database must have no spam or user spam flag rows for the group (they are keyed by
-// article number). dryRun only counts articles and distinct keys (read-only, no files written).
+// The main database must have no spam or user spam flag rows for the group and the group no
+// pending history trims of expire-news (both are keyed by article number). After the swap the
+// newsgroups row gets the converted file's count and range (message_count, low_water,
+// high_water, last_article); a group that already has author_key gets the same reconciliation.
+// The history index is not touched: its article numbers of a converted group are stale until
+// the history is rebuilt (cmd/author-convert makes the operator acknowledge that). dryRun only
+// counts articles and distinct keys (reads the group database, writes no file).
 func (db *Database) ConvertGroupForAuthorSearch(ctx context.Context, group string, dryRun bool) (*AuthorConvertResult, error) {
 	start := time.Now()
 	res := &AuthorConvertResult{Group: group}
@@ -225,16 +230,33 @@ func (db *Database) ConvertGroupForAuthorSearch(ctx context.Context, group strin
 			return res, err
 		}
 		res.KeyRead = time.Since(t)
+		if !dryRun {
+			if err := db.authorConvertWatermarks(ctx, conn, group); err != nil {
+				return res, err
+			}
+		}
 		return res, nil
+	}
+	pending, err := authorConvertPendingTrims(ctx, conn)
+	if err != nil {
+		return res, err
+	}
+	if pending > 0 {
+		err = fmt.Errorf("refused: %d pending history trims of expire-news (expire_history_pending) refer to its article numbers; let expire-news -trim-history finish them first", pending)
 	}
 	if dryRun {
 		res.Status = "dry-run"
 		t := time.Now()
-		err := conn.QueryRowContext(ctx, `SELECT COUNT(*), COUNT(DISTINCT `+common.AuthorKeySQL+`) FROM articles`).Scan(&res.Articles, &res.DistinctKeys)
+		qerr := conn.QueryRowContext(ctx, `SELECT COUNT(*), COUNT(DISTINCT `+common.AuthorKeySQL+`) FROM articles`).Scan(&res.Articles, &res.DistinctKeys)
 		res.KeyRead = time.Since(t)
-		if err == nil && flags > 0 {
+		if qerr != nil {
+			err = qerr
+		} else if err == nil && flags > 0 {
 			err = fmt.Errorf("refused: %d spam / user spam flag rows refer to its article numbers", flags)
 		}
+		return res, err
+	}
+	if err != nil {
 		return res, err
 	}
 	if flags > 0 {
@@ -261,11 +283,18 @@ func (db *Database) ConvertGroupForAuthorSearch(ctx context.Context, group strin
 		return res, err
 	}
 
-	dst := filepath.Join(db.dbconfig.DataDir, "db.new", MD5Hash(group), SanitizeGroupName(group)+".db")
-	if err := removeSQLiteFiles(dst); err != nil {
+	// the new file has a name of its own (created with O_EXCL): a second conversion of the same
+	// group never removes, fills or renames this one
+	dstDir := filepath.Join(db.dbconfig.DataDir, "db.new", MD5Hash(group))
+	if err := createDirIfNotExists(dstDir); err != nil {
 		return res, err
 	}
-	if err := createDirIfNotExists(filepath.Dir(dst)); err != nil {
+	df, err := os.CreateTemp(dstDir, SanitizeGroupName(group)+".*.db")
+	if err != nil {
+		return res, err
+	}
+	dst := df.Name()
+	if err := df.Close(); err != nil {
 		return res, err
 	}
 	keepDst := false
@@ -352,8 +381,44 @@ func (db *Database) ConvertGroupForAuthorSearch(ctx context.Context, group strin
 	if fi, err := os.Stat(src); err == nil {
 		res.SizeAfter = fi.Size()
 	}
+	sdb, conn, err = openAuthorConvertConn(ctx, src, "mode=rw&_busy_timeout=5000")
+	if err != nil {
+		return res, err
+	}
+	srcOpen = true
+	if err := db.authorConvertWatermarks(ctx, conn, group); err != nil {
+		return res, err
+	}
 	res.Status = "converted"
-	return res, nil
+	return res, closeSrc()
+}
+
+// authorConvertWatermarks sets the newsgroups row of group to the count and the number range
+// of its database file (conn). An empty group keeps its row. The highest number ever handed
+// out stays in the file's article_num_seq.
+func (db *Database) authorConvertWatermarks(ctx context.Context, conn *sql.Conn, group string) error {
+	var n, low, high int64
+	if err := conn.QueryRowContext(ctx, `SELECT COUNT(*), COALESCE(MIN(article_num), 0), COALESCE(MAX(article_num), 0) FROM articles`).Scan(&n, &low, &high); err != nil {
+		return err
+	}
+	if n == 0 {
+		return nil
+	}
+	if _, err := RetryableExec(db.mainDB, `UPDATE newsgroups SET message_count = ?, low_water = ?, high_water = ?, last_article = ? WHERE name = ?`, n, low, high, high, group); err != nil {
+		return fmt.Errorf("newsgroups watermarks: %w", err)
+	}
+	return nil
+}
+
+// authorConvertPendingTrims counts the rows of expire-news' expire_history_pending table of the
+// group database (0 without the table).
+func authorConvertPendingTrims(ctx context.Context, conn *sql.Conn) (int64, error) {
+	var n int64
+	if err := conn.QueryRowContext(ctx, `SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'expire_history_pending'`).Scan(&n); err != nil || n == 0 {
+		return 0, err
+	}
+	err := conn.QueryRowContext(ctx, `SELECT COUNT(*) FROM expire_history_pending`).Scan(&n)
+	return n, err
 }
 
 // authorConvertTopNumber returns the highest article number schema ("" = main, else the
@@ -549,9 +614,9 @@ type AuthorHit struct {
 }
 
 // query_searchAuthor lists the visible articles of an author key, newest first, from the
-// author index.
+// author index; equal dates by message_id, the order the web merges the groups in.
 const query_searchAuthor = `SELECT message_id, COALESCE(subject, ''), date_sent FROM articles
-	WHERE author_key = ? AND hide = 0 AND spam = 0 ORDER BY date_sent DESC LIMIT ?`
+	WHERE author_key = ? AND hide = 0 AND spam = 0 ORDER BY date_sent DESC, message_id LIMIT ?`
 
 // SearchAuthorInGroup returns up to limit visible articles of group (an existing newsgroup)
 // whose From address has key, newest first. A group database without author_key fails.
@@ -587,8 +652,10 @@ const authorBloomScanChunk = 5000
 // It finds the groups with new articles in one main-DB query: newsgroups.high_water and
 // last_article above the filter's mark. The new mark is the higher of the numbers read and the
 // main-DB number read before the scan: the writers raise those only after the group database
-// committed the articles, so no article up to it is missed. It stops between groups when stop
-// closes and returns the number of groups and keys it added.
+// committed the articles, so no article up to it is missed. A group without a filter gets one
+// only when its database has author_key (the search needs the column); one without it is skipped
+// for the life of the set. It stops between groups when stop closes and returns the number of
+// groups and keys it added.
 func (db *Database) UpdateAuthorBloom(b *AuthorBloom, stop <-chan struct{}) (groups, keys int, err error) {
 	type top struct {
 		name string
@@ -605,7 +672,7 @@ func (db *Database) UpdateAuthorBloom(b *AuthorBloom, stop <-chan struct{}) (gro
 			rows.Close()
 			return 0, 0, err
 		}
-		if hw, ok := b.HighWater(t.name); t.num > 0 && (!ok || t.num > hw) {
+		if hw, ok := b.HighWater(t.name); t.num > 0 && (!ok || t.num > hw) && !b.noAuthorKey(t.name) {
 			stale = append(stale, t)
 		}
 	}
@@ -620,8 +687,13 @@ func (db *Database) UpdateAuthorBloom(b *AuthorBloom, stop <-chan struct{}) (gro
 			return groups, keys, nil
 		default:
 		}
-		hw, _ := b.HighWater(t.name)
-		found, last, err := db.authorKeysAfter(t.name, hw)
+		hw, ok := b.HighWater(t.name)
+		found, last, err := db.authorKeysAfter(t.name, hw, !ok)
+		if errors.Is(err, errNoAuthorKey) {
+			b.setNoAuthorKey(t.name)
+			log.Printf("[AUTHOR-BLOOM] group '%s' has no author_key column (not converted): left out of the From search", t.name)
+			continue
+		}
 		if err != nil {
 			log.Printf("[AUTHOR-BLOOM] group '%s': %v", t.name, err)
 			continue
@@ -633,14 +705,25 @@ func (db *Database) UpdateAuthorBloom(b *AuthorBloom, stop <-chan struct{}) (gro
 	return groups, keys, nil
 }
 
+// errNoAuthorKey: the group database has no author_key column.
+var errNoAuthorKey = errors.New("no author_key column")
+
 // authorKeysAfter returns the distinct author keys of the articles of group numbered above
-// after, and the highest number read.
-func (db *Database) authorKeysAfter(group string, after int64) ([]string, int64, error) {
+// after, and the highest number read. needKey: fail with errNoAuthorKey when the group database
+// has no author_key column.
+func (db *Database) authorKeysAfter(group string, after int64, needKey bool) ([]string, int64, error) {
 	gdb, err := db.GetGroupDB(group)
 	if err != nil {
 		return nil, 0, err
 	}
 	defer gdb.Return()
+	if needKey {
+		if has, err := HasAuthorKey(context.Background(), gdb.DB); err != nil {
+			return nil, 0, err
+		} else if !has {
+			return nil, 0, errNoAuthorKey
+		}
+	}
 	seen := make(map[string]struct{})
 	last := after
 	for {

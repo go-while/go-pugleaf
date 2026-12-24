@@ -107,12 +107,25 @@ func (f *authorFilter) has(h1, h2 uint64) bool {
 type AuthorBloom struct {
 	mu     sync.RWMutex
 	groups map[string]*authorFilter
-	dirty  atomic.Bool // changed since it was loaded or last saved
+	dirty  atomic.Bool     // changed since it was loaded or last saved
+	noKey  map[string]bool // groups UpdateAuthorBloom found without author_key (not saved)
 }
 
 // NewAuthorBloom returns an empty set.
 func NewAuthorBloom() *AuthorBloom {
-	return &AuthorBloom{groups: make(map[string]*authorFilter)}
+	return &AuthorBloom{groups: make(map[string]*authorFilter), noKey: make(map[string]bool)}
+}
+
+func (b *AuthorBloom) noAuthorKey(group string) bool {
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	return b.noKey[group]
+}
+
+func (b *AuthorBloom) setNoAuthorKey(group string) {
+	b.mu.Lock()
+	b.noKey[group] = true
+	b.mu.Unlock()
 }
 
 // SetGroup replaces the filter of group with one built from keys (the distinct author keys of
@@ -311,6 +324,10 @@ func LoadAuthorBloom(path string) (*AuthorBloom, error) {
 		return nil, err
 	}
 	defer fh.Close()
+	st, err := fh.Stat()
+	if err != nil {
+		return nil, err
+	}
 	r := bufio.NewReaderSize(fh, 1<<20)
 	var buf [8]byte
 	if _, err := io.ReadFull(r, buf[:8]); err != nil || string(buf[:8]) != authorBloomMagic {
@@ -347,8 +364,8 @@ func LoadAuthorBloom(path string) (*AuthorBloom, error) {
 			return nil, readErr(err)
 		}
 		words := binary.LittleEndian.Uint32(buf[:4])
-		if f.k == 0 || words == 0 {
-			return nil, fmt.Errorf("%s: group %q has an empty filter", path, name)
+		if f.k == 0 || words == 0 || int64(words)*8 > st.Size() {
+			return nil, fmt.Errorf("%s: group %q has a filter of %d words, the file has %d bytes", path, name, words, st.Size())
 		}
 		f.bits = make([]uint64, words)
 		for j := range f.bits {

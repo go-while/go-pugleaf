@@ -2,6 +2,7 @@ package web
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"net/url"
 	"strings"
@@ -124,5 +125,38 @@ func TestFromSearch(t *testing.T) {
 	w0Srv.authorBloom.Store(nil)
 	if rec := w0Do(t, w0Req{Path: "/search", Form: search}); rec.Code != http.StatusMovedPermanently {
 		t.Errorf("From search off: status %d, want 301", rec.Code)
+	}
+}
+
+// TestFromSearchPagingEqualDates: 52 posts of one address with the same date over two pages:
+// every post shows exactly once (the SQL limit and the merge order agree on ties).
+func TestFromSearchPagingEqualDates(t *testing.T) {
+	db := w0DB(t)
+	b := database.NewAuthorBloom()
+	var arts [][3]string
+	var mins []int
+	for i := 1; i <= 52; i++ {
+		arts = append(arts, [3]string{fmt.Sprintf("<pg%02d@x>", i), "tie@example.org", "tie"})
+		mins = append(mins, 0)
+	}
+	fromSearchGroup(t, b, arts, mins, "")
+	w0Srv.authorBloom.Store(b)
+	t.Cleanup(func() { w0Srv.authorBloom.Store(nil) })
+	old, _ := db.GetConfigValue(config.CFG_KEY_FROMSEARCH_PUBLIC)
+	t.Cleanup(func() { _ = db.SetConfigValue(config.CFG_KEY_FROMSEARCH_PUBLIC, old) })
+	if err := db.SetConfigValue(config.CFG_KEY_FROMSEARCH_PUBLIC, "true"); err != nil {
+		t.Fatal(err)
+	}
+	seen := map[int]int{}
+	for _, page := range []string{"1", "2"} {
+		body := strings.ToLower(w0Do(t, w0Req{Path: "/search", Form: url.Values{"from": {"tie@example.org"}, "page": {page}}}).Body.String())
+		for i := 1; i <= 52; i++ {
+			seen[i] += strings.Count(body, fmt.Sprintf("/message/%%3cpg%02d@x%%3e", i))
+		}
+	}
+	for i := 1; i <= 52; i++ {
+		if seen[i] != 1 {
+			t.Errorf("<pg%02d@x> shown %d times over pages 1 and 2, want once", i, seen[i])
+		}
 	}
 }

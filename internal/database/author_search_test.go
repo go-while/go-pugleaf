@@ -140,6 +140,18 @@ func TestConvertGroupForAuthorSearch(t *testing.T) {
 		{num: 20, mid: "<d@x>", from: "Alice <ALICE@example.org>", min: 20, refs: "<c@x> <a@x>"},
 	}
 	group := authorGroup(t, arts)
+	// expire-news left a range that the renumbering changes
+	if _, err := RetryableExec(db.GetMainDB(), `UPDATE newsgroups SET low_water = 901, high_water = 999, last_article = 999, message_count = 7 WHERE name = ?`, group); err != nil {
+		t.Fatal(err)
+	}
+	// a file of another conversion of the same group (the pre-fix fixed name) must stay untouched
+	other := filepath.Join(db.GetDataDir(), "db.new", MD5Hash(group), SanitizeGroupName(group)+".db")
+	if err := os.MkdirAll(filepath.Dir(other), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(other, []byte("other worker"), 0o644); err != nil {
+		t.Fatal(err)
+	}
 
 	dry, err := db.ConvertGroupForAuthorSearch(ctx, group, true)
 	if err != nil || dry.Status != "dry-run" || dry.Articles != 4 || dry.DistinctKeys != 3 {
@@ -163,8 +175,18 @@ func TestConvertGroupForAuthorSearch(t *testing.T) {
 	if res.HighWater != 20 {
 		t.Errorf("high water %d, want 20 (the old highest number)", res.HighWater)
 	}
-	if _, err := os.Stat(filepath.Join(db.GetDataDir(), "db.new", MD5Hash(group), SanitizeGroupName(group)+".db")); !errors.Is(err, os.ErrNotExist) {
-		t.Errorf("db.new file left behind: %v", err)
+	if b, err := os.ReadFile(other); err != nil || string(b) != "other worker" {
+		t.Errorf("the other conversion's file was changed: %q, %v", b, err)
+	}
+	if left, _ := filepath.Glob(filepath.Join(filepath.Dir(other), "*.*.db*")); len(left) != 0 {
+		t.Errorf("new files left behind: %v", left)
+	}
+	var cnt, low, high, last int64
+	if err := RetryableQueryRowScan(db.GetMainDB(), `SELECT message_count, low_water, high_water, last_article FROM newsgroups WHERE name = ?`, []any{group}, &cnt, &low, &high, &last); err != nil {
+		t.Fatal(err)
+	}
+	if cnt != 4 || low != 1 || high != 4 || last != 4 {
+		t.Errorf("newsgroups after the conversion: count %d low %d high %d last %d, want 4 1 4 4", cnt, low, high, last)
 	}
 
 	f := authorGroupFile(t, group)
@@ -214,6 +236,33 @@ func TestConvertGroupForAuthorSearch(t *testing.T) {
 	sort.Strings(again.Keys)
 	if err != nil || again.Status != "already" || !reflect.DeepEqual(again.Keys, res.Keys) || again.HighWater != 20 {
 		t.Errorf("second run: %+v, %v; want already with the same keys", again, err)
+	}
+}
+
+// TestConvertRefusesPendingHistoryTrims: a group with pending history trims of expire-news
+// (keyed by article number) is refused before any change, also by the dry run.
+func TestConvertRefusesPendingHistoryTrims(t *testing.T) {
+	db := w0DB(t)
+	ctx := context.Background()
+	group := authorGroup(t, []authorArt{{num: 2, mid: "<p1@x>", from: "p@x.invalid", min: 2}, {num: 1, mid: "<p2@x>", from: "p@x.invalid", min: 3}})
+	f, err := openAuthorConvertDB(GroupDBFile(db.GetDataDir(), group), "mode=rw")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.Exec(`CREATE TABLE expire_history_pending (group_id INTEGER NOT NULL, article_num INTEGER NOT NULL, message_id TEXT NOT NULL, trim_at INTEGER NOT NULL, PRIMARY KEY (message_id, group_id));
+		INSERT INTO expire_history_pending VALUES (1, 2, '<gone@x>', 0)`); err != nil {
+		t.Fatal(err)
+	}
+	f.Close()
+	for _, dry := range []bool{true, false} {
+		if _, err := db.ConvertGroupForAuthorSearch(ctx, group, dry); err == nil {
+			t.Errorf("dry run %v: converted a group with pending history trims", dry)
+		}
+	}
+	f = authorGroupFile(t, group)
+	var first string
+	if err := f.QueryRow(`SELECT message_id FROM articles WHERE article_num = 1`).Scan(&first); err != nil || first != "<p2@x>" {
+		t.Errorf("article 1 is %q (%v), want <p2@x> (not renumbered)", first, err)
 	}
 }
 
@@ -299,8 +348,13 @@ func TestUpdateAuthorBloom(t *testing.T) {
 	b := NewAuthorBloom()
 	b.SetGroup(group, res.HighWater, res.Keys, DefaultAuthorBloomBitsPerKey)
 	authorInsert(t, group, []authorArt{{mid: "<u2@x>", from: "New <New@Example.org>", min: 2}})
-	other := authorGroup(t, []authorArt{{num: 4, mid: "<u3@x>", from: "other@example.org", min: 3}})
-	if _, err := RetryableExec(db.GetMainDB(), `UPDATE newsgroups SET high_water = CASE name WHEN ? THEN 2 ELSE 4 END WHERE name IN (?, ?)`, group, group, other); err != nil {
+	// a converted group without a filter gets one; an unconverted group (no author_key) none
+	conv := authorGroup(t, []authorArt{{num: 4, mid: "<u3@x>", from: "conv@example.org", min: 3}})
+	if _, err := db.ConvertGroupForAuthorSearch(ctx, conv, false); err != nil {
+		t.Fatal(err)
+	}
+	plain := authorGroup(t, []authorArt{{num: 5, mid: "<u4@x>", from: "plain@example.org", min: 4}})
+	if _, err := RetryableExec(db.GetMainDB(), `UPDATE newsgroups SET high_water = CASE name WHEN ? THEN 2 ELSE 5 END WHERE name IN (?, ?, ?)`, group, group, conv, plain); err != nil {
 		t.Fatal(err)
 	}
 	if _, _, err := db.UpdateAuthorBloom(b, nil); err != nil {
@@ -309,14 +363,20 @@ func TestUpdateAuthorBloom(t *testing.T) {
 	if c := b.Candidates("new@example.org"); len(c) != 1 || c[0] != group {
 		t.Errorf("new@ candidates %v, want [%s]", c, group)
 	}
-	if c := b.Candidates("other@example.org"); len(c) != 1 || c[0] != other {
-		t.Errorf("other@ candidates %v, want [%s]", c, other)
+	if c := b.Candidates("conv@example.org"); len(c) != 1 || c[0] != conv {
+		t.Errorf("conv@ candidates %v, want [%s]", c, conv)
+	}
+	if c := b.Candidates("plain@example.org"); len(c) != 0 {
+		t.Errorf("plain@ candidates %v: a group without author_key was added", c)
+	}
+	if _, ok := b.HighWater(plain); ok {
+		t.Errorf("%s (no author_key) got a filter", plain)
 	}
 	if hw, _ := b.HighWater(group); hw != 2 {
 		t.Errorf("high water of %s: %d, want 2", group, hw)
 	}
-	if hw, _ := b.HighWater(other); hw != 4 {
-		t.Errorf("high water of %s: %d, want 4", other, hw)
+	if hw, _ := b.HighWater(conv); hw != 5 {
+		t.Errorf("high water of %s: %d, want 5", conv, hw)
 	}
 	// the search finds the new article through the column the conversion added
 	if hits, err := db.SearchAuthorInGroup(group, "new@example.org", 10); err != nil || len(hits) != 1 {
