@@ -15,12 +15,12 @@ import (
 )
 
 // rebuildProgressFileName is written into the history directory after each fully processed group
-const rebuildProgressFileName = "rebuild.progress"
+// whose history adds are committed; a group that failed stops it
+const rebuildProgressFileName = "rebuild.committed"
 
-// rebuildProgressTag starts every marker since the marker covers only groups whose history
-// adds are committed and stops before a failed group. A marker without it was written by an
-// older version, which moved it past a group that failed: it is not trusted.
-const rebuildProgressTag = "committed "
+// legacyProgressFileName is the marker of older versions, which moved it past a group that
+// failed: a resuming run removes it unread
+const legacyProgressFileName = "rebuild.progress"
 
 // historyFilePath returns the path of history database file dbIndex (0-15)
 func historyFilePath(historyDir string, dbIndex int) string {
@@ -39,8 +39,13 @@ func groupDBFilePath(dataDir, groupName string) string {
 }
 
 // readRebuildProgress returns the last fully processed group name ("" if there is no progress
-// file, or an older version wrote it: the rebuild then starts with the first group once)
+// file). The marker of an older version is removed unread.
 func readRebuildProgress(historyDir string) (string, error) {
+	if err := os.Remove(filepath.Join(historyDir, legacyProgressFileName)); err == nil {
+		log.Printf("[REBUILD] removed %s of an older version unread (it can name a group after one that failed)", legacyProgressFileName)
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return "", err
+	}
 	data, err := os.ReadFile(filepath.Join(historyDir, rebuildProgressFileName))
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
@@ -48,15 +53,7 @@ func readRebuildProgress(historyDir string) (string, error) {
 		}
 		return "", err
 	}
-	marker := strings.TrimSpace(string(data))
-	group, ok := strings.CutPrefix(marker, rebuildProgressTag)
-	if !ok {
-		if marker != "" {
-			log.Printf("[REBUILD] %s was written by an older version (it can name a group after one that failed): starting with the first group", rebuildProgressFileName)
-		}
-		return "", nil
-	}
-	return strings.TrimSpace(group), nil
+	return strings.TrimSpace(string(data)), nil
 }
 
 // writeRebuildProgress atomically stores the last fully processed group name (tmp file + rename)
@@ -67,7 +64,7 @@ func writeRebuildProgress(historyDir, groupName string) error {
 	if err != nil {
 		return err
 	}
-	if _, err := f.WriteString(rebuildProgressTag + groupName + "\n"); err != nil {
+	if _, err := f.WriteString(groupName + "\n"); err != nil {
 		f.Close()
 		os.Remove(tmp)
 		return err

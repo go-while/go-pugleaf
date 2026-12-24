@@ -17,7 +17,7 @@ mirrors them, so it can always be rebuilt from the group databases.
 <data>/history/hashdb_0.sqlite3 ... hashdb_f.sqlite3   16 SQLite files
     tables _00 ... _ff                                 256 tables per file
         message_id TEXT PRIMARY KEY, newsgroups TEXT   newsgroups = "12:4711,345:88"
-<data>/history/rebuild.progress                        last fully rebuilt group (resume)
+<data>/history/rebuild.committed                       last fully rebuilt group (resume)
 ```
 
 Each token is `groupID:articleNum` (the article number in that group's database, used for the
@@ -36,7 +36,7 @@ accepted but has no effect since Nov 2025.
 | Command | What it does | Writes |
 |---------|--------------|--------|
 | `history-rebuild` | Rebuild: scan all groups (sorted by name) and add every article with its article number | yes |
-| `history-rebuild -restart` | Rebuild from the first group, ignore/remove `rebuild.progress` | yes |
+| `history-rebuild -restart` | Rebuild from the first group, ignore/remove `rebuild.committed` | yes |
 | `history-rebuild -validate-only [-verbose]` | Check every article: missing message-id, or entry without this group. The summary also counts found entries whose token has no article number (`Without number`) or another number than the group DB (`Wrong number`); a full rebuild records or corrects them. `-verbose` prints the first 100 misses | no |
 | `history-rebuild -analyze-only [-verbose]` | Open the 16 files read-only: rows per file (per table with `-verbose`), total, histogram of groups per message-id | no |
 | `history-rebuild -trim` | Full sweep over all history rows: remove group IDs whose group is gone from the main DB, has no group DB file, or no longer has the article (the group's token is removed whatever number it holds) | yes |
@@ -57,12 +57,11 @@ when `<data>/history` does not exist. `-convert-pagesize` exits 1 when a file wa
 
 ## Resuming and idempotency
 
-- After each fully processed group its name is written to `rebuild.progress`
-  as `committed <group>` (tmp file + rename), once its history writes are committed;
-  a group that failed stops the marker. A new run skips all groups up to and including
-  that name. A marker without `committed ` was written by an older version (it could
-  name a group after one that failed): it is ignored and the run starts with the first
-  group. When the run reaches the end, the file is removed.
+- After each fully processed group its name is written to `rebuild.committed`
+  (tmp file + rename), once its history writes are committed; a group that failed stops
+  the marker. A new run skips all groups up to and including that name. `rebuild.progress`,
+  the marker of older versions (it could name a group after one that failed), is not used:
+  a resuming run removes it. When the run reaches the end, the file is removed.
 - Ctrl+C stops after the current range. Queued history writes are flushed before exit;
   the interrupted group is not marked done and is scanned again on the next run.
 - Adding is idempotent (a group ID is stored once; a numbered add replaces a plain or

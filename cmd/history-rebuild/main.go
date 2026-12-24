@@ -85,7 +85,7 @@ func main() {
 		validateOnly     = flag.Bool("validate-only", false, "Only check that every article of every group is in the history index (no writes)")
 		analyzeOnly      = flag.Bool("analyze-only", false, "Only analyze the history database files (read-only row counts and groups-per-message-id histogram)")
 		trim             = flag.Bool("trim", false, "Remove history entries whose article no longer exists in the group DB (slow full sweep)")
-		restart          = flag.Bool("restart", false, "Rebuild: ignore and remove the rebuild.progress file and start with the first group")
+		restart          = flag.Bool("restart", false, "Rebuild: ignore and remove the rebuild.committed file and start with the first group")
 		verbose          = flag.Bool("verbose", false, "Enable verbose logging")
 		useShortHashLen  = flag.Int("useshorthashlen", 7, "No effect since Nov 2025 (history stores full message-ids), accepted for compatibility")
 		pprofAddr        = flag.String("pprof", "", "pprof HTTP server address, loopback only (e.g. 'localhost:6060'; ':6060' means 127.0.0.1:6060)")
