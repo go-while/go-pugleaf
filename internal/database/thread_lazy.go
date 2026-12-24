@@ -4,6 +4,7 @@ import (
 	"database/sql"
 	"fmt"
 	"log"
+	"strings"
 
 	"github.com/go-while/go-pugleaf/internal/utils"
 )
@@ -227,8 +228,8 @@ func (db *Database) threadPendingChunk(groupDB *GroupDB, lo, hi int64) (int64, e
 
 // threadPendingCandidates reads the unthreaded articles numbered lo..hi inside tx, with the
 // fields the placement rule needs. References are split as intake splits them
-// (utils.ParseReferences, every token), so the nearest-references window of the placement rule
-// sees the same list; a date_sent that cannot be read becomes the zero time, as in the rebuild.
+// (utils.ParseReferences, every token) and cut to the nearest-references window of the
+// placement rule (threadPendingRefs), so the rule sees the same tokens; a date_sent that cannot be read becomes the zero time, as in the rebuild.
 func (db *Database) threadPendingCandidates(tx *sql.Tx, lo, hi int64) ([]threadIntakeCandidate, error) {
 	rows, err := tx.Query(query_threadPendingRows, lo, hi)
 	if err != nil {
@@ -243,7 +244,7 @@ func (db *Database) threadPendingCandidates(tx *sql.Tx, lo, hi int64) ([]threadI
 		if err := rows.Scan(&c.articleNum, &c.messageID, &refs, &dateSent); err != nil {
 			return nil, fmt.Errorf("scan article: %w", err)
 		}
-		c.refs = utils.ParseReferences(refs.String)
+		c.refs = threadPendingRefs(refs.String)
 		c.dateSent, _ = threadRebuildDate(dateSent)
 		out = append(out, c)
 	}
@@ -251,6 +252,22 @@ func (db *Database) threadPendingCandidates(tx *sql.Tx, lo, hi int64) ([]threadI
 		return nil, fmt.Errorf("read articles %d-%d: %w", lo, hi, err)
 	}
 	return out, nil
+}
+
+// threadPendingRefs splits a stored References header as intake does (utils.ParseReferences)
+// and keeps only the nearest threadIntakeMaxRefs tokens, the only ones threadPlacements looks
+// at, each copied: a chunk holds the references of all its articles at once, and a slice of the
+// whole header (or a token sharing its string) would keep a huge header alive for the chunk.
+func threadPendingRefs(header string) []string {
+	all := utils.ParseReferences(header)
+	if len(all) > threadIntakeMaxRefs {
+		all = all[len(all)-threadIntakeMaxRefs:]
+	}
+	refs := make([]string, len(all))
+	for i, ref := range all {
+		refs[i] = strings.Clone(ref)
+	}
+	return refs
 }
 
 // lazyThreadBatch is the batch writer's PHASE 2 with DBConfig.LazyThreadChunk > 0: instead of

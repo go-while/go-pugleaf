@@ -358,3 +358,80 @@ func TestThrLazyReferencesSplitLikeIntake(t *testing.T) {
 		t.Errorf("-thread-pending: reply_count of the parent = %d, want 0 as inline", got)
 	}
 }
+
+// TestThrLazyCandidateKeepsReferenceWindow (review r2): a chunk holds at most
+// threadIntakeMaxRefs references per article (the nearest ones, the only ones the placement
+// rule reads), however long the stored header is, and threads as inline does: here the parent
+// is exactly the threadIntakeMaxRefs-th nearest of 100 references, so the reply goes under it.
+func TestThrLazyCandidateKeepsReferenceWindow(t *testing.T) {
+	parent := thrIntakeMsgID("parent")
+	reply := thrIntakeMsgID("reply")
+	var refs []string
+	for i := 0; i < 100-threadIntakeMaxRefs; i++ {
+		refs = append(refs, thrIntakeMsgID("absent-far"))
+	}
+	refs = append(refs, parent)
+	for i := 0; i < threadIntakeMaxRefs-1; i++ {
+		refs = append(refs, "bare-"+strings.Repeat("x", i%3+1)) // bare tokens count too
+	}
+	if len(refs) != 100 {
+		t.Fatalf("fixture: %d references, want 100", len(refs))
+	}
+
+	intake := func(db *Database, group string) {
+		task := db.Batch.GetOrCreateTasksMapKey(group)
+		thrIntakeRun(t, db, task, thrIntakeArticle(parent, 1, nil, task))
+		thrIntakeRun(t, db, task, thrIntakeArticle(reply, 2, refs, task))
+	}
+	inlineDB := fuBatchIsolatedDB(t)
+	inlineGroup := w0Name("thrlazy.window.inline")
+	intake(inlineDB, inlineGroup)
+	pNum := thrIntakeNum(t, inlineDB, inlineGroup, parent)
+	wantReply(t, inlineDB, inlineGroup, thrIntakeNum(t, inlineDB, inlineGroup, reply), pNum, pNum, 1, "inline: parent at the edge of the window")
+
+	db := fuBatchIsolatedDB(t)
+	group := w0Name("thrlazy.window.pending")
+	db.dbconfig.DisableThreading = true
+	intake(db, group)
+	db.dbconfig.DisableThreading = false
+
+	groupDB, err := db.GetGroupDB(group)
+	if err != nil {
+		t.Fatalf("GetGroupDB: %v", err)
+	}
+	tx, err := groupDB.DB.Begin()
+	if err != nil {
+		groupDB.Return()
+		t.Fatalf("begin: %v", err)
+	}
+	candidates, err := db.threadPendingCandidates(tx, 1, 1<<40)
+	if rbErr := tx.Rollback(); rbErr != nil {
+		t.Errorf("rollback: %v", rbErr)
+	}
+	groupDB.Return()
+	if err != nil {
+		t.Fatalf("threadPendingCandidates: %v", err)
+	}
+	found := false
+	for _, c := range candidates {
+		if c.messageID != reply {
+			continue
+		}
+		found = true
+		if !reflect.DeepEqual(c.refs, refs[len(refs)-threadIntakeMaxRefs:]) {
+			t.Errorf("candidate holds %d references %v, want the nearest %d: %v", len(c.refs), c.refs, threadIntakeMaxRefs, refs[len(refs)-threadIntakeMaxRefs:])
+		}
+	}
+	if !found {
+		t.Fatalf("threadPendingCandidates did not return the reply (%d candidates)", len(candidates))
+	}
+
+	if _, _, err := db.ThreadPendingGroup(group, 0); err != nil {
+		t.Fatalf("ThreadPendingGroup: %v", err)
+	}
+	pNum = thrIntakeNum(t, db, group, parent)
+	wantReply(t, db, group, thrIntakeNum(t, db, group, reply), pNum, pNum, 1, "-thread-pending: parent at the edge of the window")
+	if got := thrIntakeReplyCount(t, db, group, parent); got != 1 {
+		t.Errorf("-thread-pending: reply_count of the parent = %d, want 1", got)
+	}
+}
