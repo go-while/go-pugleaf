@@ -17,7 +17,7 @@ mirrors them, so it can always be rebuilt from the group databases.
 <data>/history/hashdb_0.sqlite3 ... hashdb_f.sqlite3   16 SQLite files
     tables _00 ... _ff                                 256 tables per file
         message_id TEXT PRIMARY KEY, newsgroups TEXT   newsgroups = "12:4711,345:88"
-<data>/history/rebuild.progress                        last fully rebuilt group (resume)
+<data>/history/rebuild.committed                       last fully rebuilt group (resume)
 ```
 
 Each token is `groupID:articleNum` (the article number in that group's database, used for the
@@ -36,8 +36,8 @@ accepted but has no effect since Nov 2025.
 | Command | What it does | Writes |
 |---------|--------------|--------|
 | `history-rebuild` | Rebuild: scan all groups (sorted by name) and add every article with its article number | yes |
-| `history-rebuild -restart` | Rebuild from the first group, ignore/remove `rebuild.progress` | yes |
-| `history-rebuild -validate-only [-verbose]` | Check every article: missing message-id, or entry without this group. The summary also counts found entries whose token has no article number (`Without number`) or another number than the group DB (`Wrong number`); a full rebuild records or corrects them. `-verbose` prints the first 100 misses | no |
+| `history-rebuild -restart` | Rebuild from the first group, ignore/remove `rebuild.committed` | yes |
+| `history-rebuild -validate-only [-verbose]` | Check every article: missing message-id, or entry without this group. The summary also counts found entries whose token has no article number (`Without number`) or another number than the group DB (`Wrong number`); a full rebuild records or corrects them. `-verbose` prints the first 100 misses | no entries; creates no catalog or history file (the databases open as in every run: pending migrations run) |
 | `history-rebuild -analyze-only [-verbose]` | Open the 16 files read-only: rows per file (per table with `-verbose`), total, histogram of groups per message-id | no |
 | `history-rebuild -trim` | Full sweep over all history rows: remove group IDs whose group is gone from the main DB, has no group DB file, or no longer has the article (the group's token is removed whatever number it holds) | yes |
 | `history-rebuild -convert-pagesize [-history-page-size N]` | Rewrite the 16 files with another SQLite page size (`VACUUM`, one file at a time; the copy is built in a temp file in `<data>/history`, so a file needs up to about twice its size in extra disk space while it runs). **Stop every go-pugleaf process first**: a file another process still has open is skipped and the run exits 1. A failure leaves that file as it was. Entries are not changed. See [docs/sqlite-pagesize.md](../../docs/sqlite-pagesize.md) | yes |
@@ -52,14 +52,17 @@ default 100000), `-batch-size N` (article_num range per query, default 10000), `
 
 Exit code: 0 ok, 1 errors, 130 interrupted. Validation misses are reported but are not errors.
 `-analyze-only` exits 1 when one of the 16 files is missing; `-validate-only` and `-trim` exit 1
-when `<data>/history` does not exist. `-convert-pagesize` exits 1 when a file was not converted
+when `<data>/history` does not exist, `-validate-only` also when the group catalog or one of the
+16 files is missing. `-convert-pagesize` exits 1 when a file was not converted
 (busy or failed).
 
 ## Resuming and idempotency
 
-- After each fully processed group its name is written to `rebuild.progress`
-  (tmp file + rename). A new run skips all groups up to and including that name.
-  When the run reaches the end, the file is removed.
+- After each fully processed group its name is written to `rebuild.committed`
+  (tmp file + rename), once its history writes are committed; a group that failed stops
+  the marker. A new run skips all groups up to and including that name. `rebuild.progress`,
+  the marker of older versions (it could name a group after one that failed), is not used:
+  a resuming run removes it. When the run reaches the end, the file is removed.
 - Ctrl+C stops after the current range. Queued history writes are flushed before exit;
   the interrupted group is not marked done and is scanned again on the next run.
 - Adding is idempotent (a group ID is stored once; a numbered add replaces a plain or

@@ -306,9 +306,9 @@ On Linux: the `zstd` package; the `xz-utils` package (Debian, Ubuntu) or `xz`; t
 The inputs are imported in the order given (a directory in name order): one after the other, or
 with `-parallel N` by N readers that each take the next input, every reader handing its articles to
 the processor. At the end of an input the importer waits until the batch writer has committed that
-input's articles (bounded by `-commit-timeout`; with parallel inputs the per-group count also covers
-articles other inputs handed to the same group, which only makes the wait longer) and logs the
-summary line. The log lines of parallel inputs interleave; each carries its `file=`.
+input's articles (bounded by `-commit-timeout`; the wait counts only the input's own articles, so
+with parallel inputs another input's articles of the same group neither end it nor fail it) and
+logs the summary line. The log lines of parallel inputs interleave; each carries its `file=`.
 
 ### Throughput
 

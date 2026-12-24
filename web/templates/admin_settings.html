@@ -162,6 +162,45 @@
                         </td>
                     </tr>
 
+                    <!-- Group search result cache (/groups?q=); bounds: config.GroupSearchCacheSizeLimit, GroupSearchCacheTTL*Limit -->
+                    <tr>
+                        <td>
+                            <strong><i class="bi bi-lightning-charge me-1" aria-hidden="true"></i>Group search cache:</strong>
+                            <code>{{if .GroupSearchCacheSize}}last {{.GroupSearchCacheSize}} searches{{else}}off{{end}}</code>
+                            <div class="adm-help">How many recent newsgroup searches (/groups?q=) keep their result (default 50, 0 = off, at most 1000); applies at once, a smaller value drops the oldest. Admin newsgroup changes clear the cache. Now: {{.GroupSearchCacheStats.Entries}} cached, {{.GroupSearchCacheStats.Hits}} hits, {{.GroupSearchCacheStats.Misses}} misses since the start.</div>
+                        </td>
+                        <td>
+                            <form action="/admin/settings" method="post" class="adm-inline">
+                                <input type="hidden" name="setting" value="{{.FormFieldGroupSearchCacheSize}}">
+                                <input type="number" class="form-control form-control-sm" name="{{.FormFieldGroupSearchCacheSize}}"
+                                        placeholder="50"
+                                        value="{{.GroupSearchCacheSize}}" min="0" max="1000" aria-label="Group search cache size in searches">
+                                <button type="submit" class="pl-btn pl-btn-sm" title="Save" aria-label="Save Group search cache size">
+                                    <i class="bi bi-check-lg" aria-hidden="true"></i>
+                                </button>
+                            </form>
+                        </td>
+                    </tr>
+
+                    <tr>
+                        <td>
+                            <strong><i class="bi bi-clock-history me-1" aria-hidden="true"></i>Group search cache time:</strong>
+                            <code>{{.GroupSearchCacheTTLMinutes}} minutes</code>
+                            <div class="adm-help">A cached search result older than this is searched again (default 60, 1-1440 minutes); groups added outside the admin page (fetcher) show up in the search within this time plus up to 5 minutes</div>
+                        </td>
+                        <td>
+                            <form action="/admin/settings" method="post" class="adm-inline">
+                                <input type="hidden" name="setting" value="{{.FormFieldGroupSearchCacheTTL}}">
+                                <input type="number" class="form-control form-control-sm" name="{{.FormFieldGroupSearchCacheTTL}}"
+                                        placeholder="60"
+                                        value="{{.GroupSearchCacheTTLMinutes}}" min="1" max="1440" aria-label="Group search cache time in minutes">
+                                <button type="submit" class="pl-btn pl-btn-sm" title="Save" aria-label="Save Group search cache time">
+                                    <i class="bi bi-check-lg" aria-hidden="true"></i>
+                                </button>
+                            </form>
+                        </td>
+                    </tr>
+
                     <!-- Peer intake Date limits (INN artcutoff / DATE_FUZZ) -->
                     <tr>
                         <td>
@@ -409,6 +448,29 @@
                                     {{else}}
                                     <i class="bi bi-plug-fill" aria-hidden="true"></i>Enable
                                     {{end}}
+                                </button>
+                            </form>
+                        </td>
+                    </tr>
+
+                    <!-- From search access -->
+                    <tr>
+                        <td>
+                            <strong><i class="bi bi-person-lines-fill me-1" aria-hidden="true"></i>From Search</strong>
+                            {{if .FromSearchPublic}}
+                            <span class="pl-badge pl-badge-accent">Public</span>
+                            {{else}}
+                            <span class="pl-badge">Logged-in users only</span>
+                            {{end}}
+                            <div class="adm-help">Who may use /search?from=&lt;address&gt;.
+                                {{if lt .FromSearchGroups 0}}Off on this server: no author bloom file (made by author-convert).{{else}}On: author filters for {{.FromSearchGroups}} groups.{{end}}</div>
+                        </td>
+                        <td>
+                            <form action="/admin/settings" method="post" class="d-inline">
+                                <input type="hidden" name="setting" value="{{.FormFieldFromSearchPublic}}">
+                                <input type="hidden" name="{{.FormFieldFromSearchPublic}}" value="{{if .FromSearchPublic}}false{{else}}true{{end}}">
+                                <button type="submit" class="pl-btn pl-btn-sm">
+                                    {{if .FromSearchPublic}}Logged-in only{{else}}Make public{{end}}
                                 </button>
                             </form>
                         </td>

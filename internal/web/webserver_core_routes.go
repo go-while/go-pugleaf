@@ -59,6 +59,8 @@ type WebServer struct {
 	shellHier atomic.Pointer[shellHierEntry] // sidebar hierarchies, refreshed after shellHierTTL (web_shell.go)
 
 	groupSearch *groupSearchIndex // group name search of /groups?q= (group_search_index.go)
+
+	authorBloom atomic.Pointer[database.AuthorBloom] // From search filters; nil = From search off (web_fromSearch.go)
 }
 
 // TemplateData represents common template data
@@ -499,8 +501,8 @@ func (s *WebServer) setupRoutes() {
 	s.Router.GET("/groups/{group}/articles/{articleNum}/preview", s.getArticlePreview)         // Article preview (tree view hover)
 	s.Router.GET("/groups/{group}/message/{messageId}", s.articleByMessageIdPage)              // Article by message ID
 	s.Router.GET("/groups/{group}/tree/{threadRoot}", s.threadTreePage)                        // View thread as tree
-	s.Router.GET("/search", s.searchRedirect)
-	s.Router.GET("/search/{$}", s.searchRedirect)
+	s.Router.GET("/search", s.searchPage)
+	s.Router.GET("/search/{$}", s.searchPage)
 	s.Router.GET("/stats", s.statsPage)
 	s.Router.GET("/stats/{$}", s.statsPage)
 	s.Router.GET("/SiteHelp", s.helpPage)

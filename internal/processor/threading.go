@@ -416,14 +416,20 @@ func (proc *Processor) processArticle(article *models.Article, legacyNewsgroup s
 		// Commit barrier (A-tools-5b): counted here, synchronously, before the capture
 		// goroutine can reach the batch writer, so a WaitCommitted that starts after this
 		// call returned always sees the article.
-		proc.DB.Batch.NoteCaptured(capture)
+		proc.DB.Batch.NoteCapturedArticle(article, capture)
+		// Intake order (plan artnum-intake-order): the turn is taken here, in call order, and
+		// the goroutine captures only after the capture before it finished, so the batch
+		// writer numbers the articles in the order they were handed over.
+		prev, done := proc.capture.next()
 		go func(ptrs []*string, acquired bool) {
 			if acquired {
 				defer captureLimit().release()
 			}
+			defer close(done) // runs before the release: the next capture may go on
 			if hook := testBeforeCapture.Load(); hook != nil {
 				(*hook)() // tests only: hold the capture before it is handed over
 			}
+			waitCaptureTurn(prev)
 			for _, ptr := range ptrs {
 				proc.DB.Batch.BatchCaptureOverviewForLater(ptr, article)
 			}

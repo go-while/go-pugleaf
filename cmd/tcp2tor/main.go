@@ -672,8 +672,16 @@ func addEntryToConfigFile(configFile, listenHost string, listenPort int, targetA
 	// Compare parsed mappings like the loader (inline comments stripped): an identical
 	// mapping is not added twice, another target for the same listener is refused (issues.md #19)
 	newFile := true
+	sep := "" // "\n" when the last line of the file has none: the entry must not join it
 	if info, err := os.Stat(configFile); err == nil {
 		newFile = info.Size() == 0
+		data, err := os.ReadFile(configFile)
+		if err != nil {
+			log.Fatalf("Error: Failed to read existing config file '%s': %v", configFile, err)
+		}
+		if len(data) > 0 && data[len(data)-1] != '\n' {
+			sep = "\n"
+		}
 		configs, _, err := parseConfigFile(configFile, "", "127.0.0.1", 9050, "", "")
 		if err != nil {
 			log.Fatalf("Error: Failed to read existing config file '%s': %v", configFile, err)
@@ -696,17 +704,21 @@ func addEntryToConfigFile(configFile, listenHost string, listenPort int, targetA
 	if err != nil {
 		log.Fatalf("Error: Failed to open config file '%s' for writing: %v", configFile, err)
 	}
-	defer file.Close()
 
 	// Add header comment if this is a new file
+	entry := sep + configLine + "\n"
 	if newFile {
-		fmt.Fprintf(file, "# tcp2tor configuration file\n")
-		fmt.Fprintf(file, "# Format: listen_host:listen_port:target_host:target_port\n")
-		fmt.Fprintf(file, "#\n")
+		entry = "# tcp2tor configuration file\n# Format: listen_host:listen_port:target_host:target_port\n#\n" + entry
 	}
 
 	// Write the new configuration line
-	fmt.Fprintf(file, "%s\n", configLine)
+	if _, err := file.WriteString(entry); err != nil {
+		_ = file.Close()
+		log.Fatalf("Error: Failed to write config file '%s': %v", configFile, err)
+	}
+	if err := file.Close(); err != nil {
+		log.Fatalf("Error: Failed to write config file '%s': %v", configFile, err)
+	}
 
 	log.Printf("✓ Added configuration entry to '%s': %s", configFile, configLine)
 	log.Printf("You can now run: ./tcp2tor -config %s", configFile)

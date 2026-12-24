@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"log"
 	"path/filepath"
+	"sort"
 	"strings"
 	"time"
 
@@ -3809,7 +3810,12 @@ date_sent, date_string, "references", bytes, lines, headers_json, body_text,
 path, imported_at, spam, hide FROM articles`
 const query_getArticlesBatchWithDateFilter_orderby = " ORDER BY date_sent ASC LIMIT ? OFFSET ?"
 
-// GetArticlesByIDs retrieves articles by their message IDs, ordered by date_sent
+// getArticlesByIDsChunk is the most message-ids GetArticlesByIDs binds in one query:
+// SQLite's bound on host parameters (nntp-transfer's -batch-check goes up to 100000).
+const getArticlesByIDsChunk = sqliteMaxVariables
+
+// GetArticlesByIDs retrieves articles by their message IDs, ordered by date_sent.
+// An overview-only row (NULL body_text, no article stored yet) comes back with BodyMissing set.
 func (db *Database) GetArticlesByIDs(newsgroup *string, wantedIDs []*string) ([]*models.Article, error) {
 	if len(wantedIDs) == 0 {
 		return nil, nil
@@ -3821,6 +3827,23 @@ func (db *Database) GetArticlesByIDs(newsgroup *string, wantedIDs []*string) ([]
 	}
 	defer groupDB.Return()
 
+	var articles []*models.Article
+	for start := 0; start < len(wantedIDs); start += getArticlesByIDsChunk {
+		chunk := wantedIDs[start:min(start+getArticlesByIDsChunk, len(wantedIDs))]
+		if articles, err = queryArticlesByIDs(groupDB, chunk, articles); err != nil {
+			return nil, err
+		}
+	}
+	if len(wantedIDs) > getArticlesByIDsChunk {
+		// each chunk came in date order: restore it over all of them
+		sort.SliceStable(articles, func(i, j int) bool { return articles[i].DateSent.Before(articles[j].DateSent) })
+	}
+	return articles, nil
+}
+
+// queryArticlesByIDs appends the articles of wantedIDs (at most getArticlesByIDsChunk) to
+// articles, ordered by date_sent.
+func queryArticlesByIDs(groupDB *GroupDB, wantedIDs []*string, articles []*models.Article) ([]*models.Article, error) {
 	// Build the IN clause with placeholders
 	placeholders := make([]string, len(wantedIDs))
 	args := make([]interface{}, len(wantedIDs))
@@ -3840,9 +3863,9 @@ func (db *Database) GetArticlesByIDs(newsgroup *string, wantedIDs []*string) ([]
 	}
 	defer rows.Close()
 
-	var articles []*models.Article
 	for rows.Next() {
 		article := &models.Article{}
+		var headers, body sql.NullString
 		if err := rows.Scan(
 			&article.DBArtNum,
 			&article.MessageID,
@@ -3853,8 +3876,8 @@ func (db *Database) GetArticlesByIDs(newsgroup *string, wantedIDs []*string) ([]
 			&article.References,
 			&article.Bytes,
 			&article.Lines,
-			&article.HeadersJSON,
-			&article.BodyText,
+			&headers,
+			&body,
 			&article.Path,
 			&article.ImportedAt,
 			&article.Spam,
@@ -3862,6 +3885,9 @@ func (db *Database) GetArticlesByIDs(newsgroup *string, wantedIDs []*string) ([]
 		); err != nil {
 			return nil, fmt.Errorf("failed to scan article: %w", err)
 		}
+		article.HeadersJSON = headers.String
+		article.BodyText = body.String
+		article.BodyMissing = !body.Valid
 		articles = append(articles, article)
 	}
 

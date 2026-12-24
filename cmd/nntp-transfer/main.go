@@ -1167,6 +1167,7 @@ func runTransfer(db *database.Database, newsgroups []*models.Newsgroup, batchChe
 	maxThreadsChan := make(chan struct{}, maxThreads)
 	var wg sync.WaitGroup
 	var noWorkers atomic.Bool
+	var failedGroups atomic.Int64 // groups whose transfer returned an error: the run fails
 	log.Printf("Todo: %d newsgroups", len(newsgroups))
 	// Process each newsgroup
 	for _, ng := range newsgroups {
@@ -1202,6 +1203,7 @@ func runTransfer(db *database.Database, newsgroups []*models.Newsgroup, batchChe
 			nntp.ResultsMutex.Lock()
 			NewsgroupsToProcess--
 			if err != nil {
+				failedGroups.Add(1)
 				log.Printf("Error transferring newsgroup %s: %v", ng.Name, err)
 			} else {
 				log.Printf("Newsgroup: '%s' | completed transferNewsgroup() remaining newsgroups: %d", ng.Name, NewsgroupsToProcess)
@@ -1228,6 +1230,9 @@ func runTransfer(db *database.Database, newsgroups []*models.Newsgroup, batchChe
 	log.Printf("Debug: StructChansCap1: %d/%d", len(common.StructChansCap1), cap(common.StructChansCap1))
 	if noWorkers.Load() {
 		return fmt.Errorf("batches not sent: %w", errNoWorkers)
+	}
+	if n := failedGroups.Load(); n > 0 {
+		return fmt.Errorf("%d newsgroups not transferred completely (errors logged above)", n)
 	}
 	return nil
 }
@@ -1269,8 +1274,12 @@ func processRequeuedJobs(newsgroup string, ttMode *nntp.TakeThisMode, ttResponse
 		}
 
 		log.Printf("Newsgroup: '%s' | Processing requeued job %d/%d with %d articles", newsgroup, i+1, len(queuedJobs), len(job.MessageIDs))
-		// pass articles to CHECK or TAKETHIS queue (async!)
-		responseChan, err := processBatch(ttMode, job.MessageIDs, redisCli, job.OffsetStart, job.OffsetQ, job.NGTProgress)
+		// the copy holds a slot like a new batch (requeueJob gave back the first job's)
+		if job.OffsetQ != nil {
+			job.OffsetQ.Add(1)
+		}
+		// pass articles to CHECK or TAKETHIS queue (async!); a second send is not requeued again
+		responseChan, err := processBatch(ttMode, job.MessageIDs, redisCli, job.OffsetStart, job.OffsetQ, job.NGTProgress, true)
 		if err != nil {
 			jobRequeueMutex.Lock()
 			// insert remaining jobs back to slot 0
@@ -1620,7 +1629,7 @@ func transferNewsgroup(db *database.Database, ng *models.Newsgroup, batchCheck i
 		//}
 		*/
 		// pass articles to CHECK or TAKETHIS queue (async!)
-		responseChan, err := processBatch(ttMode, messageIDs, redisCli, dbOffset, OffsetQueue, ngtprogress)
+		responseChan, err := processBatch(ttMode, messageIDs, redisCli, dbOffset, OffsetQueue, ngtprogress, false)
 		if err != nil && common.WantShutdown() {
 			log.Printf("WantShutdown in newsgroup: '%s' (processed %d): %v", ng.Name, processed, err)
 			return nil
@@ -1709,8 +1718,9 @@ var LowerLevel float64 = 90.0
 var UpperLevel float64 = 95.0
 
 // processBatch processes a batch of articles using NNTP streaming protocol (RFC 4644)
-// Uses TAKETHIS primarily, falls back to CHECK when success rate < 95%
-func processBatch(ttMode *nntp.TakeThisMode, messageIDs []*string, redisCli *redis.Client, dbOffset int64, offsetQ *nntp.OffsetQueue, ngtprogress *nntp.NewsgroupTransferProgress) (chan *nntp.TTResponse, error) {
+// Uses TAKETHIS primarily, falls back to CHECK when success rate < 95%. requeued marks the
+// second send of a requeued batch (processRequeuedJobs).
+func processBatch(ttMode *nntp.TakeThisMode, messageIDs []*string, redisCli *redis.Client, dbOffset int64, offsetQ *nntp.OffsetQueue, ngtprogress *nntp.NewsgroupTransferProgress, requeued bool) (chan *nntp.TTResponse, error) {
 
 	if len(messageIDs) == 0 {
 		log.Printf("Newsgroup: '%s' | processBatch: no articles in this batch", *ttMode.Newsgroup)
@@ -1775,6 +1785,7 @@ func processBatch(ttMode *nntp.TakeThisMode, messageIDs []*string, redisCli *red
 		OffsetStart:  dbOffset,
 		OffsetQ:      offsetQ,
 		NGTProgress:  ngtprogress,
+		Requeued:     requeued,
 	}
 	var redis_cached uint64
 
@@ -1989,6 +2000,27 @@ func sendArticlesBatchViaTakeThis(conn *nntp.BackendConn, articles []*models.Art
 	}
 	return redis_cached, nil
 } // end func sendArticlesBatchViaTakeThis
+
+// dropOverviewOnly removes the overview-only rows (no body stored yet) from articles: they are
+// not sent, and each is booked as retry, so the progress DB keeps the group open for the next run.
+func dropOverviewOnly(articles []*models.Article, job *nntp.CHTTJob) []*models.Article {
+	kept := articles[:0]
+	var missing uint64
+	for _, a := range articles {
+		if a != nil && a.BodyMissing {
+			missing++
+			continue
+		}
+		kept = append(kept, a)
+	}
+	if missing > 0 {
+		log.Printf("Newsgroup: '%s' | job #%d: %d overview-only article(s) without a body not sent, retry later", *job.Newsgroup, job.JobID, missing)
+		if job.NGTProgress != nil {
+			job.NGTProgress.Increment(nntp.IncrFLAG_RETRY, missing)
+		}
+	}
+	return kept
+}
 
 var jobRequeueMutex sync.RWMutex
 var jobRequeue = make(map[*string][]*nntp.CHTTJob)
@@ -2243,44 +2275,7 @@ forever:
 						if len(rs.jobs) > 0 {
 							log.Printf("transfer worker (%d) try requeue %d jobs", workerID, len(rs.jobs))
 							for _, job := range rs.jobs {
-								if job != nil {
-									// copy articles pointer
-									job.Mux.Lock()
-									if len(job.MessageIDs) == 0 {
-										log.Printf("ERROR in transfer worker (%d) job #%d has no articles, skipping requeue", workerID, job.JobID)
-										job.Mux.Unlock()
-										continue
-									}
-									rqj := &nntp.CHTTJob{
-										JobID:       job.JobID,
-										Newsgroup:   job.Newsgroup,
-										MessageIDs:  job.MessageIDs,
-										OffsetQ:     job.OffsetQ,
-										NGTProgress: job.NGTProgress,
-									}
-									job.Mux.Unlock()
-
-									jobRequeueMutex.Lock()
-									jobRequeue[rqj.Newsgroup] = append(jobRequeue[rqj.Newsgroup], rqj)
-									jobRequeueMutex.Unlock()
-									log.Printf("transfer worker (%d) did requeue job #%d with %d articles for newsgroup '%s'", workerID, rqj.JobID, len(rqj.MessageIDs), *rqj.Newsgroup)
-									// unlink pointers
-									job.Mux.Lock()
-									select {
-									case job.ResponseChan <- nil:
-									default:
-									}
-									if job.TTMode != nil {
-										job.TTMode.Newsgroup = nil
-									}
-									job.Newsgroup = nil
-									job.TTMode = nil
-									job.MessageIDs = nil
-									job.WantedIDs = nil
-									job.OffsetQ = nil
-									job.NGTProgress = nil
-									job.Mux.Unlock()
-								}
+								requeueJob(workerID, job)
 							}
 							log.Printf("transfer worker (%d) did requeue %d jobs", workerID, len(rs.jobs))
 						}
@@ -2333,6 +2328,70 @@ forever:
 	log.Printf("BootConnWorkers: quit")
 } // end func BootConnWorkers
 
+// errJobRequeued answers a job whose worker exited before sending it; a copy is requeued.
+var errJobRequeued = errors.New("job requeued: its connection ended before it was sent")
+
+// errRequeueLimit answers a job that sent a requeued batch again when its connection ended
+// too: the batch is not requeued a second time, the newsgroup fails and the next run
+// offers it again.
+var errRequeueLimit = errors.New("job not requeued again: its batch was requeued once already")
+
+// requeueJob puts a copy of job, which the exited transfer worker workerID did not send,
+// into jobRequeue for its newsgroup (processRequeuedJobs sends it again) and unlinks job.
+// A job that already is such a second send is not requeued again (errRequeueLimit).
+func requeueJob(workerID int, job *nntp.CHTTJob) {
+	if job == nil {
+		return
+	}
+	// the producer may wait for the job's slot; processRequeuedJobs reserves one for the copy
+	job.ReleaseOffset()
+	// copy articles pointer
+	job.Mux.Lock()
+	if len(job.MessageIDs) == 0 {
+		log.Printf("ERROR in transfer worker (%d) job #%d has no articles, skipping requeue", workerID, job.JobID)
+		job.Mux.Unlock()
+		return
+	}
+	var rqj *nntp.CHTTJob
+	if !job.Requeued {
+		rqj = &nntp.CHTTJob{
+			JobID:       job.JobID,
+			Newsgroup:   job.Newsgroup,
+			MessageIDs:  job.MessageIDs,
+			OffsetQ:     job.OffsetQ,
+			NGTProgress: job.NGTProgress,
+		}
+	}
+	newsgroup := *job.Newsgroup
+	job.Mux.Unlock()
+
+	answer := errRequeueLimit
+	if rqj != nil {
+		answer = errJobRequeued
+		jobRequeueMutex.Lock()
+		jobRequeue[rqj.Newsgroup] = append(jobRequeue[rqj.Newsgroup], rqj)
+		jobRequeueMutex.Unlock()
+		log.Printf("transfer worker (%d) did requeue job #%d with %d articles for newsgroup '%s'", workerID, rqj.JobID, len(rqj.MessageIDs), newsgroup)
+	} else {
+		log.Printf("transfer worker (%d) job #%d sent a requeued batch again and lost its connection too: not requeued again, newsgroup '%s' fails", workerID, job.JobID, newsgroup)
+	}
+	// The copy is sent again; job itself ends here with an error (answered once), so its
+	// newsgroup is not checkpointed. job.TTMode is the newsgroup's shared mode, which its
+	// next batches and processRequeuedJobs still use: only the job's own pointer is dropped.
+	if !job.Responded() {
+		job.Response(true, answer)
+	}
+	// unlink pointers
+	job.Mux.Lock()
+	job.Newsgroup = nil
+	job.TTMode = nil
+	job.MessageIDs = nil
+	job.WantedIDs = nil
+	job.OffsetQ = nil
+	job.NGTProgress = nil
+	job.Mux.Unlock()
+}
+
 var DefaultCheckTicker = 5 * time.Second
 
 var JobsToRetry []*nntp.CHTTJob
@@ -2349,6 +2408,8 @@ type ReturnSignal struct {
 	jobsReadOK map[*nntp.CHTTJob]uint64
 	jobMap     map[*string]*nntp.CHTTJob
 	jobs       []*nntp.CHTTJob
+	// open holds the jobs CHTTWorker admitted and has not answered yet (failOpenJobs)
+	open map[*nntp.CHTTJob]struct{}
 	// ihaveSend replaces (*nntp.BackendConn).IHave in IHaveWorker. It is nil in
 	// production (BootConnWorkers never sets it); the worker tests use it to drive
 	// the bookkeeping without a peer.
@@ -2492,7 +2553,7 @@ func CHTTWorker(db *database.Database, workerID int, conn *nntp.BackendConn, rs 
 						// continues waiting loop
 					}
 				}
-				currentJob.OffsetQ.OffsetBatchDone()
+				currentJob.ReleaseOffset()
 				currentJob.TTMode.FlipMode(LowerLevel, UpperLevel)
 				if currentJob.TTMode.UseCHECK() {
 					//log.Printf("Newsgroup: '%s' | CheckWorker (%d): job #%d waits to check %d message IDs in batches of %d", *currentJob.Newsgroup, workerID, currentJob.JobID, len(currentJob.MessageIDs), BatchCheck)
@@ -2762,10 +2823,15 @@ func CHTTWorker(db *database.Database, workerID int, conn *nntp.BackendConn, rs 
 					if len(job.WantedIDs) > 0 {
 						// Pass job to TAKETHIS worker via channel
 						//log.Printf("Newsgroup: '%s' | CheckWorker (%d): DEBUG5 job #%d got all %d CHECK responses, passing to TAKETHIS worker (wanted: %d articles) takeThisChan=%d", *job.Newsgroup, workerID, job.JobID, queuedCount, len(job.WantedIDs), len(WorkersTTChannel))
-						// local takethis chan sharing the same connection; on shutdown the TAKETHIS worker
-						// may be gone, so answer the job instead of blocking forever
+						// local takethis chan sharing the same connection; on shutdown or a lost
+						// connection the TAKETHIS worker may be gone, so never block forever here
 						select {
 						case WorkersTTChannel <- job:
+						case <-errChan:
+							// failOpenJobs answers the job once the worker's goroutines returned
+							common.SignalErrChan(errChan)
+							log.Printf("CheckWorker (%d): errChan while passing job #%d to the TAKETHIS worker, exiting", workerID, job.JobID)
+							return
 						case <-common.ShutdownChan:
 							job.Response(true, fmt.Errorf("shutdown: job #%d not passed to TAKETHIS worker", job.JobID))
 						}
@@ -2818,6 +2884,9 @@ func CHTTWorker(db *database.Database, workerID int, conn *nntp.BackendConn, rs 
 				}
 				if !conn.IsConnected() {
 					log.Printf("TTResponseWorker (%d): connection lost, exiting", workerID)
+					// The reply is lost: answer the job before its wait is released, or its
+					// completion would report it transferred (Response sends once).
+					rr.Job.Response(true, errConnLost)
 					rr.Job.PendingResponses.Done() // Mark response as handled (error case)
 					rr.ClearReadRequest(nil)
 					return
@@ -2832,7 +2901,8 @@ func CHTTWorker(db *database.Database, workerID int, conn *nntp.BackendConn, rs 
 					// Got response from demuxer
 				case <-errChan:
 					log.Printf("TTResponseWorker (%d): got errChan while waiting for response", workerID)
-					rr.Job.PendingResponses.Done() // Mark response as handled (error case)
+					rr.Job.Response(true, errConnLost) // before the wait is released, see above
+					rr.Job.PendingResponses.Done()     // Mark response as handled (error case)
 					rr.ClearReadRequest(respData)
 					return
 				}
@@ -2840,7 +2910,8 @@ func CHTTWorker(db *database.Database, workerID int, conn *nntp.BackendConn, rs 
 				// Verify we got the expected command ID
 				if respData.CmdID != rr.CmdID {
 					log.Printf("ERROR TTResponseWorker (%d): Command ID mismatch! Expected %d, got %d", workerID, rr.CmdID, respData.CmdID)
-					rr.Job.PendingResponses.Done() // Mark response as handled (error case)
+					rr.Job.Response(true, errConnLost) // before the wait is released, see above
+					rr.Job.PendingResponses.Done()     // Mark response as handled (error case)
 					rr.ClearReadRequest(respData)
 					return
 				}
@@ -2848,7 +2919,8 @@ func CHTTWorker(db *database.Database, workerID int, conn *nntp.BackendConn, rs 
 				if respData.Err != nil {
 					log.Printf("ERROR TTResponseWorker (%d): Failed to read TAKETHIS response for %s: %v", workerID, *rr.MsgID, respData.Err)
 					rr.Job.NGTProgress.Increment(nntp.IncrFLAG_CONN_ERRORS, 1)
-					rr.Job.PendingResponses.Done() // Mark response as handled (error case)
+					rr.Job.Response(true, errConnLost) // before the wait is released, see above
+					rr.Job.PendingResponses.Done()     // Mark response as handled (error case)
 					rr.ClearReadRequest(respData)
 					return
 				}
@@ -2887,6 +2959,8 @@ func CHTTWorker(db *database.Database, workerID int, conn *nntp.BackendConn, rs 
 				case 400, 480, 500, 501, 502, 503, 504:
 					log.Printf("ERROR Newsgroup: '%s' | Failed to transfer article '%s': response=%d", *rr.Job.Newsgroup, *rr.MsgID, respData.Code)
 					rr.Job.NGTProgress.Increment(nntp.IncrFLAG_TX_ERRORS, 1)
+					// before the wait is released: the job and its newsgroup fail (exit 1)
+					rr.Job.Response(true, fmt.Errorf("TAKETHIS '%s': the peer answered %d", *rr.MsgID, respData.Code))
 					rr.Job.PendingResponses.Done() // Mark response handled (error case)
 					rr.ClearReadRequest(respData)
 					return
@@ -2959,6 +3033,7 @@ func CHTTWorker(db *database.Database, workerID int, conn *nntp.BackendConn, rs 
 				job.Response(false, err)
 				continue
 			}
+			wantedArticles = dropOverviewOnly(wantedArticles, job)
 			wantedArticles = copyXrefFilter(db, wantedArticles, job)
 
 			if len(wantedArticles) == 0 {
@@ -3050,6 +3125,14 @@ forever:
 					select {
 					case <-replyJobDone:
 						// pass
+					case <-errChan:
+						// the connection ended while the queues were full: the job joins
+						// rs.jobs, which BootConnWorkers requeues when this worker has exited
+						common.SignalErrChan(errChan)
+						rs.Mux.Lock()
+						rs.jobs = append(rs.jobs, job)
+						rs.Mux.Unlock()
+						break forever
 					case <-time.After(time.Millisecond * 16):
 						rs.Mux.Lock()
 						queueFull = len(rs.jobs) >= MaxQueuedJobs || len(WorkersTTChannel) >= MaxQueuedJobs
@@ -3080,6 +3163,17 @@ forever:
 				}
 			}
 			job.Mux.Unlock()
+			// remember the job until it is answered (failOpenJobs); answered ones are dropped
+			// here, so the set holds about the jobs in flight
+			if rs.open == nil {
+				rs.open = make(map[*nntp.CHTTJob]struct{})
+			}
+			for j := range rs.open {
+				if j.Responded() {
+					delete(rs.open, j)
+				}
+			}
+			rs.open[job] = struct{}{}
 			// Add job to processing queue
 			rs.jobs = append(rs.jobs, job)
 			// Signal ticker to process this job
@@ -3111,7 +3205,58 @@ wait:
 			lastPrint = time.Now()
 		}
 	}
+	failOpenJobs(rs, WorkersTTChannel, readTAKETHISResponsesChan)
 } // end func CHTTWorker
+
+// errConnLost answers a job whose CHECK or TAKETHIS replies were still due when its
+// connection ended: its newsgroup is not checkpointed and the next run offers it again.
+var errConnLost = errors.New("connection ended while the job waited for replies")
+
+// failOpenJobs runs when CHTTWorker's goroutines have returned. A job it admitted that is
+// not answered and not in rs.jobs (BootConnWorkers requeues those) waits for replies that
+// will not come: it is answered with errConnLost, or its newsgroup would wait until
+// shutdown. Then the waits for the TAKETHIS replies still queued are released; their
+// Response(true, nil) is skipped, a job is answered once. The jobs still queued for the
+// TAKETHIS worker (ttJobs, kept with the slot) are open jobs answered here: they are taken
+// out first, or the next worker on the slot would send them.
+func failOpenJobs(rs *ReturnSignal, ttJobs chan *nntp.CHTTJob, ttReplies chan *nntp.ReadRequest) {
+	for drained := false; !drained; {
+		select {
+		case <-ttJobs:
+		default:
+			drained = true
+		}
+	}
+	rs.Mux.Lock()
+	requeued := make(map[*nntp.CHTTJob]bool, len(rs.jobs))
+	for _, j := range rs.jobs {
+		requeued[j] = true
+	}
+	var lost []*nntp.CHTTJob
+	for j := range rs.open {
+		if !requeued[j] {
+			lost = append(lost, j)
+		}
+	}
+	rs.open = nil
+	rs.Mux.Unlock()
+	for _, j := range lost {
+		j.ReleaseOffset() // a job taken from rs.jobs may have exited before its release
+		if !j.Responded() {
+			j.Response(true, errConnLost)
+		}
+	}
+	for {
+		select {
+		case rr := <-ttReplies:
+			if rr != nil && rr.Job != nil {
+				rr.Job.PendingResponses.Done()
+			}
+		default:
+			return
+		}
+	}
+}
 
 // monitorMemoryStats logs memory statistics periodically
 func monitorMemoryStats() {
