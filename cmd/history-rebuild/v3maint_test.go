@@ -215,10 +215,11 @@ func TestV3TrimAndValidate(t *testing.T) {
 			}
 			before := v3mLookup(t, fx.hd, v3mIDs...)
 
-			// trim with the scan of C failing midway
+			// trim with the scan of C failing midway (-force: group Z is gone from the main DB on
+			// purpose)
 			h := v3mHistory(t, fx.hd)
 			o = fx.opts(false)
-			o.ChunkRows, o.scanHook = tc.chunk, failC
+			o.ChunkRows, o.scanHook, o.Force = tc.chunk, failC, true
 			if tc.mem > 0 {
 				o.MemBytes = tc.mem
 			}
@@ -397,10 +398,10 @@ func TestV3ValidateFreshRoot(t *testing.T) {
 			h.AddArticleAt("<fresh2@t>", 2, 0)
 			v3mClose(t, h)
 
-			if code := v3TrimMain(dataDir, hd, "", "1G", true, false); code != 0 {
+			if code := v3TrimMain(dataDir, hd, "", "1G", true, false, false); code != 0 {
 				t.Fatalf("-validate-only exit %d, want 0", code)
 			}
-			if code := v3TrimMain(dataDir, hd, "", "1G", false, false); code != 1 {
+			if code := v3TrimMain(dataDir, hd, "", "1G", false, false, false); code != 1 {
 				t.Fatalf("-trim exit %d, want 1 (refused)", code)
 			}
 			got := v3mLookup(t, hd, "<fresh1@t>", "<fresh2@t>")

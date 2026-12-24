@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -554,8 +555,14 @@ func (w *v3FileWriter) abort() {
 	}
 }
 
-// pass2File writes hist3_X.sqlite3.new from the spill files of file f, then its done marker
+// pass2File writes hist3_X.sqlite3.new from the spill files of file f, then its done marker. The
+// spill is read only while spill.done in the work directory names this run, salt, sources and
+// history directory (the work directory is also locked for the whole job).
 func (m *v3Migration) pass2File(ctx context.Context, f int) error {
+	if kv, ok := m.readSpillDone(); !ok || kv["levels"] != strconv.Itoa(m.levels) {
+		return fmt.Errorf("%s: the spill in %s is not the one of this run (spill.done missing, or of another run or history directory): not reading it; run again",
+			history.V3NewFileName(f), m.workDir)
+	}
 	start := time.Now()
 	newp := filepath.Join(m.hd, history.V3NewFileName(f))
 	if err := v3RemoveDBFiles(newp); err != nil {

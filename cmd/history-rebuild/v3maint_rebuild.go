@@ -205,6 +205,20 @@ func runV3Rebuild(ctx context.Context, o *v3RebuildOptions) (*v3RebuildStats, er
 	if o.MemBytes < v3RecSize {
 		return st, fmt.Errorf("-mem %d: too small", o.MemBytes)
 	}
+	// the work directory in -tmp belongs to this job until it ends (as for -v3-migrate)
+	unlockTmp, err := v3LockWorkDir(o.TmpDir, v3RebuildWorkDir)
+	if err != nil {
+		return st, err
+	}
+	defer unlockTmp()
+	root, err := v3HistoryRoot(hd)
+	if err != nil {
+		return st, err
+	}
+	workDir := filepath.Join(o.TmpDir, v3RebuildWorkDir)
+	if err := v3CheckWorkDir(workDir, root); err != nil {
+		return st, err
+	}
 	unlock, err := v3LockInit(filepath.Join(hd, history.V3InitLockFile))
 	switch {
 	case errors.Is(err, errV3LockBusy):
@@ -233,7 +247,8 @@ func runV3Rebuild(ctx context.Context, o *v3RebuildOptions) (*v3RebuildStats, er
 		st:      &st.v3MigrateStats,
 		hd:      hd,
 		memRecs: o.MemBytes / v3RecSize,
-		workDir: filepath.Join(o.TmpDir, v3RebuildWorkDir),
+		workDir: workDir,
+		root:    root,
 	}
 	st.MigrationDay = history.UnixDay(o.now())
 	defer r.closeLocks()
@@ -339,6 +354,9 @@ func (r *v3Rebuild) run(ctx context.Context) error {
 		}
 	}
 	if err := r.checkSpace(); err != nil {
+		return err
+	}
+	if err := r.mig.spillPlan(); err != nil {
 		return err
 	}
 	if err := r.writeManifest(text, hash); err != nil {
@@ -679,13 +697,15 @@ func (r *v3Rebuild) preparePass1(ctx context.Context) error {
 		}
 		log.Printf("%s spill files of the interrupted run are incomplete: running pass 1 again", v3Log)
 	}
-	if err := os.RemoveAll(m.workDir); err != nil {
+	if err := v3NewWorkDir(m.workDir, m.root); err != nil {
 		return err
 	}
-	if err := os.MkdirAll(m.workDir, 0700); err != nil {
-		return err
+	if m.planLevels == 0 {
+		if err := m.spillPlan(); err != nil {
+			return err
+		}
 	}
-	m.levels = m.spillLevels()
+	m.levels = m.planLevels
 	r.st.Levels = m.levels
 	return r.pass1(ctx)
 }
@@ -694,7 +714,7 @@ func (r *v3Rebuild) preparePass1(ctx context.Context) error {
 func (r *v3Rebuild) pass1(ctx context.Context) error {
 	m := r.mig
 	start := time.Now()
-	sp, err := newV3Spill(m.workDir, m.levels, m.done)
+	sp, err := newV3Spill(m.workDir, m.levels, m.done, m.maxOpen)
 	if err != nil {
 		return err
 	}
@@ -737,12 +757,12 @@ func (r *v3Rebuild) pass1(ctx context.Context) error {
 	if err := sp.close(); err != nil {
 		return err
 	}
-	r.st.SpillRecords = sp.records
+	r.st.SpillRecords, r.st.SpillOpenMax = sp.records, sp.maxOpen()
 	if err := v3FsyncDir(m.workDir); err != nil {
 		return err
 	}
 	var b strings.Builder
-	fmt.Fprintf(&b, "pugleaf-history v3 spill\nrun-id %s\nsalt-sha256 %s\nsources %s\nlevels %d\n", m.runID, m.saltHash, m.srcHash, m.levels)
+	fmt.Fprintf(&b, "pugleaf-history v3 spill\nrun-id %s\nsalt-sha256 %s\nsources %s\nhistory %s\nlevels %d\n", m.runID, m.saltHash, m.srcHash, m.root, m.levels)
 	for _, c := range r.st.pass1Counters() {
 		fmt.Fprintf(&b, "c.%s %d\n", c.name, *c.p)
 	}
@@ -942,7 +962,11 @@ func (r *v3Rebuild) finishPublish() error {
 	if err := v3FsyncDir(hd); err != nil {
 		return err
 	}
-	if err := os.RemoveAll(r.mig.workDir); err != nil {
+	// the -tmp lock is held; a work directory of another history directory (made while this
+	// rebuild was interrupted) is left alone
+	if err := v3CheckWorkDir(r.mig.workDir, r.mig.root); err != nil {
+		log.Printf("%s leaving %s: %v", v3Log, r.mig.workDir, err)
+	} else if err := os.RemoveAll(r.mig.workDir); err != nil {
 		return fmt.Errorf("remove %s: %w", r.mig.workDir, err)
 	}
 	log.Printf("%s rebuild %s published", v3Log, r.man.RunID)
@@ -978,7 +1002,10 @@ func (s *v3RebuildStats) print(err error) {
 		fmt.Printf("group DBs:           %d scanned, %d without file or articles table\n", s.GroupsScanned, s.GroupsMissing)
 		fmt.Printf("  rows:              %d, %d empty message-ids skipped\n", s.GroupRows, s.GroupEmptyIDs)
 		fmt.Printf("spill records:       %d (levels %d)\n", s.SpillRecords, s.Levels)
-		fmt.Printf("files reused:        %d of %d\n", s.FilesReused, history.V3NumFiles)
+		if s.SpillOpenMax > 0 {
+			fmt.Printf("  open at once:      at most %d spill files (RLIMIT_NOFILE)\n", s.SpillOpenMax)
+		}
+		fmt.Printf("files reused:       %d of %d\n", s.FilesReused, history.V3NumFiles)
 		fmt.Printf("written by this run: %d loc rows, %d rej rows (%d rejects dropped: key has locations)\n",
 			s.LocRows, s.RejRows, s.RejectsDropped)
 		fmt.Printf("  from group DBs:    %d locations added, %d numbers filled, %d numbers changed, %d number conflicts (larger kept)\n",

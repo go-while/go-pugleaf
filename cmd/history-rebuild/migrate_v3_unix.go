@@ -40,7 +40,7 @@ func v3DiskFree(path string) (free, dev uint64, err error) {
 }
 
 // v3RaiseNoFile raises the soft RLIMIT_NOFILE to the hard limit when it is below need; false when
-// the hard limit is below need
+// the hard limit is below need (the soft limit is raised to the hard limit all the same)
 func v3RaiseNoFile(need uint64) (bool, error) {
 	var rl syscall.Rlimit
 	if err := syscall.Getrlimit(syscall.RLIMIT_NOFILE, &rl); err != nil {
@@ -49,14 +49,13 @@ func v3RaiseNoFile(need uint64) (bool, error) {
 	if uint64(rl.Cur) >= need {
 		return true, nil
 	}
-	if uint64(rl.Max) < need {
-		return false, nil
+	if rl.Cur < rl.Max {
+		rl.Cur = rl.Max
+		if err := syscall.Setrlimit(syscall.RLIMIT_NOFILE, &rl); err != nil {
+			return false, err
+		}
 	}
-	rl.Cur = rl.Max
-	if err := syscall.Setrlimit(syscall.RLIMIT_NOFILE, &rl); err != nil {
-		return false, err
-	}
-	return true, nil
+	return uint64(rl.Max) >= need, nil
 }
 
 // v3LockInit takes the exclusive flock on history.init.lock without waiting

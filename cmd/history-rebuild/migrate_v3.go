@@ -35,6 +35,7 @@ const (
 	v3Log             = "[HISTORY-REBUILD]"
 	v3WorkDirName     = "pugleaf-v3-migrate" // our directory inside -tmp
 	v3SpillDoneFile   = "spill.done"
+	v3WorkOwnerFile   = "owner" // in a work directory: the history directory of the job that made it
 	v3DefaultMemBytes = 1 << 30
 	v3ProgressEvery   = 10 * time.Second
 	v3MaxLogged       = 20 // rows/keys of one kind logged one by one, the rest only counted
@@ -117,6 +118,7 @@ type v3MigrateStats struct {
 	FilesReused  int
 	SpillReused  bool
 	Levels       int
+	SpillOpenMax int // pass 1: most spill files open at once (bounded by RLIMIT_NOFILE)
 	MigrationDay int64
 	Start        time.Time
 	Done         bool
@@ -175,7 +177,11 @@ type v3Migration struct {
 	done    [history.V3NumFiles]bool
 	locks   [history.V3NumFiles]*v3V2Lock
 	workDir string
+	root    string // the history directory as recorded in the work directory (v3HistoryRoot)
 	levels  int
+
+	planLevels int // spill levels and open spill files for a new pass 1 (spillPlan)
+	maxOpen    int
 }
 
 // v3MigrateMain runs -v3-migrate for main() and returns the exit code
@@ -290,6 +296,21 @@ func (m *v3Migration) run(ctx context.Context) error {
 	if o.MemBytes < v3RecSize {
 		return fmt.Errorf("-mem %d: too small", o.MemBytes)
 	}
+	// the work directory in -tmp belongs to this job until it ends: a second migration with the
+	// same -tmp refuses, and a work directory left by a migration of another history directory
+	// is neither reused nor removed
+	unlock, err := v3LockWorkDir(o.TmpDir, v3WorkDirName)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	if m.root, err = v3HistoryRoot(m.hd); err != nil {
+		return err
+	}
+	m.workDir = filepath.Join(o.TmpDir, v3WorkDirName)
+	if err := v3CheckWorkDir(m.workDir, m.root); err != nil {
+		return err
+	}
 	m.memRecs = o.MemBytes / v3RecSize
 	m.st.MigrationDay = history.UnixDay(o.now())
 
@@ -324,8 +345,10 @@ func (m *v3Migration) run(ctx context.Context) error {
 	if err := m.decideReuse(); err != nil {
 		return err
 	}
-	m.workDir = filepath.Join(o.TmpDir, v3WorkDirName)
 	if err := m.checkSpace(); err != nil {
+		return err
+	}
+	if err := m.spillPlan(); err != nil {
 		return err
 	}
 	if err := m.writeManifest(); err != nil {
@@ -1127,7 +1150,7 @@ func (m *v3Migration) readSpillDone() (map[string]string, bool) {
 	}
 	kv, err := v3ParseKV(string(data), "pugleaf-history v3 spill")
 	if err != nil || kv["run-id"] != m.runID || kv["salt-sha256"] != m.saltHash || kv["sources"] != m.srcHash ||
-		(kv["levels"] != "1" && kv["levels"] != "2") {
+		kv["history"] != m.root || (kv["levels"] != "1" && kv["levels"] != "2") {
 		return nil, false
 	}
 	return kv, true
@@ -1162,33 +1185,112 @@ func (m *v3Migration) preparePass1(ctx context.Context) error {
 		}
 		log.Printf("%s spill files of the interrupted run are incomplete: running pass 1 again", v3Log)
 	}
-	if err := os.RemoveAll(m.workDir); err != nil {
+	if err := v3NewWorkDir(m.workDir, m.root); err != nil {
 		return err
 	}
-	if err := os.MkdirAll(m.workDir, 0700); err != nil {
-		return err
+	if m.planLevels == 0 {
+		if err := m.spillPlan(); err != nil {
+			return err
+		}
 	}
-	m.levels = m.spillLevels()
+	m.levels = m.planLevels
 	m.st.Levels = m.levels
 	return m.pass1(ctx)
 }
 
-// spillLevels: 4096 spill files when RLIMIT_NOFILE allows (raising the soft limit), else 256
-// files split into 16 each in pass 2
-func (m *v3Migration) spillLevels() int {
-	if m.o.forceTwoLevel {
-		return 2
+// spillPlan decides the spill of a new pass 1 before MANIFEST is written: 4096 spill files in
+// one level when RLIMIT_NOFILE allows them all open (raising the soft limit), else 256 files split
+// into 16 each in pass 2, with as many of them open at once as the limit leaves room for; a limit
+// that leaves no room refuses here (v3SpillOpenBudget)
+func (m *v3Migration) spillPlan() error {
+	if !m.o.forceTwoLevel {
+		if avail, _, _, _ := v3SpillRoom(4096); avail >= 4096 {
+			m.planLevels, m.maxOpen = 1, 4096
+			return nil
+		}
+		log.Printf("%s RLIMIT_NOFILE does not allow 4096 open spill files: spilling in two levels (256 files, then 16 each)", v3Log)
 	}
-	ok, err := v3RaiseNoFile(v3NoFileNeed)
+	n, err := v3SpillOpenBudget(256)
 	if err != nil {
-		log.Printf("%s RLIMIT_NOFILE: %v: spilling in two levels", v3Log, err)
-		return 2
+		return err
 	}
-	if !ok {
-		log.Printf("%s RLIMIT_NOFILE hard limit below %d: spilling in two levels (256 files, then 16 each)", v3Log, v3NoFileNeed)
-		return 2
+	m.planLevels, m.maxOpen = 2, n
+	return nil
+}
+
+// v3LockWorkDir takes the non-blocking exclusive flock on <tmp>/<name>.lock for a whole job, so
+// two jobs of one kind (on different history directories) never share a work directory
+func v3LockWorkDir(tmpDir, name string) (unlock func(), err error) {
+	path := filepath.Join(tmpDir, name+".lock")
+	unlock, err = v3LockInit(path)
+	switch {
+	case errors.Is(err, errV3LockBusy):
+		return nil, fmt.Errorf("-tmp %s is in use by another history-rebuild job (%s is locked): wait for it to end or give another -tmp", tmpDir, path)
+	case err != nil:
+		return nil, fmt.Errorf("-tmp lock %s: %w", path, err)
 	}
-	return 1
+	return unlock, nil
+}
+
+// v3HistoryRoot is the identity of a history directory in a work directory: its absolute path
+// with symbolic links resolved
+func v3HistoryRoot(hd string) (string, error) {
+	abs, err := filepath.Abs(hd)
+	if err != nil {
+		return "", err
+	}
+	resolved, err := filepath.EvalSymlinks(abs)
+	if err != nil {
+		return "", fmt.Errorf("history directory: %w", err)
+	}
+	return resolved, nil
+}
+
+// v3CheckWorkDir refuses a work directory that a job on another history directory made (its
+// owner file names that directory): it may hold the spill of that job's interrupted run, which
+// is neither read nor removed. A work directory without an owner file is a stale one of no
+// identifiable job and may be removed.
+func v3CheckWorkDir(workDir, root string) error {
+	k, err := v3PathKind(workDir)
+	switch {
+	case err != nil:
+		return err
+	case k == 0:
+		return nil
+	case k != 2:
+		return fmt.Errorf("%s exists and is not a directory", workDir)
+	}
+	data, err := os.ReadFile(filepath.Join(workDir, v3WorkOwnerFile))
+	switch {
+	case errors.Is(err, os.ErrNotExist):
+		return nil
+	case err != nil:
+		return fmt.Errorf("work directory %s: %w", workDir, err)
+	}
+	kv, err := v3ParseKV(string(data), "pugleaf-history v3 work")
+	if err != nil {
+		return fmt.Errorf("work directory %s: unreadable %s (%v): remove the directory by hand when no job uses it", workDir, v3WorkOwnerFile, err)
+	}
+	if kv["history"] != root {
+		return fmt.Errorf("work directory %s belongs to a job on another history directory (%s), perhaps an interrupted one that can still continue: "+
+			"give another -tmp, or remove the directory by hand when that job is abandoned", workDir, kv["history"])
+	}
+	return nil
+}
+
+// v3NewWorkDir replaces the work directory (an earlier one of this history directory is removed,
+// one of another is refused, v3CheckWorkDir) by an empty one with the owner file
+func v3NewWorkDir(workDir, root string) error {
+	if err := v3CheckWorkDir(workDir, root); err != nil {
+		return err
+	}
+	if err := os.RemoveAll(workDir); err != nil {
+		return err
+	}
+	if err := os.MkdirAll(workDir, 0700); err != nil {
+		return err
+	}
+	return v3WriteFileAtomic(workDir, v3WorkOwnerFile, "pugleaf-history v3 work\nhistory "+root+"\n", 0600)
 }
 
 // pass3 moves the v2 files away, leaves placeholders, publishes the new files and writes VERSION
@@ -1415,12 +1517,37 @@ func v3FinishAfterVersion(o *v3MigrateOptions) error {
 		return err
 	}
 	if o.TmpDir != "" {
-		if err := os.RemoveAll(filepath.Join(o.TmpDir, v3WorkDirName)); err != nil {
+		if err := v3RemoveOwnWorkDir(o.TmpDir, v3WorkDirName, hd); err != nil {
 			return err
 		}
 	}
 	log.Printf("%s VERSION present: the history directory is already v3 (fence checked, leftovers removed)", v3Log)
 	return nil
+}
+
+// v3RemoveOwnWorkDir removes the work directory <tmp>/<name> of a finished job on history
+// directory hd, under the -tmp lock; one that another job uses or that belongs to another history
+// directory is left alone (logged)
+func v3RemoveOwnWorkDir(tmpDir, name, hd string) error {
+	workDir := filepath.Join(tmpDir, name)
+	if k, err := v3PathKind(workDir); err != nil || k == 0 {
+		return err
+	}
+	unlock, err := v3LockWorkDir(tmpDir, name)
+	if err != nil {
+		log.Printf("%s leaving %s: %v", v3Log, workDir, err)
+		return nil
+	}
+	defer unlock()
+	root, err := v3HistoryRoot(hd)
+	if err != nil {
+		return err
+	}
+	if err := v3CheckWorkDir(workDir, root); err != nil {
+		log.Printf("%s leaving %s: %v", v3Log, workDir, err)
+		return nil
+	}
+	return os.RemoveAll(workDir)
 }
 
 // v3WriteFileAtomic writes dir/name with mode perm: temp file, fsync, rename, directory fsync
@@ -1551,6 +1678,9 @@ func (s *v3MigrateStats) print(err error) {
 	fmt.Printf("group DBs:           %d scanned, %d without file or articles table\n", s.GroupsScanned, s.GroupsMissing)
 	fmt.Printf("  rows:              %d, %d empty message-ids skipped\n", s.GroupRows, s.GroupEmptyIDs)
 	fmt.Printf("spill records:       %d (levels %d)\n", s.SpillRecords, s.Levels)
+	if s.SpillOpenMax > 0 {
+		fmt.Printf("  open at once:      at most %d spill files (RLIMIT_NOFILE)\n", s.SpillOpenMax)
+	}
 	fmt.Printf("files reused:        %d of %d\n", s.FilesReused, history.V3NumFiles)
 	fmt.Printf("written by this run: %d loc rows, %d rej rows (%d rejects dropped: key has locations)\n",
 		s.LocRows, s.RejRows, s.RejectsDropped)

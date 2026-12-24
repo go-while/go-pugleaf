@@ -18,11 +18,16 @@ package main
 // stale-number locations of articles the group DB still holds are kept. -validate-only reports
 // missing, wrong-number and unknown-number locations and writes nothing.
 //
+// -trim is offline (round-0 review finding D): it refuses while another process holds a history,
+// group DB or main DB file (Linux /proc, at the start and again after the index pass, before the
+// first removal is queued), and it refuses without -force when group ids of the index are missing
+// from the main DB (a wrong or older main DB would make it remove every location of those groups).
+//
 // Caveat (as expire-news history_trim.go): an importer can store a message-id again (a restore,
 // a re-import after renumbering) without consulting the history. When that happens in a group
 // after its group DB scan and before the removal is committed, the location the importer relies
-// on is removed. Run -trim with the importers and fetchers stopped; a top-up (history-rebuild
-// without a mode flag) re-adds such locations.
+// on is removed. The holder checks refuse while such a process runs (where /proc is available);
+// a top-up (history-rebuild without a mode flag) re-adds such locations.
 
 import (
 	"context"
@@ -61,8 +66,12 @@ type v3TrimOptions struct {
 	Validate   bool
 	Verbose    bool
 	ChunkRows  int // rows per key range / group DB range (0 = v3ChunkRows)
+	// Force: -trim removes the locations of group ids missing from the main DB also when there
+	// are any (checkGoneGroups); without it such a run refuses
+	Force bool
 
-	scanHook func(gid, row int64) error // tests: called for every group DB row
+	scanHook       func(gid, row int64) error // tests: called for every group DB row
+	beforeRemovals func()                     // tests: called after the index pass, before the second holder check
 }
 
 // v3TrimStats are the counters of one -trim or -validate-only run in v3 mode
@@ -109,6 +118,7 @@ type v3Trim struct {
 	ro      [history.V3NumFiles]*sql.DB
 	printed int
 	logged  int
+	gids    map[int64]struct{} // group ids of the index (index pass)
 }
 
 // v3KeyChecker is implemented by *history.History: the salt of the open index
@@ -137,6 +147,11 @@ func runV3Trim(ctx context.Context, o *v3TrimOptions, db *database.Database, rm 
 			return st, errors.New("the open history index is not the v3 index of VERSION (other salt or not v3)")
 		}
 	}
+	if !o.Validate {
+		if err := v3CheckHolders(o.DataDir, o.HistoryDir, "start"); err != nil {
+			return st, err
+		}
+	}
 	if o.TmpDir == "" {
 		return st, errors.New("-trim and -validate-only in v3 mode need -tmp DIR (a scratch directory outside the history dataset for the spill files)")
 	}
@@ -160,6 +175,7 @@ func runV3Trim(ctx context.Context, o *v3TrimOptions, db *database.Database, rm 
 		hx:      newV3Hasher(ver.Salt[:]),
 		workDir: filepath.Join(o.TmpDir, v3TrimWorkDir),
 		cache:   map[int64]*trimGroupInfo{},
+		gids:    map[int64]struct{}{},
 	}
 	// two sorts can hold records at once (a spill file and a group DB)
 	t.memRecs = int(max(o.MemBytes/2/v3TrimRecSize, 1))
@@ -187,6 +203,16 @@ func runV3Trim(ctx context.Context, o *v3TrimOptions, db *database.Database, rm 
 	}
 	if !o.Validate {
 		t.closeRO() // trim needs no point lookups
+		if o.beforeRemovals != nil {
+			o.beforeRemovals()
+		}
+		// again: a process that started during the index pass would write beside the removals
+		if err := v3CheckHolders(o.DataDir, o.HistoryDir, "before removals"); err != nil {
+			return st, err
+		}
+		if err := t.checkGoneGroups(); err != nil {
+			return st, err
+		}
 	}
 	if err := t.groups(); err != nil {
 		return st, err
@@ -212,6 +238,43 @@ func (t *v3Trim) closeRO() {
 			t.ro[i] = nil
 		}
 	}
+}
+
+// checkGoneGroups refuses -trim (unless -force) when group ids of the index are missing from the
+// main DB: every location of such a group would be removed, which is right after the group was
+// deleted but wrong with a wrong or older main DB (-data of another instance, a restored backup).
+// The count and the first ids are printed either way.
+func (t *v3Trim) checkGoneGroups() error {
+	groups, err := t.db.MainDBGetAllNewsgroups()
+	if err != nil {
+		return fmt.Errorf("list newsgroups: %w", err)
+	}
+	known := make(map[int64]struct{}, len(groups))
+	for _, g := range groups {
+		known[g.ID] = struct{}{}
+	}
+	var missing []int64
+	for gid := range t.gids {
+		if _, ok := known[gid]; !ok {
+			missing = append(missing, gid)
+		}
+	}
+	if len(missing) == 0 {
+		return nil
+	}
+	slices.Sort(missing)
+	shown := fmt.Sprint(missing[:min(len(missing), 20)])
+	if len(missing) > 20 {
+		shown += fmt.Sprintf(" and %d more", len(missing)-20)
+	}
+	if t.o.Force {
+		log.Printf("%s %d of the %d group ids of the index are not in the main DB (%s): -force given, their locations are removed",
+			t.prefix(), len(missing), len(t.gids), shown)
+		return nil
+	}
+	return fmt.Errorf("%d of the %d group ids of the index are not in the main DB (%s): -trim would remove every location of these groups. "+
+		"Check that -data names the main DB of this history index; when these groups were deleted on purpose, run again with -force",
+		len(missing), len(t.gids), shown)
 }
 
 func v3TrimSpillName(b int) string { return fmt.Sprintf("g%02x.spill", b) }
@@ -356,42 +419,39 @@ func (t *v3Trim) checkSortSpace() error {
 	return nil
 }
 
-// spillIndex writes every location of the index into the group spill files
+// spillIndex writes every location of the index into the group spill files (at most as many of
+// them open at once as RLIMIT_NOFILE leaves room for, v3SpillOpenBudget) and collects the group
+// ids of the index
 func (t *v3Trim) spillIndex() error {
-	var ws [v3TrimBuckets]*v3RecWriter
-	closeAll := func() error {
-		var first error
-		for i, w := range ws {
-			if w == nil {
-				continue
-			}
-			if err := w.close(); err != nil && first == nil {
-				first = err
-			}
-			ws[i] = nil
-		}
-		return first
+	maxOpen, err := v3SpillOpenBudget(v3TrimBuckets)
+	if err != nil {
+		return err
 	}
-	for b := range ws {
-		w, err := newV3RecWriter(filepath.Join(t.workDir, v3TrimSpillName(b)))
-		if err != nil {
-			_ = closeAll()
-			return err
-		}
-		ws[b] = w
+	paths := make([]string, v3TrimBuckets)
+	for b := range paths {
+		paths[b] = filepath.Join(t.workDir, v3TrimSpillName(b))
+	}
+	bf, err := newV3BucketFiles(paths, 64<<10, maxOpen)
+	if err != nil {
+		return err
+	}
+	var rb [v3TrimRecSize]byte
+	add := func(r v3TrimRec) error {
+		r.put(rb[:])
+		return bf.write(int(uint64(r.gid)%v3TrimBuckets), rb[:])
 	}
 	last := time.Now()
 	for f := 0; f < history.V3NumFiles; f++ {
 		path := filepath.Join(t.o.HistoryDir, history.V3FileName(f))
 		db, err := v3OpenRO(path)
 		if err != nil {
-			_ = closeAll()
+			bf.abort()
 			return fmt.Errorf("open %s (VERSION present: all 16 files must exist): %w", path, err)
 		}
 		t.ro[f] = db
 		var rej int64
 		if err := db.QueryRow("SELECT COUNT(*) FROM rej").Scan(&rej); err != nil {
-			_ = closeAll()
+			bf.abort()
 			return fmt.Errorf("%s: count rejects: %w", path, err)
 		}
 		t.st.RejRows += rej
@@ -408,7 +468,8 @@ func (t *v3Trim) spillIndex() error {
 			}
 			for _, l := range locs {
 				t.st.LocsScanned++
-				if err := ws[uint64(l.GroupID)%v3TrimBuckets].add(v3TrimRec{gid: l.GroupID, k: k, num: l.ArticleNum}); err != nil {
+				t.gids[l.GroupID] = struct{}{}
+				if err := add(v3TrimRec{gid: l.GroupID, k: k, num: l.ArticleNum}); err != nil {
 					return err
 				}
 			}
@@ -420,17 +481,17 @@ func (t *v3Trim) spillIndex() error {
 			return nil
 		})
 		if err != nil {
-			_ = closeAll()
+			bf.abort()
 			return fmt.Errorf("%s: %w", path, err)
 		}
 		if t.o.Validate {
 			if t.lookup[f], err = db.Prepare(`SELECT 1, v FROM loc WHERE k=?1 UNION ALL SELECT 0, NULL FROM rej WHERE k=?1 LIMIT 1`); err != nil {
-				_ = closeAll()
+				bf.abort()
 				return fmt.Errorf("%s: prepare: %w", path, err)
 			}
 		}
 	}
-	if err := closeAll(); err != nil {
+	if err := bf.close(false); err != nil {
 		return err
 	}
 	log.Printf("%s index pass done: %d rows, %d locations, %d rejects", t.prefix(), t.st.RowsScanned, t.st.LocsScanned, t.st.RejRows)
@@ -919,7 +980,7 @@ func checkValidatePaths(dataDir string) error {
 
 // v3TrimMain runs -trim or -validate-only on a v3 history directory for main() and returns the
 // exit code
-func v3TrimMain(dataDir, historyDir, tmpDir, memStr string, validate, verbose bool) int {
+func v3TrimMain(dataDir, historyDir, tmpDir, memStr string, validate, verbose, force bool) int {
 	mem, err := v3ParseBytes(memStr)
 	if err != nil || mem < 1<<20 {
 		log.Printf("%s -mem %q: want a size of at least 1M (e.g. 512M, 1G)", v3Log, memStr)
@@ -967,9 +1028,9 @@ func v3TrimMain(dataDir, historyDir, tmpDir, memStr string, validate, verbose bo
 	var h *history.History
 	var rm v3KeyRemover
 	if !validate {
-		fmt.Println("NOTE: -trim removes a location only when its key is absent from a fully read group DB. Stop the importers and")
-		fmt.Println("fetchers first: an article stored again (restore, re-import) after its group DB was read can lose its location")
-		fmt.Println("(a top-up re-adds it).")
+		fmt.Println("NOTE: -trim removes a location only when its key is absent from a fully read group DB. Stop every go-pugleaf")
+		fmt.Println("process first (services, importers, fetchers, cron jobs): the tool refuses while another process holds a history,")
+		fmt.Println("group DB or main DB file.")
 		history.ENABLE_HISTORY = true
 		hcfg := history.DefaultConfig()
 		hcfg.HistoryDir = historyDir
@@ -984,7 +1045,7 @@ func v3TrimMain(dataDir, historyDir, tmpDir, memStr string, validate, verbose bo
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	o := &v3TrimOptions{DataDir: dataDir, HistoryDir: historyDir, TmpDir: tmpDir, MemBytes: mem, Validate: validate, Verbose: verbose}
+	o := &v3TrimOptions{DataDir: dataDir, HistoryDir: historyDir, TmpDir: tmpDir, MemBytes: mem, Validate: validate, Verbose: verbose, Force: force}
 	st, runErr := runV3Trim(ctx, o, db, rm)
 	st.EndTime = time.Now()
 	errCount := st.Errors

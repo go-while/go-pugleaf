@@ -31,8 +31,6 @@ const (
 	v3OrderGroupDB uint32 = 1 << 31   // group DB location (v2 locations use their token index)
 	v3OrderReject  uint32 = 1<<32 - 1 // reject (group id 0)
 
-	v3NoFileNeed = 4096 + 256 // open files for the one-level spill plus the SQLite files
-
 	v3SpillBuf1 = 16 << 10 // write buffer per spill file, one level (4096 x 16 KiB = 64 MiB)
 	v3SpillBuf2 = 64 << 10 // two levels (256 x 64 KiB = 16 MiB)
 )
@@ -118,37 +116,35 @@ type v3RecSink interface {
 
 // v3Spill writes records into the spill files; files of v3 files already done get nothing
 type v3Spill struct {
-	dir     string
 	levels  int
 	skip    [history.V3NumFiles]bool
-	files   []*os.File
-	bufs    []*bufio.Writer
+	bf      *v3BucketFiles
 	records int64
 	b       [v3RecSize]byte
 }
 
-func newV3Spill(dir string, levels int, skip [history.V3NumFiles]bool) (*v3Spill, error) {
+// newV3Spill creates the spill files of every v3 file not done; at most maxOpen of them are open
+// at once (v3SpillOpenBudget)
+func newV3Spill(dir string, levels int, skip [history.V3NumFiles]bool, maxOpen int) (*v3Spill, error) {
 	n, size := 4096, v3SpillBuf1
 	if levels == 2 {
 		n, size = 256, v3SpillBuf2
 	}
-	s := &v3Spill{dir: dir, levels: levels, skip: skip, files: make([]*os.File, n), bufs: make([]*bufio.Writer, n)}
+	paths := make([]string, n)
 	for f := 0; f < history.V3NumFiles; f++ {
 		if skip[f] {
 			continue
 		}
 		idxs, _ := v3SpillBuckets(levels, f)
 		for _, idx := range idxs {
-			fh, err := os.OpenFile(filepath.Join(dir, v3SpillName(levels, idx)), os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
-			if err != nil {
-				s.abort()
-				return nil, err
-			}
-			s.files[idx] = fh
-			s.bufs[idx] = bufio.NewWriterSize(fh, size)
+			paths[idx] = filepath.Join(dir, v3SpillName(levels, idx))
 		}
 	}
-	return s, nil
+	bf, err := newV3BucketFiles(paths, size, maxOpen)
+	if err != nil {
+		return nil, err
+	}
+	return &v3Spill{levels: levels, skip: skip, bf: bf}, nil
 }
 
 func (s *v3Spill) add(r v3Rec) error {
@@ -156,7 +152,7 @@ func (s *v3Spill) add(r v3Rec) error {
 		return nil
 	}
 	r.put(s.b[:])
-	if _, err := s.bufs[v3SpillIndex(s.levels, r.k)].Write(s.b[:]); err != nil {
+	if err := s.bf.write(v3SpillIndex(s.levels, r.k), s.b[:]); err != nil {
 		return err
 	}
 	s.records++
@@ -164,34 +160,214 @@ func (s *v3Spill) add(r v3Rec) error {
 }
 
 // close flushes, fsyncs and closes every spill file (a reused spill must survive a crash)
-func (s *v3Spill) close() error {
-	for i, fh := range s.files {
-		if fh == nil {
+func (s *v3Spill) close() error { return s.bf.close(true) }
+
+func (s *v3Spill) abort() { s.bf.abort() }
+
+// maxOpen is the largest number of spill files that were open at once
+func (s *v3Spill) maxOpen() int { return s.bf.peak }
+
+// v3BucketFiles appends to many bucket files, each through its own buffer, with at most maxOpen
+// of them open at once: a buffer that runs full opens its file (O_APPEND) and, when maxOpen files
+// are open, the file opened first is closed. Every file is created (empty) up front. With a high
+// enough open file limit every file stays open until close; with a low one the buckets take
+// turns, so a job never needs more descriptors than the limit allows (round-0 review finding C).
+type v3BucketFiles struct {
+	paths    []string // "" = no file at this index
+	files    []*os.File
+	bufs     []*bufio.Writer
+	unsynced []bool // closed after a write and not fsynced since
+	open     []int  // indexes with an open file, oldest first
+	maxOpen  int
+	peak     int
+}
+
+func newV3BucketFiles(paths []string, bufSize, maxOpen int) (*v3BucketFiles, error) {
+	b := &v3BucketFiles{
+		paths:    paths,
+		files:    make([]*os.File, len(paths)),
+		bufs:     make([]*bufio.Writer, len(paths)),
+		unsynced: make([]bool, len(paths)),
+		maxOpen:  max(maxOpen, 1),
+	}
+	for i, p := range paths {
+		if p == "" {
 			continue
 		}
-		err := s.bufs[i].Flush()
-		if err == nil {
-			err = fh.Sync()
+		f, err := os.OpenFile(p, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+		if err != nil {
+			return nil, err
 		}
-		if cerr := fh.Close(); err == nil {
+		if err := f.Close(); err != nil {
+			return nil, fmt.Errorf("spill file %s: %w", p, err)
+		}
+		b.bufs[i] = bufio.NewWriterSize(v3BucketSink{b: b, i: i}, bufSize)
+	}
+	return b, nil
+}
+
+// v3BucketSink is the io.Writer under the buffer of bucket i
+type v3BucketSink struct {
+	b *v3BucketFiles
+	i int
+}
+
+func (s v3BucketSink) Write(p []byte) (int, error) {
+	f, err := s.b.file(s.i)
+	if err != nil {
+		return 0, err
+	}
+	return f.Write(p)
+}
+
+// file returns the open file of bucket i, opening it (and closing the oldest open one) as needed
+func (b *v3BucketFiles) file(i int) (*os.File, error) {
+	if f := b.files[i]; f != nil {
+		return f, nil
+	}
+	for len(b.open) >= b.maxOpen {
+		j := b.open[0]
+		b.open = b.open[1:]
+		err := b.files[j].Close()
+		b.files[j] = nil
+		b.unsynced[j] = true
+		if err != nil {
+			return nil, fmt.Errorf("spill file %s: %w", b.paths[j], err)
+		}
+	}
+	f, err := os.OpenFile(b.paths[i], os.O_WRONLY|os.O_APPEND, 0)
+	if err != nil {
+		return nil, err
+	}
+	b.files[i] = f
+	b.unsynced[i] = false // the fsync of this descriptor at close covers the earlier writes
+	b.open = append(b.open, i)
+	b.peak = max(b.peak, len(b.open))
+	return f, nil
+}
+
+// write appends p to bucket i (through its buffer)
+func (b *v3BucketFiles) write(i int, p []byte) error {
+	_, err := b.bufs[i].Write(p)
+	return err
+}
+
+// close flushes every buffer and closes every file; with sync every file written to is fsynced
+// first (files closed earlier are opened once more for that, one at a time)
+func (b *v3BucketFiles) close(sync bool) error {
+	for i, w := range b.bufs {
+		if w == nil {
+			continue
+		}
+		if err := w.Flush(); err != nil {
+			b.abort()
+			return fmt.Errorf("spill file %s: %w", b.paths[i], err)
+		}
+	}
+	for len(b.open) > 0 {
+		i := b.open[0]
+		b.open = b.open[1:]
+		f := b.files[i]
+		b.files[i] = nil
+		var err error
+		if sync {
+			err = f.Sync()
+		}
+		if cerr := f.Close(); err == nil {
 			err = cerr
 		}
-		s.files[i] = nil
 		if err != nil {
-			s.abort()
-			return fmt.Errorf("spill file %s: %w", fh.Name(), err)
+			b.abort()
+			return fmt.Errorf("spill file %s: %w", b.paths[i], err)
 		}
+	}
+	if !sync {
+		return nil
+	}
+	for i, todo := range b.unsynced {
+		if !todo {
+			continue
+		}
+		f, err := os.OpenFile(b.paths[i], os.O_WRONLY|os.O_APPEND, 0)
+		if err == nil {
+			err = f.Sync()
+			if cerr := f.Close(); err == nil {
+				err = cerr
+			}
+		}
+		if err != nil {
+			return fmt.Errorf("spill file %s: %w", b.paths[i], err)
+		}
+		b.unsynced[i] = false
 	}
 	return nil
 }
 
-func (s *v3Spill) abort() {
-	for i, fh := range s.files {
-		if fh != nil {
-			_ = fh.Close()
-			s.files[i] = nil
+// abort closes the open files without flushing
+func (b *v3BucketFiles) abort() {
+	for _, i := range b.open {
+		if f := b.files[i]; f != nil {
+			_ = f.Close()
+			b.files[i] = nil
 		}
 	}
+	b.open = nil
+}
+
+const (
+	// v3FDHeadroom is the number of descriptors kept free beside the spill files: the 16 SQLite
+	// files a job holds (the locked v2 or hist3 files, or the read-only hist3 opens of -trim, each
+	// with -wal and -shm), a group DB, the file being written, sort runs, the standard streams
+	// and the Go runtime
+	v3FDHeadroom = 96
+	// v3MinSpillOpen is the fewest spill files a job keeps open at once; with less room it refuses
+	v3MinSpillOpen = 4
+	// v3FDInUseUnknown stands for the descriptors this process holds where they can not be counted
+	v3FDInUseUnknown = 64
+)
+
+// the open file limit, its raise and the count of open descriptors (tests replace them)
+var (
+	v3NoFileLimitFn = v3NoFileLimit
+	v3RaiseNoFileFn = v3RaiseNoFile
+	v3OpenFDsFn     = v3OpenFDs
+)
+
+// v3SpillRoom raises the soft RLIMIT_NOFILE (up to the hard limit) towards want spill files plus
+// the descriptors this process holds and v3FDHeadroom, and returns the room left for spill files
+// (want when no limit is known), the limit, the descriptors held and the limit that would fit all
+func v3SpillRoom(want int) (avail int64, lim uint64, inUse int, need uint64) {
+	inUse = v3OpenFDsFn()
+	if inUse < 0 {
+		inUse = v3FDInUseUnknown
+	}
+	need = uint64(want + inUse + v3FDHeadroom)
+	if _, err := v3RaiseNoFileFn(need); err != nil {
+		log.Printf("%s RLIMIT_NOFILE: %v", v3Log, err)
+	}
+	lim = v3NoFileLimitFn()
+	if lim == 0 {
+		return int64(want), 0, inUse, need // no limit known (or none)
+	}
+	return int64(lim) - int64(inUse) - v3FDHeadroom, lim, inUse, need
+}
+
+// v3SpillOpenBudget returns how many of want spill files may be open at once (v3SpillRoom): want
+// when the limit allows, else what is left of the soft limit. It refuses when fewer than
+// v3MinSpillOpen fit, naming the hard limit needed.
+func v3SpillOpenBudget(want int) (int, error) {
+	avail, lim, inUse, need := v3SpillRoom(want)
+	if avail >= int64(want) {
+		return want, nil
+	}
+	if avail < v3MinSpillOpen {
+		return 0, fmt.Errorf("the open file limit (RLIMIT_NOFILE %d, after raising the soft limit to the hard limit) leaves no room for the spill files: "+
+			"this process holds %d descriptors and keeps %d for SQLite files; raise the hard limit to at least %d (%d for all %d spill files at once), "+
+			"e.g. ulimit -Hn / ulimit -n in the shell or LimitNOFILE= in a systemd unit, and run again",
+			lim, inUse, v3FDHeadroom, inUse+v3FDHeadroom+v3MinSpillOpen, need, want)
+	}
+	log.Printf("%s RLIMIT_NOFILE %d: at most %d of the %d spill files are open at once (a hard limit of %d keeps all open)", v3Log, lim, avail, want, need)
+	return int(avail), nil
 }
 
 // v3Pass1 reads the sources and hands records to out
@@ -302,7 +478,7 @@ func (p *v3Pass1) progress(what string) {
 // pass1 spills every v2 row (read inside the exclusive transactions) and every group DB row
 func (m *v3Migration) pass1(ctx context.Context) error {
 	start := time.Now()
-	sp, err := newV3Spill(m.workDir, m.levels, m.done)
+	sp, err := newV3Spill(m.workDir, m.levels, m.done, m.maxOpen)
 	if err != nil {
 		return err
 	}
@@ -341,12 +517,12 @@ func (m *v3Migration) pass1(ctx context.Context) error {
 	if err := sp.close(); err != nil {
 		return err
 	}
-	m.st.SpillRecords = sp.records
+	m.st.SpillRecords, m.st.SpillOpenMax = sp.records, sp.maxOpen()
 	if err := v3FsyncDir(m.workDir); err != nil {
 		return err
 	}
 	var b strings.Builder
-	fmt.Fprintf(&b, "pugleaf-history v3 spill\nrun-id %s\nsalt-sha256 %s\nsources %s\nlevels %d\n", m.runID, m.saltHash, m.srcHash, m.levels)
+	fmt.Fprintf(&b, "pugleaf-history v3 spill\nrun-id %s\nsalt-sha256 %s\nsources %s\nhistory %s\nlevels %d\n", m.runID, m.saltHash, m.srcHash, m.root, m.levels)
 	for _, c := range m.st.v3Pass1Counters() {
 		fmt.Fprintf(&b, "c.%s %d\n", c.name, *c.p)
 	}

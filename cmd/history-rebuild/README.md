@@ -24,7 +24,7 @@ A `VERSION` file that cannot be read stops the tool (it is never taken for a v2 
 <data>/history/hist3_0.sqlite3 ... hist3_f.sqlite3      16 SQLite files (page size 16 KiB, WAL)
     loc(k INTEGER PRIMARY KEY, v BLOB)                  one row per message-id with locations
     rej(k INTEGER PRIMARY KEY, day INTEGER)             remembered rejects (+ index rej_day)
-<data>/history/history.init.lock                        lock of the first start / migration / rebuild
+<data>/history/history.init.lock                        lock of the first start, of every open (shared) and of a rebuild (exclusive)
 <data>/history/v2-pre-migration/hashdb_X.sqlite3        the v2 files after -v3-migrate (until you delete them)
 <data>/history/hashdb_X.sqlite3/                        16 empty placeholder directories (see below)
 ```
@@ -34,12 +34,22 @@ list of (group ID, article number) pairs as varints (number 0 = unknown). The **
 random bytes chosen at the migration or the first start, kept in `VERSION`; it stops peers from
 forging message-ids that collide with ones the server has not seen yet. Two different message-ids
 share a key with a tiny chance (about 4% that it happens once at all among 1.2 billion ids); they
-then share one location list (documented in the plan; ARTICLE by message-id still checks the exact
-message-id).
+then share one location list: each id is reported as present wherever the other one is stored
+(ARTICLE by message-id still checks the exact message-id in the group DB), and a removal of one
+id's location (expiry with `-trim-history`, `-trim`) also drops the other id's location in that
+same group, so the other id can be accepted again there. The migration logs every shared key it
+finds.
 
 **Back up `VERSION` with the hist3 files.** Without it the index is unusable (the keys cannot be
 computed); a copy of the index (e.g. to a test VM) must carry its `VERSION`. A lost salt can only
-be replaced by a new one: `-v3-rebuild -new-salt` (below).
+be replaced by a new one: `-v3-rebuild -new-salt` or a build from the group DBs (below), which
+loses every remembered reject and every expired-not-trimmed "seen" entry.
+
+**Open and job lock:** a service opens an existing v3 index under a shared lock on
+`history.init.lock` (several services start together without waiting for each other);
+`-v3-rebuild` holds it exclusively for its whole run, so a service that starts meanwhile refuses
+with "a history job is running" instead of opening files that are about to be replaced. Start it
+again when the job is done.
 
 ## v2 layout (before the migration)
 
@@ -75,7 +85,26 @@ default 100000), `-batch-size N` (article_num range per query, default 10000), `
 of `-convert-pagesize`, a power of two 4096-65536; a v3 index always has 16 KiB pages),
 `-tmp DIR` (scratch directory for spill files, outside the history dataset; created when
 missing, refused inside the history directory), `-mem SIZE` (sort memory budget, default `1G`;
-e.g. `512M`), `-history-init` (default mode only, see below).
+e.g. `512M`), `-history-init` (default mode only, see below), `-force` (`-trim` on a v3 index:
+remove the locations of group IDs missing from the main DB, see below).
+
+**Main DB:** every mode that reads the group catalog opens `<data>/cfg/pugleaf.sq3` the way the
+services do, so it applies the main DB's pending schema migrations: run the tool from the same
+release as the services (and keep the usual backup of the main DB before an upgrade).
+
+**Scratch directory (`-tmp`):** each job kind uses one work directory in `-tmp`
+(`pugleaf-v3-migrate/`, `pugleaf-v3-rebuild/`, `pugleaf-v3-trim/`) and holds a lock
+(`<name>.lock` beside it) for its whole run, so a second job of the same kind with the same
+`-tmp` (for another data directory) refuses instead of sharing it. The work directory of a
+migration or rebuild records its history directory: a job on another history directory neither
+reads nor removes it (an interrupted run can still continue from it); give that job another
+`-tmp`, or remove the directory by hand when the interrupted run is abandoned.
+
+**Open file limit:** the spill phases write 4096 (migration, rebuild) or 256 (`-trim`,
+`-validate-only`, and the migration's fallback) files. The tool raises its soft `RLIMIT_NOFILE`
+to the hard limit; when that is still too low for all of them it keeps as many open at once as
+the limit leaves room for (slower), and when it leaves almost none it refuses before writing
+anything, naming the hard limit needed (`ulimit -Hn`, `LimitNOFILE=` in a systemd unit).
 
 **Empty history directory:** the default mode opens the index like the services do: in an empty
 history directory it creates a new v3 index only when no group DB holds articles. Group DBs with
@@ -150,8 +179,12 @@ message-ids, so both modes work on key sets and never decide by article number a
 Group handling (as v2): a group of the main DB whose group DB file is missing or unreadable is
 skipped and its locations are kept (reported); a group DB scan that fails midway aborts that
 group, its locations are kept and the run exits 1; the locations of a group ID that is not in the
-main DB are removed. `-trim` removes a location only when its key is absent from a fully read
-group DB (key-level removes through the history writer). Locations of articles the group DB
+main DB are removed. Because a wrong or older main DB (`-data` of another instance, a restored
+backup) looks the same as deleted groups, v3 `-trim` refuses after the index pass, before any
+removal, when **any** group ID of the index is missing from the main DB, and prints how many and
+which; run it again with `-force` when those groups were deleted on purpose (one forced run
+removes their locations, later runs pass again). `-trim` removes a location only when its key is
+absent from a fully read group DB (key-level removes through the history writer). Locations of articles the group DB
 still holds are kept, also with number 0 or another number (a top-up fixes the numbers).
 Remembered rejects are left to the reject prune of the running services.
 
@@ -160,12 +193,17 @@ in the index without this group (or only as a reject), locations without number 
 number, stale locations and locations of gone groups; with `-verbose` the first 100 findings
 are logged by key. It reads the group DBs of groups without any location too.
 
+**v3 `-trim` is offline:** stop every go-pugleaf process first (services, importers, fetchers,
+cron jobs). Like the migration it refuses while another process holds a history, group DB or main
+DB file (Linux `/proc`), at the start and again after the index pass, before the first removal is
+queued. `-validate-only` writes nothing and may run beside the services.
+
 **Caveat (importer restore race):** an importer can store a message-id again (a restore, a
 re-import after renumbering) without consulting the history. If that happens in a group after
 `-trim` read its group DB and before the removal is committed, the location the importer relies on
 is removed (expire-news `-trim-history` closes this window with a group transaction; a full sweep
-cannot hold one per group for that long). Run `-trim` with the importers and fetchers stopped;
-a top-up re-adds such locations.
+cannot hold one per group for that long). The holder checks keep such processes out where
+`/proc` is available; a top-up re-adds such locations.
 
 **v2**: `-trim` is a slow full sweep where every row triggers lookups in the group databases. Run
 it while no fetcher / nntp-server is importing articles, otherwise a just-imported article whose
@@ -178,10 +216,16 @@ group DB write is still queued can be trimmed (a rebuild fixes that).
 #    (expire-news, post-queue, ...) and importers, also importers running with -history=false
 #    (they write group DBs)
 # 2. install binaries with v3 support (all tools: an old binary cannot read v3)
-# 3. migrate
+# 3. migrate, as the user the services run as (e.g. sudo -u pugleaf ...)
 history-rebuild -data /path/to/data -v3-migrate -tmp /scratch/pugleaf-tmp [-mem 1G]
-# 4. start the services again
+# 4. back up the history directory with VERSION, then start the services again
 ```
+
+- **Run it as the services' user.** The new files belong to the user that runs the tool (it warns
+  when the history directory belongs to another one). `VERSION` is written with mode 0600: a
+  service running as another user cannot read it and refuses to start; hist3 files owned by
+  another user (mode 0644) open read-only for the services, and then every history write fails.
+  Fix a wrong owner with `chown` before starting the services.
 
 - `-tmp DIR` (required): spill files, about 32 bytes per v2 location and per group DB row
   (~77 GB for 2.4 billion records), plus SQLite's temp files of the index builds. It must not be
@@ -189,6 +233,14 @@ history-rebuild -data /path/to/data -v3-migrate -tmp /scratch/pugleaf-tmp [-mem 
   over it is split further.
 - The history filesystem needs room for the new files (about 22 bytes per message-id: ~25 GB for
   1.15 billion ids) while the v2 files stay. The tool checks both and refuses with the numbers.
+- **Plan headroom for growth after the switch.** The migration appends the rows in key order,
+  which fills the SQLite pages completely (about 19.7 bytes per message-id measured). The first
+  new message-ids after the switch land in random places and split those full pages: the index
+  grows once by about 12-21% and then settles at about 21.5 bytes per message-id (measured at 40
+  million ids), e.g. from ~25 GB to ~30 GB at 1.2 billion ids, before it grows with the new
+  articles. The free-space check before the migration (24 bytes per key) covers the migrated
+  files only, not this growth: keep that much more free on the history filesystem. SQLite has no
+  fill factor to leave room in the pages; a later `-v3-rebuild` packs the files full again.
 - The tool refuses while any other process holds a history, group DB or main DB file (Linux
   `/proc`), checks again before publishing, and refuses when the sources changed meanwhile.
 - `MANIFEST` (kind=migrate, with the salt) is written first; the services refuse to open the
@@ -226,8 +278,9 @@ history-rebuild -data /path/to/data -v3-rebuild -tmp /scratch/pugleaf-tmp [-mem 
 ```
 
 - Offline, like the migration and with its machinery: `MANIFEST` kind=rebuild beside `VERSION`
-  (the history backend refuses to open the index while it exists, so no service, cron job or
-  importer starts meanwhile), the `/proc` holder checks for processes that were already running
+  and the exclusive `history.init.lock` for the whole run (the history backend refuses to open
+  the index while either is there, so no service, cron job or importer starts meanwhile), the
+  `/proc` holder checks for processes that were already running
   (at the start, after `MANIFEST` and before the publish), the free-space checks, spill files in
   `-tmp`, `hist3_X.sqlite3.new` files with done markers, and a re-run that continues an
   interrupted rebuild (same `-data`, `-tmp` and `-new-salt` setting).
