@@ -1,0 +1,266 @@
+package database
+
+import (
+	"reflect"
+	"strings"
+	"testing"
+)
+
+// thr_lazy_test.go covers the lazy threader (thread_lazy.go, plan lazy-threader): articles a
+// -no-threading intake stored are threaded later in chunks (recover-db -thread-pending,
+// ThreadPendingGroup), and the batch writer with DBConfig.LazyThreadChunk threads the backlog
+// instead of each batch. Both must leave the same threads rows, thread_cache rows and
+// reply_count as inline threading of the same input. Stored rows only, no wall-clock asserts.
+
+// thrLazyIDs are the message-ids of the fixture, shared by the databases a test compares.
+type thrLazyIDs struct {
+	root, r1, r2, r3, sib, foreign, orphan, toOrphan, trimmed, self, root2 string
+}
+
+func newThrLazyIDs() thrLazyIDs {
+	return thrLazyIDs{
+		root: thrIntakeMsgID("root"), r1: thrIntakeMsgID("r1"), r2: thrIntakeMsgID("r2"),
+		r3: thrIntakeMsgID("r3"), sib: thrIntakeMsgID("sib"), foreign: thrIntakeMsgID("foreign"),
+		orphan: thrIntakeMsgID("orphan"), toOrphan: thrIntakeMsgID("to-orphan"),
+		trimmed: thrIntakeMsgID("trimmed"), self: thrIntakeMsgID("self"), root2: thrIntakeMsgID("root2"),
+	}
+}
+
+// stored lists every message-id that is stored in the group (foreign never arrives).
+func (ids thrLazyIDs) stored() []string {
+	return []string{ids.root, ids.r1, ids.r2, ids.r3, ids.sib, ids.orphan, ids.toOrphan, ids.trimmed, ids.self, ids.root2}
+}
+
+// thrLazyIntake stores the fixture of TestThrIntakeRebuildParity in group of db, in three
+// batches through the real batch writer (processNewsgroupBatch), so the articles are numbered
+// 1-10 in every database.
+func thrLazyIntake(t *testing.T, db *Database, group string, ids thrLazyIDs) {
+	t.Helper()
+	task := db.Batch.GetOrCreateTasksMapKey(group)
+	thrIntakeRun(t, db, task,
+		thrIntakeArticle(ids.root, 1, nil, task),
+		thrIntakeArticle(ids.r1, 2, []string{ids.root}, task),
+		thrIntakeArticle(ids.sib, 3, []string{ids.root}, task),
+		thrIntakeArticle(ids.r2, 4, []string{ids.root, ids.r1}, task),
+	)
+	thrIntakeRun(t, db, task,
+		thrIntakeArticle(ids.r3, 5, []string{ids.root, ids.r1, ids.r2}, task),
+		thrIntakeArticle(ids.orphan, 6, []string{ids.foreign}, task),
+		thrIntakeArticle(ids.toOrphan, 7, []string{ids.foreign, ids.orphan}, task),
+		thrIntakeArticle(ids.root2, 8, nil, task),
+	)
+	thrIntakeRun(t, db, task,
+		thrIntakeArticle(ids.trimmed, 9, []string{ids.root, ids.r3}, task),
+		thrIntakeArticle(ids.self, 10, []string{ids.root2, ids.self}, task),
+	)
+}
+
+// thrLazyState is what threading leaves in a group: threads rows, thread_cache rows (children
+// in their stored order too) and reply_count per message-id.
+type thrLazyState struct {
+	rows   []thrRow
+	cache  map[int64]thrCacheRow
+	counts map[string]int
+}
+
+func thrLazySnapshot(t *testing.T, db *Database, group string, ids thrLazyIDs) thrLazyState {
+	t.Helper()
+	counts := make(map[string]int)
+	for _, id := range ids.stored() {
+		counts[id] = thrIntakeReplyCount(t, db, group, id)
+	}
+	return thrLazyState{rows: thrIntakeThreads(t, db, group), cache: thrIntakeCache(t, db, group), counts: counts}
+}
+
+func thrLazyWantSame(t *testing.T, what string, want, got thrLazyState) {
+	t.Helper()
+	if !reflect.DeepEqual(want.rows, got.rows) {
+		t.Errorf("%s: threads rows differ from inline threading:\ninline: %v\n%s: %v", what, want.rows, what, got.rows)
+	}
+	if !reflect.DeepEqual(want.cache, got.cache) {
+		t.Errorf("%s: thread_cache differs from inline threading:\ninline: %+v\n%s: %+v", what, want.cache, what, got.cache)
+	}
+	if !reflect.DeepEqual(want.counts, got.counts) {
+		t.Errorf("%s: reply_count differs from inline threading:\ninline: %v\n%s: %v", what, want.counts, what, got.counts)
+	}
+}
+
+// thrLazyInline is the reference: the fixture threaded inline by the batch writer.
+func thrLazyInline(t *testing.T, ids thrLazyIDs) thrLazyState {
+	t.Helper()
+	db := fuBatchIsolatedDB(t)
+	group := w0Name("thrlazy.inline")
+	thrLazyIntake(t, db, group, ids)
+	state := thrLazySnapshot(t, db, group, ids)
+	if len(state.rows) != len(ids.stored()) {
+		t.Fatalf("inline threading wrote %d threads rows, want %d: %v", len(state.rows), len(ids.stored()), state.rows)
+	}
+	return state
+}
+
+// thrLazyUnthreaded stores the fixture with DisableThreading (fetcher/importer -no-threading)
+// and checks that nothing was threaded.
+func thrLazyUnthreaded(t *testing.T, ids thrLazyIDs) (*Database, string) {
+	t.Helper()
+	db := fuBatchIsolatedDB(t)
+	group := w0Name("thrlazy.pending")
+	db.dbconfig.DisableThreading = true
+	thrLazyIntake(t, db, group, ids)
+	db.dbconfig.DisableThreading = false
+	if rows := thrIntakeThreads(t, db, group); len(rows) != 0 {
+		t.Fatalf("-no-threading intake wrote threads rows: %v", rows)
+	}
+	return db, group
+}
+
+// TestThrLazyThreadPendingMatchesInline: recover-db -thread-pending (ThreadPendingGroup) on a
+// group a -no-threading intake filled threads it in chunks to exactly the state inline
+// threading leaves, and a second run finds nothing left to do.
+func TestThrLazyThreadPendingMatchesInline(t *testing.T) {
+	ids := newThrLazyIDs()
+	want := thrLazyInline(t, ids)
+	db, group := thrLazyUnthreaded(t, ids)
+
+	threaded, missing, err := db.ThreadPendingGroup(group, 4) // chunks 1-4, 5-8, 9-10
+	if err != nil || missing {
+		t.Fatalf("ThreadPendingGroup: threaded %d, missing %v, err %v", threaded, missing, err)
+	}
+	if threaded != int64(len(ids.stored())) {
+		t.Errorf("ThreadPendingGroup threaded %d articles, want %d", threaded, len(ids.stored()))
+	}
+	thrLazyWantSame(t, "-thread-pending", want, thrLazySnapshot(t, db, group, ids))
+
+	again, _, err := db.ThreadPendingGroup(group, 4)
+	if err != nil || again != 0 {
+		t.Errorf("second ThreadPendingGroup: threaded %d, err %v; want 0 and nil (threaded articles are never touched again)", again, err)
+	}
+	thrLazyWantSame(t, "-thread-pending twice", want, thrLazySnapshot(t, db, group, ids))
+}
+
+// TestThrLazyThreadPendingResumes: a run that stopped after its first chunk resumes at the
+// first article without a threads row, with no stored mark, and ends in the inline state.
+func TestThrLazyThreadPendingResumes(t *testing.T) {
+	ids := newThrLazyIDs()
+	want := thrLazyInline(t, ids)
+	db, group := thrLazyUnthreaded(t, ids)
+
+	groupDB, err := db.GetGroupDB(group)
+	if err != nil {
+		t.Fatalf("GetGroupDB: %v", err)
+	}
+	n, err := db.threadPendingChunk(groupDB, 1, 3) // the run stops after this chunk
+	groupDB.Return()
+	if err != nil || n != 3 {
+		t.Fatalf("first chunk: threaded %d, err %v; want 3", n, err)
+	}
+	if rows := thrIntakeThreads(t, db, group); len(rows) != 3 {
+		t.Fatalf("after the first chunk: %d threads rows, want 3: %v", len(rows), rows)
+	}
+
+	rest, _, err := db.ThreadPendingGroup(group, 4)
+	if err != nil || rest != int64(len(ids.stored())-3) {
+		t.Fatalf("resumed run: threaded %d, err %v; want %d", rest, err, len(ids.stored())-3)
+	}
+	thrLazyWantSame(t, "resumed -thread-pending", want, thrLazySnapshot(t, db, group, ids))
+}
+
+// TestThrLazyChunkIsOneTransaction: when a write of a chunk fails, nothing of the chunk is
+// left behind (no threads row without its cache row or reply count), and the next run threads
+// the whole chunk.
+func TestThrLazyChunkIsOneTransaction(t *testing.T) {
+	ids := newThrLazyIDs()
+	want := thrLazyInline(t, ids)
+	db, group := thrLazyUnthreaded(t, ids)
+
+	groupDB, err := db.GetGroupDB(group)
+	if err != nil {
+		t.Fatalf("GetGroupDB: %v", err)
+	}
+	// The thread_cache UPDATE is the chunk's last-but-one write (after the threads rows and
+	// the new roots' cache rows), so a failure there must roll those back too.
+	if _, err := RetryableExec(groupDB.DB,
+		"CREATE TRIGGER thr_lazy_block BEFORE UPDATE ON thread_cache BEGIN SELECT RAISE(ABORT, 'thr-lazy: thread_cache update blocked'); END"); err != nil {
+		groupDB.Return()
+		t.Fatalf("create trigger: %v", err)
+	}
+	groupDB.Return()
+
+	threaded, _, err := db.ThreadPendingGroup(group, 100)
+	if err == nil || !strings.Contains(err.Error(), "thread_cache update blocked") {
+		t.Fatalf("ThreadPendingGroup with a blocked thread_cache update: threaded %d, err %v; want the injected abort", threaded, err)
+	}
+	if rows := thrIntakeThreads(t, db, group); len(rows) != 0 {
+		t.Errorf("failed chunk left %d threads rows: %v", len(rows), rows)
+	}
+	if cache := thrIntakeCache(t, db, group); len(cache) != 0 {
+		t.Errorf("failed chunk left %d thread_cache rows: %v", len(cache), cache)
+	}
+	if got := thrIntakeReplyCount(t, db, group, ids.root); got != 0 {
+		t.Errorf("failed chunk left reply_count %d on the root", got)
+	}
+
+	groupDB, err = db.GetGroupDB(group)
+	if err != nil {
+		t.Fatalf("GetGroupDB: %v", err)
+	}
+	_, err = RetryableExec(groupDB.DB, "DROP TRIGGER thr_lazy_block")
+	groupDB.Return()
+	if err != nil {
+		t.Fatalf("drop trigger: %v", err)
+	}
+	if _, _, err := db.ThreadPendingGroup(group, 100); err != nil {
+		t.Fatalf("ThreadPendingGroup after dropping the trigger: %v", err)
+	}
+	thrLazyWantSame(t, "-thread-pending after a failed chunk", want, thrLazySnapshot(t, db, group, ids))
+}
+
+// TestThrLazyBatchWriterMode: with DBConfig.LazyThreadChunk the batch writer threads the
+// group's backlog instead of each batch (here: every batch drains the queue, so the backlog is
+// threaded after each one) and ends in the inline state.
+func TestThrLazyBatchWriterMode(t *testing.T) {
+	ids := newThrLazyIDs()
+	want := thrLazyInline(t, ids)
+
+	db := fuBatchIsolatedDB(t)
+	db.dbconfig.LazyThreadChunk = 3
+	group := w0Name("thrlazy.batch")
+	thrLazyIntake(t, db, group, ids)
+	thrLazyWantSame(t, "lazy batch writer", want, thrLazySnapshot(t, db, group, ids))
+}
+
+// TestThrLazyBatchWriterWaitsForChunk: while the group's queue is not empty, the lazy batch
+// writer leaves a backlog smaller than a chunk alone and threads it once it reaches a chunk.
+func TestThrLazyBatchWriterWaitsForChunk(t *testing.T) {
+	ids := newThrLazyIDs()
+	db, group := thrLazyUnthreaded(t, ids) // articles 1-10, none threaded
+	db.dbconfig.LazyThreadChunk = 11
+
+	groupDB, err := db.GetGroupDB(group)
+	if err != nil {
+		t.Fatalf("GetGroupDB: %v", err)
+	}
+	defer groupDB.Return()
+	db.Batch.lazyThreadBatch(groupDB, 10, false)
+	if rows := thrIntakeThreads(t, db, group); len(rows) != 0 {
+		t.Fatalf("backlog of 10 < chunk 11 with a non-empty queue: %d threads rows written, want none", len(rows))
+	}
+	db.dbconfig.LazyThreadChunk = 10
+	db.Batch.lazyThreadBatch(groupDB, 10, false)
+	if rows := thrIntakeThreads(t, db, group); len(rows) != len(ids.stored()) {
+		t.Fatalf("backlog reached a chunk: %d threads rows, want %d", len(rows), len(ids.stored()))
+	}
+}
+
+// TestThrLazyThreadPendingSkipsMissingGroup: a newsgroup without a database file is reported
+// missing and not created.
+func TestThrLazyThreadPendingSkipsMissingGroup(t *testing.T) {
+	db := fuBatchIsolatedDB(t)
+	group := w0Name("thrlazy.missing")
+	threaded, missing, err := db.ThreadPendingGroup(group, 0)
+	if err != nil || !missing || threaded != 0 {
+		t.Fatalf("ThreadPendingGroup on a group without a database: threaded %d, missing %v, err %v", threaded, missing, err)
+	}
+	if db.groupDBFileExists(group) {
+		t.Errorf("ThreadPendingGroup created the database of '%s'", group)
+	}
+}
