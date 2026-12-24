@@ -13,13 +13,17 @@ by article number and would mark other articles after the swap.
 ## Merging case-variant newsgroups (`-merge-case-variants`)
 
 ```bash
-recover-db -data DIR -merge-case-variants [-group 'net.*']          # list only
+recover-db -data DIR -merge-case-variants [-group 'net.*']          # dry run: list only
 recover-db -data DIR -merge-case-variants -force [-group 'net.*']   # merge
 ```
 
 Every name that exists in more than one spelling (`net.general`, `NET.general`, `Net.General`)
 is merged into its lowercase spelling, which is created when missing. Names with one spelling
 (`digitalmars.D`) are not touched. `-group` is `$all`, `prefix*` or one name, compared lowercased.
+
+The dry run changes nothing. Per name it prints the target with its article count (from
+`newsgroups.message_count`) or `(created)`, then every other spelling with its count and active
+flag, and at the end the totals: variants, their articles, targets to create.
 
 Per variant, over `ATTACH` in batches of 5000 articles: target rows without a body get the
 variant's complete row (same message-id, number kept), then the articles the target lacks are
