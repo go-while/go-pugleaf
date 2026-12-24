@@ -291,6 +291,15 @@ func (pool *Pool) XHdrFetchRangeStats(group string, start, end int64, xhdrChan c
 	return pool.readXHdrRange(group, "message-id", start, end, xhdrChan, shutdownChan, true, stats)
 }
 
+// XHdrListRange is XHdrFetchRangeStats for any header field (e.g. "Date", for the fetcher's
+// start-by-date search): the same complete-range rules (423 = no article there, capped replies
+// continued or XHdrContinuationLimit, records outside a request dropped and counted in stats,
+// the GROUP check after an empty end). The caller must read xhdrChan concurrently; it is
+// closed on every return.
+func (pool *Pool) XHdrListRange(group, header string, start, end int64, xhdrChan chan<- HeaderLine, shutdownChan <-chan struct{}, stats *XHdrRangeStats) error {
+	return pool.readXHdrRange(group, header, start, end, xhdrChan, shutdownChan, true, stats)
+}
+
 func (pool *Pool) readXHdrRange(group, header string, start, end int64, xhdrChan chan<- HeaderLine, shutdownChan <-chan struct{}, fetchRange bool, stats *XHdrRangeStats) error {
 	client, err := pool.getForGroup(group) // one with the group selected if one is idle
 	if err != nil {
