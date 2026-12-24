@@ -19,8 +19,9 @@ import (
 	"github.com/go-while/go-pugleaf/internal/processor"
 )
 
-// dateStartChunk is how many article numbers findDateStart lists per XHDR Date call (each call
-// is read to its end; the provider gets one request per 1000 numbers). A variable for tests.
+// dateStartChunk is how many article numbers findDateStart lists at most per XHDR Date call
+// (each call is read to its end; the provider gets one request per 1000 numbers), and how far
+// it reads on after the first start it found. A variable for tests.
 var dateStartChunk int64 = 10000
 
 // findDateStart returns the lowest article number in first..last whose Date is on or after
@@ -28,19 +29,22 @@ var dateStartChunk int64 = 10000
 // below it was listed completely). When a chunk drops a reply line (malformed, or outside its
 // request) the start is that chunk's first number, or the number of a record dropped below it
 // (a record an earlier chunk's reply missed): the line may stand for any article there.
-// Without such an article it returns last (everything is before target). Any XHDR failure
-// ends the search with the error, so the caller writes no progress. A chunk is at most
-// processor.MaxBatchSize numbers (-max-batch), as the download's listing: a provider that
+// Once a start is found the search reads dateStartChunk numbers more and takes the lowest
+// start of all: a later reply may name a record that an earlier one left out. Without any
+// start it returns last (everything is before target). Any XHDR failure ends the search with
+// the error, so the caller writes no progress. A chunk is at most width numbers (the
+// download's range size: -max-batch or a smaller -fetch-articles-per-group): a provider that
 // serves only part of a wider request (and 423 to the rest when it is empty) would otherwise
 // make numbers look empty that it never listed.
-func findDateStart(pool *nntp.Pool, group string, target time.Time, first, last int64, stop <-chan struct{}) (int64, error) {
+func findDateStart(pool *nntp.Pool, group string, target time.Time, first, last, width int64, stop <-chan struct{}) (int64, error) {
 	if first < 1 {
 		first = 1
 	}
 	chunk := dateStartChunk
-	if processor.MaxBatchSize > 0 && processor.MaxBatchSize < chunk {
-		chunk = processor.MaxBatchSize
+	if width > 0 && width < chunk {
+		chunk = width
 	}
+	var found, readTo int64 // the lowest start so far (0: none) and how far to read before taking it
 	for from := first; from <= last; {
 		if common.WantShutdown() {
 			return 0, fmt.Errorf("date start '%s': shutdown", group)
@@ -77,19 +81,28 @@ func findDateStart(pool *nntp.Pool, group string, target time.Time, first, last 
 			if m := stats.OutsideMin; m > 0 && m < start {
 				start = max(m, first) // a record named in a later reply: the earlier listing missed it
 			}
-			log.Printf("[FETCHER]: '%s': date start: XHDR Date %d-%d dropped %d reply lines, starting at %d", group, from, to, stats.Dropped, start)
-			return start, nil
-		}
-		if hit > 0 {
-			return hit, nil
+			log.Printf("[FETCHER]: '%s': date start: XHDR Date %d-%d dropped %d reply lines, start at most %d", group, from, to, stats.Dropped, start)
+			hit = start // from or below: lower than any hit of this chunk
 		}
 		if covered < from {
 			return 0, fmt.Errorf("date start '%s': XHDR Date %d-%d covered nothing", group, from, to)
 		}
-		if covered >= last {
+		if hit > 0 && (found == 0 || hit < found) {
+			if found == 0 {
+				readTo = last
+				if last-covered > dateStartChunk { // no overflow
+					readTo = covered + dateStartChunk
+				}
+			}
+			found = hit
+		}
+		if covered >= last || (found > 0 && covered >= readTo) {
 			break
 		}
 		from = covered + 1
+	}
+	if found > 0 {
+		return found, nil
 	}
 	return last, nil
 }
@@ -114,7 +127,7 @@ func downloadFromDate(proc *processor.Processor, progressDB *database.ProgressDB
 	if gi.FetchStart > 0 && gi.FetchEnd >= gi.FetchStart && gi.FetchEnd-gi.FetchStart+1 < rangeSize {
 		rangeSize = gi.FetchEnd - gi.FetchStart + 1
 	}
-	start, err := findDateStart(proc.Pool, gi.Name, startDate.AddDate(0, 0, -2), gi.First, gi.Last, common.ShutdownChan)
+	start, err := findDateStart(proc.Pool, gi.Name, startDate.AddDate(0, 0, -2), gi.First, gi.Last, rangeSize, common.ShutdownChan)
 	if err != nil {
 		return fmt.Errorf("failed to find start article for date %s: %w", startDate.Format("2006-01-02"), err)
 	}

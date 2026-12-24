@@ -7,6 +7,7 @@ package main
 // duration.
 
 import (
+	"fmt"
 	"strconv"
 	"strings"
 	"testing"
@@ -82,9 +83,16 @@ func dsfDateLines(srv *fakeserver.Server) int {
 	return n
 }
 
+// dsfFind runs findDateStart with the width of a -max-batch range.
 func dsfFind(t *testing.T, pool *nntp.Pool, first, last int64, target time.Time) int64 {
 	t.Helper()
-	got, err := findDateStart(pool, dsfGroup, target, first, last, nil)
+	return dsfFindW(t, pool, first, last, processor.MaxBatchSize, target)
+}
+
+// dsfFindW runs findDateStart with the given width (the download's range size).
+func dsfFindW(t *testing.T, pool *nntp.Pool, first, last, width int64, target time.Time) int64 {
+	t.Helper()
+	got, err := findDateStart(pool, dsfGroup, target, first, last, width, nil)
 	if err != nil {
 		t.Fatalf("findDateStart: %v", err)
 	}
@@ -192,20 +200,21 @@ func TestFindDateStartGap(t *testing.T) {
 	}
 }
 
-// The search goes on over chunks and stops after the chunk with the start.
+// The search goes on over chunks and stops dateStartChunk numbers after the chunk with the
+// start.
 func TestFindDateStartChunks(t *testing.T) {
 	dsfChunk(t, 1000)
-	pool, srv := dsfServe(t, dsfRange(1, 3500), func(n int64) time.Time {
+	pool, srv := dsfServe(t, dsfRange(1, 6000), func(n int64) time.Time {
 		if n >= 2600 {
 			return dsfRecent
 		}
 		return dsfOld
 	}, fakeserver.StoreOptions{})
-	if got := dsfFind(t, pool, 1, 3500, dsfTarget); got != 2600 {
+	if got := dsfFind(t, pool, 1, 6000, dsfTarget); got != 2600 {
 		t.Errorf("start %d, want 2600", got)
 	}
-	if got := dsfDateLines(srv); got != 3 {
-		t.Errorf("%d XHDR Date commands, want 3 (1-1000, 1001-2000, 2001-3000)", got)
+	if got := dsfDateLines(srv); got != 4 {
+		t.Errorf("%d XHDR Date commands, want 4 (1-1000, 1001-2000, 2001-3000, and 3001-4000 after the start)", got)
 	}
 }
 
@@ -220,16 +229,16 @@ func TestFindDateStartNoneAfter(t *testing.T) {
 // A provider without XHDR: an error, no start (the caller writes no progress).
 func TestFindDateStartXhdrUnsupported(t *testing.T) {
 	pool, _ := dsfServe(t, dsfRange(1, 40), func(n int64) time.Time { return dsfRecent }, fakeserver.StoreOptions{NoXhdr: true})
-	if got, err := findDateStart(pool, dsfGroup, dsfTarget, 1, 40, nil); err == nil {
+	if got, err := findDateStart(pool, dsfGroup, dsfTarget, 1, 40, 1000, nil); err == nil {
 		t.Fatalf("findDateStart without XHDR: start %d and no error, want an error", got)
 	}
 }
 
-// dsfCapHandler serves dsfGroup with articles 1-100 (old), none at 101-200 and 201-300
-// (recent) like a provider that answers only the first capSpan numbers of an XHDR request
-// (423 when that part is empty) without saying so (review r1 finding 1).
-func dsfCapHandler(capSpan int64) func(c *fakeserver.Conn) {
-	exists := func(n int64) bool { return (n >= 1 && n <= 100) || (n >= 201 && n <= 300) }
+// dsfCapHandler serves dsfGroup with articles 1-oldTo (old), none up to recentFrom-1 and
+// recentFrom-last (recent) like a provider that answers only the first capSpan numbers of an
+// XHDR request (423 when that part is empty) without saying so (review r1 finding 1).
+func dsfCapHandler(capSpan, oldTo, recentFrom, last int64) func(c *fakeserver.Conn) {
+	exists := func(n int64) bool { return (n >= 1 && n <= oldTo) || (n >= recentFrom && n <= last) }
 	return func(c *fakeserver.Conn) {
 		for {
 			line, err := c.ReadLine()
@@ -254,7 +263,7 @@ func dsfCapHandler(capSpan int64) func(c *fakeserver.Conn) {
 					_ = c.WriteLines("411 no such newsgroup")
 					continue
 				}
-				_ = c.WriteLines("211 200 1 300 " + dsfGroup)
+				_ = c.WriteLines(fmt.Sprintf("211 %d 1 %d %s", oldTo+last-recentFrom+1, last, dsfGroup))
 			case "XHDR":
 				lo, hi, ok := strings.Cut(f[len(f)-1], "-")
 				from, err1 := strconv.ParseInt(lo, 10, 64)
@@ -263,14 +272,14 @@ func dsfCapHandler(capSpan int64) func(c *fakeserver.Conn) {
 					_ = c.WriteLines("501 bad range")
 					continue
 				}
-				to = min(to, from+capSpan-1, 300)
+				to = min(to, from+capSpan-1, last)
 				out := []string{"221 Date header follows"}
 				for n := from; n <= to; n++ {
 					if !exists(n) {
 						continue
 					}
 					d := dsfOld
-					if n > 200 {
+					if n >= recentFrom {
 						d = dsfRecent
 					}
 					out = append(out, strconv.FormatInt(n, 10)+" "+d.Format(fakeserver.DateLayout))
@@ -295,7 +304,27 @@ func TestFindDateStartProviderRangeCap(t *testing.T) {
 	prev := processor.MaxBatchSize
 	processor.MaxBatchSize = 100
 	t.Cleanup(func() { processor.MaxBatchSize = prev })
-	srv := fakeserver.New(t, fakeserver.Options{Deadline: routeE2EWait, Handler: dsfCapHandler(100)})
+	pool := dsfCapPool(t, dsfCapHandler(100, 100, 201, 300))
+	if got := dsfFind(t, pool, 1, 300, dsfTarget); got != 201 {
+		t.Errorf("start %d, want 201 (the first recent article behind the gap)", got)
+	}
+}
+
+// The same provider with -fetch-articles-per-group 100 below -max-batch 1000: the Date
+// requests stay within the download's range size, so 1101-1200 behind the empty 101-1100 is
+// listed (review r2 finding 2; before: XHDR Date 1-1000 got 1-100, 101-1000 and 1001-1200
+// a 423, and the search passed 1101-1199 as empty).
+func TestFindDateStartWidthFromRange(t *testing.T) {
+	pool := dsfCapPool(t, dsfCapHandler(100, 100, 1101, 1200))
+	if got := dsfFindW(t, pool, 1, 1200, 100, dsfTarget); got != 1101 {
+		t.Errorf("start %d, want 1101 (the first recent article behind the gap)", got)
+	}
+}
+
+// dsfCapPool starts a fake provider with handler h and returns a pool for it.
+func dsfCapPool(t *testing.T, h func(c *fakeserver.Conn)) *nntp.Pool {
+	t.Helper()
+	srv := fakeserver.New(t, fakeserver.Options{Deadline: routeE2EWait, Handler: h})
 	pool := nntp.NewPool(&nntp.BackendConfig{
 		Host:               srv.Host(),
 		Port:               srv.Port(),
@@ -305,15 +334,35 @@ func TestFindDateStartProviderRangeCap(t *testing.T) {
 		Provider:           &config.Provider{Name: "date-start-cap", Host: srv.Host(), Port: srv.Port()},
 	})
 	t.Cleanup(func() { _ = pool.ClosePool() })
-	if got := dsfFind(t, pool, 1, 300, dsfTarget); got != 201 {
-		t.Errorf("start %d, want 201 (the first recent article behind the gap)", got)
-	}
+	return pool
 }
 
 // A record missing from its own chunk's reply and named in the next chunk's reply (below that
-// request) is dropped there; the start must not pass it (review r1 finding 3).
+// request) is dropped there; the start must not pass it (review r1 finding 3), also when the
+// chunk it is missing from has a start of its own at its end (review r2 finding 1: 1000 is
+// recent too; with the default dateStartChunk and -max-batch 1000).
 func TestFindDateStartRecordInLaterChunk(t *testing.T) {
-	dsfChunk(t, 1000)
+	for _, c := range []struct {
+		name   string
+		chunk  int64
+		recent func(n int64) bool
+	}{
+		{"no-start-in-its-chunk", 1000, func(n int64) bool { return false }},
+		{"start-at-chunk-end", 0, func(n int64) bool { return n == 1000 }},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			if c.chunk > 0 {
+				dsfChunk(t, c.chunk)
+			}
+			dsfRecordInLaterChunk(t, c.recent)
+		})
+	}
+}
+
+// dsfRecordInLaterChunk serves 1-3000, old unless recent(n), with 999 (recent) left out of the
+// reply to 1-1000 and named in the reply to 1001-2000; the start must be at most 999.
+func dsfRecordInLaterChunk(t *testing.T, recent func(n int64) bool) {
+	t.Helper()
 	so := fakeserver.StoreOptions{HdrLines: func(conn int, group, field string, lines []string) []string {
 		var out []string
 		for _, l := range lines {
@@ -330,7 +379,12 @@ func TestFindDateStartRecordInLaterChunk(t *testing.T) {
 		}
 		return out
 	}}
-	pool, _ := dsfServe(t, dsfRange(1, 3000), func(n int64) time.Time { return dsfOld }, so)
+	pool, _ := dsfServe(t, dsfRange(1, 3000), func(n int64) time.Time {
+		if recent(n) {
+			return dsfRecent
+		}
+		return dsfOld
+	}, so)
 	if got := dsfFind(t, pool, 1, 3000, dsfTarget); got > 999 {
 		t.Errorf("start %d, want at most 999 (named in the reply to 1001-2000)", got)
 	}
