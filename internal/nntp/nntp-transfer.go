@@ -352,6 +352,13 @@ func (job *CHTTJob) QuitResponseChan() chan *TTResponse {
 	return nil
 }
 
+// Responded reports whether the job's response was sent (Response sends it once).
+func (job *CHTTJob) Responded() bool {
+	job.Mux.RLock()
+	defer job.Mux.RUnlock()
+	return job.responseSent
+}
+
 // Response sends the response back to a go routine via the ResponseChan
 func (job *CHTTJob) Response(ForceCleanUp bool, Err error) {
 	if job.ResponseChan == nil {

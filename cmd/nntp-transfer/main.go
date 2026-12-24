@@ -2296,6 +2296,9 @@ forever:
 	log.Printf("BootConnWorkers: quit")
 } // end func BootConnWorkers
 
+// errJobRequeued answers a job whose worker exited before sending it; a copy is requeued.
+var errJobRequeued = errors.New("job requeued: its connection ended before it was sent")
+
 // requeueJob puts a copy of job, which the exited transfer worker workerID did not send,
 // into jobRequeue for its newsgroup (processRequeuedJobs sends it again) and unlinks job.
 func requeueJob(workerID int, job *nntp.CHTTJob) {
@@ -2322,15 +2325,14 @@ func requeueJob(workerID int, job *nntp.CHTTJob) {
 	jobRequeue[rqj.Newsgroup] = append(jobRequeue[rqj.Newsgroup], rqj)
 	jobRequeueMutex.Unlock()
 	log.Printf("transfer worker (%d) did requeue job #%d with %d articles for newsgroup '%s'", workerID, rqj.JobID, len(rqj.MessageIDs), *rqj.Newsgroup)
+	// The copy is sent again; job itself ends here with an error (answered once), so its
+	// newsgroup is not checkpointed. job.TTMode is the newsgroup's shared mode, which its
+	// next batches and processRequeuedJobs still use: only the job's own pointer is dropped.
+	if !job.Responded() {
+		job.Response(true, errJobRequeued)
+	}
 	// unlink pointers
 	job.Mux.Lock()
-	select {
-	case job.ResponseChan <- nil:
-	default:
-	}
-	if job.TTMode != nil {
-		job.TTMode.Newsgroup = nil
-	}
 	job.Newsgroup = nil
 	job.TTMode = nil
 	job.MessageIDs = nil
@@ -2356,6 +2358,8 @@ type ReturnSignal struct {
 	jobsReadOK map[*nntp.CHTTJob]uint64
 	jobMap     map[*string]*nntp.CHTTJob
 	jobs       []*nntp.CHTTJob
+	// open holds the jobs CHTTWorker admitted and has not answered yet (failOpenJobs)
+	open map[*nntp.CHTTJob]struct{}
 	// ihaveSend replaces (*nntp.BackendConn).IHave in IHaveWorker. It is nil in
 	// production (BootConnWorkers never sets it); the worker tests use it to drive
 	// the bookkeeping without a peer.
@@ -3087,6 +3091,17 @@ forever:
 				}
 			}
 			job.Mux.Unlock()
+			// remember the job until it is answered (failOpenJobs); answered ones are dropped
+			// here, so the set holds about the jobs in flight
+			if rs.open == nil {
+				rs.open = make(map[*nntp.CHTTJob]struct{})
+			}
+			for j := range rs.open {
+				if j.Responded() {
+					delete(rs.open, j)
+				}
+			}
+			rs.open[job] = struct{}{}
 			// Add job to processing queue
 			rs.jobs = append(rs.jobs, job)
 			// Signal ticker to process this job
@@ -3118,7 +3133,48 @@ wait:
 			lastPrint = time.Now()
 		}
 	}
+	failOpenJobs(rs, readTAKETHISResponsesChan)
 } // end func CHTTWorker
+
+// errConnLost answers a job whose CHECK or TAKETHIS replies were still due when its
+// connection ended: its newsgroup is not checkpointed and the next run offers it again.
+var errConnLost = errors.New("connection ended while the job waited for replies")
+
+// failOpenJobs runs when CHTTWorker's goroutines have returned. A job it admitted that is
+// not answered and not in rs.jobs (BootConnWorkers requeues those) waits for replies that
+// will not come: it is answered with errConnLost, or its newsgroup would wait until
+// shutdown. Then the waits for the TAKETHIS replies still queued are released; their
+// Response(true, nil) is skipped, a job is answered once.
+func failOpenJobs(rs *ReturnSignal, ttReplies chan *nntp.ReadRequest) {
+	rs.Mux.Lock()
+	requeued := make(map[*nntp.CHTTJob]bool, len(rs.jobs))
+	for _, j := range rs.jobs {
+		requeued[j] = true
+	}
+	var lost []*nntp.CHTTJob
+	for j := range rs.open {
+		if !requeued[j] {
+			lost = append(lost, j)
+		}
+	}
+	rs.open = nil
+	rs.Mux.Unlock()
+	for _, j := range lost {
+		if !j.Responded() {
+			j.Response(true, errConnLost)
+		}
+	}
+	for {
+		select {
+		case rr := <-ttReplies:
+			if rr != nil && rr.Job != nil {
+				rr.Job.PendingResponses.Done()
+			}
+		default:
+			return
+		}
+	}
+}
 
 // monitorMemoryStats logs memory statistics periodically
 func monitorMemoryStats() {
