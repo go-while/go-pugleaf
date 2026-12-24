@@ -322,7 +322,11 @@ func TestFindDateStartRecordInLaterChunk(t *testing.T) {
 			}
 		}
 		if len(out) > 0 && strings.HasPrefix(out[0], "1001 ") {
-			out = append(out, "999 "+dsfRecent.Format(fakeserver.DateLayout)) // ... and named in the next one
+			for i, l := range out {
+				if strings.HasPrefix(l, "1500 ") { // ... and named in the next one, in place of 1500 (no more lines than asked for)
+					out[i] = "999 " + dsfRecent.Format(fakeserver.DateLayout)
+				}
+			}
 		}
 		return out
 	}}
