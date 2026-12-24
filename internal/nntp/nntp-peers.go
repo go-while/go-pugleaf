@@ -15,6 +15,7 @@ package nntp
 import (
 	"context"
 	"errors"
+	"hash/maphash"
 	"log"
 	"net"
 	"strings"
@@ -116,8 +117,8 @@ func NewPeerRegistry(store PeerStore) *PeerRegistry {
 	}
 }
 
-// Invalidate drops the cached peer list, so the next match reads the table again. The admin
-// UI calls it after an edit; without it the edit applies within peerListTTL anyway.
+// Invalidate drops the cached peer list, so the next match reads the table again. Nothing
+// calls it yet (the web admin runs in another process); an edit applies within peerListTTL.
 func (r *PeerRegistry) Invalidate() {
 	if r == nil {
 		return
@@ -483,15 +484,61 @@ func (c *ClientConnection) remoteIP() net.IP {
 
 // resolvePeer looks the connection up in the peer registry before the greeting: an enabled
 // peer without a login whose hosts hold this address may feed at once. Peers with a login
-// become peer connections in handleAuthInfo.
-func (c *ClientConnection) resolvePeer() {
+// become peer connections in handleAuthInfo. It returns false when the matched peer already
+// has max_conns_in inbound connections: the caller refuses the connection.
+func (c *ClientConnection) resolvePeer() bool {
 	if c.server == nil || c.peer != nil {
-		return
+		return true
 	}
 	if p := c.server.Peers.MatchIP(c.remoteIP()); p != nil {
+		if !c.takePeerSlot(p) {
+			log.Printf("[NNTP-PEER] %s refused: peer %q is at its inbound connection limit", c.conn.RemoteAddr(), p.Name)
+			return false
+		}
 		c.peer = p
 		log.Printf("[NNTP-PEER] %s may feed as peer %q (matched by address)", c.conn.RemoteAddr(), p.Name)
 	}
+	return true
+}
+
+// takePeerSlot counts this connection as an inbound connection of peer p and reports false
+// when p already has p.MaxConnsIn of them (peers.max_conns_in, 0: unlimited; every
+// established connection counts, address match or peer login). peers.max_conns only limits
+// our outgoing feed. A connection holds at most one slot: one of another peer is given back
+// first. releasePeerSlot gives it back at the end.
+func (c *ClientConnection) takePeerSlot(p *models.Peer) bool {
+	if c.peerSlot != nil && c.peerSlot.ID == p.ID {
+		return true
+	}
+	c.releasePeerSlot()
+	s := c.server
+	s.connsMu.Lock()
+	defer s.connsMu.Unlock()
+	if s.peerConns == nil {
+		s.peerConns = make(map[int64]int)
+	}
+	if p.MaxConnsIn > 0 && s.peerConns[p.ID] >= p.MaxConnsIn {
+		return false
+	}
+	s.peerConns[p.ID]++
+	c.peerSlot = p
+	return true
+}
+
+// releasePeerSlot gives back the slot taken by takePeerSlot, if any.
+func (c *ClientConnection) releasePeerSlot() {
+	if c.peerSlot == nil || c.server == nil {
+		return
+	}
+	s := c.server
+	s.connsMu.Lock()
+	if n := s.peerConns[c.peerSlot.ID]; n > 1 {
+		s.peerConns[c.peerSlot.ID] = n - 1
+	} else {
+		delete(s.peerConns, c.peerSlot.ID)
+	}
+	s.connsMu.Unlock()
+	c.peerSlot = nil
 }
 
 // peerName is the matched peer's name, "" on a connection that is no peer (for log lines).
@@ -513,17 +560,19 @@ func (c *ClientConnection) peerName() string {
 // Only the connection's own goroutine touches connPeerStats, so it needs no lock, and the
 // collector is called without holding any lock of this package.
 
-// peerStatsCheckedMax bounds the set of message-ids a connection CHECKed, so a long
-// streaming session cannot grow it without end. When the set is dropped, the TAKETHIS that
-// follows its CHECK counts as an offer of its own.
-const peerStatsCheckedMax = 4096
+// Match the maximum CHECK window. Keep only keyed fingerprints for
+// statistics so a long ID cannot pin its whole command buffer. No delivery
+// or duplicate decision depends on this best-effort accounting.
+const peerStatsCheckedMax = 1 << 17
+
+var offerSeed = maphash.MakeSeed()
 
 // connPeerStats are the peer statistics of one client connection.
 type connPeerStats struct {
 	ref     peerstats.PeerRef
 	total   peerstats.Counters  // everything counted on this connection, for Closed
 	started time.Time           // when the connection began to count for ref
-	checked map[string]struct{} // ids CHECKed here and not transferred yet
+	checked map[uint64]struct{} // ids CHECKed here and not transferred yet
 }
 
 // peerStatsCollector is the server's collector, peerstats.Nop when there is none.
@@ -659,22 +708,25 @@ func (c *ClientConnection) peerStatsOffer(check bool, messageID string) bool {
 	if messageID == "" {
 		return true
 	}
+	id := maphash.String(offerSeed, messageID)
 	if check {
 		if ps.checked == nil {
-			ps.checked = make(map[string]struct{})
+			ps.checked = make(map[uint64]struct{})
 		}
-		if len(ps.checked) >= peerStatsCheckedMax {
-			// A peer that CHECKs this many ids without transferring them: start over
-			// instead of growing. Only an offer that straddles the reset counts twice.
-			clear(ps.checked)
+		if _, seen := ps.checked[id]; !seen && len(ps.checked) >= peerStatsCheckedMax {
+			// Outside the supported window, lose one match, not every offer.
+			for old := range ps.checked {
+				delete(ps.checked, old)
+				break
+			}
 		}
-		ps.checked[messageID] = struct{}{}
+		ps.checked[id] = struct{}{}
 		return true
 	}
-	if _, ok := ps.checked[messageID]; ok {
+	if _, ok := ps.checked[id]; ok {
 		// The transfer of a CHECKed id: the CHECK counted the offer, and the next CHECK
 		// of the same id starts a new one.
-		delete(ps.checked, messageID)
+		delete(ps.checked, id)
 		return false
 	}
 	return true
@@ -724,18 +776,39 @@ func feedWireSize(head, body []string) int64 {
 // peer should have written is inserted as "<token>.MISMATCH!". Without an identity or without
 // a Path header the head is returned unchanged (RFC 5537 §3.6: no Path is invented). A peer
 // without a path_token never gets here: peerUsable keeps such a row out of the registry, so
-// it cannot feed at all.
+// it cannot feed at all. With the PathCluster setting the prefix is "<cluster>!<identity>!",
+// and a leftmost element equal to the cluster is dropped before the token check: a peer of
+// the same cluster writes "<cluster>!<its host>!", so its host is compared with the token.
 func (c *ClientConnection) feedPath(head []string) []string {
 	identity := c.pathIdentity()
-	if identity == "" || len(common.HeaderValues(head, "Path")) == 0 {
+	old := common.HeaderValue(head, "Path")
+	if identity == "" || old == "" { // leave absent or blank Path for mandatory-header validation
 		return head
 	}
-	old := common.HeaderValue(head, "Path")
-	prefix := identity + "!"
-	if token := c.peerPathToken(); token != "" && !strings.EqualFold(pathLeftmost(old), token) {
-		prefix = identity + "!" + token + ".MISMATCH!"
+	path := feedPathValue(old, c.pathCluster(), identity, c.peerPathToken())
+	return common.ReplaceHeader(head, "Path", path)
+}
+
+// feedPathValue is the Path value feedPath writes for old, received from a peer with Path
+// token token (may be "").
+func feedPathValue(old, cluster, identity, token string) string {
+	if cluster != "" && strings.EqualFold(pathLeftmost(old), cluster) {
+		if _, rest, ok := strings.Cut(old, "!"); ok {
+			old = rest
+		}
 	}
-	return common.ReplaceHeader(head, "Path", prefix+old)
+	if token != "" && !strings.EqualFold(pathLeftmost(old), token) {
+		old = token + ".MISMATCH!" + old
+	}
+	return common.PrependPathIdentity(old, cluster, identity)
+}
+
+// pathCluster is the PathCluster admin setting, "" when it is off or there is no database.
+func (c *ClientConnection) pathCluster() string {
+	if c.server == nil || c.server.DB == nil {
+		return ""
+	}
+	return c.server.DB.PathCluster()
 }
 
 // peerPathToken is the matched peer's Path token, "" on a connection that is no peer.
@@ -819,10 +892,11 @@ func pathKeyword(component string) bool {
 // rememberReject records messageID as permanently refused by this layer, so the peer stops
 // offering it (plan nntp-peering; the history index keeps it for HistoryRejectDays). It is
 // called for the refusals the NNTP layer decides on its own: the Path loop, the peer's
-// in_patterns, an article over MaxArticleBytes, an unparsable article and a Message-ID that
-// does not match the command. Not for the refusals the processor decides (it remembers
-// those itself), not for temporary failures (436/431/400) and not for a duplicate (history
-// already knows the id). messageID is always a valid message-id at the call sites.
+// in_patterns and an article over MaxArticleBytes. Not for an unparsable article or a
+// Message-ID that does not match the command (the id may belong to a good article the peer
+// did not send), not for the refusals the processor decides (it remembers those itself),
+// not for temporary failures (436/431/400) and not for a duplicate (history already knows
+// the id). messageID is always a valid message-id at the call sites.
 func (c *ClientConnection) rememberReject(messageID string) {
 	if c.server == nil || c.server.Processor == nil || messageID == "" {
 		return

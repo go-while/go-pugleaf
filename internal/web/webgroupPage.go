@@ -64,7 +64,7 @@ func (s *WebServer) incrementSpam(c *Context) {
 
 	articleNum, err := strconv.ParseInt(articleNumStr, 10, 64)
 	if err != nil {
-		c.Redirect(http.StatusSeeOther, "/groups/"+group)
+		c.Redirect(http.StatusSeeOther, "/groups/"+url.PathEscape(group))
 		return
 	}
 
@@ -248,7 +248,7 @@ func (s *WebServer) incrementHide(c *Context) {
 
 	articleNum, err := strconv.ParseInt(articleNumStr, 10, 64)
 	if err != nil {
-		c.Redirect(http.StatusSeeOther, "/groups/"+group)
+		c.Redirect(http.StatusSeeOther, "/groups/"+url.PathEscape(group))
 		return
 	}
 

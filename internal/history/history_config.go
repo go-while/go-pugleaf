@@ -53,6 +53,7 @@ type MessageIdItem struct {
 	CachedEntryExpires time.Time    // Exported field for cache entry expiration
 	MessageId          string       // pointer to article.messageid
 	Response           int
+	evicted            bool // set by the sweep under Mux when it drops the entry from the cache
 }
 
 // DatabaseWorkChecker interface allows History to check if database batch system has pending work

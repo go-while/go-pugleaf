@@ -21,6 +21,9 @@ import (
 //
 // This file will handle the groups listing functionality, showing all available newsgroups.
 
+// maxOffsetGroups bounds the OFFSET of /groups: beyond every real group list.
+const maxOffsetGroups = 1_000_000
+
 func (s *WebServer) groupsPage(c *Context) {
 	// Get pagination parameters
 	page := 1
@@ -28,7 +31,8 @@ func (s *WebServer) groupsPage(c *Context) {
 
 	if p := c.Query("page"); p != "" {
 		if parsed, err := strconv.Atoi(p); err == nil && parsed > 0 {
-			page = parsed
+			// no int-wrapping OFFSET: a wrapped page answered page 1 under a new cache key
+			page = clampOffsetPage(parsed, pageSize, maxOffsetGroups)
 		}
 	}
 

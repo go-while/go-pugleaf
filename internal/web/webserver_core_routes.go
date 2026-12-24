@@ -392,7 +392,7 @@ func (s *WebServer) setupRoutes() {
 	s.Router.POST("/login", s.loginSubmit)
 	s.Router.GET("/register", s.registerPage)
 	s.Router.POST("/register", s.registerSubmit)
-	s.Router.GET("/logout", s.logout)
+	s.Router.POST("/logout", s.logout) // POST only: a link or image on another page cannot log out
 	s.Router.GET("/profile", s.profilePage)
 	s.Router.POST("/profile", s.profileUpdate)
 
@@ -463,6 +463,7 @@ func (s *WebServer) setupRoutes() {
 	s.Router.POST("/admin/hierarchies/update", s.adminUpdateHierarchies)
 	s.Router.POST("/admin/hierarchies/restore-descriptions", s.adminRestoreHierarchyDescriptions)
 	s.Router.POST("/admin/settings", s.adminUpdateSettings)
+	s.Router.POST("/admin/settings/copy-xref-mode", s.adminEnableCopyXrefMode)
 	s.Router.POST("/admin/crons/create", s.adminCreateCronJob)
 	s.Router.POST("/admin/crons/update", s.adminUpdateCronJob)
 	s.Router.POST("/admin/crons/toggle", s.adminToggleCronJob)
@@ -515,9 +516,6 @@ func (s *WebServer) setupRoutes() {
 	s.Router.POST(routeSitePostSubmit, s.sitePostSubmit) // Handle form submission
 	s.Router.GET("/sections", s.sectionsPage)
 	s.Router.GET("/sections/{$}", s.sectionsPage)
-
-	// Tree view API routes
-	s.Router.GET("/api/thread-tree", s.requireAPIEnabled(), s.handleThreadTreeAPI)
 
 	// Reader and favorites routes (plan web-redesign); before the fallback mux like every
 	// literal route

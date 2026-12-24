@@ -2,7 +2,7 @@
 
 **A modern NNTP server and web gateway for Usenet/NetNews built in Go**
 
-[![Go Version](https://img.shields.io/badge/Go-1.27.4+-blue.svg)](https://golang.org)
+[![Go Version](https://img.shields.io/badge/Go-1.27.5+-blue.svg)](https://golang.org)
 [![Development Status](https://img.shields.io/badge/Status-Testing-green.svg)](#development-status)
 [![License](https://img.shields.io/badge/License-GPL%20v2-blue.svg)](LICENSE)
 
@@ -18,8 +18,144 @@ go-pugleaf provides a complete newsgroup platform with:
 
 Read [BUGS.md](BUGS.md) first!
 
+### User-space installer for Linux
+
+Run [setup.sh](setup.sh) from the repository with the Linux account that will own the instance.
+It needs Python 3.10 or newer with `sqlite3`, `curl`, and `openssl`. It downloads and verifies
+the latest stable GitHub release for Linux amd64 or arm64 using the published archive digest.
+
+```bash
+./setup.sh
+./setup.sh --check                        # check for a published update
+./setup.sh --status                       # installed version, listeners and log path
+```
+
+The installer uses one installation directory per account at `~/.local/share/go-pugleaf`.
+The guided setup asks for a resolvable NNTP hostname and seeds the ISC catalog and descriptions.
+It saves the deployment profile and shows it in `--status`. Installations created before the
+profile choice use Reader. Upgrades preserve the selected profile.
+
+**Reader** runs web and NNTP. Choose recent news from a Pugleaf node, older news from
+BlueWorldHosting, or configure a provider or peers later in the web admin. For recent news,
+setup suggests two starter groups and checks
+the group selection before scheduling a fetch. Archive fetching starts paused unless you opt in.
+For a single fetch or a historical backfill, see [Manual Fetching](#advanced-manual-fetching)
+and pass the data directory shown by `--status`.
+`usermgr` creates the first administrator with a hidden password prompt. Public registration closes
+before either listener starts. Open the sign-in URL shown at the end to administer the instance.
+
+**Transit** runs standalone NNTP for peer feeds with persistent Message-ID history and outbound
+feeding enabled. Reader commands require NNTP authentication and stored articles skip web thread
+building. To add peers, stop Transit and open its loopback-only peer console. The first console
+session uses `usermgr` to create an administrator. Sign in, configure peers under **Admin → Peers**,
+then close the console with Ctrl+C and start Transit. `--web-port` selects another console port.
+
+```bash
+~/.local/share/go-pugleaf/setup.sh --configure-peers
+~/.local/share/go-pugleaf/setup.sh --start
+```
+
+For an ephemeral, peer-only relay, start the NNTP server with
+[`-pure-transit`](docs/pure-transit.md). Both text and binary articles stay in RAM
+during delivery. The flag is off by default. With a supporting release and
+installer, select **3) Pure Transit** during setup to enable it.
+
+New Transit installs set `PeerArticleMaxAgeHours` to 168. Intake measures age from a valid
+`Injection-Date` and falls back to `Date`. Upgrades preserve the configured limit. The installer
+offers hourly expiry only when the selected bundle advertises both `-peer-cutoff` and delayed
+`-trim-history`. This uses the same age limit as intake and retains Message-ID history for at least
+24 hours after article deletion. The v0.6.38 bundle supports this option. Expiry stays off unless
+you opt in. With older tools such as v0.6.26, setup leaves expiry off because `-trim-history`
+can remove entries immediately.
+
+Check available disk space before opting in. On v0.6.38 the first expiry pass can create
+a database for every active group, including empty groups. At 2.25 MiB per empty database,
+the full ISC catalog of about 45,000 groups would need roughly 100 GiB before article storage.
+
+**Pure Transit** is a peer-only NNTP relay. It is off by default. Choose **3** in the installer
+to enable `-pure-transit` with a supporting release. Choose it only if you can lose accepted
+articles on restart. Pending deliveries and recent Message-IDs live in RAM. The server keeps
+configuration, peer statistics and logs on disk. It disables reading and POST. Setup starts
+no web service, fetcher or expiry job. Use the same stopped-instance `--configure-peers`
+command as Transit to configure incoming and outgoing peers. Without an interested outgoing
+peer, the relay retains only the Message-ID.
+
+Setup checks the selected NNTP binary for `-pure-transit` and its limit flags. The v0.6.38
+release lacks these flags. Choose a supporting release with `--version` when available.
+An incompatible upgrade stops before shutting down the running relay.
+
+After confirming the risk, choose a duplicate window (default 2 minutes) and an optional
+article size limit in MiB (0 keeps the server setting, peer-specific limits take precedence).
+Defaults allow 4 million recent IDs and 40,000 queued articles or 256 MiB of payload, with
+10,000 articles or 64 MiB per peer. Leave room in both payload limits for the largest article
+you expect to forward, including its stored headers and body. If either limit is too small,
+the relay can repeatedly defer an article even with empty queues. Setup warns when the
+explicit incoming size exceeds either limit. Peer overrides and the in-memory size can differ.
+Budget extra memory for IDs, connections and delivery metadata.
+
+On shutdown the relay allows 30 seconds for queued deliveries. Choose custom limits
+to change the drain time in whole seconds (0 skips the wait). Upgrades keep these settings.
+
+NNTP uses port 1119 and Reader web uses port 11980. Reader asks about public access separately for
+each listener. The on-demand Transit peer console also uses port 11980 by default. A
+loopback listener is the default for both. Setup searches next to the script and in `keys/`,
+`../keys/`, `keys/<hostname>/`, and `../keys/<hostname>/` for `fullchain.pem` and `privkey.pem`,
+or `combined.pem`. It also checks the working directory and accepts explicit paths. TLS gives
+HTTPS and NNTP STARTTLS. Use `--nntps-port 1563` if you also need implicit NNTP TLS. Keep the
+certificate paths available to the user and restart services after renewing the files.
+
+A public HTTP listener requires explicit confirmation and the exact option value below.
+
+```bash
+./setup.sh --overwrite-public-webserver-listener-without-ssl accept
+```
+
+Use `--data-dir DIR` to place data on another disk on first install and `--no-start` to stage the
+installation with services stopped. Choose an empty mount point or an empty directory on it
+if the mount contains `lost+found`. Rerunning setup resumes a prepared first install after an
+interruption. Setup uses `systemd --user` if a user manager is available.
+Otherwise it runs the services in the foreground. `--start` uses the available service manager
+and `--run` explicitly starts a foreground session. Both work without checking GitHub. Stop a
+foreground session with Ctrl+C. Use `--status` to find the connection details and service log.
+The systemd unit stays in its starting state until the listeners are ready. During a slow start,
+the supervisor writes the reason for the wait to `service.log` every minute. A certificate
+verification failure stops startup. Check the hostname and certificate, then restart the service.
+If user lingering is off, the unit starts at login and stops after the last logout.
+Use `loginctl enable-linger` for
+the installation account if you want it to run after logout and start at boot.
+
+```bash
+~/.local/share/go-pugleaf/setup.sh --start
+~/.local/share/go-pugleaf/setup.sh --status
+systemctl --user restart go-pugleaf.service
+```
+
+Run `./setup.sh` again to check for an upgrade and refresh the installed launcher. Stop foreground
+services and separately launched imports or maintenance writers before upgrading. Keep those
+writers stopped until setup finishes. The installer does best-effort checks for known tools
+running as your user, including `recover-db -db`. Writers under other accounts and tools outside
+the list can escape detection.
+
+Setup verifies the new release before stopping managed services, copies the previous data and
+manifest into `~/.local/share/go-pugleaf/backups`, and checks for writers again before migration.
+You can symlink `backups` to a directory outside the data tree. Allow room for a full copy
+there and another on the data filesystem for rollback. If the upgrade is interrupted before
+migration, setup requests the previous managed service again. Ctrl+C during migration lets
+the database step finish safely.
+
+If migration fails, `--status` reports the backup and startup stays blocked until recovery. With
+writers stopped, run `--rollback` and confirm restoration. It copies the saved database to the
+data filesystem before switching files and keeps the failed data in a `.pugleaf-rollback-*`
+directory there for diagnosis. Rerun `--rollback` if restoration is interrupted. Use `--start`
+after a successful rollback. The original backup and the preserved failed data can be archived
+or removed after verifying recovery.
+
+```bash
+~/.local/share/go-pugleaf/setup.sh --rollback
+```
+
 ### Prerequisites
-- Go 1.27.4+ (for building from source; `go.mod` requires go 1.27.4, downloaded automatically with GOTOOLCHAIN=auto)
+- Go 1.27.5+ (for building from source; `go.mod` requires go 1.27.5, downloaded automatically with GOTOOLCHAIN=auto)
 - A C compiler (gcc): the SQLite driver uses cgo
 - Linux/Unix system (Windows support not tested)
 - At least 1-256GB RAM, 1-10000GB+ disk space
@@ -77,8 +213,9 @@ The webserver has no embedded NNTP server: its `-nntptcpport`, `-nntptlsport`, `
 
 **Step 3: Create admin account**
 
+- Create the admin with `usermgr -create -username <name> -email <mail> -admin` (see below);
+  a registered user is never admin by itself (user ID 1 has no special rights)
 - Open browser: http://localhost:11980
-- Register the first user account: user ID 1 is the admin (`usermgr -create ... -admin` works too)
 - Log in → account menu → Admin → Settings → User Registration → disable (secure your instance)
 
 ### Command Line Tool (usermgr)

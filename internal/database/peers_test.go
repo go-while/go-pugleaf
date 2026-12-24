@@ -80,11 +80,15 @@ func TestPeersValidate(t *testing.T) {
 		{Name: "x", PathToken: "a", Hosts: "bad_host!"},
 		{Name: "x", PathToken: "a", Hosts: "h", OutPort: 70000},
 		{Name: "x", PathToken: "a", Hosts: "h", MaxConns: 65},
+		{Name: "x", PathToken: "a", Hosts: "h", MaxConnsIn: 65},
+		{Name: "x", PathToken: "a", Hosts: "h", MaxConnsIn: -1},
 		{Name: "x", PathToken: "a", Hosts: "h", OutEnabled: true},
 		{Name: "x", PathToken: "a", Hosts: "h", InMaxSize: 512},
 		{Name: "x", PathToken: "a", Hosts: "h", InMaxSize: MaxPeerInMaxSize + 1},
 		{Name: "x", PathToken: "a", Hosts: "h", InMaxSize: -1},
 		{Name: "x", PathToken: "a"},
+		{Name: "x", PathToken: "a", Hosts: "h", OutExcludes: "b!c"},
+		{Name: "x", PathToken: "a", Hosts: "h", OutExcludes: "b c"},
 	} {
 		if err := ValidatePeer(&p); err == nil {
 			t.Errorf("ValidatePeer(%+v) = nil, want an error", p)
@@ -150,6 +154,46 @@ func TestPeersHeaderCheck(t *testing.T) {
 	}
 	if err := db.DeletePeer(id); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// TestPeersStandbyFor: standby_for (migration 0043, plan peer-fallback-feed) round-trips, and
+// only 0 or another existing peer is accepted, never the peer itself.
+func TestPeersStandbyFor(t *testing.T) {
+	db := w0DB(t)
+	primary := &models.Peer{Name: w0Name("sbprim"), PathToken: "sbp.example.org", Hosts: "127.0.0.4"}
+	pid, err := db.InsertPeer(primary, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	standby := &models.Peer{Name: w0Name("sbstand"), PathToken: "sbs.example.org", Hosts: "127.0.0.5", StandbyFor: pid}
+	sid, err := db.InsertPeer(standby, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.DeletePeer(sid); _ = db.DeletePeer(pid) })
+	got, err := db.GetPeerByID(sid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.StandbyFor != pid {
+		t.Fatalf("stored standby_for = %d, want %d", got.StandbyFor, pid)
+	}
+	for _, bad := range []int64{sid, -1, pid + sid + 1000000} {
+		got.StandbyFor = bad
+		if err := db.UpdatePeer(got); err == nil {
+			t.Errorf("UpdatePeer with standby_for %d: want an error", bad)
+		}
+	}
+	if _, err := db.InsertPeer(&models.Peer{Name: w0Name("sbbad"), PathToken: "x", Hosts: "127.0.0.6", StandbyFor: pid + sid + 1000000}, ""); err == nil {
+		t.Error("InsertPeer with a standby_for that names no peer: want an error")
+	}
+	got.StandbyFor = 0
+	if err := db.UpdatePeer(got); err != nil {
+		t.Fatalf("UpdatePeer with standby_for 0: %v", err)
+	}
+	if again, err := db.GetPeerByID(sid); err != nil || again.StandbyFor != 0 {
+		t.Fatalf("after clearing: standby_for = %v (%v), want 0", again, err)
 	}
 }
 
@@ -249,6 +293,36 @@ func TestPeersInMaxSize(t *testing.T) {
 	}
 }
 
+// TestPeersMaxConnsIn: max_conns_in (migration 0042) is stored, read back and updated
+// (0 = unlimited), and a row written without it gets the column default.
+func TestPeersMaxConnsIn(t *testing.T) {
+	db := w0DB(t)
+	p := &models.Peer{Name: w0Name("maxin"), PathToken: "a", Hosts: "127.0.0.1", MaxConnsIn: 64}
+	id, err := db.InsertPeer(p, "")
+	if err != nil {
+		t.Fatalf("InsertPeer: %v", err)
+	}
+	got, err := db.GetPeerByID(id)
+	if err != nil || got.MaxConnsIn != 64 {
+		t.Fatalf("GetPeerByID: %+v err=%v, want MaxConnsIn 64", got, err)
+	}
+	got.MaxConnsIn = 0
+	if err := db.UpdatePeer(got); err != nil {
+		t.Fatalf("UpdatePeer: %v", err)
+	}
+	if again, err := db.GetPeerByID(id); err != nil || again.MaxConnsIn != 0 {
+		t.Fatalf("after the update: %+v err=%v, want MaxConnsIn 0", again, err)
+	}
+
+	name := w0Name("maxindef")
+	if _, err := RetryableExec(db.mainDB, `INSERT INTO peers (name, path_token, hosts) VALUES (?, 'a', '127.0.0.1')`, name); err != nil {
+		t.Fatalf("raw insert: %v", err)
+	}
+	if def, err := db.GetPeerByName(name); err != nil || def.MaxConnsIn != DefaultPeerMaxConnsIn {
+		t.Fatalf("row without max_conns_in: %+v err=%v, want MaxConnsIn %d", def, err, DefaultPeerMaxConnsIn)
+	}
+}
+
 // TestArticleSizeLimit: the admin setting "Article Size Limit" is read with its bounds.
 func TestArticleSizeLimit(t *testing.T) {
 	db := w0DB(t)
@@ -265,5 +339,57 @@ func TestArticleSizeLimit(t *testing.T) {
 		if n, ok := db.ArticleSizeLimit(); n != tc.want || ok != tc.ok {
 			t.Errorf("ArticleSizeLimit with %q = %d, %v; want %d, %v", tc.v, n, ok, tc.want, tc.ok)
 		}
+	}
+}
+
+// TestPeersOutExcludes: out_excludes (migration 0044) is normalized to a comma list and
+// round-trips through insert and update.
+func TestPeersOutExcludes(t *testing.T) {
+	db := w0DB(t)
+	p := &models.Peer{Name: w0Name("peerex"), PathToken: "ex.example.org", Hosts: "127.0.0.3", OutExcludes: " cl.example , b.example,"}
+	id, err := db.InsertPeer(p, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.DeletePeer(id) })
+	got, err := db.GetPeerByID(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.OutExcludes != "cl.example,b.example" {
+		t.Errorf("stored out_excludes = %q", got.OutExcludes)
+	}
+	got.OutExcludes = ""
+	if err := db.UpdatePeer(got); err != nil {
+		t.Fatal(err)
+	}
+	if again, err := db.GetPeerByID(id); err != nil || again.OutExcludes != "" {
+		t.Errorf("after clearing: %q, %v", again.OutExcludes, err)
+	}
+}
+
+// TestPathClusterSetting: the PathCluster config key reads trimmed; empty, missing or not one
+// Path element reads as off.
+func TestPathClusterSetting(t *testing.T) {
+	db := w0DB(t)
+	old, err := db.GetConfigValue(config.CFG_KEY_PATHCLUSTER)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := db.SetConfigValue(config.CFG_KEY_PATHCLUSTER, old); err != nil {
+			t.Errorf("restoring %s: %v", config.CFG_KEY_PATHCLUSTER, err)
+		}
+	})
+	for v, want := range map[string]string{"cl.example": "cl.example", " cl.example ": "cl.example", "": "", "a!b": "", "a b": ""} {
+		if err := db.SetConfigValue(config.CFG_KEY_PATHCLUSTER, v); err != nil {
+			t.Fatal(err)
+		}
+		if got := db.PathCluster(); got != want {
+			t.Errorf("PathCluster with %q = %q, want %q", v, got, want)
+		}
+	}
+	if got := (*Database)(nil).PathCluster(); got != "" {
+		t.Errorf("nil database: %q", got)
 	}
 }

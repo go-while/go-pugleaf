@@ -14,10 +14,10 @@ import (
 // This file will handle the main landing page functionality.
 
 func (s *WebServer) homePage(c *Context) {
-	groups, _ := s.DB.GetActiveNewsgroups()
+	groups, _ := s.groupSearch.activeTotals() // cached: no read of every active group per GET
 
 	data := s.getBaseTemplateData(c, "Home")
-	data.GroupCount = len(groups)
+	data.GroupCount = groups
 
 	s.renderPage(c, http.StatusOK, data, "home.html")
 }

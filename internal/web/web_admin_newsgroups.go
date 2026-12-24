@@ -174,6 +174,7 @@ func (s *WebServer) adminCreateNewsgroup(c *Context) {
 		return
 	}
 
+	s.groupSearch.invalidate() // /groups?q= shows the change at once, not after the snapshot TTL
 	session.SetSuccess("Newsgroup created successfully")
 	c.Redirect(http.StatusSeeOther, "/admin?tab=newsgroups")
 }
@@ -221,37 +222,25 @@ func (s *WebServer) adminUpdateNewsgroup(c *Context) {
 		}
 	}
 
-	// Parse expiry days
-	expiryDays := 0
-	if expiryDaysStr != "" {
-		expiryDays, err = strconv.Atoi(expiryDaysStr)
-		if err != nil || expiryDays < 0 {
-			session.SetError("Invalid expiry days")
-			c.Redirect(http.StatusSeeOther, "/admin?tab=newsgroups")
-			return
-		}
+	// Expiry days, max articles and max art size take the limits of the bulk settings
+	// (0 to MaxInt32, blank = 0), so a value a bulk change stored can be edited (issues.md #26).
+	expiryDays, _, err := adminBulkParseCount(expiryDaysStr)
+	if err != nil {
+		session.SetError("Invalid expiry days")
+		c.Redirect(http.StatusSeeOther, "/admin?tab=newsgroups")
+		return
 	}
-
-	// Parse max articles
-	maxArticles := 0
-	if maxArticlesStr != "" {
-		maxArticles, err = strconv.Atoi(maxArticlesStr)
-		if err != nil || maxArticles < 0 {
-			session.SetError("Invalid max articles")
-			c.Redirect(http.StatusSeeOther, "/admin?tab=newsgroups")
-			return
-		}
+	maxArticles, _, err := adminBulkParseCount(maxArticlesStr)
+	if err != nil {
+		session.SetError("Invalid max articles")
+		c.Redirect(http.StatusSeeOther, "/admin?tab=newsgroups")
+		return
 	}
-
-	// Parse max art size
-	maxArtSize := 0
-	if maxArtSizeStr != "" {
-		maxArtSize, err = strconv.Atoi(maxArtSizeStr)
-		if err != nil || maxArtSize < 0 {
-			session.SetError("Invalid max article size")
-			c.Redirect(http.StatusSeeOther, "/admin?tab=newsgroups")
-			return
-		}
+	maxArtSize, _, err := adminBulkParseCount(maxArtSizeStr)
+	if err != nil {
+		session.SetError("Invalid max article size")
+		c.Redirect(http.StatusSeeOther, "/admin?tab=newsgroups")
+		return
 	}
 
 	// Parse active status
@@ -317,6 +306,7 @@ func (s *WebServer) adminUpdateNewsgroup(c *Context) {
 		}
 	}
 
+	s.groupSearch.invalidate() // /groups?q= shows the change at once, not after the snapshot TTL
 	session.SetSuccess("Newsgroup updated successfully")
 	c.Redirect(http.StatusSeeOther, buildNewsgroupAdminRedirectURL(c))
 }
@@ -363,6 +353,7 @@ func (s *WebServer) adminDeleteNewsgroup(c *Context) {
 		return
 	}
 
+	s.groupSearch.invalidate() // /groups?q= shows the change at once, not after the snapshot TTL
 	session.SetSuccess("Newsgroup deleted successfully")
 	c.Redirect(http.StatusSeeOther, buildNewsgroupAdminRedirectURL(c))
 }
@@ -502,6 +493,7 @@ func (s *WebServer) adminToggleNewsgroup(c *Context) {
 	if !newActiveStatus {
 		statusText = "deactivated"
 	}
+	s.groupSearch.invalidate() // /groups?q= shows the change at once, not after the snapshot TTL
 	session.SetSuccess("Newsgroup '" + name + "' has been " + statusText)
 	c.Redirect(http.StatusSeeOther, buildNewsgroupAdminRedirectURL(c))
 }
@@ -544,6 +536,7 @@ func (s *WebServer) adminBulkDeleteNewsgroups(c *Context) {
 	if rowsAffected == 0 {
 		session.SetError("No newsgroups were deleted. Only inactive newsgroups can be deleted.")
 	} else {
+		s.groupSearch.invalidate()
 		session.SetSuccess(fmt.Sprintf("Successfully deleted %d newsgroups", rowsAffected))
 	}
 	c.Redirect(http.StatusSeeOther, buildNewsgroupAdminRedirectURL(c))
@@ -578,13 +571,14 @@ func (s *WebServer) handleBulkNewsgroupAction(c *Context, activeStatus bool, act
 	if !activeStatus {
 		actionPastTense = "disabled"
 	}
+	s.groupSearch.invalidate() // /groups?q= shows the change at once, not after the snapshot TTL
 	session.SetSuccess(fmt.Sprintf("Successfully %s %d newsgroups", actionPastTense, rowsAffected))
 	c.Redirect(http.StatusSeeOther, buildNewsgroupAdminRedirectURL(c))
 }
 
-// adminBulkSettingsMaxNames bounds the selection of one bulk settings POST. A page of the
-// newsgroups tab lists 50 groups, so the admin form never comes near it.
-const adminBulkSettingsMaxNames = 1000
+// adminBulkSettingsMaxNames bounds the selection of one bulk settings POST: the largest page
+// of the newsgroups tab (adminNewsgroupPageSizes), so "Select All" on any page fits.
+const adminBulkSettingsMaxNames = 5000
 
 // adminBulkSelectedNames trims the selected newsgroup names and drops empty ones and
 // duplicates, keeping the order of their first appearance.
@@ -1022,7 +1016,7 @@ func (s *WebServer) adminHideFuturePosts(c *Context) {
 // adminQueryFutureArticles returns the numbers of the visible articles of groupDB dated after
 // cutoff. The rows are closed before it returns, so the caller can Return groupDB afterwards.
 func adminQueryFutureArticles(groupDB *database.GroupDB, name string, cutoff time.Time) ([]int64, error) {
-	rows, err := database.RetryableQuery(groupDB.DB, "SELECT article_num FROM articles WHERE date_sent > ? AND hide = 0", cutoff.Format("2006-01-02 15:04:05"))
+	rows, err := database.RetryableQuery(groupDB.DB, "SELECT article_num FROM articles WHERE date_sent > ? AND hide = 0", cutoff.UTC().Format("2006-01-02 15:04:05"))
 	if err != nil {
 		return nil, err
 	}

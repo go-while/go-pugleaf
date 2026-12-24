@@ -179,9 +179,9 @@ func TestAdminBulkSettingsRejected(t *testing.T) {
 	_, admin := w0NewUser(t, true)
 	g := absGroup(t)
 
-	many := make([]string, 0, 1001)
+	many := make([]string, 0, adminBulkSettingsMaxNames+1)
 	many = append(many, g)
-	for i := 1; i < 1001; i++ {
+	for i := 1; i <= adminBulkSettingsMaxNames; i++ {
 		many = append(many, fmt.Sprintf("absmany.t%d", i))
 	}
 
@@ -204,7 +204,7 @@ func TestAdminBulkSettingsRejected(t *testing.T) {
 		{"no selection", nil, map[string]string{"expiry_days": "30"}, "No newsgroups selected"},
 		{"blank selection", []string{"", "  "}, map[string]string{"expiry_days": "30"}, "No newsgroups selected"},
 		{"nothing to change", []string{g}, map[string]string{"expiry_days": " ", "status": ""}, "Nothing to change"},
-		{"1001 names", many, map[string]string{"expiry_days": "30"}, "Too many newsgroups selected: 1001"},
+		{"one name over the cap", many, map[string]string{"expiry_days": "30"}, fmt.Sprintf("Too many newsgroups selected: %d", adminBulkSettingsMaxNames+1)},
 		{"only unknown names", []string{"absunknown.t1", "absunknown.t2"}, map[string]string{"expiry_days": "30"}, "none of the selected newsgroups exist"},
 	}
 	for _, tc := range cases {

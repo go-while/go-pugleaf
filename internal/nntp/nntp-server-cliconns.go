@@ -28,24 +28,32 @@ type ClientConnection struct {
 	authUsername   string           // Username from AUTHINFO USER command
 	peer           *models.Peer     // the peer of a peer connection (plan nntp-peering), else nil
 	peerLoggedIn   bool             // a peer login succeeded on this connection (AUTHINFO is done)
+	peerSlot       *models.Peer     // the peer whose inbound connection slot this connection holds (takePeerSlot)
 	currentGroup   string
 	currentFirst   int64
 	currentLast    int64
 	currentArticle int64
 
-	// pstats are the peer statistics of this connection (plan peering-stats), nil until it
-	// counts for a peer.
+	// Hint only. Each body owns its buffer until all senders let it go.
+	transitHint   int
+	transitTail   []byte // unread suffix of a direct read, at most one body chunk
+	transitOffset int
+	transitErr    error
+	drainingReply bool // the close drain owns the read deadline
+	// pstats are the peer statistics of this connection, nil until it counts for a peer.
 	pstats *connPeerStats
 }
 
 // NewClientConnection creates a new client connection
 func NewClientConnection(conn net.Conn, server *NNTPServer, isTLS bool) *ClientConnection {
-	return &ClientConnection{
+	c := &ClientConnection{
 		conn:     conn,
 		textConn: textproto.NewConn(conn),
 		server:   server,
 		isTLS:    isTLS,
 	}
+	c.setupTransitReader()
+	return c
 }
 
 // UpdateDeadlines refreshes the read (idle) deadline before the next command.
@@ -68,10 +76,15 @@ func (c *ClientConnection) Handle() error {
 	// The peer statistics of this connection end with it (plan peering-stats): Closed
 	// reports the totals of this one connection, or nothing when it never counted.
 	defer c.peerStatsClose()
+	defer c.releasePeerSlot()
 
 	// A peer without a login is recognised by its address before the greeting (plan
-	// nntp-peering); peers with a login follow in handleAuthInfo.
-	c.resolvePeer()
+	// nntp-peering); peers with a login follow in handleAuthInfo. A peer over its
+	// inbound limit (peers.max_conns_in) gets a 400 greeting and the close, like the server's connection limit.
+	if !c.resolvePeer() {
+		_ = c.sendResponse(400, "Too many connections for this peer, try again later")
+		return nil
+	}
 	c.peerStatsPeer()
 
 	// Send welcome message
@@ -154,6 +167,22 @@ func (c *ClientConnection) handleCommand(line string) error {
 	if !c.argCountOK(command, args) {
 		c.rateLimitOnError()
 		return c.sendResponse(501, "Syntax error: too many arguments")
+	}
+	if c.server.PureTransit {
+		switch command {
+		case "POST":
+			return c.sendResponse(440, "Posting not permitted")
+		case "ARTICLE", "BODY", "HEAD", "STAT":
+			return c.sendResponse(430, "Article not stored")
+		case "MODE":
+			if len(args) == 1 && strings.EqualFold(args[0], "READER") {
+				return c.sendResponse(502, "Reader service unavailable")
+			}
+		default:
+			if readerCommands[command] {
+				return c.sendResponse(502, "Reader service unavailable")
+			}
+		}
 	}
 	if !c.readGateOK(command) {
 		return c.sendResponse(480, "Authentication required")
@@ -252,10 +281,15 @@ func implementationCapability() string {
 
 func (c *ClientConnection) getServerCapabilities() []string {
 	capabilities := []string{"VERSION 2", "READER", implementationCapability()}
+	if c.server.PureTransit {
+		capabilities = []string{"VERSION 2", implementationCapability()}
+	}
 	if c.authinfoAdvertised() {
 		capabilities = append(capabilities, "AUTHINFO USER")
 	}
-	capabilities = append(capabilities, "LIST ACTIVE NEWSGROUPS OVERVIEW.FMT HEADERS", "XOVER", "XHDR", "OVER MSGID", "HDR")
+	if !c.server.PureTransit {
+		capabilities = append(capabilities, "LIST ACTIVE NEWSGROUPS OVERVIEW.FMT HEADERS", "XOVER", "XHDR", "OVER MSGID", "HDR")
+	}
 	if c.postingAllowed() {
 		capabilities = append(capabilities, "POST")
 	}

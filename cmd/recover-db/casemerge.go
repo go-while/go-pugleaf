@@ -76,6 +76,29 @@ func runCaseMergeMode(db *database.Database, dataDir, groupArg string, force, ve
 	if !force || len(lowers) == 0 {
 		return 0
 	}
+	// the merge removes a variant's file and with it the history trims expire-news scheduled
+	// there: refuse before any change while one is pending
+	refused := false
+	for _, lower := range lowers {
+		for _, v := range sets[lower] {
+			if v.Name == lower {
+				continue
+			}
+			n, err := pendingHistoryTrims(db, dataDir, v.Name)
+			if err != nil {
+				log.Printf("[RECOVER] '%s': check pending history trims: %v", v.Name, err)
+				return 1
+			}
+			if n > 0 {
+				log.Printf("[RECOVER] '%s' has %d pending history trims: run expire-news -trim-history after their 24-hour hold, then merge again", v.Name, n)
+				refused = true
+			}
+		}
+	}
+	if refused {
+		log.Printf("[RECOVER] -merge-case-variants: refused, nothing was changed")
+		return 1
+	}
 
 	var hist *history.History
 	var before history.HistoryStats
@@ -138,6 +161,28 @@ func runCaseMergeMode(db *database.Database, dataDir, groupArg string, force, ve
 	}
 	log.Printf("[RECOVER] -merge-case-variants: done; start the stopped writers again (web server, NNTP server, fetcher, importers)")
 	return 0
+}
+
+// pendingHistoryTrims counts the rows of expire_history_pending in the group file of name
+// (0 without a file or table).
+func pendingHistoryTrims(db *database.Database, dataDir, name string) (int64, error) {
+	if _, err := os.Stat(database.GroupDBFile(dataDir, name)); errors.Is(err, os.ErrNotExist) {
+		return 0, nil
+	} else if err != nil {
+		return 0, err
+	}
+	gdb, err := db.GetGroupDB(name)
+	if err != nil {
+		return 0, err
+	}
+	defer gdb.Return()
+	var n int64
+	err = database.RetryableQueryRowScan(gdb.DB, `SELECT COUNT(*) FROM sqlite_schema WHERE type = 'table' AND name = 'expire_history_pending'`, nil, &n)
+	if err != nil || n == 0 {
+		return 0, err
+	}
+	err = database.RetryableQueryRowScan(gdb.DB, `SELECT COUNT(*) FROM expire_history_pending`, nil, &n)
+	return n, err
 }
 
 // copyCaseVariants creates the lowercase group lower when it is missing, copies the articles

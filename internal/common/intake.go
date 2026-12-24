@@ -51,8 +51,56 @@ func (e notRememberedError) Is(target error) bool { return target == ErrIntakeNo
 const (
 	intakeMaxMessageIDLen = 250 // RFC 5536 §3.1.3
 	intakeMaxGroupNameLen = 255 // RFC 5536 §3.1.4 (D8)
-	intakeMaxHeaderLine   = 998 // RFC 5322 §2.1.1, without CRLF
 )
+
+// MaxLineOctets is the longest article line RFC 5322 §2.1.1 allows, without CRLF. A header
+// line (the Path field and its continuation lines excepted: the Path grows by our own
+// identity) or a body line longer than this refuses the article on POST and peer intake
+// (the bulk path of the fetcher and the importers takes it, go-while 2026-12-13) and makes a
+// stored article unsendable to peers; it is never truncated or split.
+const MaxLineOctets = 998
+
+// ErrLineTooLong is the intake refusal of an article with a line longer than MaxLineOctets.
+var ErrLineTooLong = fmt.Errorf("%w: line longer than 998 octets", ErrIntakeRejected)
+
+// HasLongHeaderLine reports whether a header line other than the Path field line and its
+// continuation lines is longer than MaxLineOctets.
+func HasLongHeaderLine(lines []string) bool {
+	inPath := false
+	for _, l := range lines {
+		if l == "" || (l[0] != ' ' && l[0] != '\t') {
+			colon := strings.IndexByte(l, ':')
+			inPath = colon > 0 && strings.EqualFold(l[:colon], "Path")
+		}
+		if !inPath && len(l) > MaxLineOctets {
+			return true
+		}
+	}
+	return false
+}
+
+// HasLongBodyLine reports whether a body line is longer than MaxLineOctets: one of lines
+// (without CRLF), or one of text, the stored form joined by "\n" (one trailing CR per line
+// is not counted, it is the line end on the wire).
+func HasLongBodyLine(lines []string, text string) bool {
+	for _, l := range lines {
+		if len(l) > MaxLineOctets {
+			return true
+		}
+	}
+	for text != "" {
+		l := text
+		if i := strings.IndexByte(text, '\n'); i >= 0 {
+			l, text = text[:i], text[i+1:]
+		} else {
+			text = ""
+		}
+		if len(strings.TrimSuffix(l, "\r")) > MaxLineOctets {
+			return true
+		}
+	}
+	return false
+}
 
 // laxMessageID switches ValidMessageID from RFC 5536 to RFC 3977 message-id syntax (INN's
 // laxmid). It is set once at program start (-laxmid of nntp-fetcher and nntp-server) before
@@ -254,24 +302,26 @@ func ParseNewsgroups(value string) ([]string, error) {
 	return names, nil
 }
 
-// HeaderBlockMode selects the rules of CheckHeaderBlock.
+// HeaderBlockMode selects the rules of CheckHeaderBlock. Strict and relay mode refuse a line
+// longer than MaxLineOctets, the Path field excepted; fetch mode has no line limit (rule 5 of
+// CheckHeaderBlockDefects).
 type HeaderBlockMode int
 
 const (
 	// HeaderBlockStrict mirrors nnrpd (INN): POST, and a peer whose header_check is
-	// "strict". Every defect rejects: a line over 998 octets, a bare CR or LF, any C0
-	// control except TAB, a field name not followed by exactly ": ", an empty field value,
-	// a malformed continuation line and a duplicate core header. It is the zero value.
+	// "strict". Every defect rejects: a bare CR or LF, any C0 control except TAB, a field
+	// name not followed by exactly ": ", an empty field value, a malformed continuation line
+	// and a duplicate core header. It is the zero value.
 	HeaderBlockStrict HeaderBlockMode = iota
 	// HeaderBlockFetch is used for fetched and imported articles (the bulk path): NUL and
 	// duplicate core headers reject, malformed lines are dropped (normalized), and a bare
 	// CR or LF is kept verbatim and counted (decision 2026-11-11, "Fetch = relay rules";
-	// the NUL of a fetched body is refused by the caller).
+	// the NUL of a fetched body is refused by the caller). No line length limit.
 	HeaderBlockFetch
 	// HeaderBlockRelay mirrors innd (INN): a peer whose header_check is "relay" (the
-	// default), so a relaying agent does not lose articles another server accepted. There
-	// is no line length limit, a bare CR or LF is kept verbatim and counted, the other C0
-	// controls and 8-bit octets pass, and a field value may be empty; NUL, a field name
+	// default), so a relaying agent does not lose articles another server accepted. A bare
+	// CR or LF is kept verbatim and counted, the other C0 controls and 8-bit octets pass,
+	// and a field value may be empty; NUL, a field name
 	// whose colon is not followed by SP or HTAB, a malformed continuation line and a
 	// duplicate core header still reject.
 	HeaderBlockRelay
@@ -321,14 +371,17 @@ func CheckHeaderBlock(lines []string, mode HeaderBlockMode) ([]string, error) {
 //  4. a second copy (case-insensitive name) of Date, From, Message-ID, Newsgroups, Path,
 //     Subject rejects in every mode; strict and relay mode also reject a second References,
 //     Injection-Date, Injection-Info, Xref, Control, Supersedes or Approved.
-//  5. strict only: a line longer than 998 octets rejects, except the Path field line and its
-//     continuation lines. The server prepends its own Path identity (feedPath on the feed
-//     path, injectProtoArticle on POST) before intake sees the block, so that length is not
-//     the sender's doing.
+//  5. strict and relay mode: a line longer than MaxLineOctets (998) rejects with
+//     ErrLineTooLong, except the Path field line and its continuation lines. Fetch mode has
+//     no length limit (go-while 2026-12-13: old archives hold long lines; the feed to peers
+//     skips such articles). The server prepends its own Path
+//     identity (feedPath on the feed path, injectProtoArticle on POST) before intake sees
+//     the block, so that length is not the sender's doing.
 //
 // A mode value that is none of the three constants is treated as strict (the safe default).
-// Errors wrap ErrIntakeRejected with the reason "invalid header block". The input slice is
-// returned unchanged when nothing was dropped, otherwise a new slice; the input is never modified.
+// Errors wrap ErrIntakeRejected with the reason "invalid header block" (rule 5: ErrLineTooLong).
+// The input slice is returned unchanged when nothing was dropped, otherwise a new slice; the
+// input is never modified.
 func CheckHeaderBlockDefects(lines []string, mode HeaderBlockMode) ([]string, HeaderDefects, error) {
 	var defects HeaderDefects
 	switch mode {
@@ -338,6 +391,7 @@ func CheckHeaderBlockDefects(lines []string, mode HeaderBlockMode) ([]string, He
 	}
 	strict := mode == HeaderBlockStrict
 	dropsBadLines := mode == HeaderBlockFetch
+	lengthLimit := mode != HeaderBlockFetch // rule 5
 	unique := intakeStrictUniqueHeaders
 	if mode == HeaderBlockFetch {
 		unique = intakeFetchUniqueHeaders
@@ -391,8 +445,8 @@ func CheckHeaderBlockDefects(lines []string, mode HeaderBlockMode) ([]string, He
 		// rule 2
 		if line != "" && (line[0] == ' ' || line[0] == '\t') {
 			// rule 5 (a continuation of the Path field is exempt, see below)
-			if strict && !inPathField && len(line) > intakeMaxHeaderLine {
-				return reject()
+			if lengthLimit && !inPathField && len(line) > MaxLineOctets {
+				return nil, HeaderDefects{}, ErrLineTooLong
 			}
 			if !havePrevField || strings.Trim(line, " \t") == "" {
 				if !dropsBadLines {
@@ -408,8 +462,8 @@ func CheckHeaderBlockDefects(lines []string, mode HeaderBlockMode) ([]string, He
 		colon := strings.IndexByte(line, ':')
 		if colon <= 0 || !validFieldName(line[:colon]) || !validColonSpacing(line, colon, mode) {
 			// rule 5 for a line that is no field line at all
-			if strict && len(line) > intakeMaxHeaderLine {
-				return reject()
+			if lengthLimit && len(line) > MaxLineOctets {
+				return nil, HeaderDefects{}, ErrLineTooLong
 			}
 			if !dropsBadLines {
 				return reject()
@@ -424,8 +478,8 @@ func CheckHeaderBlockDefects(lines []string, mode HeaderBlockMode) ([]string, He
 		// rule 5: the Path line carries the identity this server prepended, so its length
 		// is never the sender's doing (plan e2e-gap-tests, review item 8)
 		inPathField = lname == "path"
-		if strict && !inPathField && len(line) > intakeMaxHeaderLine {
-			return reject()
+		if lengthLimit && !inPathField && len(line) > MaxLineOctets {
+			return nil, HeaderDefects{}, ErrLineTooLong
 		}
 		if _, ok := unique[lname]; ok {
 			if _, dup := seen[lname]; dup {

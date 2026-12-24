@@ -64,6 +64,10 @@ The `expire-news` tool manages article lifecycle in newsgroups by providing two 
 `$all` and wildcards (a name prefix followed by `*`) select only active groups. A single group
 that does not exist or is inactive is an error (exit code 1).
 
+An active group can appear in the catalog before its first article arrives. Expiry, pruning
+and history trimming skip groups without a database file, including during dry runs.
+Existing databases are checked even when the catalog reports zero articles.
+
 ## Operation Modes
 
 ### Age-Based Expiry

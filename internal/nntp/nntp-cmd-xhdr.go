@@ -8,6 +8,7 @@ import (
 	"math"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/go-while/go-pugleaf/internal/database"
 )
@@ -117,6 +118,10 @@ func (c *ClientConnection) handleXHdr(args []string) error {
 // Xref is the local value (xrefFor): the current group and the article's number there when
 // it was found in the current group, else no serving group (as HEAD by message-id).
 func (c *ClientConnection) xhdrByMessageID(field, messageID string) error {
+	c.server.articleDelays.Add(1)
+	if c.server.ArticleCmdDelay > 0 {
+		time.Sleep(c.server.ArticleCmdDelay) // ratelimit as HDR <message-id> (D11)
+	}
 	lookupIn := func(groupDB *database.GroupDB) (int64, string, bool, error) {
 		num, value, err := c.server.DB.NNTPHeaderByMessageID(groupDB, field, messageID)
 		if errors.Is(err, sql.ErrNoRows) {

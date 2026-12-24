@@ -24,6 +24,7 @@ type ResponseDemuxer struct {
 	checkResponseChan chan *ResponseData
 	ttResponseChan    chan *ResponseData
 	errChan           chan struct{}
+	feedDone          chan struct{}
 	started           bool
 	startedMux        sync.Mutex
 	lastRequest       time.Time
@@ -51,6 +52,22 @@ func NewResponseDemuxer(conn *BackendConn, errChan chan struct{}) *ResponseDemux
 // depth <= 0 uses DemuxerQueueDepth. Everything else (the pipeline synchronisation and the
 // precondition on the connection) is NewResponseDemuxer's.
 func NewResponseDemuxerSize(conn *BackendConn, errChan chan struct{}, depth int) *ResponseDemuxer {
+	return newResponseDemuxer(conn, errChan, depth, false)
+}
+
+// NewFeedResponseDemuxer keeps all responses in wire order. A feed either
+// processes one phase at a time or matches mixed responses by Message-ID.
+// depth must cover all outstanding commands across both phases.
+func NewFeedResponseDemuxer(conn *BackendConn, errChan chan struct{}, depth int) *ResponseDemuxer {
+	return newResponseDemuxer(conn, errChan, depth, true)
+}
+
+// WaitFeedReader waits for a started feed reader after closing its socket.
+func (d *ResponseDemuxer) WaitFeedReader() {
+	<-d.feedDone
+}
+
+func newResponseDemuxer(conn *BackendConn, errChan chan struct{}, depth int, ordered bool) *ResponseDemuxer {
 	if depth <= 0 {
 		depth = DemuxerQueueDepth
 	}
@@ -58,10 +75,15 @@ func NewResponseDemuxerSize(conn *BackendConn, errChan chan struct{}, depth int)
 		conn:              conn,
 		cmdIDChan:         make(chan *CmdIDinfo, depth),    // Buffer for command IDs
 		checkResponseChan: make(chan *ResponseData, depth), // Buffer for CHECK responses
-		ttResponseChan:    make(chan *ResponseData, depth), // Buffer for TAKETHIS responses
 		//signalChan:        make(chan struct{}, 64*1024),
 		errChan: errChan,
 		started: false,
+	}
+	if ordered {
+		d.feedDone = make(chan struct{})
+		d.ttResponseChan = d.checkResponseChan
+	} else {
+		d.ttResponseChan = make(chan *ResponseData, depth)
 	}
 	if conn != nil && conn.TextConn != nil {
 		d.syncPipeline()
@@ -182,6 +204,9 @@ func (d *ResponseDemuxer) readAndDispatch() {
 		common.SignalErrChan(d.errChan)
 	}()
 	*/
+	if d.feedDone != nil {
+		defer close(d.feedDone)
+	}
 	outoforderBacklog := make(map[uint]*CmdIDinfo, 1024)
 loop:
 	for {
@@ -245,10 +270,22 @@ loop:
 		if time.Since(start) > time.Second {
 			log.Printf("LongWait ResponseDemuxer: received response cmdID=%d: code=%d line='%s' err='%v' respType=%d (waited %v)", cmdInfo.CmdID, code, line, err, cmdInfo.RespType, time.Since(start))
 		}
-		if err != nil && code == 0 {
+		if err != nil { // with ReadCodeLine(0) a coded error is a multi-line reply: out of step
 			common.SignalErrChan(d.errChan)
 			log.Printf("ResponseDemuxer: error reading response for cmdID=%d: %v", cmdInfo.CmdID, err)
 			return
+		}
+		if d.feedDone != nil {
+			// Once read, a final reply must survive a concurrent write failure.
+			rd := GetResponseData(cmdInfo.CmdID, code, line, nil)
+			select {
+			case d.checkResponseChan <- rd:
+				continue loop
+			default: // The feed exceeded its outstanding command bound.
+				RecycleResponseData(rd)
+				common.SignalErrChan(d.errChan)
+				return
+			}
 		}
 		// Dispatch based on registered type
 		switch cmdInfo.RespType {

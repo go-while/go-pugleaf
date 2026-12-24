@@ -14,6 +14,11 @@ and a message-id history index (`internal/history`, rebuilt with `cmd/history-re
 
 ## Checks ("green" means all of these pass)
 
+**Rules:** /etc/agents (approval.md, guard.md, projects/go-pugleaf.md) come first; this file only narrows them.
+Nothing below runs on this machine (G1): only on a free nuc test container through the job queue
+(`jobq.sh run go-pugleaf <room id> any -- 'runuser -u matrix -- ...'`, or `jobq.sh lock`/`unlock` around own ssh/scp),
+as user `matrix`, at most two at once. Locally only reading, editing, `gofmt -l`/`-w`, grep, `bash -n`, git.
+
 ```bash
 gofmt -l <each touched dir>          # must print nothing
 go vet ./...                          # clean baseline, ~2s
@@ -43,8 +48,9 @@ go test -race ./internal/database/... ./internal/web/... ./internal/history/... 
   script against them, and never edit, move or delete anything in them. Every tool defaults to
   `-data ./data`, so always pass an explicit scratch root: `-data ./data-test-<slug>` (gitignored via `/data*`).
 - Never run `history-rebuild.sh`, `recover-db.sh`, `delete_ALL_users.sh`, `manual_sqlite_migration_*.sh`.
+- `appVersion.txt` changes only for a release or deploy the user asked for.
 - Release/deploy files are off-limits: `bump.sh`, `createUpdate.sh`, `createChecksums.sh`, `rsync*.sh`,
-  `appVersion.txt`, `checksums.sha256*`, `update.tar.gz`, `getUpdate.sh*`.
+  `checksums.sha256*`, `update.tar.gz`, `getUpdate.sh*`.
 - Don't start long-running servers (web, nntp-server, fetcher) without being asked; if you do, use
   non-default ports and a scratch data root, and stop them when done.
 
@@ -60,8 +66,9 @@ go test -race ./internal/database/... ./internal/web/... ./internal/history/... 
 
 ## Git
 
-- The working branch is `testing-001`. `main` is far behind: never use it as a base.
-- Never push, force-push, rebase shared branches or rewrite history. The user pushes.
+- The working branch is `testing-001`; `main` only gets releases (PR testing-001 -> main, tag on main).
+- Push only when the user asks, after `/etc/agents/skills/git-identity/bin/push-check`. Never force-push, rebase
+  shared branches or rewrite history.
 - Commit only when asked or when your agent role says so. End commit messages with the
   `Co-Authored-By:` trailer from the session's attribution instructions.
 
@@ -69,8 +76,8 @@ go test -race ./internal/database/... ./internal/web/... ./internal/history/... 
 
 - Plans: plan mode writes to `.claude/plans/queued/`; work moves them to `wip/`, then `done/`.
 - Run a plan with the `run-plan` skill (`/run-plan <plan file>`). It splits the plan into waves and uses:
-  - `pugleaf-implementer`: one slice, own worktree under `/tank0/claude/trees/go-pugleaf/`, commits on its branch.
+  - `pugleaf-implementer`: one slice, own worktree under `/claude/trees/go-pugleaf/`, commits on its branch.
   - `pugleaf-reviewer`: read-only review of one branch diff against its slice.
   - `pugleaf-verifier`: full checks, builds and end-to-end runs on a checkout, with scratch data only.
 - Worktrees are created by `.claude/hooks/worktree-create.sh` from the calling checkout's HEAD.
-  Worktrees that hold work are never deleted automatically; the user cleans up `/tank0/claude/trees`.
+  Worktrees that hold work are never deleted automatically; the user cleans up `/claude/trees`.

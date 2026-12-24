@@ -236,7 +236,7 @@ func TestW1AuthDisabledUser(t *testing.T) {
 func TestW1AuthLogoutCrossSite(t *testing.T) {
 	_, cookie := w0NewUser(t, false)
 	for _, site := range []string{"cross-site", "same-site"} {
-		rec := w0Do(t, w0Req{Path: "/logout", Cookies: []*http.Cookie{cookie}, Header: map[string]string{"Sec-Fetch-Site": site}})
+		rec := w0Do(t, w0Req{Method: http.MethodPost, Path: "/logout", Cookies: []*http.Cookie{cookie}, Header: map[string]string{"Sec-Fetch-Site": site}})
 		if rec.Code != http.StatusSeeOther || rec.Header().Get("Location") != "/" {
 			t.Fatalf("%s logout: status %d location %q, want 303 to /", site, rec.Code, rec.Header().Get("Location"))
 		}
@@ -245,7 +245,13 @@ func TestW1AuthLogoutCrossSite(t *testing.T) {
 		}
 	}
 
-	rec := w0Do(t, w0Req{Path: "/logout", Cookies: []*http.Cookie{cookie}, Header: map[string]string{"Sec-Fetch-Site": "same-origin"}})
+	// GET /logout (a link or image on any page) no longer logs out (Gemini audit M-09).
+	w0Do(t, w0Req{Path: "/logout", Cookies: []*http.Cookie{cookie}, Header: map[string]string{"Sec-Fetch-Site": "same-origin"}})
+	if code := w1AuthProfileCode(t, cookie); code != http.StatusOK {
+		t.Fatalf("GET /profile after GET /logout = %d, want 200", code)
+	}
+
+	rec := w0Do(t, w0Req{Method: http.MethodPost, Path: "/logout", Cookies: []*http.Cookie{cookie}, Header: map[string]string{"Sec-Fetch-Site": "same-origin"}})
 	if rec.Code != http.StatusSeeOther {
 		t.Fatalf("same-origin logout: status %d, want 303", rec.Code)
 	}

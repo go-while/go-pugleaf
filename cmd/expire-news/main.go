@@ -224,6 +224,7 @@ func main() {
 	// Process each newsgroup
 	totalExpired := 0
 	totalScanned := 0
+	missingGroups := 0
 	errorCount := 0
 	interrupted := false
 
@@ -234,6 +235,19 @@ groupLoop:
 			interrupted = true
 			break groupLoop
 		default:
+		}
+
+		// A fresh ISC catalog can have tens of thousands of unused groups.
+		// Count them once instead of logging each requested operation for each group.
+		exists, err := groupDBExists(db, ng.Name)
+		if err != nil {
+			log.Printf("Error checking database for %s: %v", ng.Name, err)
+			errorCount++
+			continue
+		}
+		if !exists {
+			missingGroups++
+			continue
 		}
 
 		// history trimming needs the main DB newsgroup ID
@@ -331,6 +345,9 @@ groupLoop:
 
 	// Summary
 	log.Printf("\n=== Expiration Summary ===")
+	if missingGroups > 0 {
+		log.Printf("Skipped %d groups without a database file", missingGroups)
+	}
 	if *dryRun {
 		log.Printf("Would process %d articles total (scanned %d articles)", totalExpired, totalScanned)
 		log.Printf("Use -force to actually perform deletions")
@@ -484,12 +501,35 @@ func peerCutoffDefaultNote(db *database.Database, age time.Duration) string {
 	return ""
 }
 
+// The catalog count can lag committed articles. Check the file instead.
+func groupDBExists(db *database.Database, groupName string) (bool, error) {
+	path := database.GroupDBFile(db.GetDataDir(), groupName)
+	info, err := os.Stat(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if !info.Mode().IsRegular() {
+		return false, fmt.Errorf("group database %s is not a regular file", path)
+	}
+	return true, nil
+}
+
+// Recheck at each open: GetGroupDB would create a missing file.
+func existingGroupDB(db *database.Database, groupName string) (*database.GroupDB, error) {
+	if exists, err := groupDBExists(db, groupName); err != nil || !exists {
+		return nil, err
+	}
+	return db.GetGroupDB(groupName)
+}
+
 // expireArticlesInGroup expires articles older than cutoffDate in the specified group
 func expireArticlesInGroup(db *database.Database, groupName string, cutoffDate time.Time, batchSize int, dryRun, peerCutoff bool, trimGroupID int64) (int, int, error) {
-	// Get group database
-	groupDB, err := db.GetGroupDB(groupName)
-	if err != nil {
-		return 0, 0, fmt.Errorf("failed to get group database: %v", err)
+	groupDB, err := existingGroupDB(db, groupName)
+	if err != nil || groupDB == nil {
+		return 0, 0, err
 	}
 	defer groupDB.Return()
 
@@ -797,10 +837,9 @@ func getPlaceholders(count int) string {
 
 // pruneArticlesInGroup removes oldest articles to keep the group under maxArticles limit
 func pruneArticlesInGroup(db *database.Database, groupName string, maxArticles int, batchSize int, dryRun bool, ageExpired int, trimGroupID int64) (int, int, error) {
-	// Get group database
-	groupDB, err := db.GetGroupDB(groupName)
-	if err != nil {
-		return 0, 0, fmt.Errorf("failed to get group database: %v", err)
+	groupDB, err := existingGroupDB(db, groupName)
+	if err != nil || groupDB == nil {
+		return 0, 0, err
 	}
 	defer groupDB.Return()
 

@@ -104,8 +104,6 @@ func (s *WebServer) requireAPIEnabled() HandlerFunc {
 //   API endpoint for "/api/v1/groups/:group/threads" to return group threads JSON
 // - func (s *WebServer) getStats(c *Context) (line ~466)
 //   API endpoint for "/api/v1/stats" to return server statistics JSON
-//
-// Note: Thread tree API function (handleThreadTreeAPI) is in threadTreePage.go
 
 func (s *WebServer) listGroups(c *Context) {
 	// Get pagination parameters

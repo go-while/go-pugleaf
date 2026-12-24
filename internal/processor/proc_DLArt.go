@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"log"
 	"math"
+	"net/textproto"
 	"runtime"
 	"sort"
 	"strings"
@@ -491,6 +492,43 @@ var downloadLookupMsgIds = func(groupDB *database.GroupDB, msgids []string) (map
 	return groupDB.LookupMsgIdsInArticlesDB(msgids)
 }
 
+// oversizedInRange returns the article numbers of start-end whose overview :bytes (one XOVER
+// of the range) is over the provider's max_art_size: DownloadListed does not request them with
+// ARTICLE. nil when the provider has no limit (0 or less) or the XOVER fails: then every article
+// is fetched; a missing or unparsable bytes field (0) is fetched too. A provider that answers
+// XOVER (the command, not its GROUP) with 500 or 501 gets no further XOVER (Pool.NoXover).
+func (proc *Processor) oversizedInRange(newsgroup string, start, end int64) map[int64]bool {
+	p := proc.Pool.Backend.Provider
+	if p == nil || p.MaxArtSize <= 0 || proc.Pool.NoXover.Load() {
+		return nil
+	}
+	overviews, err := proc.Pool.XOver(newsgroup, start, end, false)
+	if err != nil {
+		if errors.Is(err, nntp.ErrXoverUnsupported) {
+			if proc.Pool.NoXover.CompareAndSwap(false, true) {
+				code := 0
+				if te := (*textproto.Error)(nil); errors.As(err, &te) {
+					code = te.Code
+				}
+				log.Printf("[FETCHER] %s: XOVER not supported (%d), max_art_size not checked for this provider", p.Name, code)
+			}
+		} else if !errors.Is(err, nntp.ErrNoArticlesInRange) {
+			log.Printf("[FETCHER] %s: XOVER %d-%d for max_art_size failed, fetching every article: %v", newsgroup, start, end, err)
+		}
+		return nil
+	}
+	var oversized map[int64]bool
+	for _, ov := range overviews {
+		if ov.Bytes > int64(p.MaxArtSize) {
+			if oversized == nil {
+				oversized = make(map[int64]bool)
+			}
+			oversized[ov.ArticleNum] = true
+		}
+	}
+	return oversized
+}
+
 // feedDownloadRun is the feeder of one DownloadArticles run. It works on chunks of the
 // listing in three steps: collect (collectListing: the lines received from xhdrChan until the
 // channel closes or maxLines lines are held; the listing of one fetcher range is at most
@@ -690,11 +728,36 @@ func resetLateMsgID(messageID *string) {
 	}
 }
 
-// DownloadArticles fetches full articles and stores them in the articles DB.
+// DownloadArticles fetches full articles and stores them in the articles DB. A Message-ID
+// XHDR reply line over 4 KiB (nntp.ErrResponseLineTooLong: the pool closed the connection)
+// fails the run without progress; the range is tried again after 10 s, the pause doubling
+// on every new hit (10, 20, 40, 80, 160 s). When the next pause would pass 5 minutes the
+// range is skipped: the progress moves to end.
 func (proc *Processor) DownloadArticles(newsgroup string, DLParChan chan struct{}, progressDB *database.ProgressDB, start int64, end int64, shutdownChan <-chan struct{}) error {
-	return proc.DownloadListed(newsgroup, DLParChan, progressDB, start, end, shutdownChan, func(listIn chan<- nntp.HeaderLine, listing *nntp.XHdrRangeStats) error {
-		return proc.Pool.XHdrFetchRangeStats(newsgroup, start, end, listIn, shutdownChan, listing)
-	})
+	for pause := 10 * time.Second; ; pause *= 2 {
+		var longLine atomic.Bool // the listing itself hit the line cap (not an ARTICLE)
+		err := proc.DownloadListed(newsgroup, DLParChan, progressDB, start, end, shutdownChan, func(listIn chan<- nntp.HeaderLine, listing *nntp.XHdrRangeStats) error {
+			xerr := proc.Pool.XHdrFetchRangeStats(newsgroup, start, end, listIn, shutdownChan, listing)
+			longLine.Store(errors.Is(xerr, nntp.ErrResponseLineTooLong))
+			return xerr
+		})
+		if err == nil || !longLine.Load() {
+			return err
+		}
+		if pause > 5*time.Minute {
+			log.Printf("[FETCHER] %s: XHDR %d-%d still sends a line over 4 KiB, range skipped: %v", newsgroup, start, end, err)
+			if progressDB == nil || proc.Pool.Backend.Provider == nil {
+				return err
+			}
+			return progressDB.UpdateProgress(proc.Pool.Backend.Provider.Name, newsgroup, end)
+		}
+		log.Printf("[FETCHER] %s: XHDR %d-%d sent a line over 4 KiB, reply dropped, trying again in %v", newsgroup, start, end, pause)
+		select {
+		case <-time.After(pause):
+		case <-shutdownChan:
+			return err
+		}
+	}
 }
 
 // DownloadListed is DownloadArticles with the XHDR listing of start-end from list: it streams
@@ -793,6 +856,10 @@ func (proc *Processor) DownloadListed(newsgroup string, DLParChan chan struct{},
 	// record mode: this range start was stopped downloadStallRunsForRecord times for ARTICLE
 	// timeouts in a row; this run records timeouts as retries instead of stopping again
 	recordMode := proc.downloadRecordMode(progressDB, providerName, newsgroup, start, end)
+	// articles over the provider's max_art_size (overview bytes): never requested, they pass
+	// like duplicates; read only by the feeder after this
+	oversized := proc.oversizedInRange(newsgroup, start, end)
+	var tooBig atomic.Int64 // oversized articles skipped by the feeder
 	// the listed article numbers and the ones with an outcome: kept for record mode only
 	outcomes := newRunOutcomes(recordMode)
 	// The listing passes a tee that records every listed number (runOutcomes.listed) before
@@ -834,19 +901,24 @@ func (proc *Processor) DownloadListed(newsgroup string, DLParChan chan struct{},
 			lookups.Add(1)
 			return downloadLookupMsgIds(groupDB, msgids)
 		}
-		prepareItem := func(messageID string, stored bool) *BatchItem {
-			/*
-				if !CheckMessageIdFormat(messageID) {
-					log.Printf("[FETCHER]: Invalid message ID format: '%s'", messageID)
-					return &BatchItem{Error: errIsDuplicateError}
-				}
-			*/
+		prepareItem := func(messageID string, stored, tooLarge bool) *BatchItem {
+			if !common.ValidMessageID(messageID) {
+				// never cached or requested (ARTICLE refuses it anyway): skipped like a duplicate
+				log.Printf("[FETCHER]: Invalid message ID format (%d bytes): %.80q", len(messageID), messageID)
+				return &BatchItem{Error: errIsDuplicateError}
+			}
 			if stored {
 				return &BatchItem{Error: errIsDuplicateError}
 			}
 			var art *models.Article
 			if reuseEnabled {
 				art = proc.reuseStoredArticle(messageID, currentGroupID, newsgroup)
+			}
+			if art == nil && tooLarge {
+				// over max_art_size and not reusable: never requested, handled like a
+				// duplicate so the progress moves past it
+				tooBig.Add(1)
+				return &BatchItem{Error: errIsDuplicateError}
 			}
 			msgIdItem := history.MsgIdCache.GetORCreate(messageID)
 			msgIdItem.Mux.Lock()
@@ -870,7 +942,7 @@ func (proc *Processor) DownloadListed(newsgroup string, DLParChan chan struct{},
 			}
 		}
 		prepare := func(hdr nntp.HeaderLine, stored bool) *BatchItem {
-			item := prepareItem(hdr.Value, stored)
+			item := prepareItem(hdr.Value, stored, oversized[hdr.ArticleNum])
 			item.ArticleNum = hdr.ArticleNum
 			return item
 		}
@@ -1235,6 +1307,9 @@ forProcessing:
 		return err
 	}
 	// logged once the progress is written
+	if n := tooBig.Load(); n > 0 {
+		log.Printf("[FETCHER] %s: %d-%d skipped %d articles over max_art_size %d bytes (overview bytes), not fetched", newsgroup, start, end, n, proc.Pool.Backend.Provider.MaxArtSize)
+	}
 	if gotQueued <= 0 && dups <= 0 {
 		if listedAll {
 			log.Printf("[FETCHER] %s: %d-%d listed without new articles (no article there or all stored), progress moved past it", newsgroup, start, end)

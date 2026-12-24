@@ -141,6 +141,7 @@ type AdminPeersPageData struct {
 	DefaultOutPatterns string
 	DefaultOutPort     int
 	DefaultMaxConns    int
+	DefaultMaxConnsIn  int
 	// ServerMaxArtSize is the admin setting "Article Size Limit" (0 when unset): the limit of a
 	// peer without its own in_max_size, shown next to that field.
 	ServerMaxArtSize int64
@@ -204,6 +205,7 @@ func (s *WebServer) adminPeersPage(c *Context) {
 		DefaultOutPatterns: "*,!control*,!junk",
 		DefaultOutPort:     119,
 		DefaultMaxConns:    4,
+		DefaultMaxConnsIn:  database.DefaultPeerMaxConnsIn,
 		ServerMaxArtSize:   serverMax,
 		PatternPresets:     peerPatternPresets(),
 		NewsdeefINN:        newsdeefINNDefinitions(true),
@@ -533,7 +535,11 @@ func peerFromForm(c *Context, peer *models.Peer) error {
 	if err != nil {
 		return err
 	}
-	maxConns, maxConnsGiven, err := peerFormInt(c, "max_conns", "Max connections")
+	maxConns, maxConnsGiven, err := peerFormInt(c, "max_conns", "Max connections out")
+	if err != nil {
+		return err
+	}
+	maxConnsIn, maxConnsInGiven, err := peerFormInt(c, "max_conns_in", "Max connections in")
 	if err != nil {
 		return err
 	}
@@ -563,9 +569,23 @@ func peerFromForm(c *Context, peer *models.Peer) error {
 	peer.OutUsername = strings.TrimSpace(c.PostForm("out_username"))
 	peer.OutPatterns = strings.TrimSpace(c.PostForm("out_patterns"))
 	peer.OutFlags = strings.TrimSpace(c.PostForm("out_flags"))
+	peer.OutExcludes = strings.TrimSpace(c.PostForm("out_excludes"))
 	if maxConnsGiven {
 		peer.MaxConns = maxConns
 	}
+	// 0 is a valid limit (unlimited), so ValidatePeer cannot fill the column default: a new
+	// peer without the field gets it here, an edit without it keeps the stored value.
+	if maxConnsInGiven {
+		peer.MaxConnsIn = maxConnsIn
+	} else if peer.ID == 0 {
+		peer.MaxConnsIn = database.DefaultPeerMaxConnsIn
+	}
+	// Empty or absent means 0 (no standby), like every other field the edit form submits.
+	standbyFor, _, err := peerFormInt(c, "standby_for", "Standby for")
+	if err != nil {
+		return err
+	}
+	peer.StandbyFor = int64(standbyFor)
 	peer.Enabled = peerFormBool(c, "enabled")
 	peer.Notes = strings.TrimSpace(c.PostForm("notes"))
 	return nil

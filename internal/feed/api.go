@@ -39,24 +39,43 @@ type Stats struct {
 // Queue is the durable per-peer outgoing queue (implemented in queue.go).
 // All methods are safe for concurrent use.
 type Queue interface {
+	SenderQueue
+	deliveryQueue
 	// Enqueue adds items; an item already queued for that peer is left as it is.
 	Enqueue(items []Item) error
-	// Claim returns up to max items of peerID that are due (next attempt <= now) and leases
-	// them: their next attempt moves to now+lease, so a crashed sender's rows come back by
-	// themselves. Oldest first.
+	// Close closes the queue file.
+	Close() error
+}
+
+// deliveryQueue belongs to one worker in pure transit. The SQLite implementation
+// is shared and uses persisted lease deadlines instead.
+type deliveryQueue interface {
+	// Claim returns up to max due items, oldest first. Disk leases expire
+	// after lease. Transit claims last until the worker releases them.
+	// The returned slice is valid until the worker claims again.
 	Claim(peerID int64, max int, now time.Time, lease time.Duration) ([]Item, error)
+	// ClaimAny is Claim for a standby feed (plan peer-fallback-feed): it also takes the items
+	// Release put back before their next attempt; a lease or a Defer backoff still holds.
+	ClaimAny(peerID int64, max int, now time.Time, lease time.Duration) ([]Item, error)
 	// Done deletes items that are finished (sent, or refused/rejected by the peer).
 	Done(peerID int64, messageIDs []string) error
 	// Defer records a failed attempt: attempts+1, last_error, next attempt at next.
 	Defer(peerID int64, messageID string, lastErr string, next time.Time) error
+	// Release is Defer for an item that was not offered (the connection failed): ClaimAny of a
+	// standby may take it before next.
+	Release(peerID int64, messageID string, lastErr string, next time.Time) error
+}
+
+// SenderQueue holds the shared per-peer state. A worker uses a deliveryQueue
+// for the lifetime of its connection loop.
+type SenderQueue interface {
 	// Depth returns how many items are queued for peerID.
 	Depth(peerID int64) (int64, error)
-	// DropPeer deletes every item and the stats of a peer (peer deleted or out feed disabled).
-	DropPeer(peerID int64) error
+	// DropPeer rechecks the outgoing feed and protects concurrent admissions.
+	// It keeps the queue and counters on a read error or errPeerRetained.
+	DropPeer(peerID int64, peers PeerSource) error
 	// WriteStats stores a peer's counters (replacing the stored ones).
 	WriteStats(s Stats) error
 	// ReadStats returns the stored counters of every peer that has any, with QueueDepth filled.
 	ReadStats() (map[int64]Stats, error)
-	// Close closes the queue file.
-	Close() error
 }

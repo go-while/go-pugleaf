@@ -35,7 +35,6 @@ import (
 	"fmt"
 	"io"
 	"log"
-	"math/rand"
 	"net"
 	"runtime"
 	"strings"
@@ -676,79 +675,10 @@ func TestCliCompressCorruptInput(t *testing.T) {
 	cliCompWaitInflater(t, d)
 }
 
-// cliCompMaxRun returns the longest run of octets in b without a '\n'.
-func cliCompMaxRun(b []byte) int {
-	best, run := 0, 0
-	for _, c := range b {
-		if c == '\n' {
-			run = 0
-			continue
-		}
-		run++
-		if run > best {
-			best = run
-		}
-	}
-	return best
-}
-
-// cliCompPipelinePayload builds what the pipelining fake writes in one go: the
-// 206 line and, right behind it, the deflated replies to the commands the
-// client sends next (the GROUP and the XOVER of n records that XOver issues).
-// Compression starts after the CRLF of the 206, so those octets are already
-// compressed payload. They must hold a run of more than lineCap octets without
-// a '\n' for the test to bite: a client whose response line cap is still armed
-// while it reads the 206 measures them as a response line, fails that read and
-// drops the rest of it. The seed is raised until the stream has such a run, so
-// the payload stays deterministic.
-func cliCompPipelinePayload(t *testing.T, n, lineCap int) []byte {
-	t.Helper()
-	for seed := int64(1); seed <= 50; seed++ {
-		rnd := rand.New(rand.NewSource(seed))
-		var plain bytes.Buffer
-		fmt.Fprintf(&plain, "211 %d 1 %d %s\r\n", n, n, cliCompGroup)
-		plain.WriteString("224 overview follows\r\n")
-		subject := make([]byte, 48)
-		for i := 1; i <= n; i++ {
-			for j := range subject {
-				subject[j] = byte('a' + rnd.Intn(26))
-			}
-			fmt.Fprintf(&plain, "%d\t%s\tA <a@b.invalid>\t%s\t<ov%d@test.invalid>\t\t1234\t10\r\n",
-				i, subject, cliCmdDate, i)
-		}
-		plain.WriteString(".\r\n")
-
-		var z bytes.Buffer
-		zw, err := flate.NewWriter(&z, flate.DefaultCompression)
-		if err != nil {
-			t.Fatalf("flate.NewWriter: %v", err)
-		}
-		if _, err := zw.Write(plain.Bytes()); err != nil {
-			t.Fatalf("deflating the payload: %v", err)
-		}
-		if err := zw.Flush(); err != nil {
-			t.Fatalf("flushing the payload: %v", err)
-		}
-		// Only the first read of the client (one bufio fill of 4096 octets)
-		// can trip the cap before the switch.
-		head := z.Bytes()
-		if len(head) > 4000 {
-			head = head[:4000]
-		}
-		if cliCompMaxRun(head) <= lineCap {
-			continue
-		}
-		return append([]byte("206 Compression active\r\n"), z.Bytes()...)
-	}
-	t.Fatalf("no seed gave compressed octets with a run over %d bytes without a newline", lineCap)
-	return nil
-}
-
-// cliCompPipelineServer listens on 127.0.0.1:0, greets, waits for the COMPRESS
-// line and then writes payload in one socket write: the 206 and the compressed
-// replies of the commands that have not arrived yet. It reads and drops the
-// client's compressed commands afterwards.
-func cliCompPipelineServer(t *testing.T, payload []byte) (string, int) {
+// Send more than lineCap compressed octets without a newline alongside
+// the 206. Empty DEFLATE stored blocks produce no unsolicited reply bytes.
+// Split the last block so losing the buffered prefix breaks the stream.
+func cliCompPipelineServer(t *testing.T, n, lineCap int) (string, int) {
 	t.Helper()
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -774,10 +704,44 @@ func cliCompPipelineServer(t *testing.T, payload []byte) (string, int) {
 				break
 			}
 		}
-		if _, err := conn.Write(payload); err != nil {
+		block := []byte{0, 0, 0, 0xff, 0xff}
+		payload := append([]byte("206 Compression active\r\n"), bytes.Repeat(block, lineCap/len(block)+2)...)
+		cut := len(payload) - 2
+		if _, err := conn.Write(payload[:cut]); err != nil {
 			return
 		}
-		_, _ = io.Copy(io.Discard, conn)
+		zr := flate.NewReader(br)
+		defer func() { _ = zr.Close() }()
+		commands := bufio.NewReader(zr)
+		line, err := commands.ReadString('\n')
+		if err != nil || line != "GROUP "+cliCompGroup+"\r\n" {
+			return
+		}
+		if _, err := conn.Write(payload[cut:]); err != nil {
+			return
+		}
+		zw, err := flate.NewWriter(conn, flate.DefaultCompression)
+		if err != nil {
+			return
+		}
+		defer func() { _ = zw.Close() }()
+		if _, err := fmt.Fprintf(zw, "211 %d 1 %d %s\r\n", n, n, cliCompGroup); err != nil || zw.Flush() != nil {
+			return
+		}
+		line, err = commands.ReadString('\n')
+		if err != nil || line != fmt.Sprintf("XOVER 1-%d\r\n", n) {
+			return
+		}
+		var reply bytes.Buffer
+		reply.WriteString("224 overview follows\r\n")
+		for i := 1; i <= n; i++ {
+			fmt.Fprintf(&reply, "%d\tsubject\tA <a@b.invalid>\t%s\t<ov%d@test.invalid>\t\t1234\t10\r\n", i, cliCmdDate, i)
+		}
+		reply.WriteString(".\r\n")
+		if _, err := reply.WriteTo(zw); err != nil || zw.Flush() != nil {
+			return
+		}
+		_, _ = io.Copy(io.Discard, commands)
 	}()
 	return "127.0.0.1", ln.Addr().(*net.TCPAddr).Port
 }
@@ -792,7 +756,7 @@ func TestCliCompressPipelinedAfter206(t *testing.T) {
 		records = 300
 		lineCap = 512
 	)
-	host, port := cliCompPipelineServer(t, cliCompPipelinePayload(t, records, lineCap))
+	host, port := cliCompPipelineServer(t, records, lineCap)
 	cfg := &BackendConfig{
 		Host:                 host,
 		Port:                 port,

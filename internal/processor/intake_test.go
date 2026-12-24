@@ -45,6 +45,7 @@ func TestIntakeProcParseNNTPDateStrict(t *testing.T) {
 		strict time.Time // checked when ok
 		lax    time.Time // ParseNNTPDate result (K1 regression guard)
 	}{
+		{"Sun, 11 Oct 2026 06:30:00 -0530", true, time.Date(2026, 10, 11, 12, 0, 0, 0, time.UTC), time.Date(2026, 10, 11, 12, 0, 0, 0, time.UTC)},
 		{"Sun, 11 Oct 2026 12:00:00 +0000", true, time.Date(2026, 10, 11, 12, 0, 0, 0, time.UTC), time.Date(2026, 10, 11, 12, 0, 0, 0, time.UTC)},
 		{"Sun, 11 Oct 2026 14:00:00 +0200 (CEST)", true, time.Date(2026, 10, 11, 12, 0, 0, 0, time.UTC), time.Date(2026, 10, 11, 12, 0, 0, 0, time.UTC)},
 		{"Mon, 2 Jan 2006 15:04:05 EST", true, time.Date(2006, 1, 2, 20, 4, 5, 0, time.UTC), time.Date(2006, 1, 2, 20, 4, 5, 0, time.UTC)},

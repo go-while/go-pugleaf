@@ -4,12 +4,19 @@ import (
 	"fmt"
 	"log"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/go-while/go-pugleaf/internal/common"
 	"github.com/go-while/go-pugleaf/internal/config"
 	"github.com/go-while/go-pugleaf/internal/models"
 )
+
+// AcceptControl makes the bulk (fetcher/importer) path store a control message as an
+// ordinary article in its group instead of refusing it (nntp-fetcher -accept-control: an
+// archive keeps control.cancel and the other control groups). The message is never carried
+// out: go-pugleaf processes no control messages. NNTP intake (peers, POST) still refuses them.
+var AcceptControl atomic.Bool
 
 // bulkChecked is what the article-only checks of the bulk path (bulkArticleChecks) hand back
 // to ProcessArticle for an article that passed them.
@@ -21,10 +28,11 @@ type bulkChecked struct {
 
 // bulkArticleChecks runs the checks of ProcessArticle's bulk (fetcher, importer, post queue)
 // path that depend on the article alone, in ProcessArticle's order: a NUL octet in the body,
-// the header block in fetch mode, the Message-ID header, a Control header, the Newsgroups
-// header and its group count, Subject and From, and the date (unusable, or too far in the
-// future). Every error wraps common.ErrIntakeRejected with ProcessArticle's fixed reason, and
-// every one is a refusal ProcessArticle remembers (rememberBulkReject).
+// the header block in fetch mode (no 998-octet line limit on this path), the Message-ID header, a
+// Control header, the Newsgroups header and its group count, Subject and From, and the date
+// (unusable, or too far in the future). Every error wraps common.ErrIntakeRejected with
+// ProcessArticle's fixed reason, and every one is a refusal ProcessArticle remembers
+// (rememberBulkReject).
 //
 // It changes neither the article nor the history, the message-id cache or a database: it
 // reads the MaxCrossPosts setting (which logs when that read fails; a processor without a
@@ -53,6 +61,8 @@ func (proc *Processor) bulkArticleChecks(article *models.Article, legacyNewsgrou
 		logf("[INTAKE] article '%s' (bulk) rejected: article contains NUL", article.MessageID)
 		return res, rejected("article contains NUL")
 	}
+	// no 998-octet line limit here (go-while 2026-12-13): fetched and imported archives hold
+	// long lines; POST and peer intake keep it (threading.go), the feed to peers skips them
 
 	// D12: fetch-mode header block check; malformed lines are dropped from the stored
 	// block, a bare CR or LF is kept verbatim and logged (relay rules)
@@ -76,7 +86,9 @@ func (proc *Processor) bulkArticleChecks(article *models.Article, legacyNewsgrou
 	// D3 and decision 6 of plan nntp-peering: the bulk (fetcher/importer) path refuses a
 	// control message exactly like NNTP intake does (validateIntakeHeaders), logs it once
 	// per group per run and remembers it as rejected. A Supersedes header stays ignored.
-	if ctl := bulkControlHeader(article, res.lines); ctl != "" {
+	// With AcceptControl (nntp-fetcher -accept-control, for archives) it is stored as an
+	// ordinary article in its group instead; it is never carried out.
+	if ctl := bulkControlHeader(article, res.lines); ctl != "" && !AcceptControl.Load() {
 		if verbose && controlRefusals.first(legacyNewsgroup) {
 			log.Printf("[INTAKE] control message %s (%s) in '%s' refused: control messages are not processed (logged once per group)",
 				article.MessageID, ctl, legacyNewsgroup)

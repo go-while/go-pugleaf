@@ -167,12 +167,17 @@ func main() {
 		convertPS         = flag.Bool("convert-pagesize", false, "rewrite a group database whose page size differs from -sqlite-page-size when the run first opens it (VACUUM, needs up to about twice its size in extra disk space while it runs; only when no other process has the file open, else it is skipped, logged once and tried again on a later open; a failure leaves the database as it was and the fetch goes on)")
 		convertPSMinMB    = flag.Int("convert-pagesize-min-mb", database.DefaultConvertPageSizeMinMB, "with -convert-pagesize: leave group databases smaller than this many MiB as they are, only counted in the log (0 = no minimum): every table and index takes at least one page, so a small database grows (an empty one from about 151 KB to 2.2 MB with 64 KiB pages)")
 		convertPSMaxMB    = flag.Int("convert-pagesize-max-mb", database.DefaultConvertPageSizeMaxMB, "with -convert-pagesize: leave group databases larger than this many MiB as they are (0 = no limit); the writer of a group waits while its file is converted, convert larger ones offline with recover-db")
+		acceptControl     = flag.Bool("accept-control", false, "store control messages (Control: header, e.g. control.cancel) as ordinary articles in their group instead of refusing them, for an archive; they are never carried out; default: refused")
 		laxMsgID          = flag.Bool("laxmid", false, "accept RFC 3977 message-ids without '@' (like INN's laxmid), e.g. <12799969_70875456> of old mailing-list gateways; default: RFC 5536 msg-id only")
 	)
 	flag.Parse()
 	history.ENABLE_HISTORY = *useHistory
 	processor.HistoryAllowInit = *historyInit // read by processor.NewProcessorE
 	common.SetLaxMessageID(*laxMsgID)
+	processor.AcceptControl.Store(*acceptControl)
+	if *acceptControl {
+		log.Printf("[FETCHER]: -accept-control: control messages are stored as ordinary articles, never carried out")
+	}
 	if *laxMsgID {
 		log.Printf("[FETCHER]: -laxmid: message-ids without '@' are accepted (RFC 3977 syntax)")
 	}

@@ -291,9 +291,14 @@ func (db *Database) initGroupDB(groupDB *GroupDB) error {
 	groupDB.state = stateCREATED
 	groupDB.Idle = time.Now()
 	db.openDBsNum++
+	overLimit := db.openDBsNum >= MaxOpenDatabases
 	groupDB.mux.Unlock()
 	db.MainMutex.Unlock()
 
+	// do not wait up to 10 s for CronDB: close idle databases now (this one has a worker)
+	if overLimit {
+		db.cleanupIdleGroups()
+	}
 	return nil
 }
 

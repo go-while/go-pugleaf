@@ -1479,6 +1479,19 @@ func reorderArticlesByDateSent(db *database.Database, newsgroups []*models.Newsg
 const query_reorderSingleNewsgroup_insertSQL = `INSERT INTO articles (message_id, subject, from_header, date_sent, date_string, "references", bytes, lines, reply_count, path, headers_json, body_text, imported_at, spam, hide) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
 
 func reorderSingleNewsgroup(db *database.Database, newsgroupName string, verbose bool) (int64, error) {
+	// spam and user_spam_flags (main DB) are keyed by article number: once the renumbered
+	// copy is swapped in, they would mark other articles. Write no copy for such a group.
+	var flags int64
+	if err := database.RetryableQueryRowScan(db.GetMainDB(), `SELECT
+		(SELECT COUNT(*) FROM spam s JOIN newsgroups n ON n.id = s.newsgroup_id WHERE n.name = ?) +
+		(SELECT COUNT(*) FROM user_spam_flags f JOIN newsgroups n ON n.id = f.newsgroup_id WHERE n.name = ?)`,
+		[]any{newsgroupName, newsgroupName}, &flags); err != nil {
+		return 0, fmt.Errorf("failed to check spam flags: %w", err)
+	}
+	if flags > 0 {
+		return 0, fmt.Errorf("refused: %d spam / user spam flag rows refer to its article numbers and would mark other articles after the renumbering; remove them first", flags)
+	}
+
 	// Open source database
 	sourceDB, err := db.GetGroupDB(newsgroupName)
 	if err != nil {

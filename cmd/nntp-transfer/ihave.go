@@ -239,6 +239,7 @@ func ihaveJob(db *database.Database, workerID int, conn *nntp.BackendConn, rs *R
 		log.Printf("Newsgroup: '%s' | IHaveWorker (%d): error fetching articles for job #%d: %v", newsgroup, workerID, job.JobID, err)
 		return false, err
 	}
+	articles = copyXrefFilter(db, articles, job)
 	if len(articles) == 0 {
 		log.Printf("Newsgroup: '%s' | IHaveWorker (%d): no articles found for job #%d", newsgroup, workerID, job.JobID)
 		return false, nil
@@ -303,6 +304,12 @@ func ihaveArticle(conn *nntp.BackendConn, rs *ReturnSignal, send ihaveSender, jo
 		job.NGTProgress.AddNGTP(0, 1, uint64(txBytes))
 	}
 	if err != nil {
+		if errors.Is(err, common.ErrRelayHeadersInvalid) || errors.Is(err, nntp.ErrInvalidCommandArg) {
+			// unsendable (IHave logged it, nothing was written): skip it like the TAKETHIS
+			// path does, never retry it
+			job.NGTProgress.Increment(nntp.IncrFLAG_SKIPPED, 1)
+			return false, false, nil
+		}
 		if errors.Is(err, nntp.ErrIHaveUnsupported) || errors.Is(err, nntp.ErrAuthRequired) {
 			noteIHaveRefused()
 			job.NGTProgress.Increment(nntp.IncrFLAG_TX_ERRORS, 1)

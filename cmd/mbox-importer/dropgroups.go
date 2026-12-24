@@ -436,6 +436,6 @@ func logDropResult(res *dropResult, dryRun bool) {
 			log.Printf("[MBOX-IMPORT] drop-empty-groups: removed the files of group=%q (no newsgroups row, file-only cleanup)", g)
 		}
 	}
-	log.Printf("[MBOX-IMPORT] drop-empty-groups done: listed=%d empty=%d deleted=%d file-only=%d files-removed=%d skipped=%d check-errors=%d file-errors=%d dry-run=%t",
+	log.Printf("[MBOX-IMPORT] drop-empty-groups done: listed=%d empty=%d deleted=%d file-only=%d file-only-removed=%d skipped=%d check-errors=%d file-errors=%d dry-run=%t",
 		res.listed, len(res.deletable), len(res.deleted), len(res.fileOnly), len(res.filesGone), len(res.skipped), res.checkErrors, res.fileErrors, dryRun)
 }

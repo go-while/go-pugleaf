@@ -6,8 +6,9 @@ package processor
 //
 //	G9  framing rejects: no blank line after the headers, a blank first line, an empty
 //	    article, a NUL octet in the body (sources: INN tests/innd/artparse-t.c, lib/wire-t.c)
-//	D1  per-peer header_check: relay (innd) accepts a header line over 998 octets and a bare
-//	    CR inside a header line and stores it verbatim; strict (nnrpd) refuses both
+//	D1  per-peer header_check: relay (innd) accepts a bare CR inside a header line and
+//	    stores it verbatim; strict (nnrpd) refuses it. Both refuse a header or body line over
+//	    998 octets (RFC 5322 §2.1.1, Path excepted)
 //	D2  a NUL octet in the body refuses the article on every path
 //	D4  relay needs SP or HTAB after the colon and accepts an empty value, strict needs
 //	    exactly ": " and a non-empty value; POST is always strict
@@ -236,11 +237,12 @@ func ipolIsStored(t *testing.T, proc *Processor, msgid string) bool {
 // D1 / D4: relay vs strict, per peer
 
 // TestIpolRelayVsStrict: one defect header block per case, offered by a peer whose
-// header_check is relay and by one whose header_check is strict. relay mirrors innd (no line
-// length limit, a bare CR or LF kept verbatim, the other C0 controls and 8-bit octets
-// accepted, an empty field value accepted), strict mirrors nnrpd (all of that rejects). What
-// both refuse: NUL, a colon without SP/HTAB, white space in the field name, a missing or
-// duplicate core header, a bad Message-ID and an unparseable Date.
+// header_check is relay and by one whose header_check is strict. relay mirrors innd (a bare
+// CR or LF kept verbatim, the other C0 controls and 8-bit octets accepted, an empty field
+// value accepted), strict mirrors nnrpd (all of that rejects). What both refuse: a line over
+// 998 octets (RFC 5322 §2.1.1, go-while 2026-12-11; innd lets a relayed one pass), NUL, a
+// colon without SP/HTAB, white space in the field name, a missing or duplicate core header,
+// a bad Message-ID and an unparseable Date.
 func TestIpolRelayVsStrict(t *testing.T) {
 	long := "X-Long: " + strings.Repeat("a", 1000)
 	for _, tc := range []struct {
@@ -249,7 +251,9 @@ func TestIpolRelayVsStrict(t *testing.T) {
 		// relayReason/strictReason: "" = the article is accepted in that mode
 		relayReason, strictReason string
 	}{
-		{name: "line-over-998", extra: []string{long}, strictReason: "invalid header block"},
+		{name: "line-998", extra: []string{"X-Long: " + strings.Repeat("a", 990)}},
+		{name: "line-over-998", extra: []string{long},
+			relayReason: "line longer than 998 octets", strictReason: "line longer than 998 octets"},
 		{name: "bare-cr", extra: []string{"X-Cr: before\rafter"}, strictReason: "invalid header block"},
 		{name: "bare-lf", extra: []string{"X-Lf: before\nafter"}, strictReason: "invalid header block"},
 		{name: "colon-htab", extra: []string{"X-Tab:\tvalue"}, strictReason: "invalid header block"},
@@ -326,7 +330,6 @@ func TestIpolRelayDefectsLogged(t *testing.T) {
 func TestIpolPostAlwaysStrict(t *testing.T) {
 	proc := ipolSetup(t, 0)
 	for _, extra := range []string{
-		"X-Long: " + strings.Repeat("a", 1000),
 		"X-Cr: before\rafter",
 		"X-Tab:\tvalue",
 		"X-Empty: ",
@@ -335,6 +338,9 @@ func TestIpolPostAlwaysStrict(t *testing.T) {
 		code, err := ipolPost(t, proc, msgid, ipolHead(msgid, extra), []string{"body"}, database.PeerHeaderCheckRelay)
 		ipolWantRejected(t, "POST with "+extra[:5], code, err, "invalid header block")
 	}
+	msgid0 := ipolMsgID("post-long")
+	code0, err0 := ipolPost(t, proc, msgid0, ipolHead(msgid0, "X-Long: "+strings.Repeat("a", 1000)), []string{"body"}, database.PeerHeaderCheckRelay)
+	ipolWantRejected(t, "POST with X-Long", code0, err0, "line longer than 998 octets")
 	// the same article without the defect is accepted
 	msgid := ipolMsgID("post-ok")
 	code, err := ipolPost(t, proc, msgid, ipolHead(msgid, "X-Ok: value"), []string{"body"}, database.PeerHeaderCheckRelay)
@@ -593,15 +599,18 @@ func TestIpolStaleRejectNotRemembered(t *testing.T) {
 
 // TestIpolStrictPathNotCountedAgainst998 (review item 8): the Path identity the server
 // prepends before the processor sees the block (~55 octets) must not push the Path line over
-// the 998-octet limit of a strict peer, while another header line over 998 still rejects.
+// the 998-octet limit of a strict or relay peer, while another header line over 998 still
+// rejects.
 func TestIpolStrictPathNotCountedAgainst998(t *testing.T) {
 	proc := ipolSetup(t, 0)
-	for _, tc := range []struct {
-		name, line, reason string
-	}{
-		{name: "long-path", line: "Path: news.local.invalid!" + strings.Repeat("a", 1000) + "!not-for-mail"},
-		{name: "long-other-header", line: "X-Long: " + strings.Repeat("a", 1000), reason: "invalid header block"},
-	} {
+	type lineCase struct{ name, line, reason, headerCheck string }
+	var cases []lineCase
+	for _, hc := range []string{database.PeerHeaderCheckStrict, database.PeerHeaderCheckRelay} {
+		cases = append(cases,
+			lineCase{"long-path-" + hc, "Path: news.local.invalid!" + strings.Repeat("a", 1000) + "!not-for-mail", "", hc},
+			lineCase{"long-other-header-" + hc, "X-Long: " + strings.Repeat("a", 1000), "line longer than 998 octets", hc})
+	}
+	for _, tc := range cases {
 		msgid := ipolMsgID(tc.name)
 		var head []string
 		for _, l := range ipolHead(msgid) {
@@ -613,11 +622,36 @@ func TestIpolStrictPathNotCountedAgainst998(t *testing.T) {
 		if !strings.HasPrefix(tc.line, "Path:") {
 			head = append(head, tc.line)
 		}
-		code, err := ipolFeed(t, proc, msgid, head, []string{"body"}, database.PeerHeaderCheckStrict, 0)
+		code, err := ipolFeed(t, proc, msgid, head, []string{"body"}, tc.headerCheck, 0)
 		if tc.reason == "" {
 			ipolWantAccepted(t, tc.name, code, err)
 		} else {
 			ipolWantRejected(t, tc.name, code, err, tc.reason)
+		}
+	}
+}
+
+// TestIpolBodyLineLimit: a body line of 998 octets is accepted, one of 999 refuses the
+// article (RFC 5322 §2.1.1) on POST and from a strict or a relay peer; nothing is truncated.
+func TestIpolBodyLineLimit(t *testing.T) {
+	proc := ipolSetup(t, 0)
+	for _, path := range []string{"post", database.PeerHeaderCheckStrict, database.PeerHeaderCheckRelay} {
+		for _, n := range []int{998, 999} {
+			what := fmt.Sprintf("%s body line %d", path, n)
+			msgid := ipolMsgID(fmt.Sprintf("body-%s-%d", path, n))
+			body := []string{"first", strings.Repeat("b", n), "last"}
+			var code int
+			var err error
+			if path == "post" {
+				code, err = ipolPost(t, proc, msgid, ipolHead(msgid), body, database.PeerHeaderCheckRelay)
+			} else {
+				code, err = ipolFeed(t, proc, msgid, ipolHead(msgid), body, path, 0)
+			}
+			if n > common.MaxLineOctets {
+				ipolWantRejected(t, what, code, err, "line longer than 998 octets")
+			} else {
+				ipolWantAccepted(t, what, code, err)
+			}
 		}
 	}
 }

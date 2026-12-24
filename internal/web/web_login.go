@@ -6,6 +6,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/go-while/go-pugleaf/internal/common"
 	"github.com/go-while/go-pugleaf/internal/models"
 	"golang.org/x/crypto/bcrypt"
 )
@@ -128,12 +129,12 @@ func dummyPasswordCompare(password string) {
 	dummyPasswordHash.once.Do(func() {
 		dummyPasswordHash.hash, _ = bcrypt.GenerateFromPassword([]byte("pugleaf-dummy-password"), bcrypt.DefaultCost)
 	})
-	_ = bcrypt.CompareHashAndPassword(dummyPasswordHash.hash, []byte(password))
+	_ = common.BcryptCompare(dummyPasswordHash.hash, []byte(password))
 }
 
-// logout handles user logout
+// logout handles user logout (POST only, from the account menu's form)
 func (s *WebServer) logout(c *Context) {
-	// GET /logout must not be triggerable by other sites (CSRF): ignore cross-site requests
+	// Logout must not be triggerable by other sites (CSRF): ignore cross-site requests
 	switch strings.ToLower(c.GetHeader("Sec-Fetch-Site")) {
 	case "cross-site", "same-site":
 		c.Redirect(http.StatusSeeOther, "/")

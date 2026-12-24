@@ -44,6 +44,7 @@ func fuTreeCheck(t *testing.T, root int64, arts []fuTreeArt, want map[int64]fuTr
 		if err != nil {
 			t.Fatalf("iter %d: buildTreeFromOverviews: %v", iter, err)
 		}
+		tree.calculateTreeStats()
 		if tree.RootNode == nil || tree.RootNode.ArticleNum != root {
 			t.Fatalf("iter %d: RootNode = %+v, want article %d", iter, tree.RootNode, root)
 		}

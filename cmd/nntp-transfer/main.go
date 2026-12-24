@@ -346,6 +346,15 @@ func main() {
 	if err != nil {
 		log.Fatalf("Failed to initialize database: %v", err)
 	}
+	// copy/xref mode (docs/copy-xref-mode.md), read once: the stored Xref is sent unchanged
+	// and hidden articles are not sent
+	common.CopyXrefMode, err = db.IsCopyXrefMode()
+	if err != nil {
+		log.Fatalf("Failed to read %s from database: %v", database.CFG_KEY_COPYXREFMODE, err)
+	}
+	if common.CopyXrefMode {
+		log.Printf("[TRANSFER] copy/xref mode on: the stored Xref is sent unchanged, articles with hide > 0 are not sent")
+	}
 
 	// setup redis cache for message IDs
 	REDIS_TTL = time.Duration(*redisTTL) * time.Second
@@ -490,7 +499,9 @@ func main() {
 	// Start NNTP worker pool
 	if !*dryRun {
 		log.Printf("Starting NNTP connection worker pool...")
-		go BootConnWorkers(db, pool, redisCli)
+		queuesReady := make(chan struct{})
+		go BootConnWorkers(db, pool, redisCli, queuesReady)
+		<-queuesReady // the first batch needs the check queues (issues.md #10)
 	}
 	nntp.ResultsMutex.Lock()
 	TotalNewsgroups = int64(len(newsgroups))
@@ -538,7 +549,11 @@ func main() {
 				originalDateSent := article.DateSent
 				originalDateString := article.DateString
 
-				headers, err := common.ReconstructHeaders(article, true, &nntphostname, newsgroup)
+				reconstruct := common.ReconstructHeaders
+				if *RewriteDates {
+					reconstruct = common.ReconstructHeadersForRepair
+				}
+				headers, err := reconstruct(article, true, &nntphostname, newsgroup)
 				fmt.Printf("### ORG HEADER: '%s'\n%s\n", article.MessageID, article.HeadersJSON)
 				if err != nil {
 					fmt.Printf("! Error reconstructing headers for article '%s': %v\n", article.MessageID, err)
@@ -610,11 +625,13 @@ func main() {
 	}
 
 	// Wait for either shutdown signal or transfer completion
+	var runErr error
 	select {
 	case <-sigChan:
 		log.Printf("Received shutdown signal, initiating graceful shutdown...")
 		common.ForceShutdown()
 	case err := <-transferDoneChan:
+		runErr = err
 		if err != nil {
 			log.Printf("Transfer completed with error: %v", err)
 		} else {
@@ -657,8 +674,8 @@ func main() {
 	}
 	time.Sleep(time.Second * 3) // wait for all goroutines to finish
 	log.Printf("nntp-transfer exit. Runtime: %v", time.Since(bootTime))
-	if transferFailed() {
-		// the peer offers neither streaming nor IHAVE: a configuration error
+	if transferFailed() || runErr != nil {
+		// the peer offers neither streaming nor IHAVE (a configuration error), or a batch found no worker
 		os.Exit(1)
 	}
 }
@@ -1149,6 +1166,7 @@ func runTransfer(db *database.Database, newsgroups []*models.Newsgroup, batchChe
 	defer log.Printf("runTransfer() quitted")
 	maxThreadsChan := make(chan struct{}, maxThreads)
 	var wg sync.WaitGroup
+	var noWorkers atomic.Bool
 	log.Printf("Todo: %d newsgroups", len(newsgroups))
 	// Process each newsgroup
 	for _, ng := range newsgroups {
@@ -1177,6 +1195,9 @@ func runTransfer(db *database.Database, newsgroups []*models.Newsgroup, batchChe
 				nntp.ResultsMutex.Unlock()
 				err = nil // not a real error
 			}
+			if errors.Is(err, errNoWorkers) {
+				noWorkers.Store(true)
+			}
 
 			nntp.ResultsMutex.Lock()
 			NewsgroupsToProcess--
@@ -1200,14 +1221,23 @@ func runTransfer(db *database.Database, newsgroups []*models.Newsgroup, batchChe
 	}
 	log.Printf("Summary: mode=%s | total: %d | transferred: %d | cache_hits: %d (before_check: %d, before_takethis: %d) | checked: %d/%d | wanted: %d | unwanted: %d | rejected: %d | retry: %d  | skipped: %d | TX_Errors: %d | connErrors: %d",
 		transferModeName(), globalTotalArticles, totalTransferred, totalRedisCacheHits, totalRedisCacheBeforeCheck, totalRedisCacheBeforeTakethis, totalChecked, totalCheckSentCount, totalWanted, totalUnwanted, totalRejected, totalRetry, totalSkipped, totalTXErrors, totalConnErrors)
+	if common.CopyXrefMode {
+		log.Printf("Summary: copy/xref mode | hidden (not sent): %d | loaded without a stored Xref: %d", copyXrefHidden.Load(), copyXrefNoXref.Load())
+	}
 	nntp.ResultsMutex.Unlock()
 	log.Printf("Debug: StructChansCap1: %d/%d", len(common.StructChansCap1), cap(common.StructChansCap1))
+	if noWorkers.Load() {
+		return fmt.Errorf("batches not sent: %w", errNoWorkers)
+	}
 	return nil
 }
 
 var debugArticles = make(map[string][]*string)
 var debugMutex sync.Mutex
 var ErrNotInDateRange = fmt.Errorf("notinrange")
+
+// errNoWorkers: a batch found no check queue to go to; the run fails (issues.md #10).
+var errNoWorkers = errors.New("no workers available")
 
 // processRequeuedJobs processes any failed jobs that were requeued for retry
 // Returns the number of jobs processed successfully
@@ -1251,7 +1281,7 @@ func processRequeuedJobs(newsgroup string, ttMode *nntp.TakeThisMode, ttResponse
 				return i, nil
 			}
 			log.Printf("Newsgroup: '%s' | Error processing requeued batch: %v", newsgroup, err)
-			return i, fmt.Errorf("error processing requeued batch for newsgroup '%s': %v", newsgroup, err)
+			return i, fmt.Errorf("error processing requeued batch for newsgroup '%s': %w", newsgroup, err)
 		}
 		if responseChan != nil {
 			// pass the response channel to the collector channel: ttResponses
@@ -1597,7 +1627,7 @@ func transferNewsgroup(db *database.Database, ng *models.Newsgroup, batchCheck i
 		}
 		if err != nil {
 			log.Printf("Newsgroup: '%s' | Error processing batch offset %d: %v", ng.Name, dbOffset, err)
-			return fmt.Errorf("error processing batch offset %d for newsgroup '%s': %v", dbOffset, ng.Name, err)
+			return fmt.Errorf("error processing batch offset %d for newsgroup '%s': %w", dbOffset, ng.Name, err)
 		}
 		if responseChan != nil {
 			// pass the response channel to the collector channel: ttResponses
@@ -1816,7 +1846,7 @@ func processBatch(ttMode *nntp.TakeThisMode, messageIDs []*string, redisCli *red
 	if len(CheckQueues) == 0 {
 		QueuesMutex.RUnlock()
 		log.Printf("Newsgroup: '%s' | No workers available to process batch job #%d with %d message IDs", *ttMode.Newsgroup, job.JobID, len(job.MessageIDs))
-		return nil, fmt.Errorf("no workers available")
+		return nil, errNoWorkers
 	}
 	QueuesMutex.RUnlock()
 
@@ -2057,7 +2087,9 @@ func UnsetWorker(openConns *int, slotID int, workerSlots []bool, mux *sync.Mutex
 	}
 }
 
-func BootConnWorkers(db *database.Database, pool *nntp.Pool, redisCli *redis.Client) {
+// BootConnWorkers creates the per-worker queues, closes queuesReady and then keeps the
+// worker connections up until shutdown.
+func BootConnWorkers(db *database.Database, pool *nntp.Pool, redisCli *redis.Client, queuesReady chan struct{}) {
 	openConns := 0
 	workerSlots := make([]bool, nntp.NNTPTransferThreads)
 	defaultSleep := time.Second
@@ -2077,6 +2109,7 @@ func BootConnWorkers(db *database.Database, pool *nntp.Pool, redisCli *redis.Cli
 		WorkerQueueLength[i] = 0
 	}
 	QueuesMutex.Unlock()
+	close(queuesReady)
 	allEstablished := false
 forever:
 	for {
@@ -2165,12 +2198,12 @@ forever:
 			}
 
 			returnSignals[workerID] = returnSignal
-			// assign checkQueue by openConns counter
-			// so restarted workers get same channels to read from
+			// the worker reads the queues of its slot, so a worker started again after a
+			// failed connect serves the queue that has no reader (not the loop index)
 			if usingIHave() {
-				go IHaveWorker(db, workerID, conn, returnSignal)
+				go IHaveWorker(db, slotID, conn, returnSignal)
 			} else {
-				go CHTTWorker(db, workerID, conn, returnSignal)
+				go CHTTWorker(db, slotID, conn, returnSignal)
 			}
 			newConns++
 		}
@@ -2926,6 +2959,7 @@ func CHTTWorker(db *database.Database, workerID int, conn *nntp.BackendConn, rs 
 				job.Response(false, err)
 				continue
 			}
+			wantedArticles = copyXrefFilter(db, wantedArticles, job)
 
 			if len(wantedArticles) == 0 {
 				log.Printf("Newsgroup: '%s' | TTworker (%d): No valid wanted articles found in ArticleMap for job #%d", *job.Newsgroup, workerID, job.JobID)

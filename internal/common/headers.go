@@ -14,6 +14,11 @@ import (
 
 var VERBOSE_HEADERS bool = false
 var IgnoreGoogleHeaders bool = false
+
+// CopyXrefMode is set by nntp-transfer from the main DB key CopyXrefMode (copy/xref mode):
+// RelayHeaders and ReconstructHeaders (with withPath) then keep the stored Xref unchanged
+// instead of dropping it. Only nntp-transfer sets it; the peer feeds of nntp-server never do.
+var CopyXrefMode bool = false
 var UseStrictGroupValidation bool = false
 var ErrNoNewsgroups = fmt.Errorf("ErrNoNewsgroups")
 var unwantedChars = "\t\x00;:,<>#*()[]{}?!%$§/\\@\"'`"
@@ -190,9 +195,14 @@ func firstHeaderLine(v string) string {
 
 // outboundDate selects the Date value sent for article: DateString when it is
 // an RFC date, else DateSent, else the Date-Received header of HeadersJSON
-// (which also updates DateSent/DateString). Shared by ReconstructHeaders and
+// without mutating an article shared by concurrent peer senders. Used by ReconstructHeaders and
 // RelayHeaders (a non-RFC stored Date is replaced by this value).
 func outboundDate(article *models.Article) (string, error) {
+	return selectOutboundDate(article, false)
+}
+
+// Only the archive repair command owns a private article to correct.
+func selectOutboundDate(article *models.Article, repair bool) (string, error) {
 	// Check if DateString is RFC Usenet compliant, use DateSent if not
 	var dateHeader string
 	if article.DateString != "" {
@@ -213,11 +223,12 @@ func outboundDate(article *models.Article) (string, error) {
 					parsedTime := parseDateReceivedHeader(dateReceivedStr)
 					if !parsedTime.IsZero() && parsedTime.Year() >= 1979 {
 						dateHeader = parsedTime.UTC().Format(time.RFC1123Z)
+						if repair {
+							article.DateSent, article.DateString = parsedTime, dateHeader
+						}
 						//if VERBOSE_HEADERS {
 						log.Printf("Using Date-Received '%s' (parsed as '%s') instead of invalid DateString '%s' and invalid DateSent (year %d) for article %s", dateReceivedStr, dateHeader, article.DateString, article.DateSent.Year(), article.MessageID)
 						//}
-						article.DateSent = parsedTime   // Update article DateSent with corrected time
-						article.DateString = dateHeader // Update DateString with corrected value
 					} else {
 						log.Printf("ERROR common.ReconstructHeaders: Non-compliant DateString '%s', invalid DateSent (year %d), and invalid Date-Received '%s' for article %s", article.DateString, article.DateSent.Year(), dateReceivedStr, article.MessageID)
 						return "", fmt.Errorf("article has non-compliant DateString, invalid DateSent (year %d), and invalid Date-Received msgId='%s'", article.DateSent.Year(), article.MessageID)
@@ -240,11 +251,12 @@ func outboundDate(article *models.Article) (string, error) {
 				parsedTime := parseDateReceivedHeader(dateReceivedStr)
 				if !parsedTime.IsZero() && parsedTime.Year() >= 1979 {
 					dateHeader = parsedTime.UTC().Format(time.RFC1123Z)
+					if repair {
+						article.DateSent, article.DateString = parsedTime, dateHeader
+					}
 					if VERBOSE_HEADERS {
 						log.Printf("Using Date-Received '%s' (parsed as '%s') when DateString is empty and DateSent is invalid (year %d) for article %s", dateReceivedStr, dateHeader, article.DateSent.Year(), article.MessageID)
 					}
-					article.DateSent = parsedTime   // Update article DateSent with corrected time
-					article.DateString = dateHeader // Update DateString with corrected value
 				} else {
 					return "", fmt.Errorf("article missing Date header (DateString empty, DateSent invalid year %d, and invalid Date-Received '%s') msgId='%s'", article.DateSent.Year(), dateReceivedStr, article.MessageID)
 				}
@@ -258,6 +270,17 @@ func outboundDate(article *models.Article) (string, error) {
 
 // ReconstructHeaders reconstructs the header lines from an article for transmission
 func ReconstructHeaders(article *models.Article, withPath bool, nntphostname *string, newsgroup string) ([]string, error) {
+	return reconstructHeaders(article, withPath, nntphostname, newsgroup, false, CopyXrefMode)
+}
+
+// ReconstructHeadersForRepair also updates the caller's private article
+// when Date-Received supplies a recovered date for nntp-transfer.
+func ReconstructHeadersForRepair(article *models.Article, withPath bool, nntphostname *string, newsgroup string) ([]string, error) {
+	return reconstructHeaders(article, withPath, nntphostname, newsgroup, true, CopyXrefMode)
+}
+
+// keepXref (copy/xref mode) keeps the stored Xref lines of a relay (withPath).
+func reconstructHeaders(article *models.Article, withPath bool, nntphostname *string, newsgroup string, repair, keepXref bool) ([]string, error) {
 	var headers []string
 
 	// Add basic headers that we know about
@@ -279,7 +302,7 @@ func ReconstructHeaders(article *models.Article, withPath bool, nntphostname *st
 		return nil, fmt.Errorf("article missing From header")
 	}
 
-	dateHeader, err := outboundDate(article)
+	dateHeader, err := selectOutboundDate(article, repair)
 	if err != nil {
 		return nil, err
 	}
@@ -292,8 +315,8 @@ func ReconstructHeaders(article *models.Article, withPath bool, nntphostname *st
 		refs := strings.Fields(article.References)
 		for i, ref := range refs {
 			if i > 0 {
-				if len(refline)+1+len(ref) > 1000 {
-					// line would exceed 1000 chars, start a new line
+				if len(refline)+1+len(ref) > MaxLineOctets {
+					// line would exceed 998 octets, start a new line
 					headers = append(headers, refline)
 					refline = " " + ref // continuation line starts with space
 				} else {
@@ -359,6 +382,12 @@ checkHeader:
 		}
 
 		if !isSpacedLine {
+			// copy/xref mode: a stored Xref field goes out as stored (name case and spacing
+			// unchanged), its continuation lines too, before the checks and rewrites below
+			if colon := strings.IndexByte(headerLine, ':'); keepXref && withPath && colon > 0 && strings.EqualFold(headerLine[:colon], "xref") {
+				headers = append(headers, headerLine)
+				continue checkHeader
+			}
 			if len(headerLine) < 4 { // "X: A"
 				log.Printf("Short header: '%s' line=%d in msgId='%s' (continue)", headerLine, i, article.MessageID)
 				ignoreLine = true

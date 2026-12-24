@@ -235,6 +235,22 @@ func (x *groupSearchIndex) search(term string, page, pageSize int) ([]*models.Ne
 	return out, total, nil
 }
 
+// activeTotals returns the number of active groups and the sum of their message counts from the
+// snapshot (at most ttl old), for / and /stats; 0, 0 when no snapshot can be built.
+func (x *groupSearchIndex) activeTotals() (groups int, articles int64) {
+	snap, err := x.snapshot()
+	if err != nil {
+		log.Printf("[WEB]: group totals: %v", err)
+		return 0, 0
+	}
+	for i := range snap.items {
+		if snap.items[i].messageCount > 0 {
+			articles += snap.items[i].messageCount
+		}
+	}
+	return len(snap.items), articles
+}
+
 // query_groupSearchItems reads the active groups for the search snapshot (NULL counters of a
 // group without articles read as 0).
 const query_groupSearchItems = `SELECT name, description, message_count, last_article FROM newsgroups WHERE active = 1`

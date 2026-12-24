@@ -10,6 +10,7 @@ package feed
 // a relayed article never gets a second copy of our Path element.
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"log"
@@ -56,6 +57,8 @@ type Outgoing struct {
 	Newsgroup string
 }
 
+const transitFramingBytes = 512
+
 // wireSize is roughly what this article costs on the wire: the stored header block, the body
 // and some room for the command and the dot stuffing. It bounds how much one batch sends
 // (Config.BatchBytes), so an exact count is not needed.
@@ -63,11 +66,13 @@ func (o Outgoing) wireSize() int {
 	if o.Article == nil {
 		return 0
 	}
-	return len(o.Article.HeadersJSON) + len(o.Article.BodyText) + 512
+	return len(o.Article.HeadersJSON) + len(o.Article.BodyText) + o.Article.TransitBody.Size() + transitFramingBytes
 }
 
 // Transport is one open connection to a peer.
 type Transport interface {
+	// Articles are borrowed only until Send returns. An in-memory body
+	// may be recycled immediately after its last delivery is settled.
 	// Send offers every article and returns one Result per article, in order (an article
 	// without an answer is a Defer). offered is how many CHECK or IHAVE commands were written
 	// (Stats.Offered: one per article that reached the wire, never the TAKETHIS on top of its
@@ -87,7 +92,7 @@ type Dialer func(p *models.Peer) (Transport, error)
 // DialOptions are the knobs of DialPeer.
 type DialOptions struct {
 	Identity       string        // our Path identity
-	ConnectTimeout time.Duration // dial, TLS handshake, greeting and AUTHINFO
+	ConnectTimeout time.Duration // whole setup through MODE STREAM
 	ReadTimeout    time.Duration // 0: the client default, < 0: none
 	WriteTimeout   time.Duration // 0: the client default, < 0: none
 	Batch          int           // the in-flight bound of one streaming batch
@@ -97,6 +102,10 @@ type DialOptions struct {
 // returns a streaming transport. A peer that refuses MODE STREAM but keeps the connection
 // (500/501 without streaming, 480 or 502) gets the IHAVE transport instead.
 func DialPeer(p *models.Peer, o DialOptions) (Transport, error) {
+	return dialPeer(context.Background(), p, o)
+}
+
+func dialPeer(ctx context.Context, p *models.Peer, o DialOptions) (Transport, error) {
 	if p == nil {
 		return nil, fmt.Errorf("feed: no peer")
 	}
@@ -124,10 +133,7 @@ func DialPeer(p *models.Peer, o DialOptions) (Transport, error) {
 		ConnectTimeout:     o.ConnectTimeout,
 		MaxConns:           1,
 	})
-	if err := conn.Connect(); err != nil {
-		return nil, err
-	}
-	code, err := conn.ModeStreamCode()
+	code, err := conn.ConnectStreamContext(ctx)
 	if err != nil {
 		// Only a status the peer answered is a refusal of streaming; a send or read error is
 		// the network, and the sender must reconnect with its backoff instead of switching
@@ -137,7 +143,7 @@ func DialPeer(p *models.Peer, o DialOptions) (Transport, error) {
 			return newIHaveTransport(conn, p, o.Identity), nil
 		}
 		conn.CloseNow()
-		return nil, fmt.Errorf("MODE STREAM: %w", err)
+		return nil, fmt.Errorf("feed setup: %w", err)
 	}
 	return newStreamTransport(conn, p, o.Identity, batch), nil
 }
@@ -241,7 +247,7 @@ func newStreamTransport(conn *nntp.BackendConn, p *models.Peer, identity string,
 	}
 	// One batch has at most batch CHECKs and then batch TAKETHISs outstanding; the demuxer's
 	// own default buffers (DemuxerQueueDepth) are sized for a bulk transfer of a whole group.
-	t.demux = nntp.NewResponseDemuxerSize(conn, errChan, 2*batch+8)
+	t.demux = nntp.NewFeedResponseDemuxer(conn, errChan, 2*batch+8)
 	t.demux.Start()
 	return t
 }
@@ -414,28 +420,42 @@ func failResults(res []Result, idx []int, reason error) {
 
 // readResult pairs the next command of rrChan with the next answer of respChan (the demuxer
 // keeps both in command order) and returns the answer. Both pooled structs are recycled.
+// After errChan an answer the demuxer queued before the connection broke is still paired:
+// the peer acknowledged that article, so it must not come back as deferred.
 func (t *streamTransport) readResult(rrChan chan *nntp.ReadRequest, respChan chan *nntp.ResponseData) (msgID string, code int, line string, err error) {
 	var rr *nntp.ReadRequest
 	select {
 	case rr = <-rrChan:
 	case <-t.errChan:
 		common.SignalErrChan(t.errChan)
-		return "", 0, "", errConnLost
+		select {
+		case rr = <-rrChan:
+		default:
+			return "", 0, "", errConnLost
+		}
 	}
 	if rr == nil || rr.MsgID == nil {
 		return "", 0, "", fmt.Errorf("feed: peer %s: empty read request", t.peerName)
 	}
 	msgID = *rr.MsgID
-	cmdID := rr.CmdID
 
 	var rd *nntp.ResponseData
 	select {
 	case rd = <-respChan:
 	case <-t.errChan:
 		common.SignalErrChan(t.errChan)
-		rr.ClearReadRequest(nil)
-		return msgID, 0, "", errConnLost
+		select {
+		case rd = <-respChan:
+		default:
+			rr.ClearReadRequest(nil)
+			return msgID, 0, "", errConnLost
+		}
 	}
+	return t.pairResult(rr, rd)
+}
+
+func (t *streamTransport) pairResult(rr *nntp.ReadRequest, rd *nntp.ResponseData) (msgID string, code int, line string, err error) {
+	msgID, cmdID := *rr.MsgID, rr.CmdID
 	code, line, err = rd.Code, rd.Line, rd.Err
 	mismatch := rd.CmdID != cmdID
 	wantID := msgID

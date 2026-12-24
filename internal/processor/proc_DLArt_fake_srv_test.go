@@ -162,6 +162,10 @@ type dlFake struct {
 	// arrive in a later segment, after the client sent its next command.
 	xhdrLate map[string][]string
 
+	// xoverBytes is the :bytes field XOVER reports for article n ("" for none). nil: XOVER
+	// answers 500 like before (the fetcher sends it only for a provider with max_art_size).
+	xoverBytes func(n int64) string
+
 	// deadline bounds the endless writer; 0: dlFakeDeadline.
 	deadline time.Duration
 
@@ -240,6 +244,8 @@ func (f *dlFake) handle(c *fakeserver.Conn) {
 			if l, ok := f.xhdrLate[strings.Join(args, " ")]; ok {
 				late = l
 			}
+		case "XOVER":
+			f.xover(c, group, args)
 		case "ARTICLE":
 			if !f.article(c, group, args) {
 				authOK = false // the 480 ended this connection's login
@@ -348,6 +354,37 @@ func (f *dlFake) xhdr(c *fakeserver.Conn, group string, args []string) {
 	}
 	if f.xhdrLines != nil {
 		lines = append(lines[:1], f.xhdrLines(lines[1:])...)
+	}
+	_ = c.WriteLines(append(lines, ".")...)
+}
+
+// xover answers "XOVER <from>-<to>" for the selected group with xoverBytes as the :bytes
+// field (500 when xoverBytes is nil).
+func (f *dlFake) xover(c *fakeserver.Conn, group string, args []string) {
+	if f.xoverBytes == nil {
+		_ = c.WriteLines("500 unknown command")
+		return
+	}
+	if group == "" {
+		_ = c.WriteLines("412 no newsgroup selected")
+		return
+	}
+	if len(args) != 1 {
+		_ = c.WriteLines("501 syntax error")
+		return
+	}
+	from, to, ok := dlFakeRange(args[0])
+	if !ok {
+		_ = c.WriteLines("501 bad range")
+		return
+	}
+	lines := []string{"224 overview information follows"}
+	for _, n := range f.st.NumbersIn(group, from, to) {
+		a, ok := f.st.Article(group, n)
+		if !ok {
+			continue
+		}
+		lines = append(lines, fmt.Sprintf("%d\tsubject %d\tposter@generated.invalid\t%s\t%s\t\t%s\t1", n, n, a.Date.Format(fakeserver.DateLayout), a.MessageID, f.xoverBytes(n)))
 	}
 	_ = c.WriteLines(append(lines, ".")...)
 }

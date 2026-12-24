@@ -387,13 +387,10 @@ func truncate(s string, maxLen int) string {
 	return string(r[:maxLen-3]) + "..."
 }
 
-// isAdminUser checks if a user is admin (ID 1 or has 'admin' permission)
+// isAdminUser checks if a user has the 'admin' permission
 func isAdminUser(db *database.Database, user *models.User) bool {
 	if user == nil {
 		return false
-	}
-	if user.ID == 1 {
-		return true
 	}
 	perms, err := db.GetUserPermissions(user.ID)
 	if err != nil {

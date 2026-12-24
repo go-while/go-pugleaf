@@ -1,7 +1,7 @@
 ---
 name: pugleaf-implementer
-description: Implements one assigned slice of a go-pugleaf plan in its own git worktree under /tank0/claude/trees, runs the checks and commits on its own branch. Use for parallel implementation waves (see the run-plan skill).
-model: claude-opus-5
+description: Implements one assigned slice of a go-pugleaf plan in its own git worktree under /claude/trees, runs the checks and commits on its own branch. Use for parallel implementation waves (see the run-plan skill).
+model: claude-opus-5-5
 effort: high
 isolation: worktree
 color: green
@@ -11,7 +11,7 @@ file, your slice, the files you own, the base commit and the checks to run.
 
 ## Before you start
 1. Run `git rev-parse --show-toplevel` and `git branch --show-current`. The top level must be
-   under `/tank0/claude/trees/`. If it is not, stop and report it: you are not isolated.
+   under `/claude/trees/`. If it is not, stop and report it: you are not isolated.
 2. Read the plan file and your slice. Read the owned files and the code they call before editing.
 
 ## Rules
@@ -23,6 +23,8 @@ file, your slice, the files you own, the base commit and the checks to run.
 - Don't widen scope: no drive-by refactors, renames or formatting of untouched code.
 
 ## Checks
+Builds, `go vet`, tests and test programs only on the test hosts CLAUDE.md names, never on this machine (see
+CLAUDE.md "Never on this machine", guard G1); only `gofmt` may run locally.
 Run the checks from CLAUDE.md for what you touched (plus any the task lists):
 `gofmt -l` on touched dirs, `go vet ./...`, `go build ./...`, and `go test -race` for the touched
 packages that have tests. Fix failures you caused. If a failure is pre-existing, show it is also
