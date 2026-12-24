@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"os"
 	"path/filepath"
 	"sync"
 	"time"
@@ -254,6 +255,10 @@ func (db *Database) initGroupDB(groupDB *GroupDB) error {
 		db.convertGroupDBOnOpen(groupName, groupDBfile)
 	}
 
+	// a new file gets the author_key column of the From search when the install has it
+	_, statErr := os.Stat(groupDBfile)
+	newFile := errors.Is(statErr, os.ErrNotExist)
+
 	// Open single database; pragmas run on every connection via the driver's ConnectHook
 	db.ensureGroupConnPragmas()
 	var err error
@@ -273,6 +278,11 @@ func (db *Database) initGroupDB(groupDB *GroupDB) error {
 	// Apply all migrations to ensure schema is up to date
 	if err := db.migrateGroupDB(groupDB, true); err != nil {
 		return fail(fmt.Errorf("failed to migrate group database %s: %w", groupName, err))
+	}
+	if newFile {
+		if err := db.addAuthorKeyToNewGroupDB(groupsDB); err != nil {
+			log.Printf("[DATABASE] group '%s': author_key not added to the new database: %v", groupName, err)
+		}
 	}
 
 	db.MainMutex.Lock()

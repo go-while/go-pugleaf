@@ -520,6 +520,15 @@ func (s *WebServer) adminPage(c *Context) {
 	}
 	apiEnabled := apiEnabledStr == "true"
 
+	fromSearchPublic, err := s.DB.GetConfigValue(config.CFG_KEY_FROMSEARCH_PUBLIC)
+	if err != nil {
+		log.Printf("Failed to get FromSearchPublic: %v", err)
+	}
+	fromSearchGroups := -1
+	if b := s.authorBloom.Load(); b != nil {
+		fromSearchGroups = b.Len()
+	}
+
 	// Group search cache settings and counters (group_search_cache.go)
 	gsCacheSize, gsCacheTTL := s.groupSearchCacheSettings()
 	var gsCacheStats groupSearchCacheStats
@@ -611,6 +620,9 @@ func (s *WebServer) adminPage(c *Context) {
 		FormFieldBadIPs:               config.FORM_FIELD_BADIPS,
 		FormFieldBlockBadIPs:          config.FORM_FIELD_BLOCKBADIPS,
 		FormFieldAPIEnabled:           config.FORM_FIELD_API_ENABLED,
+		FromSearchPublic:              fromSearchPublic == "true",
+		FromSearchGroups:              fromSearchGroups,
+		FormFieldFromSearchPublic:     config.FORM_FIELD_FROMSEARCH_PUBLIC,
 		PostQueue:                     postQueue,
 		QueueStats:                    queueStats,
 		StatusFilter:                  statusFilter,

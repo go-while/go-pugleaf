@@ -240,6 +240,24 @@ func (s *WebServer) adminUpdateSettings(c *Context) {
 			},
 			EmptyAllowed: true,
 		},
+		config.FORM_FIELD_FROMSEARCH_PUBLIC: {
+			FormField: config.FORM_FIELD_FROMSEARCH_PUBLIC,
+			ConfigKey: config.CFG_KEY_FROMSEARCH_PUBLIC,
+			Validator: func(value string) error {
+				if value != "true" && value != "false" {
+					return fmt.Errorf("Invalid From search access: true (public) or false (logged-in users only)")
+				}
+				return nil
+			},
+			Processor: nil, // Uses config key directly; the search reads it through the config cache
+			SuccessMsg: func(value string) string {
+				if value == "true" {
+					return "From search is public"
+				}
+				return "From search is for logged-in users only"
+			},
+			EmptyAllowed: false,
+		},
 		config.FORM_FIELD_API_ENABLED: {
 			FormField:    config.FORM_FIELD_API_ENABLED,
 			ConfigKey:    config.CFG_KEY_API_ENABLED,
