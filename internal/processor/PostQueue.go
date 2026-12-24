@@ -6,9 +6,15 @@ import (
 	"maps"
 	"strings"
 	"sync"
+	"time"
 
+	"github.com/go-while/go-pugleaf/internal/database"
 	"github.com/go-while/go-pugleaf/internal/models"
 )
+
+// postQueueSourceWait bounds how long the post queue waits for the newsgroups that took a
+// web post to commit it before it records the newsgroup to post it from (storedSource).
+const postQueueSourceWait = 10 * time.Second
 
 // PostQueueWorker processes articles from the web posting queue
 type PostQueueWorker struct {
@@ -91,8 +97,13 @@ func (w *PostQueueWorker) pre_processArticle(article *models.Article) error {
 	}
 
 	log.Printf("PostQueueWorker: Processing article %s for newsgroups: %v", article.MessageID, newsgroups)
+	// commit marks before the captures, which ProcessArticle counts (storedSource waits)
+	marks := make(map[string]database.CommitMark, len(newsgroups))
+	for _, newsgroup := range newsgroups {
+		marks[newsgroup] = w.processor.DB.Batch.CommitMark(newsgroup)
+	}
 	errs := 0
-	source := "" // the first newsgroup that took the post: the post queue reads it from there
+	var took []string // the newsgroups that took the post, in order
 	// Process the article for each newsgroup
 	for _, newsgroup := range newsgroups {
 		// copy article; each copy gets its own Headers map: ProcessArticle drops its
@@ -118,23 +129,25 @@ func (w *PostQueueWorker) pre_processArticle(article *models.Article) error {
 			// applies no POST-only group policy, so nothing else changes.
 			Posted: true,
 		}
-		took, err := w.processArticleForNewsgroup(copiedArticle, newsgroup)
+		ok, err := w.processArticleForNewsgroup(copiedArticle, newsgroup)
 		if err != nil {
 			errs++
 			log.Printf("PostQueueWorker: Error processing article %s for newsgroup %s: %v",
 				article.MessageID, newsgroup, err)
 			// Continue with other newsgroups even if one fails
-		} else if took && source == "" {
-			source = newsgroup
+		} else if ok {
+			took = append(took, newsgroup)
 		}
 	}
 	if errs == len(newsgroups) {
 		return fmt.Errorf("failed to process article %s for all newsgroups", article.MessageID)
 	}
-	if source == "" {
+	if len(took) == 0 {
 		log.Printf("PostQueueWorker: Article %s was taken by no newsgroup (all inactive), not queued for posting", article.MessageID)
 		return nil
 	}
+	// the post queue reads the post from this newsgroup only
+	source := w.storedSource(took, marks, article.MessageID)
 	// Record in post_queue table for tracking
 	// Get newsgroup ID
 	newsgroupModel, err := w.processor.DB.GetNewsgroupByName(source)
@@ -150,6 +163,26 @@ func (w *PostQueueWorker) pre_processArticle(article *models.Article) error {
 			source, article.MessageID, err)
 	}
 	return nil
+}
+
+// storedSource returns the first newsgroup of took whose database holds the post once its
+// write committed; the waits share postQueueSourceWait and, as in ProcessPostedArticle, the
+// row decides. A newsgroup whose write is delayed or dropped is passed over when another one
+// stored the post. With no copy confirmed in time it returns took[0], whose write may still
+// commit: the post queue gives fresh posts time to appear.
+func (w *PostQueueWorker) storedSource(took []string, marks map[string]database.CommitMark, messageID string) string {
+	deadline := time.Now().Add(postQueueSourceWait)
+	for _, group := range took {
+		if remaining := time.Until(deadline); remaining > 0 {
+			// a timeout, stop or drop answers nothing here: the row does
+			_ = postWaitCommitted(w.processor.DB.Batch, marks[group], w.stopCh, remaining)
+		}
+		if stored, err := postArticleStored(w.processor, group, messageID); err == nil && stored {
+			return group
+		}
+	}
+	log.Printf("PostQueueWorker: no newsgroup confirmed article %s within %v, queued from %s", messageID, postQueueSourceWait, took[0])
+	return took[0]
 }
 
 // processArticleForNewsgroup processes an article for a specific newsgroup; took is false

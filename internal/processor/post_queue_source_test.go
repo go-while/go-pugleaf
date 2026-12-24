@@ -10,15 +10,11 @@ import (
 	"github.com/go-while/go-pugleaf/internal/models"
 )
 
-// TestPostQueueSourceIsAGroupThatTookThePost: a web crosspost whose first newsgroup is not
-// active (skipped) is queued for posting from the newsgroup that took it, not from the first
-// one: the post manager reads the article from that newsgroup.
-func TestPostQueueSourceIsAGroupThatTookThePost(t *testing.T) {
-	proc := postCommitSetup(t)
-	if _, err := database.RetryableExec(proc.DB.GetMainDB(), `UPDATE newsgroups SET active = 0 WHERE name = ?`, postCommitGroupA); err != nil {
-		t.Fatalf("deactivate %s: %v", postCommitGroupA, err)
-	}
-	msgid := postCommitMsgID("queue-source")
+// postQueueQueue runs a web crosspost to postCommitGroupA and postCommitGroupB through the
+// post queue worker and returns the newsgroup its post_queue row names.
+func postQueueQueue(t *testing.T, proc *Processor, tag string) string {
+	t.Helper()
+	msgid := postCommitMsgID(tag)
 	date := common.FormatNewsDate(time.Now())
 	groups := postCommitGroupA + "," + postCommitGroupB
 	headers := []string{
@@ -52,7 +48,36 @@ func TestPostQueueSourceIsAGroupThatTookThePost(t *testing.T) {
 		[]any{msgid}, &source); err != nil {
 		t.Fatalf("read post_queue row: %v", err)
 	}
-	if source != postCommitGroupB {
+	return source
+}
+
+// TestPostQueueSourceIsAGroupThatTookThePost: a web crosspost whose first newsgroup is not
+// active (skipped) is queued for posting from the newsgroup that took it, not from the first
+// one: the post manager reads the article from that newsgroup.
+func TestPostQueueSourceIsAGroupThatTookThePost(t *testing.T) {
+	proc := postCommitSetup(t)
+	if _, err := database.RetryableExec(proc.DB.GetMainDB(), `UPDATE newsgroups SET active = 0 WHERE name = ?`, postCommitGroupA); err != nil {
+		t.Fatalf("deactivate %s: %v", postCommitGroupA, err)
+	}
+	if source := postQueueQueue(t, proc, "queue-source"); source != postCommitGroupB {
 		t.Fatalf("post queued from %q, want %q (the inactive %q never took it)", source, postCommitGroupB, postCommitGroupA)
+	}
+}
+
+// TestPostQueueSourceIsAStoredCopy (review r1 finding 6): both newsgroups take the web
+// crosspost, but only the second one's write is confirmed (the first one's still waits, for
+// example behind a long write of maintenance, or was dropped). The post is queued from the
+// second one: the post manager reads the article from that newsgroup only and parks the post
+// after its attempts when the row is missing there.
+func TestPostQueueSourceIsAStoredCopy(t *testing.T) {
+	proc := postCommitSetup(t)
+	postCommitInstallFake(t, database.ErrBatchWaitTimeout) // no write confirmed by the barrier
+	orig := postArticleStored
+	t.Cleanup(func() { postArticleStored = orig })
+	postArticleStored = func(_ *Processor, group, _ string) (bool, error) {
+		return group == postCommitGroupB, nil
+	}
+	if source := postQueueQueue(t, proc, "queue-stored"); source != postCommitGroupB {
+		t.Fatalf("post queued from %q, want %q (the only stored copy)", source, postCommitGroupB)
 	}
 }
