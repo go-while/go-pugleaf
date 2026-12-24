@@ -86,3 +86,45 @@ func TestRebuildProgressMarksOnlyCommittedGroups(t *testing.T) {
 		})
 	}
 }
+
+// TestRebuildProgressIgnoresLegacyMarker: a marker without the version was written by an
+// older rebuild, which moved it past a group that failed; a resumed run must not skip the
+// groups up to it, so it starts with the first group. A marker of this version is honoured.
+func TestRebuildProgressIgnoresLegacyMarker(t *testing.T) {
+	db := xrefTestDB(t)
+	xrefTestGroup(t, db, "hr.a", map[int64]string{1: "<a1@hr.test>"})
+	xrefTestGroup(t, db, "hr.b", map[int64]string{1: "<b1@hr.test>"})
+	historyDir := filepath.Join(db.GetDataDir(), "history")
+	if err := os.MkdirAll(historyDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	added := func(h *stagedHistory, mid string) bool {
+		h.mu.Lock()
+		defer h.mu.Unlock()
+		for _, c := range h.adds {
+			if c.messageID == mid {
+				return true
+			}
+		}
+		return false
+	}
+
+	// the old format: the bare name of the last group done
+	if err := os.WriteFile(filepath.Join(historyDir, rebuildProgressFileName), []byte("hr.a\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	h := &stagedHistory{committed: true}
+	runGroups(context.Background(), db, h, db.GetDataDir(), historyDir, 10, 100000, false, false, false)
+	if !added(h, "<a1@hr.test>") || !added(h, "<b1@hr.test>") {
+		t.Fatalf("legacy marker: adds %v, want both groups again", h.adds)
+	}
+
+	if err := writeRebuildProgress(historyDir, "hr.a"); err != nil {
+		t.Fatal(err)
+	}
+	h = &stagedHistory{committed: true}
+	runGroups(context.Background(), db, h, db.GetDataDir(), historyDir, 10, 100000, false, false, false)
+	if added(h, "<a1@hr.test>") || !added(h, "<b1@hr.test>") {
+		t.Fatalf("current marker after hr.a: adds %v, want only hr.b", h.adds)
+	}
+}

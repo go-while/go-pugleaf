@@ -58,8 +58,11 @@ when `<data>/history` does not exist. `-convert-pagesize` exits 1 when a file wa
 ## Resuming and idempotency
 
 - After each fully processed group its name is written to `rebuild.progress`
-  (tmp file + rename). A new run skips all groups up to and including that name.
-  When the run reaches the end, the file is removed.
+  as `committed <group>` (tmp file + rename), once its history writes are committed;
+  a group that failed stops the marker. A new run skips all groups up to and including
+  that name. A marker without `committed ` was written by an older version (it could
+  name a group after one that failed): it is ignored and the run starts with the first
+  group. When the run reaches the end, the file is removed.
 - Ctrl+C stops after the current range. Queued history writes are flushed before exit;
   the interrupted group is not marked done and is scanned again on the next run.
 - Adding is idempotent (a group ID is stored once; a numbered add replaces a plain or
