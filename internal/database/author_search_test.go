@@ -493,7 +493,8 @@ func TestSearchAuthorMixedDateFormats(t *testing.T) {
 			dates = append(dates, at.Format("2006-01-02 15:04:05.000")+"+00:00")
 		}
 	}
-	dates[10], dates[20], dates[30] = nil, "garbage", "2001-05-06 25:00:00"
+	// undated: <p10@x> hidden, <p12@x> (SQL NULL), <p20@x> and <p30@x> visible
+	dates[10], dates[12], dates[20], dates[30] = nil, nil, "garbage", "2001-05-06 25:00:00"
 	group, gdb := authorSearchGroup(t, dates)
 
 	rows, err := gdb.DB.Query(`SELECT message_id FROM articles WHERE author_key = 'poster@example.org' AND hide = 0 AND spam = 0

@@ -649,40 +649,49 @@ const query_searchAuthorFloor = `SELECT date(substr(date_sent, 1, 10), '-3 days'
 // SearchAuthorInGroup returns up to limit visible articles of group (an existing newsgroup)
 // whose From address has key, newest first. A group database without author_key fails.
 // An author with at least limit dated articles gets only the index range from the floor day of
-// query_searchAuthorFloor sorted, not all of his articles.
+// query_searchAuthorFloor sorted, not all of his articles. Both queries run in one read
+// transaction, so the range sees the articles the floor was taken from.
 func (db *Database) SearchAuthorInGroup(group, key string, limit int) ([]AuthorHit, error) {
 	gdb, err := db.GetGroupDB(group)
 	if err != nil {
 		return nil, err
 	}
 	defer gdb.Return()
-	var floor sql.NullString
-	if limit > 0 {
-		err := RetryableQueryRowScan(gdb.DB, query_searchAuthorFloor, []any{key, limit - 1}, &floor)
-		if err != nil && !errors.Is(err, sql.ErrNoRows) {
-			return nil, err
+	var hits []AuthorHit
+	err = RetryableTransactionExec(gdb.DB, func(tx *sql.Tx) error {
+		hits = nil
+		var floor sql.NullString
+		if limit > 0 {
+			err := tx.QueryRow(query_searchAuthorFloor, key, limit-1).Scan(&floor)
+			if err != nil && !errors.Is(err, sql.ErrNoRows) {
+				return err
+			}
 		}
-	}
-	var rows *sql.Rows
-	if floor.Valid {
-		rows, err = RetryableQuery(gdb.DB, query_searchAuthorSince, key, floor.String, limit)
-	} else {
-		rows, err = RetryableQuery(gdb.DB, query_searchAuthor, key, limit)
-	}
+		var rows *sql.Rows
+		var err error
+		if floor.Valid {
+			rows, err = tx.Query(query_searchAuthorSince, key, floor.String, limit)
+		} else {
+			rows, err = tx.Query(query_searchAuthor, key, limit)
+		}
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			h := AuthorHit{Group: group}
+			if err := rows.Scan(&h.MessageID, &h.Subject, &h.DateKey); err != nil {
+				return err
+			}
+			h.Date, _ = time.Parse(threadRebuildDateFormat, h.DateKey)
+			hits = append(hits, h)
+		}
+		return rows.Err()
+	})
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
-	var hits []AuthorHit
-	for rows.Next() {
-		h := AuthorHit{Group: group}
-		if err := rows.Scan(&h.MessageID, &h.Subject, &h.DateKey); err != nil {
-			return nil, err
-		}
-		h.Date, _ = time.Parse(threadRebuildDateFormat, h.DateKey)
-		hits = append(hits, h)
-	}
-	return hits, rows.Err()
+	return hits, nil
 }
 
 // authorBloomScanChunk is the number of articles one query of UpdateAuthorBloom reads.
