@@ -451,6 +451,25 @@ func authorConvertTopNumber(ctx context.Context, conn *sql.Conn, schema string) 
 	return top, err
 }
 
+// authorConvertPageSize is the page size of the converted copy of src: the configured one, but
+// a group database smaller than ConvertPageSizeMinMB keeps its own (as -convert-pagesize does):
+// every table and index takes at least one page, so a small group would grow about tenfold
+// with 64 KiB pages.
+func (db *Database) authorConvertPageSize(src string) int {
+	ps := effectivePageSize(db.dbconfig.PageSize)
+	minBytes := int64(db.dbconfig.ConvertPageSizeMinMB) << 20
+	if minBytes <= 0 {
+		return ps
+	}
+	if fi, err := os.Stat(src); err != nil || fi.Size() >= minBytes {
+		return ps
+	}
+	if cur, ok, err := ReadSQLitePageSize(src); err == nil && ok && ValidSQLitePageSize(cur) {
+		return cur
+	}
+	return ps
+}
+
 // authorConvertCopy creates dst with the group schema and copies the articles of src into it,
 // renumbered by date (step 1 of ConvertGroupForAuthorSearch).
 func (db *Database) authorConvertCopy(ctx context.Context, res *AuthorConvertResult, src, dst string, srcTop int64) error {
@@ -461,7 +480,7 @@ func (db *Database) authorConvertCopy(ctx context.Context, res *AuthorConvertRes
 	}
 	defer ddb.Close()
 	ddb.SetMaxOpenConns(1) // one connection: the page size, the migrations, ATTACH and TEMP share it
-	if _, err := ddb.ExecContext(ctx, fmt.Sprintf("PRAGMA page_size = %d", effectivePageSize(db.dbconfig.PageSize))); err != nil {
+	if _, err := ddb.ExecContext(ctx, fmt.Sprintf("PRAGMA page_size = %d", db.authorConvertPageSize(src))); err != nil {
 		return err
 	}
 	if err := db.migrateGroupDB(&GroupDB{Newsgroup: res.Group, DB: ddb}, false); err != nil {

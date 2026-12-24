@@ -239,7 +239,7 @@ func run() int {
 		bloomPath  = flag.String("bloom", "", "bloom file, written only when every group selected since the first unfinished run is done; checkpoints go to <bloom>.partial and <bloom>.partial.json (default <data>/cfg/"+database.AuthorBloomFileName+")")
 		bitsPerKey = flag.Int("bloom-bits-per-key", database.DefaultAuthorBloomBitsPerKey, "bloom filter bits per distinct author key of a group (20 = ~0.007% false positives)")
 		saveEvery  = flag.Duration("save-every", 5*time.Minute, "write the checkpoint <bloom>.partial at least this often during a run")
-		pageSize   = flag.Int("sqlite-page-size", database.DefaultSQLitePageSize, "page size of the converted group databases")
+		pageSize   = flag.Int("sqlite-page-size", database.DefaultSQLitePageSize, "page size of the converted group databases (one under 64 MiB keeps its own, as nntp-fetcher -convert-pagesize does)")
 	)
 	flag.Parse()
 	if *dataDir == "" || (*groupArg == "" && *groupsFile == "") {
