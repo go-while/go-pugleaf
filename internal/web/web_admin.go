@@ -68,6 +68,9 @@ type AdminPageData struct {
 	PeerDateMaxAgeHours           int                                   // PeerArticleMaxAgeHours config key (peer intake past cutoff, 0 = off)
 	PeerDateMaxFutureHours        int                                   // PeerArticleMaxFutureHours config key (peer intake future limit, 0 = off)
 	PeerDateHoursLimit            int                                   // Largest accepted peer Date limit (config.PeerDateHoursLimit)
+	GroupSearchCacheSize          int                                   // GroupSearchCacheSize config key (cached /groups?q= terms, 0 = off)
+	GroupSearchCacheTTLMinutes    int                                   // GroupSearchCacheTTLMinutes config key
+	GroupSearchCacheStats         groupSearchCacheStats                 // entries and hit/miss counters of the group search cache
 	PathCluster                   string                                // PathCluster config key (INN pathcluster, "" = off)
 	AbuseMail                     string                                // Added for abuse email configuration
 	WebLocalNNTPServerAddrInfo    string                                // Added for NNTP server address info configuration
@@ -82,6 +85,8 @@ type AdminPageData struct {
 	FormFieldMaxCrossPosts        string                                // MaxCrossPosts form field name
 	FormFieldPeerDateMaxAge       string                                // PeerArticleMaxAgeHours form field name
 	FormFieldPeerDateMaxFuture    string                                // PeerArticleMaxFutureHours form field name
+	FormFieldGroupSearchCacheSize string                                // GroupSearchCacheSize form field name
+	FormFieldGroupSearchCacheTTL  string                                // GroupSearchCacheTTLMinutes form field name
 	FormFieldPathCluster          string                                // PathCluster form field name
 	FormFieldAbuseMail            string                                // Abuse email form field name
 	FormFieldWebLocalNNTP         string                                // Web local NNTP server form field name
@@ -93,6 +98,9 @@ type AdminPageData struct {
 	FormFieldBadIPs               string                                // Bad IPs list form field name
 	FormFieldBlockBadIPs          string                                // Block Bad IPs toggle form field name
 	FormFieldAPIEnabled           string                                // API Enabled toggle form field name
+	FromSearchPublic              bool                                  // FromSearchPublic config key (From search for everyone)
+	FromSearchGroups              int                                   // groups with an author filter; -1 = no bloom file (From search off)
+	FormFieldFromSearchPublic     string                                // FromSearchPublic form field name
 	PostQueue                     []*database.PostQueueEntryWithDetails // Added for post queue management
 	QueueStats                    map[string]int                        // Added for post queue statistics
 	StatusFilter                  string                                // Added for post queue status filtering

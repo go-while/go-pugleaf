@@ -1,6 +1,7 @@
 package main
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -206,5 +207,94 @@ func TestCaseMergeCreatesActiveTarget(t *testing.T) {
 	}
 	if _, arts := cmArticles(t, db, "alt.foo"); len(arts) != 2 || arts["<f2@cm>"] != "Message-ID: <f2@cm>\nNewsgroups: Alt.Foo|f2|root <f1@cm>" {
 		t.Fatalf("alt.foo = %v", arts)
+	}
+}
+
+// cmTree returns path -> contents of every file under dir/db.
+func cmTree(t *testing.T, dir string) map[string]string {
+	t.Helper()
+	files := map[string]string{}
+	err := filepath.WalkDir(filepath.Join(dir, "db"), func(path string, d os.DirEntry, err error) error {
+		if err != nil || d.IsDir() {
+			return err
+		}
+		b, err := os.ReadFile(path)
+		files[path] = string(b)
+		return err
+	})
+	if err != nil {
+		t.Fatalf("walk: %v", err)
+	}
+	return files
+}
+
+// The dry run (no -force) changes no group database file and no newsgroups row, and creates
+// no target.
+func TestCaseMergeDryRunWritesNothing(t *testing.T) {
+	db := adfOptOpenDB(t)
+	dir := db.GetDataDir()
+	cmGroups(t, db, map[string]bool{"net.general": true, "NET.general": false, "ALT.foo": false, "Alt.Foo": true})
+	cmInsert(t, db, "net.general", 1, "<a@cm>", "", "a")
+	cmInsert(t, db, "NET.general", 1, "<b@cm>", "<a@cm>", "b")
+	cmInsert(t, db, "ALT.foo", 1, "<f1@cm>", "", "f1")
+	cmInsert(t, db, "Alt.Foo", 1, "<f2@cm>", "", "f2")
+	files, before := cmTree(t, dir), cmNewsgroups(t, db)
+	if code := runCaseMergeMode(db, dir, "$all", false, false); code != 0 {
+		t.Fatalf("exit code %d", code)
+	}
+	if after := cmTree(t, dir); !reflect.DeepEqual(after, files) {
+		t.Fatalf("the dry run changed the group database files")
+	}
+	if after := cmNewsgroups(t, db); !reflect.DeepEqual(after, before) {
+		t.Fatalf("the dry run changed the newsgroups rows:\n%v\nwant\n%v", after, before)
+	}
+}
+
+// cmNewsgroups returns name -> "id active message_count" of every newsgroups row.
+func cmNewsgroups(t *testing.T, db *database.Database) map[string]string {
+	t.Helper()
+	groups, err := db.MainDBGetAllNewsgroups()
+	if err != nil {
+		t.Fatalf("MainDBGetAllNewsgroups: %v", err)
+	}
+	rows := map[string]string{}
+	for _, g := range groups {
+		rows[g.Name] = fmt.Sprintf("%d %v %d", g.ID, g.Active, g.MessageCount)
+	}
+	return rows
+}
+
+// A run that stopped after it removed a variant's database files but before it deleted its
+// newsgroups row is finished by the next run; the target keeps the copied articles.
+func TestCaseMergeRerunAfterFilesRemoved(t *testing.T) {
+	db := adfOptOpenDB(t)
+	dir := db.GetDataDir()
+	cmGroups(t, db, map[string]bool{"net.general": true, "NET.general": true})
+	cmInsert(t, db, "net.general", 1, "<a@cm>", "", "a")
+	cmInsert(t, db, "NET.general", 1, "<b@cm>", "<a@cm>", "b")
+	groups, err := db.MainDBGetAllNewsgroups()
+	if err != nil {
+		t.Fatalf("MainDBGetAllNewsgroups: %v", err)
+	}
+	if err := copyCaseVariants(db, dir, "net.general", findCaseVariants(groups, "$all")["net.general"], nil, false); err != nil {
+		t.Fatalf("copy: %v", err)
+	}
+	path := database.GroupDBFile(dir, "NET.general")
+	for _, suffix := range []string{"", "-wal", "-shm"} {
+		if err := os.Remove(path + suffix); err != nil && !os.IsNotExist(err) {
+			t.Fatalf("remove %s: %v", path+suffix, err)
+		}
+	}
+	if code := runCaseMergeMode(db, dir, "$all", true, false); code != 0 {
+		t.Fatalf("exit code %d", code)
+	}
+	if rows := cmNewsgroups(t, db); len(rows) != 1 || rows["net.general"] == "" {
+		t.Fatalf("newsgroups after the rerun: %v, want only net.general", rows)
+	}
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Fatalf("database file of NET.general is back: %v", err)
+	}
+	if nums, _ := cmArticles(t, db, "net.general"); len(nums) != 2 || nums["<b@cm>"] != 2 {
+		t.Fatalf("net.general = %v, want <a@cm> 1 and <b@cm> 2", nums)
 	}
 }

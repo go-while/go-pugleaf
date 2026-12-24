@@ -161,11 +161,13 @@ func main() {
 		parseDates          = flag.Bool("parsedates", false, "Check and log date parsing differences between date_string and date_sent")
 		rewriteDates        = flag.Bool("rewritedates", false, "Rewrite incorrect dates (requires -parsedates)")
 		rebuildThreads      = flag.Bool("rebuild-threads", false, "Rebuild all thread relationships from scratch (destructive)")
-		maxPar              = flag.Int("max-par", 1, "use with -rebuild-threads to process N newsgroups")
+		threadPending       = flag.Bool("thread-pending", false, "Thread only the articles that are in no thread yet (stored by a -no-threading fetch or import), in article-number order, -thread-chunk articles per transaction; resumable, keeps existing threads; may run while a -no-threading fetcher or importer writes the group, not while a writer that threads (fetcher or importer without -no-threading, a server storing posts with threads) does")
+		threadChunk         = flag.Int("thread-chunk", database.LazyThreadDefaultChunk, "use with -thread-pending: articles per transaction")
+		maxPar              = flag.Int("max-par", 1, "use with -rebuild-threads or -thread-pending to process N newsgroups")
 		dataDir             = flag.String("data", "./data", "Data directory to open (the write modes require it given explicitly)")
 		scanOutOfOrderCheck = flag.Bool("scan-out-of-order-overview", false, "Scan newsgroups for articles with out-of-order date_sent values")
 		reorderByDateSent   = flag.Bool("reorder-by-datesent", false, "Reorder all articles by date_sent and write to new database file with .new extension")
-		force               = flag.Bool("force", false, "Required, together with an explicit -data (or the deprecated -db), by the write modes -repair, -rebuild-threads, -rewritedates, -reorder-by-datesent, -convert-pagesize; turns the -merge-case-variants dry run into the merge")
+		force               = flag.Bool("force", false, "Required, together with an explicit -data (or the deprecated -db), by the write modes -repair, -rebuild-threads, -thread-pending, -rewritedates, -reorder-by-datesent, -convert-pagesize; turns the -merge-case-variants dry run into the merge")
 		convertPageSize     = flag.Bool("convert-pagesize", false, "Rewrite the group databases of -group with the page size -sqlite-page-size (VACUUM; needs up to about twice the file size in extra disk space while it runs) and exit; a database another process has open is skipped (stop the web, NNTP server, fetcher and importers first)")
 		pageSize            = flag.Int("sqlite-page-size", database.DefaultSQLitePageSize, "SQLite page size for -convert-pagesize and for group databases created by this run (a power of two, 4096-65536)")
 		convertMaxMB        = flag.Int("convert-pagesize-max-mb", 0, "With -convert-pagesize: leave group databases larger than this many MiB as they are (0 = no limit)")
@@ -218,6 +220,9 @@ func main() {
 	modes := recoverWriteModes(*repair, *rebuildThreads, *rewriteDates, *reorderByDateSent)
 	if *convertPageSize {
 		modes = append(modes, "-convert-pagesize")
+	}
+	if *threadPending {
+		modes = append(modes, "-thread-pending")
 	}
 	if *mergeCaseVariants {
 		if len(modes) > 0 || *parseDates || *scanOutOfOrderCheck {
@@ -355,6 +360,11 @@ func main() {
 		fmt.Printf("   Total threads rebuilt: %d\n", totalThreadsRebuilt)
 		parMux.Unlock()
 		recoverExit(db, 0)
+	}
+
+	// -thread-pending: thread what a -no-threading run left unthreaded and exit
+	if *threadPending {
+		recoverExit(db, runThreadPending(db, newsgroups, *threadChunk, *maxPar))
 	}
 
 	// If only date parsing is requested, run that and exit

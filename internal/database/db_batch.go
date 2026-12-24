@@ -264,7 +264,7 @@ func (sq *SQ3batch) BatchCaptureOverviewForLater(newsgroupPtr *string, article *
 			log.Printf("[BATCH] capture after Shutdown dropped")
 		})
 		cancelHistoryReservations([]*models.Article{article})
-		sq.settleArticles(newsgroupPtr, 1, true) // commit barrier: never stored
+		sq.settleArticles(newsgroupPtr, []*models.Article{article}, true) // commit barrier: never stored
 	}
 }
 
@@ -1052,7 +1052,7 @@ retry1:
 	})
 	if err != nil {
 		cancelHistoryReservations(batches)
-		sq.settleArticles(task.Newsgroup, len(batches), true) // commit barrier: dropped
+		sq.settleArticles(task.Newsgroup, batches, true) // commit barrier: dropped
 		return
 	}
 
@@ -1068,7 +1068,7 @@ retry1:
 			log.Printf("[BATCH] dropping %d articles for '%s': insert still failing %v into shutdown (%d attempts): %v",
 				len(batches), *task.Newsgroup, insertGrace, insertAttempts, err)
 			cancelHistoryReservations(batches)
-			sq.settleArticles(task.Newsgroup, len(batches), true) // commit barrier: dropped
+			sq.settleArticles(task.Newsgroup, batches, true) // commit barrier: dropped
 			return
 		}
 		time.Sleep(time.Second)
@@ -1076,7 +1076,7 @@ retry1:
 	}
 	// The batch is committed (inserted or ignored as stored duplicates): release the waiters
 	// of the commit barrier before the threading and stats phases.
-	sq.settleArticles(task.Newsgroup, len(batches), false)
+	sq.settleArticles(task.Newsgroup, batches, false)
 
 	// Compute max article number for newsgroup stats. Only inserted articles got a number;
 	// ignored duplicates (message-id already in the group, or twice in this batch) keep 0.
@@ -1117,8 +1117,12 @@ retry1:
 	// error is still checked, so the day batchProcessThreading starts propagating shows up in
 	// the log instead of being dropped on the floor - and that is the day this call site needs
 	// a bounded loop like retry1's, with the test retry1 has.
+	insertTook := time.Since(startTime)
 	if sq.db.dbconfig.DisableThreading {
 		// Standalone NNTP server: nothing reads the threading tables (DBConfig.DisableThreading).
+	} else if sq.db.dbconfig.LazyThreadChunk > 0 {
+		// Lazy threading (thread_lazy.go): the group's backlog is threaded in chunks.
+		sq.lazyThreadBatch(groupDB, maxArticleNum, len(task.BATCHchan) == 0)
 	} else if err := sq.batchProcessThreading(task.Newsgroup, batches, groupDB); err != nil {
 		// Deliberately promises only what is guaranteed: the article rows, their history
 		// entries and the newsgroup counters do survive, but the threading phase also writes
@@ -1127,6 +1131,7 @@ retry1:
 		log.Printf("[BATCH] threading failed for %d articles in '%s' (the article rows, their history entries and the newsgroup counters are unaffected; a rescan rebuilds threads, but parent reply_count is not rebuilt): %v",
 			len(batches), *task.Newsgroup, err)
 	}
+	threadingTook := time.Since(startTime) - insertTook
 	defer groupDB.Return()
 	//threadingDuration := time.Since(start)
 	//log.Printf("[BATCH] processNewsgroupBatch Completed threading phase for group '%s' in %v", *task.Newsgroup, threadingDuration)
@@ -1307,7 +1312,7 @@ retry1:
 	if err != nil {
 		log.Printf("[BATCH] processNewsgroupBatch Failed to update newsgroup stats for '%s': %v", *task.Newsgroup, err)
 	}
-	log.Printf("[BATCH-END] newsgroup '%s' processed articles: %d (took %v)", *task.Newsgroup, len(batches), time.Since(startTime))
+	log.Printf("[BATCH-END] newsgroup '%s' processed articles: %d (took %v: insert %v, threading %v)", *task.Newsgroup, len(batches), time.Since(startTime), insertTook, threadingTook)
 }
 
 // batchInsertOverviews - now sets ArticleNum directly on each batch's Article and reuses the GroupDB connection
@@ -1601,27 +1606,9 @@ func (sq *SQ3batch) batchProcessThreading(taskNewsgroup *string, batches []*mode
 		return nil
 	}
 
-	// Oldest first, article number breaking the tie. This is the order the threads rows are
-	// written in and the order the thread caches list a thread's children in; placement itself
-	// does NOT depend on it (batchThreadPlacements sees the whole batch at once), because a
-	// poster's clock or an importer's missing Date can put a parent behind its own reply.
-	slices.SortStableFunc(candidates, func(a, b threadIntakeCandidate) int {
-		if a.dateSent.Before(b.dateSent) {
-			return -1
-		}
-		if b.dateSent.Before(a.dateSent) {
-			return 1
-		}
-		if a.articleNum < b.articleNum {
-			return -1
-		}
-		if a.articleNum > b.articleNum {
-			return 1
-		}
-		return 0
-	})
+	sortThreadIntakeCandidates(candidates)
 
-	plan, err := sq.batchThreadPlacements(groupDB, candidates)
+	plan, err := threadPlacements(groupDB.Newsgroup, groupDB.DB, candidates)
 	if err != nil {
 		log.Printf("[THR-BATCH] group '%s': Failed to place %d articles in their threads: %v", *taskNewsgroup, len(candidates), err)
 		return nil
@@ -1649,7 +1636,37 @@ func (sq *SQ3batch) batchProcessThreading(taskNewsgroup *string, batches []*mode
 	return nil
 }
 
-// batchThreadPlacements applies the per-group rule to the whole batch at once and returns its
+// sortThreadIntakeCandidates puts candidates oldest first, article number breaking the tie.
+// This is the order the threads rows are written in and the order the thread caches list a
+// thread's children in; placement itself does NOT depend on it (threadPlacements sees the whole
+// batch at once), because a poster's clock or an importer's missing Date can put a parent
+// behind its own reply. The lazy threader (thread_lazy.go) sorts its chunks the same way.
+func sortThreadIntakeCandidates(candidates []threadIntakeCandidate) {
+	slices.SortStableFunc(candidates, func(a, b threadIntakeCandidate) int {
+		if a.dateSent.Before(b.dateSent) {
+			return -1
+		}
+		if b.dateSent.Before(a.dateSent) {
+			return 1
+		}
+		if a.articleNum < b.articleNum {
+			return -1
+		}
+		if a.articleNum > b.articleNum {
+			return 1
+		}
+		return 0
+	})
+}
+
+// threadStmtPreparer is what threadPlacements prepares its lookup on: the group's *sql.DB for
+// the batch writer, the chunk's *sql.Tx for the lazy threader (thread_lazy.go), which must see
+// its own uncommitted rows and hold no second connection.
+type threadStmtPreparer interface {
+	Prepare(query string) (*sql.Stmt, error)
+}
+
+// threadPlacements applies the per-group rule to the whole batch at once and returns its
 // threads rows. plan.parentCounts counts the direct replies this batch adds per parent
 // message-id, and only for parents that really are in this group: it is what
 // articles.reply_count is bumped by.
@@ -1662,7 +1679,7 @@ func (sq *SQ3batch) batchProcessThreading(taskNewsgroup *string, batches []*mode
 // The lookup statement is prepared at most once per batch, on the first reference neither the
 // batch nor the negative cache can answer, and closed before returning: a batch of articles
 // without References (or one whose parents all arrived with it) needs no statement at all.
-func (sq *SQ3batch) batchThreadPlacements(groupDB *GroupDB, candidates []threadIntakeCandidate) (threadIntakePlan, error) {
+func threadPlacements(newsgroup string, prep threadStmtPreparer, candidates []threadIntakeCandidate) (threadIntakePlan, error) {
 	plan := threadIntakePlan{
 		roots:        make([]threadIntakeRow, 0, len(candidates)),
 		replies:      make([]threadIntakeRow, 0, len(candidates)),
@@ -1718,7 +1735,7 @@ func (sq *SQ3batch) batchThreadPlacements(groupDB *GroupDB, candidates []threadI
 				continue
 			}
 			if lookup == nil {
-				stmt, err := groupDB.DB.Prepare(query_threadIntakeLookup)
+				stmt, err := prep.Prepare(query_threadIntakeLookup)
 				if err != nil {
 					return plan, fmt.Errorf("failed to prepare thread lookup statement: %w", err)
 				}
@@ -1743,7 +1760,7 @@ func (sq *SQ3batch) batchThreadPlacements(groupDB *GroupDB, candidates []threadI
 				// A threads row that points at nothing (a hand-repaired database): ignore it
 				// rather than write a reply row hanging off article 0.
 				log.Printf("[THR-BATCH] group '%s': reference '%s' of msgId='%s' resolves to article %d in thread %d, ignoring it",
-					groupDB.Newsgroup, ref, candidate.messageID, parentNum, rootArticle)
+					newsgroup, ref, candidate.messageID, parentNum, rootArticle)
 				missing[ref] = struct{}{}
 				continue
 			}
@@ -1817,7 +1834,7 @@ func (sq *SQ3batch) batchThreadPlacements(groupDB *GroupDB, candidates []threadI
 		}
 	}
 	if cycles > 0 {
-		log.Printf("[THR-BATCH] group '%s': %d article(s) of this batch reference themselves or close a reference cycle, each of them is a thread root", groupDB.Newsgroup, cycles)
+		log.Printf("[THR-BATCH] group '%s': %d article(s) of this batch reference themselves or close a reference cycle, each of them is a thread root", newsgroup, cycles)
 	}
 
 	for i := range candidates {
@@ -1850,35 +1867,41 @@ func (sq *SQ3batch) batchInsertThreadRows(groupDB *GroupDB, roots, replies []thr
 		return nil
 	}
 	err := RetryableTransactionExec(groupDB.DB, func(tx *sql.Tx) error {
-		if len(roots) > 0 {
-			stmt, err := tx.Prepare(query_batchProcessThreadRoots)
-			if err != nil {
-				return fmt.Errorf("failed to prepare root statement: %w", err)
-			}
-			defer stmt.Close()
-			for _, row := range roots {
-				// For thread roots, parent_article is NULL and depth is 0
-				if _, err := stmt.Exec(row.articleNum, nil, row.articleNum); err != nil {
-					return fmt.Errorf("failed to execute thread insert for root %d: %w", row.articleNum, err)
-				}
-			}
-		}
-		if len(replies) > 0 {
-			stmt, err := tx.Prepare(query_batchInsertThreadReplies)
-			if err != nil {
-				return fmt.Errorf("failed to prepare reply statement: %w", err)
-			}
-			defer stmt.Close()
-			for _, row := range replies {
-				if _, err := stmt.Exec(row.root, row.parent, row.articleNum, row.depth); err != nil {
-					return fmt.Errorf("failed to execute thread insert for reply %d: %w", row.articleNum, err)
-				}
-			}
-		}
-		return nil
+		return insertThreadIntakeRows(tx, roots, replies)
 	})
 	if err != nil {
 		return fmt.Errorf("failed to execute threads batch transaction: %w", err)
+	}
+	return nil
+}
+
+// insertThreadIntakeRows writes roots, then replies, inside tx (batchInsertThreadRows' and the
+// lazy threader's transaction).
+func insertThreadIntakeRows(tx *sql.Tx, roots, replies []threadIntakeRow) error {
+	if len(roots) > 0 {
+		stmt, err := tx.Prepare(query_batchProcessThreadRoots)
+		if err != nil {
+			return fmt.Errorf("failed to prepare root statement: %w", err)
+		}
+		defer stmt.Close()
+		for _, row := range roots {
+			// For thread roots, parent_article is NULL and depth is 0
+			if _, err := stmt.Exec(row.articleNum, nil, row.articleNum); err != nil {
+				return fmt.Errorf("failed to execute thread insert for root %d: %w", row.articleNum, err)
+			}
+		}
+	}
+	if len(replies) > 0 {
+		stmt, err := tx.Prepare(query_batchInsertThreadReplies)
+		if err != nil {
+			return fmt.Errorf("failed to prepare reply statement: %w", err)
+		}
+		defer stmt.Close()
+		for _, row := range replies {
+			if _, err := stmt.Exec(row.root, row.parent, row.articleNum, row.depth); err != nil {
+				return fmt.Errorf("failed to execute thread insert for reply %d: %w", row.articleNum, err)
+			}
+		}
 	}
 	return nil
 }
@@ -2024,8 +2047,6 @@ func (sq *SQ3batch) batchUpdateThreadCache(groupDB *GroupDB, threadUpdates map[i
 	if len(threadUpdates) == 0 {
 		return nil
 	}
-	var updatedCount int
-	var initializedCount int
 	// memUpdates holds what the memory thread cache should learn, applied only once the
 	// transaction has committed. Pushing a root into MemThreadCache from inside the closure
 	// published children that a later root's failure then rolled back off the disk, and the
@@ -2038,138 +2059,11 @@ func (sq *SQ3batch) batchUpdateThreadCache(groupDB *GroupDB, threadUpdates map[i
 
 	// Use RetryableTransactionExec for SQLite lock safety
 	err := RetryableTransactionExec(groupDB.DB, func(tx *sql.Tx) error {
-		// Reset ShutDownCounters for each retry attempt
-		updatedCount = 0
-		initializedCount = 0
-		// ... and the collected memory updates with them: this closure is re-run from the top
-		// on a retryable failure, including one in the commit itself.
-		memUpdates = memUpdates[:0]
-
-		// Prepare statements for batch operations
-		selectStmt, err := tx.Prepare(query_batchUpdateThreadCacheSelect)
-		if err != nil {
-			return fmt.Errorf("failed to prepare select statement: %w", err)
-		}
-		defer selectStmt.Close()
-
-		updateStmt, err := tx.Prepare(query_batchUpdateThreadCacheUpdate)
-		if err != nil {
-			return fmt.Errorf("failed to prepare update statement: %w", err)
-		}
-		defer updateStmt.Close()
-
-		initStmt, err := tx.Prepare(query_batchUpdateThreadCacheInsert)
-		if err != nil {
-			return fmt.Errorf("failed to prepare init statement: %w", err)
-		}
-		defer initStmt.Close()
-
-		// Process each thread root and its accumulated updates
-		for threadRoot, updates := range threadUpdates {
-			// Get current cache state - NO retry needed, outer transaction handles it
-			var currentChildren string
-			var currentCount int
-			var storedLastChild sql.NullInt64
-			var storedActivity sql.NullString
-
-			row := selectStmt.QueryRow(threadRoot)
-			err := row.Scan(&currentChildren, &currentCount, &storedLastChild, &storedActivity)
-			if err != nil && !errors.Is(err, sql.ErrNoRows) {
-				// The row exists and could not be read, so the fallback below must not run on
-				// it: its upsert leaves child_articles alone and the UPDATE then overwrites
-				// the column with only this batch's children, losing the ones already listed
-				// until a rescan (E7). What to do instead depends on whether waiting helps.
-				if isRetryableSQLiteError(err) {
-					// A write lock. Returning is exactly right: RetryableTransactionExec rolls
-					// this round back and runs the whole closure again, and if the lock
-					// outlives the retry cap the caller logs a batch that needs a rescan.
-					return fmt.Errorf("failed to read thread_cache for root %d: %w", threadRoot, err)
-				}
-				// No retry can fix this row: the value itself is unreadable (message_count
-				// holding text, or a NULL child_articles that an old manual repair left in a
-				// nullable TEXT column). Returning here would roll back every other thread
-				// root in the batch, and the next batch would do the same, so one corrupt row
-				// would stop the whole group's thread cache from advancing. Skip this root
-				// alone - its children stay as they are, which is what a rescan repairs.
-				log.Printf("[BATCH-CACHE] group '%s': thread_cache row for root %d cannot be read and no retry can fix it, skipping its %d update(s), the other roots of this batch are unaffected (its children stay as they are until a rescan rebuilds the row): %v",
-					groupDB.Newsgroup, threadRoot, len(updates), err)
-				continue
-			}
-			if err != nil {
-				// Thread cache entry doesn't exist, initialize it with the first update
-				//firstUpdate := updates[0]
-				// Format dates as UTC strings to avoid timezone encoding issues
-				firstUpdateDateUTC := updates[0].childDate.UTC().Format("2006-01-02 15:04:05")
-				_, err = initStmt.Exec(threadRoot, firstUpdateDateUTC, updates[0].childArticleNum, firstUpdateDateUTC)
-				if err != nil {
-					log.Printf("[BATCH-CACHE] Failed to initialize thread cache for root %d: %v", threadRoot, err)
-					return fmt.Errorf("failed to initialize thread cache for root %d: %w", threadRoot, err)
-				}
-				// initStmt inserted message_count = 1 (the root) with no children, so the
-				// accumulated updates below are counted on top of that 1. Seeding 0 wrote
-				// newCount = len(updates) for a row that listed len(updates) children, one
-				// short of the message_count == 1 + len(child_articles) invariant every other
-				// writer keeps -- permanently, because nothing recomputes message_count
-				// outside a rescan (E5).
-				currentChildren = ""
-				currentCount = 1
-				// initStmt wrote the first update's values, which the max below covers anyway.
-				storedLastChild = sql.NullInt64{}
-				storedActivity = sql.NullString{}
-				initializedCount++
-			}
-
-			// Calculate new state by applying all updates for this thread. last_child_number and
-			// last_activity are the maximum over the row and this batch, not this batch's own
-			// values: a reply that is backfilled (an archive import, a peer offering an old
-			// article, a group whose articles arrive by Date) is older and lower-numbered than
-			// what the thread already holds, and overwriting moved the thread down the group
-			// listing (which orders by last_activity DESC) and lowered the cache invalidation
-			// mark. The rebuild writes both maxed as well, so a rebuild no longer changes them.
-			newChildren := currentChildren
-			lastChildNum := storedLastChild.Int64
-			lastActivity := threadCacheParseActivity(storedActivity)
-
-			for _, update := range updates {
-				// Add child to the list
-				if newChildren == "" {
-					newChildren = fmt.Sprintf("%d", update.childArticleNum)
-				} else {
-					newChildren = newChildren + "," + fmt.Sprintf("%d", update.childArticleNum)
-				}
-				if update.childArticleNum > lastChildNum {
-					lastChildNum = update.childArticleNum
-				}
-				if update.childDate.After(lastActivity) {
-					lastActivity = update.childDate
-				}
-			}
-
-			newCount := currentCount + len(updates)
-
-			// Execute the batch update for this thread - NO retry needed, outer transaction handles it
-			// Format lastActivity as UTC string to avoid timezone encoding issues
-			lastActivityUTC := lastActivity.UTC().Format("2006-01-02 15:04:05")
-			_, err = updateStmt.Exec(newChildren, newCount, lastChildNum, lastActivityUTC, threadRoot)
-
-			if err != nil {
-				log.Printf("[BATCH-CACHE] Failed to update thread cache for root %d: %v", threadRoot, err)
-				return fmt.Errorf("failed to update thread cache for root %d: %w", threadRoot, err)
-			}
-			updatedCount++
-
-			// Collect the memory cache update; it is applied after the commit (see memUpdates).
-			if sq.db.MemThreadCache != nil {
-				memUpdates = append(memUpdates, memThreadCacheUpdate{
-					threadRoot:   threadRoot,
-					messageCount: newCount,
-					lastActivity: lastActivity,
-					children:     newChildren,
-				})
-			}
-		}
-
-		return nil // Transaction will be committed by RetryableTransactionExec
+		// The collected memory updates start over with every attempt: this closure is re-run
+		// from the top on a retryable failure, including one in the commit itself.
+		var txErr error
+		memUpdates, txErr = applyThreadCacheUpdatesTx(tx, groupDB.Newsgroup, threadUpdates, sq.db.MemThreadCache != nil)
+		return txErr
 	})
 
 	if err != nil {
@@ -2182,11 +2076,139 @@ func (sq *SQ3batch) batchUpdateThreadCache(groupDB *GroupDB, threadUpdates map[i
 			sq.db.MemThreadCache.UpdateThreadMetadata(groupDB.Newsgroup, mem.threadRoot, mem.messageCount, mem.lastActivity, mem.children)
 		}
 	}
-	/*
-		log.Printf("[BATCH-CACHE] group '%s': Successfully batch updated %d thread cache entries (initialized %d) in single retryable transaction with %d total updates",
-			groupDB.Newsgroup, updatedCount, initializedCount, len(threadUpdates))
-	*/
 	return nil
+}
+
+// applyThreadCacheUpdatesTx appends threadUpdates (children per thread root) to the roots'
+// thread_cache rows inside tx and returns, when collectMem is set, what the memory thread cache
+// should learn once tx has committed. Callers: batchUpdateThreadCache (its own transaction) and
+// the lazy threader (thread_lazy.go, the chunk's transaction).
+func applyThreadCacheUpdatesTx(tx *sql.Tx, newsgroup string, threadUpdates map[int64][]threadCacheUpdateData, collectMem bool) ([]memThreadCacheUpdate, error) {
+	var memUpdates []memThreadCacheUpdate
+
+	// Prepare statements for batch operations
+	selectStmt, err := tx.Prepare(query_batchUpdateThreadCacheSelect)
+	if err != nil {
+		return nil, fmt.Errorf("failed to prepare select statement: %w", err)
+	}
+	defer selectStmt.Close()
+
+	updateStmt, err := tx.Prepare(query_batchUpdateThreadCacheUpdate)
+	if err != nil {
+		return nil, fmt.Errorf("failed to prepare update statement: %w", err)
+	}
+	defer updateStmt.Close()
+
+	initStmt, err := tx.Prepare(query_batchUpdateThreadCacheInsert)
+	if err != nil {
+		return nil, fmt.Errorf("failed to prepare init statement: %w", err)
+	}
+	defer initStmt.Close()
+
+	// Process each thread root and its accumulated updates
+	for threadRoot, updates := range threadUpdates {
+		// Get current cache state - NO retry needed, outer transaction handles it
+		var currentChildren string
+		var currentCount int
+		var storedLastChild sql.NullInt64
+		var storedActivity sql.NullString
+
+		row := selectStmt.QueryRow(threadRoot)
+		err := row.Scan(&currentChildren, &currentCount, &storedLastChild, &storedActivity)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			// The row exists and could not be read, so the fallback below must not run on
+			// it: its upsert leaves child_articles alone and the UPDATE then overwrites
+			// the column with only this batch's children, losing the ones already listed
+			// until a rescan (E7). What to do instead depends on whether waiting helps.
+			if isRetryableSQLiteError(err) {
+				// A write lock. Returning is exactly right: RetryableTransactionExec rolls
+				// this round back and runs the whole closure again, and if the lock
+				// outlives the retry cap the caller logs a batch that needs a rescan.
+				return nil, fmt.Errorf("failed to read thread_cache for root %d: %w", threadRoot, err)
+			}
+			// No retry can fix this row: the value itself is unreadable (message_count
+			// holding text, or a NULL child_articles that an old manual repair left in a
+			// nullable TEXT column). Returning here would roll back every other thread
+			// root in the batch, and the next batch would do the same, so one corrupt row
+			// would stop the whole group's thread cache from advancing. Skip this root
+			// alone - its children stay as they are, which is what a rescan repairs.
+			log.Printf("[BATCH-CACHE] group '%s': thread_cache row for root %d cannot be read and no retry can fix it, skipping its %d update(s), the other roots of this batch are unaffected (its children stay as they are until a rescan rebuilds the row): %v",
+				newsgroup, threadRoot, len(updates), err)
+			continue
+		}
+		if err != nil {
+			// Thread cache entry doesn't exist, initialize it with the first update
+			//firstUpdate := updates[0]
+			// Format dates as UTC strings to avoid timezone encoding issues
+			firstUpdateDateUTC := updates[0].childDate.UTC().Format("2006-01-02 15:04:05")
+			_, err = initStmt.Exec(threadRoot, firstUpdateDateUTC, updates[0].childArticleNum, firstUpdateDateUTC)
+			if err != nil {
+				log.Printf("[BATCH-CACHE] Failed to initialize thread cache for root %d: %v", threadRoot, err)
+				return nil, fmt.Errorf("failed to initialize thread cache for root %d: %w", threadRoot, err)
+			}
+			// initStmt inserted message_count = 1 (the root) with no children, so the
+			// accumulated updates below are counted on top of that 1. Seeding 0 wrote
+			// newCount = len(updates) for a row that listed len(updates) children, one
+			// short of the message_count == 1 + len(child_articles) invariant every other
+			// writer keeps -- permanently, because nothing recomputes message_count
+			// outside a rescan (E5).
+			currentChildren = ""
+			currentCount = 1
+			// initStmt wrote the first update's values, which the max below covers anyway.
+			storedLastChild = sql.NullInt64{}
+			storedActivity = sql.NullString{}
+		}
+
+		// Calculate new state by applying all updates for this thread. last_child_number and
+		// last_activity are the maximum over the row and this batch, not this batch's own
+		// values: a reply that is backfilled (an archive import, a peer offering an old
+		// article, a group whose articles arrive by Date) is older and lower-numbered than
+		// what the thread already holds, and overwriting moved the thread down the group
+		// listing (which orders by last_activity DESC) and lowered the cache invalidation
+		// mark. The rebuild writes both maxed as well, so a rebuild no longer changes them.
+		newChildren := currentChildren
+		lastChildNum := storedLastChild.Int64
+		lastActivity := threadCacheParseActivity(storedActivity)
+
+		for _, update := range updates {
+			// Add child to the list
+			if newChildren == "" {
+				newChildren = fmt.Sprintf("%d", update.childArticleNum)
+			} else {
+				newChildren = newChildren + "," + fmt.Sprintf("%d", update.childArticleNum)
+			}
+			if update.childArticleNum > lastChildNum {
+				lastChildNum = update.childArticleNum
+			}
+			if update.childDate.After(lastActivity) {
+				lastActivity = update.childDate
+			}
+		}
+
+		newCount := currentCount + len(updates)
+
+		// Execute the batch update for this thread - NO retry needed, outer transaction handles it
+		// Format lastActivity as UTC string to avoid timezone encoding issues
+		lastActivityUTC := lastActivity.UTC().Format("2006-01-02 15:04:05")
+		_, err = updateStmt.Exec(newChildren, newCount, lastChildNum, lastActivityUTC, threadRoot)
+
+		if err != nil {
+			log.Printf("[BATCH-CACHE] Failed to update thread cache for root %d: %v", threadRoot, err)
+			return nil, fmt.Errorf("failed to update thread cache for root %d: %w", threadRoot, err)
+		}
+
+		// Collect the memory cache update; it is applied after the commit (see memUpdates).
+		if collectMem {
+			memUpdates = append(memUpdates, memThreadCacheUpdate{
+				threadRoot:   threadRoot,
+				messageCount: newCount,
+				lastActivity: lastActivity,
+				children:     newChildren,
+			})
+		}
+	}
+
+	return memUpdates, nil
 }
 
 // memThreadCacheUpdate is one row's worth of memory thread cache state, held back by
@@ -2447,9 +2469,16 @@ func (sq *SQ3batch) BatchDivider() {
 		case newsgroupPtr = <-article.ProcessQueue:
 			article.Mux.Unlock()
 		default:
+			// unreachable (every capture sends its group before the article); the group is
+			// unknown, so settle the article as dropped in all its groups: no commit barrier
+			// waiter and no shutdown check waits for it for good
+			groups := slices.Clone(article.NewsgroupsPtr)
 			article.Mux.Unlock()
 			log.Printf("Error in BatchDivider, received task (%#v) but no newsgroupPtr", article)
 			cancelHistoryReservations([]*models.Article{article})
+			for _, g := range groups {
+				sq.settleArticles(g, []*models.Article{article}, true) // commit barrier: never stored
+			}
 			continue
 		}
 
@@ -2463,7 +2492,7 @@ func (sq *SQ3batch) BatchDivider() {
 				select {
 				case <-stop:
 					cancelHistoryReservations([]*models.Article{article})
-					sq.settleArticles(newsgroupPtr, 1, true) // commit barrier: never stored
+					sq.settleArticles(newsgroupPtr, []*models.Article{article}, true) // commit barrier: never stored
 					return
 				case <-time.After(16 * time.Millisecond):
 				}
@@ -2494,7 +2523,7 @@ func (sq *SQ3batch) BatchDivider() {
 				sq.queued--
 				sq.GMux.Unlock()
 				cancelHistoryReservations([]*models.Article{article})
-				sq.settleArticles(newsgroupPtr, 1, true) // commit barrier: never stored
+				sq.settleArticles(newsgroupPtr, []*models.Article{article}, true) // commit barrier: never stored
 				return
 			}
 		}
