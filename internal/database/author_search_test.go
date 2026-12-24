@@ -152,6 +152,10 @@ func TestConvertGroupForAuthorSearch(t *testing.T) {
 	if err := os.WriteFile(other, []byte("other worker"), 0o644); err != nil {
 		t.Fatal(err)
 	}
+	// shared with another service account: the converted file keeps the mode
+	if err := os.Chmod(GroupDBFile(db.GetDataDir(), group), 0o640); err != nil {
+		t.Fatal(err)
+	}
 
 	dry, err := db.ConvertGroupForAuthorSearch(ctx, group, true)
 	if err != nil || dry.Status != "dry-run" || dry.Articles != 4 || dry.DistinctKeys != 3 {
@@ -174,6 +178,11 @@ func TestConvertGroupForAuthorSearch(t *testing.T) {
 	}
 	if res.HighWater != 20 {
 		t.Errorf("high water %d, want 20 (the old highest number)", res.HighWater)
+	}
+	if fi, err := os.Stat(GroupDBFile(db.GetDataDir(), group)); err != nil {
+		t.Error(err)
+	} else if fi.Mode().Perm() != 0o640 {
+		t.Errorf("converted file mode %v, want 0640 like the old file", fi.Mode().Perm())
 	}
 	if b, err := os.ReadFile(other); err != nil || string(b) != "other worker" {
 		t.Errorf("the other conversion's file was changed: %q, %v", b, err)

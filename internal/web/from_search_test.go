@@ -18,8 +18,8 @@ import (
 // converted groups, the access switch and its admin setting.
 
 // fromSearchGroup creates an active group with the given (message-id, From, minutes) articles,
-// converts it and adds its filter to b.
-func fromSearchGroup(t *testing.T, b *database.AuthorBloom, arts [][3]string, mins []int, hide string) string {
+// runs the prep statements on its database, converts it and adds its filter to b.
+func fromSearchGroup(t *testing.T, b *database.AuthorBloom, arts [][3]string, mins []int, hide string, prep ...string) string {
 	t.Helper()
 	db := w0DB(t)
 	group := w0NewGroup(t, true)
@@ -36,6 +36,11 @@ func fromSearchGroup(t *testing.T, b *database.AuthorBloom, arts [][3]string, mi
 	}
 	if hide != "" {
 		if _, err := database.RetryableExec(gdb.DB, `UPDATE articles SET hide = 1 WHERE message_id = ?`, hide); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, q := range prep {
+		if _, err := database.RetryableExec(gdb.DB, q); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -166,6 +171,43 @@ func TestFromSearchPagingEqualDates(t *testing.T) {
 			if seen[i] != 1 {
 				t.Errorf("rising %v: <pg%02d@x> shown %d times over pages 1 and 2, want once", rising, i, seen[i])
 			}
+		}
+	}
+}
+
+// TestFromSearchPagingMixedDateFormats: one instant stored with and without an offset (both
+// formats exist in the archive) over two pages: every post shows exactly once.
+func TestFromSearchPagingMixedDateFormats(t *testing.T) {
+	db := w0DB(t)
+	b := database.NewAuthorBloom()
+	old, _ := db.GetConfigValue(config.CFG_KEY_FROMSEARCH_PUBLIC)
+	t.Cleanup(func() { _ = db.SetConfigValue(config.CFG_KEY_FROMSEARCH_PUBLIC, old) })
+	if err := db.SetConfigValue(config.CFG_KEY_FROMSEARCH_PUBLIC, "true"); err != nil {
+		t.Fatal(err)
+	}
+	ids := []string{"<mix-a@x>"}
+	for i := 1; i <= 51; i++ {
+		ids = append(ids, fmt.Sprintf("<mix-z%02d@x>", i))
+	}
+	var arts [][3]string
+	var mins []int
+	for _, id := range ids {
+		arts = append(arts, [3]string{id, "mixed@example.org", "mix"})
+		mins = append(mins, 0)
+	}
+	fromSearchGroup(t, b, arts, mins, "", `UPDATE articles SET date_sent = date_sent || '+00:00' WHERE message_id != '<mix-a@x>'`)
+	w0Srv.authorBloom.Store(b)
+	t.Cleanup(func() { w0Srv.authorBloom.Store(nil) })
+	seen := map[string]int{}
+	for _, page := range []string{"1", "2"} {
+		body := strings.ToLower(w0Do(t, w0Req{Path: "/search", Form: url.Values{"from": {"mixed@example.org"}, "page": {page}}}).Body.String())
+		for _, id := range ids {
+			seen[id] += strings.Count(body, "/message/%3c"+strings.Trim(id, "<>")+"%3e")
+		}
+	}
+	for _, id := range ids {
+		if seen[id] != 1 {
+			t.Errorf("%s shown %d times over pages 1 and 2, want once", id, seen[id])
 		}
 	}
 }

@@ -6,17 +6,18 @@
 //
 // Stop every writer of the data directory first (web, NNTP server, fetcher, importers): a group
 // database another process has open is skipped as busy. A run can be repeated: converted groups
-// only have their keys read again. The filters go to <bloom>.partial during a run; the bloom
-// file itself is written only when every selected group succeeded.
+// only have their keys read again. The filters go to <bloom>.partial during a run, the selection
+// and the groups done to <bloom>.partial.json; the bloom file itself is written only when every
+// group of the first selection is done (see README.md).
 //
 // The renumbering makes the article numbers the history index holds for a converted group
-// wrong (Xref, history locations): rebuild the history (cmd/history-rebuild) before the NNTP
-// server serves these groups again. -force needs -ack-history-rebuild to say so.
+// wrong (Xref, history locations): see historySteps. -force needs -ack-history-rebuild.
 package main
 
 import (
 	"bufio"
 	"context"
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
@@ -105,6 +106,12 @@ func dedupe(names []string) []string {
 	return out
 }
 
+// historySteps is what has to run after a conversion, before the NNTP server serves the
+// converted groups again: -restart, because a rebuild resumed from an older rebuild.progress
+// skips groups; -trim, because the rebuild only adds the locations of the articles that are
+// there, and an expired crosspost keeps its old number, which now belongs to another article.
+const historySteps = "run `history-rebuild -restart` and then `history-rebuild -trim` before the NNTP server serves the converted groups again"
+
 // flagError checks the mode flags; "" = fine.
 func flagError(dryRun, force, ackHistory bool) string {
 	switch {
@@ -113,26 +120,105 @@ func flagError(dryRun, force, ackHistory bool) string {
 	case !force:
 		return "Refusing to convert without -force (it renumbers the articles of every listed group); -dry-run only counts"
 	case !ackHistory:
-		return "Refusing to convert without -ack-history-rebuild: the renumbering leaves the history index with wrong article numbers for these groups (Xref, history locations); run cmd/history-rebuild before the NNTP server serves them again"
+		return "Refusing to convert without -ack-history-rebuild: the renumbering leaves the history index with wrong article numbers for these groups (Xref, history locations); " + historySteps
 	}
 	return ""
 }
 
-// finishBloom writes the filters at the end of a run: to bloomPath when every selected group
-// succeeded (complete) and the checkpoint <bloomPath>.partial is removed, else to the checkpoint
-// only, so an incomplete set is never published.
-func finishBloom(bloom *database.AuthorBloom, bloomPath string, complete bool) error {
-	partial := bloomPath + ".partial"
-	if !complete {
-		return bloom.Save(partial)
+// checkpoint is the state of an unfinished conversion, kept in <bloom>.partial.json next to the
+// filters in <bloom>.partial: the groups selected since the first run and the ones done. A
+// retry with fewer groups adds to the selection, never shrinks it.
+type checkpoint struct {
+	Selection []string `json:"selection"`
+	Done      []string `json:"done"`
+}
+
+// loadCheckpoint reads path; a missing file gives an empty checkpoint.
+func loadCheckpoint(path string) (*checkpoint, error) {
+	cp := &checkpoint{}
+	b, err := os.ReadFile(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return cp, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	if err := json.Unmarshal(b, cp); err != nil {
+		return nil, fmt.Errorf("%s: %w", path, err)
+	}
+	return cp, nil
+}
+
+func (c *checkpoint) add(names []string) { c.Selection = dedupe(append(c.Selection, names...)) }
+
+func (c *checkpoint) markDone(name string) { c.Done = append(c.Done, name) }
+
+// outstanding returns the selected groups that are not done.
+func (c *checkpoint) outstanding() []string {
+	done := make(map[string]bool, len(c.Done))
+	for _, n := range c.Done {
+		done[n] = true
+	}
+	var out []string
+	for _, n := range c.Selection {
+		if !done[n] {
+			out = append(out, n)
+		}
+	}
+	return out
+}
+
+// writeFileAtomic writes data to path through a temp file in the same directory.
+func writeFileAtomic(path string, data []byte) error {
+	tmp, err := os.CreateTemp(filepath.Dir(path), filepath.Base(path)+".tmp*")
+	if err != nil {
+		return err
+	}
+	_, err = tmp.Write(data)
+	if err == nil {
+		err = tmp.Sync()
+	}
+	if cerr := tmp.Close(); err == nil {
+		err = cerr
+	}
+	if err == nil {
+		err = os.Rename(tmp.Name(), path)
+	}
+	if err != nil {
+		_ = os.Remove(tmp.Name())
+	}
+	return err
+}
+
+// saveCheckpoint writes the filters to <bloomPath>.partial, then cpJSON (the marshalled
+// checkpoint) to <bloomPath>.partial.json.
+func saveCheckpoint(bloom *database.AuthorBloom, bloomPath string, cpJSON []byte) error {
+	if err := bloom.Save(bloomPath + ".partial"); err != nil {
+		return err
+	}
+	return writeFileAtomic(bloomPath+".partial.json", cpJSON)
+}
+
+// finishBloom writes the filters at the end of a run: to bloomPath when every group of the
+// checkpoint's selection is done (complete), removing the checkpoint files; else to the
+// checkpoint only, so an incomplete set is never published.
+func finishBloom(bloom *database.AuthorBloom, bloomPath string, cp *checkpoint) (complete bool, err error) {
+	if len(cp.outstanding()) > 0 {
+		b, err := json.Marshal(cp)
+		if err != nil {
+			return false, err
+		}
+		return false, saveCheckpoint(bloom, bloomPath, b)
 	}
 	if err := bloom.Save(bloomPath); err != nil {
-		return err
+		return false, err
 	}
-	if err := os.Remove(partial); err != nil && !errors.Is(err, os.ErrNotExist) {
-		return err
+	for _, p := range []string{bloomPath + ".partial", bloomPath + ".partial.json"} {
+		if err := os.Remove(p); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return true, err
+		}
 	}
-	return nil
+	return true, nil
 }
 
 func mb(n int64) float64 { return float64(n) / (1 << 20) }
@@ -148,9 +234,9 @@ func run() int {
 		groupsFile = flag.String("groups-file", "", "file with one newsgroup name per line (a batch); used together with -group")
 		dryRun     = flag.Bool("dry-run", false, "only count articles and distinct author keys per group and estimate the bloom size: reads the group databases, writes no group or bloom file (the main database is opened like by every tool)")
 		force      = flag.Bool("force", false, "required to convert (renumbers the articles of every listed group)")
-		ackHistory = flag.Bool("ack-history-rebuild", false, "required with -force: the history index must be rebuilt (cmd/history-rebuild) before the NNTP server serves the converted groups again")
+		ackHistory = flag.Bool("ack-history-rebuild", false, "required with -force: acknowledges that you will "+historySteps)
 		par        = flag.Int("par", 1, "groups converted at the same time")
-		bloomPath  = flag.String("bloom", "", "bloom file, written only when every selected group succeeded; checkpoints go to <bloom>.partial (default <data>/cfg/"+database.AuthorBloomFileName+")")
+		bloomPath  = flag.String("bloom", "", "bloom file, written only when every group selected since the first unfinished run is done; checkpoints go to <bloom>.partial and <bloom>.partial.json (default <data>/cfg/"+database.AuthorBloomFileName+")")
 		bitsPerKey = flag.Int("bloom-bits-per-key", database.DefaultAuthorBloomBitsPerKey, "bloom filter bits per distinct author key of a group (20 = ~0.007% false positives)")
 		saveEvery  = flag.Duration("save-every", 5*time.Minute, "write the checkpoint <bloom>.partial at least this often during a run")
 		pageSize   = flag.Int("sqlite-page-size", database.DefaultSQLitePageSize, "page size of the converted group databases")
@@ -198,8 +284,9 @@ func run() int {
 	}
 	bloom := database.NewAuthorBloom()
 	partialPath := *bloomPath + ".partial"
+	cp := &checkpoint{}
 	if !*dryRun {
-		// resume from the checkpoint, else extend the published file
+		// resume from the checkpoint (its selection stays), else extend the published file
 		for _, p := range []string{partialPath, *bloomPath} {
 			b, err := database.LoadAuthorBloom(p)
 			if errors.Is(err, os.ErrNotExist) {
@@ -209,10 +296,21 @@ func run() int {
 				log.Printf("[AUTHOR-CONVERT] %v", err)
 				return 1
 			}
+			if p == partialPath {
+				if _, err := os.Stat(partialPath + ".json"); err != nil {
+					log.Printf("[AUTHOR-CONVERT] checkpoint %s has no %s.json (%v): delete it and start again", partialPath, partialPath, err)
+					return 1
+				}
+				if cp, err = loadCheckpoint(partialPath + ".json"); err != nil {
+					log.Printf("[AUTHOR-CONVERT] %v", err)
+					return 1
+				}
+			}
 			bloom = b
-			log.Printf("[AUTHOR-CONVERT] loaded %s: %d groups, %.1f MB", p, b.Len(), mb(b.Bytes()))
+			log.Printf("[AUTHOR-CONVERT] loaded %s: %d groups, %.1f MB, %d groups of the selection outstanding", p, b.Len(), mb(b.Bytes()), len(cp.outstanding()))
 			break
 		}
+		cp.add(names)
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -232,7 +330,13 @@ func run() int {
 			return
 		}
 		t := time.Now()
-		if err := bloom.Save(partialPath); err != nil {
+		mu.Lock()
+		cpJSON, err := json.Marshal(cp)
+		mu.Unlock()
+		if err == nil {
+			err = saveCheckpoint(bloom, *bloomPath, cpJSON)
+		}
+		if err != nil {
 			log.Printf("[AUTHOR-CONVERT] save checkpoint: %v", err)
 			return
 		}
@@ -247,11 +351,16 @@ func run() int {
 			defer wg.Done()
 			for name := range work {
 				res, err := db.ConvertGroupForAuthorSearch(ctx, name, *dryRun)
-				if err == nil && !*dryRun {
+				// no filter for a group without a database file: it proves no author_key; the web
+				// updater adds one once the group has a file with the column
+				if err == nil && !*dryRun && res.Status != "missing" {
 					bloom.SetGroup(name, res.HighWater, res.Keys, *bitsPerKey)
 				}
 				mu.Lock()
 				done++
+				if err == nil {
+					cp.markDone(name)
+				}
 				if err != nil {
 					failed++
 					failures = append(failures, name)
@@ -294,7 +403,7 @@ feed:
 	complete := failed == 0 && ctx.Err() == nil && done == len(names)
 	saveErr := error(nil)
 	if !*dryRun {
-		if saveErr = finishBloom(bloom, *bloomPath, complete); saveErr != nil {
+		if complete, saveErr = finishBloom(bloom, *bloomPath, cp); saveErr != nil {
 			log.Printf("[AUTHOR-CONVERT] save bloom: %v", saveErr)
 		}
 	}
@@ -312,17 +421,17 @@ feed:
 		if complete {
 			log.Printf("[AUTHOR-CONVERT] bloom file %s published: %d groups, %.1f MB", *bloomPath, bloom.Len(), mb(bloom.Bytes()))
 		} else {
-			log.Printf("[AUTHOR-CONVERT] not every group succeeded: filters kept in the checkpoint %s (%d groups), %s not written; run again for the failed groups", partialPath, bloom.Len(), *bloomPath)
+			log.Printf("[AUTHOR-CONVERT] %d groups of the selection not done: filters kept in the checkpoint %s (%d groups), %s not written; run again for them", len(cp.outstanding()), partialPath, bloom.Len(), *bloomPath)
 		}
 	}
 	if !*dryRun && status["converted"] > 0 {
-		log.Printf("[AUTHOR-CONVERT] %d groups renumbered: rebuild the history index (cmd/history-rebuild) before the NNTP server serves them again", status["converted"])
+		log.Printf("[AUTHOR-CONVERT] %d groups renumbered: %s", status["converted"], historySteps)
 	}
 	if len(failures) > 0 {
 		sort.Strings(failures)
 		log.Printf("[AUTHOR-CONVERT] failed groups: %s", strings.Join(failures, ","))
 	}
-	if !complete || saveErr != nil {
+	if failed > 0 || !complete || saveErr != nil {
 		return 1
 	}
 	return 0

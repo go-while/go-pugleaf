@@ -150,9 +150,9 @@ func (s *WebServer) searchPage(c *Context) {
 		}
 		hits = append(hits, h...)
 	}
-	sort.Slice(hits, func(i, j int) bool {
-		if !hits[i].Date.Equal(hits[j].Date) {
-			return hits[i].Date.After(hits[j].Date)
+	sort.Slice(hits, func(i, j int) bool { // the order of query_searchAuthor, then the group
+		if hits[i].DateKey != hits[j].DateKey {
+			return hits[i].DateKey > hits[j].DateKey
 		}
 		if hits[i].Group != hits[j].Group {
 			return hits[i].Group < hits[j].Group

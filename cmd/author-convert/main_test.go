@@ -35,28 +35,59 @@ func TestFlagError(t *testing.T) {
 	}
 }
 
-// TestFinishBloom: an incomplete run writes only the checkpoint; a complete one publishes the
-// bloom file and removes the checkpoint.
-func TestFinishBloom(t *testing.T) {
+// TestCheckpointInterrupted: a run over A, B, C is interrupted after A; a retry of B alone
+// keeps C in the selection and publishes nothing; the retry of C publishes the file and
+// removes the checkpoint.
+func TestCheckpointInterrupted(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "cfg", database.AuthorBloomFileName)
-	b := database.NewAuthorBloom()
-	b.SetGroup("a.b", 1, []string{"x@y.invalid"}, database.DefaultAuthorBloomBitsPerKey)
-	if err := finishBloom(b, path, false); err != nil {
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		t.Fatal(err)
+	}
+	b := database.NewAuthorBloom()
+	cp, err := loadCheckpoint(path + ".partial.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cp.add([]string{"g.a", "g.b", "g.c"})
+	b.SetGroup("g.a", 1, []string{"a@x.invalid"}, database.DefaultAuthorBloomBitsPerKey)
+	cp.markDone("g.a")
+	retry := func(name string) bool {
+		t.Helper()
+		cp, err := loadCheckpoint(path + ".partial.json")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if b, err = database.LoadAuthorBloom(path + ".partial"); err != nil {
+			t.Fatal(err)
+		}
+		cp.add([]string{name})
+		b.SetGroup(name, 1, []string{name + "@x.invalid"}, database.DefaultAuthorBloomBitsPerKey)
+		cp.markDone(name)
+		complete, err := finishBloom(b, path, cp)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return complete
+	}
+	if complete, err := finishBloom(b, path, cp); err != nil || complete {
+		t.Fatalf("interrupted run: complete %v, %v", complete, err)
+	}
+	if retry("g.b") {
+		t.Fatal("retry of g.b alone published although g.c is not done")
 	}
 	if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("incomplete run published %s (%v)", path, err)
+		t.Fatalf("bloom file published with g.c outstanding (%v)", err)
 	}
-	if _, err := database.LoadAuthorBloom(path + ".partial"); err != nil {
-		t.Fatalf("checkpoint: %v", err)
+	if !retry("g.c") {
+		t.Fatal("retry of g.c: not complete")
 	}
-	if err := finishBloom(b, path, true); err != nil {
-		t.Fatal(err)
+	l, err := database.LoadAuthorBloom(path)
+	if err != nil || l.Len() != 3 {
+		t.Fatalf("published file: %v groups, %v; want 3", l, err)
 	}
-	if l, err := database.LoadAuthorBloom(path); err != nil || l.Len() != 1 {
-		t.Fatalf("published file: %v", err)
-	}
-	if _, err := os.Stat(path + ".partial"); !errors.Is(err, os.ErrNotExist) {
-		t.Errorf("checkpoint left after publishing (%v)", err)
+	for _, p := range []string{path + ".partial", path + ".partial.json"} {
+		if _, err := os.Stat(p); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("%s left after publishing (%v)", p, err)
+		}
 	}
 }

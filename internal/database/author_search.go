@@ -135,8 +135,8 @@ func openAuthorConvertDB(path, query string) (*sql.DB, error) {
 	return sql.Open("sqlite3", u.String())
 }
 
-// authorConvertDSN are the driver options of the new file: nothing to journal or sync, a crash
-// leaves only db.new/ behind, which the next run deletes.
+// authorConvertDSN are the driver options of the new file: nothing to journal or sync; a crash
+// leaves that file (a name of its own) in db.new/<hash>/ behind, to be deleted by hand.
 const authorConvertDSN = "mode=rwc&_journal_mode=OFF&_synchronous=OFF&_busy_timeout=5000"
 
 // query_authorConvertSpamRows counts the main-DB rows that point at article numbers of a group:
@@ -148,11 +148,11 @@ const query_authorConvertSpamRows = `SELECT
 // ConvertGroupForAuthorSearch is the one pass per group of the From search (cmd/author-convert):
 //
 //  1. renumber the articles by date_sent (NULL dates last, ties by the old number) into a new
-//     file <data>/db.new/<hash>/<group>.db, secondary indexes built after the copy;
+//     file <data>/db.new/<hash>/<group>.<random>.db, secondary indexes built after the copy;
 //  2. rebuild the threads there (thread roots are article numbers, so after step 1);
 //  3. add the author_key column and its index there;
 //  4. read the distinct author keys (Keys, for the bloom filter);
-//  5. replace the group database with the new file (rename).
+//  5. replace the group database with the new file (rename), with the old file's mode and owner.
 //
 // The article_num_seq of the new file keeps the highest number the group ever handed out, so
 // new articles never reuse an old number. A group that already has author_key is not touched:
@@ -294,9 +294,6 @@ func (db *Database) ConvertGroupForAuthorSearch(ctx context.Context, group strin
 		return res, err
 	}
 	dst := df.Name()
-	if err := df.Close(); err != nil {
-		return res, err
-	}
 	keepDst := false
 	defer func() {
 		if !keepDst {
@@ -305,6 +302,9 @@ func (db *Database) ConvertGroupForAuthorSearch(ctx context.Context, group strin
 			}
 		}
 	}()
+	if err := df.Close(); err != nil {
+		return res, err
+	}
 	if err := db.authorConvertCopy(ctx, res, src, dst, srcTop); err != nil {
 		return res, err
 	}
@@ -359,6 +359,14 @@ func (db *Database) ConvertGroupForAuthorSearch(ctx context.Context, group strin
 	// swap: the old file is in journal mode DELETE and closed, so it has no -wal; a stale -shm
 	// would only be rebuilt
 	t = time.Now()
+	// CreateTemp made the new file 0600: give it the old file's mode and, as root, its owner, so
+	// every service account that could open the group database still can
+	if err := os.Chmod(dst, st.Mode().Perm()); err != nil {
+		return res, err
+	}
+	if err := chownLike(dst, st); err != nil {
+		return res, err
+	}
 	if err := syncFile(dst); err != nil {
 		return res, err
 	}
@@ -611,12 +619,15 @@ type AuthorHit struct {
 	MessageID string
 	Subject   string
 	Date      time.Time
+	DateKey   string // datetime(date_sent): UTC "2006-01-02 15:04:05", "" when unreadable; the sort key
 }
 
 // query_searchAuthor lists the visible articles of an author key, newest first, from the
-// author index; equal dates by message_id, the order the web merges the groups in.
-const query_searchAuthor = `SELECT message_id, COALESCE(subject, ''), date_sent FROM articles
-	WHERE author_key = ? AND hide = 0 AND spam = 0 ORDER BY date_sent DESC, message_id LIMIT ?`
+// author index. The order key is the date normalized by SQLite (stored dates come with and
+// without an offset), then message_id: the web merges the groups by the same DateKey and
+// message_id.
+const query_searchAuthor = `SELECT message_id, COALESCE(subject, ''), COALESCE(datetime(date_sent), '') AS dkey FROM articles
+	WHERE author_key = ? AND hide = 0 AND spam = 0 ORDER BY dkey DESC, message_id LIMIT ?`
 
 // SearchAuthorInGroup returns up to limit visible articles of group (an existing newsgroup)
 // whose From address has key, newest first. A group database without author_key fails.
@@ -634,11 +645,10 @@ func (db *Database) SearchAuthorInGroup(group, key string, limit int) ([]AuthorH
 	var hits []AuthorHit
 	for rows.Next() {
 		h := AuthorHit{Group: group}
-		var date any
-		if err := rows.Scan(&h.MessageID, &h.Subject, &date); err != nil {
+		if err := rows.Scan(&h.MessageID, &h.Subject, &h.DateKey); err != nil {
 			return nil, err
 		}
-		h.Date, _ = threadRebuildDate(date)
+		h.Date, _ = time.Parse(threadRebuildDateFormat, h.DateKey)
 		hits = append(hits, h)
 	}
 	return hits, rows.Err()
