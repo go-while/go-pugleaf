@@ -85,7 +85,7 @@ func main() {
 	flag.BoolVar(&xrefBatchedLookup, "xref-batched-lookup", true, "in -xref full, look up the Xref locations of each OVER/XOVER/HDR/XHDR range chunk (up to 1000 lines) with one history statement per shard database instead of one lookup per line")
 	flag.BoolVar(&noPostThreads, "disable-webserver-post-threads", false, "do not build the threads of stored articles (threads, thread_cache, reply_count): only the web view needs them; for a standalone NNTP server (recover-db -rebuild-threads builds them later)")
 	flag.BoolVar(&feedOut, "feed", true, "outgoing transit feed: queue accepted feed and POST articles for the peers with an outgoing feed (out_enabled) and send them (data/cfg/feed-queue.sq3)")
-	flag.BoolVar(&countPaths, "inpaths", false, "collect committed Path statistics under <data>/logs/path")
+	flag.BoolVar(&countPaths, "inpaths", false, "collect committed Path statistics under <data>/logs/path (docs/inpaths.md; -pure-transit stores no articles and records none)")
 	flag.StringVar(&innLogPath, "inn-log", "", "write peer statistics lines in INN's innd/innfeed log format to this file (for innreport); empty = off")
 	flag.StringVar(&innArtLogPath, "inn-artlog", "", "write one line per rejected incoming feed article (437/439, with the reason) in the format of INN's news log to this file; empty = off")
 	flag.IntVar(&peerStatsDays, "peer-stats-days", 90, "keep the hourly peer statistics (data/cfg/peer-stats.sq3, web /admin/peers/stats) this many days")

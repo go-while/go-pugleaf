@@ -4,7 +4,9 @@ Enable `-inpaths` on `nntp-server`, `nntp-fetcher`, or both. The option
 defaults to off. The recorder counts relay identities and adjacent hops in
 the Path of newly committed articles. It counts a crosspost at its first
 committed group copy, skips local crosspost copies made by the fetcher, and
-omits the final Path element.
+omits the final Path element. Only stored articles count: a server with
+`-pure-transit` stores none and records nothing, and web posts, which the
+web process files, are not counted.
 
 Copies of crossposts processed independently in bulk mode are deduplicated
 within the most recent 262,144 counted crosspost IDs per process. A copy
