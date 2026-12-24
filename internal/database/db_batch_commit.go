@@ -54,7 +54,7 @@ type commitCounters struct {
 	dropped  uint64        // the part of settled that was dropped
 	changed  chan struct{} // closed and replaced by every settle; nil until a waiter needs it
 	// tracked are the articles of this group an InputBarrier tracks (Track), until their
-	// batch settles or Untrack forgets them; nil until the first Track.
+	// batch settles or Untrack forgets them; nil while none are tracked.
 	tracked map[*models.Article]trackEntry
 }
 
@@ -154,7 +154,16 @@ func (b *InputBarrier) Untrack(article *models.Article, group string) {
 	defer b.sq.commitMu.Unlock()
 	c := b.sq.countersLocked(group)
 	if e, ok := c.tracked[article]; ok && e.b == b && !e.captured {
-		delete(c.tracked, article)
+		c.untrackLocked(article)
+	}
+}
+
+// untrackLocked removes article from c.tracked and releases the map once it is empty (the
+// counters are never expired). sq.commitMu must be held.
+func (c *commitCounters) untrackLocked(article *models.Article) {
+	delete(c.tracked, article)
+	if len(c.tracked) == 0 {
+		c.tracked = nil
 	}
 }
 
@@ -277,7 +286,7 @@ func (sq *SQ3batch) settleArticles(group *string, batch []*models.Article, dropp
 	}
 	for _, a := range batch {
 		if e, ok := c.tracked[a]; ok && e.captured {
-			delete(c.tracked, a)
+			c.untrackLocked(a)
 			e.b.settleLocked(*group, dropped)
 		}
 	}

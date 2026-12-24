@@ -31,11 +31,12 @@ func ibPending(sq *SQ3batch, in *InputBarrier) int {
 	return n
 }
 
-// ibTracked returns how many articles of group are tracked.
-func ibTracked(sq *SQ3batch, group string) int {
+// ibReleased reports whether group tracks no article and has released its tracked map (the
+// counters are never expired, so an empty map would stay for good).
+func ibReleased(sq *SQ3batch, group string) bool {
 	sq.commitMu.Lock()
 	defer sq.commitMu.Unlock()
-	return len(sq.countersLocked(group).tracked)
+	return sq.countersLocked(group).tracked == nil
 }
 
 // TestInputBarrierOwnArticles: input A's article is captured but has not reached the batch
@@ -76,8 +77,8 @@ func TestInputBarrierOwnArticles(t *testing.T) {
 	if got := len(adfBatchNums(t, db, name)); got != 2 {
 		t.Errorf("%d articles stored, want 2", got)
 	}
-	if n := ibTracked(sq, name); n != 0 {
-		t.Errorf("%d articles still tracked, want 0", n)
+	if !ibReleased(sq, name) {
+		t.Errorf("tracked map of '%s' not released after the last settle", name)
 	}
 }
 
@@ -95,8 +96,8 @@ func TestInputBarrierUntrackAndDrop(t *testing.T) {
 	artA := adfBatchArticle(task, adfBatchMsgID())
 	inA.Track(artA, name)
 	inA.Untrack(artA, name)
-	if n := ibTracked(sq, name); n != 0 {
-		t.Fatalf("%d articles tracked after Untrack of an uncaptured one, want 0", n)
+	if !ibReleased(sq, name) {
+		t.Fatalf("tracked map of '%s' not released after Untrack of an uncaptured article", name)
 	}
 
 	// B: captured, then its batch is dropped (group databases shut down)
@@ -114,7 +115,7 @@ func TestInputBarrierUntrackAndDrop(t *testing.T) {
 	if err := inA.Wait(testWait); err != nil {
 		t.Errorf("input A with nothing captured: %v, want nil (B's drop is not A's)", err)
 	}
-	if n := ibTracked(sq, name); n != 0 {
-		t.Errorf("%d articles still tracked, want 0", n)
+	if !ibReleased(sq, name) {
+		t.Errorf("tracked map of '%s' not released after the last settle", name)
 	}
 }
