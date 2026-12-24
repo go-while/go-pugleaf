@@ -97,47 +97,111 @@ func (h *History) KeyOf(messageID string) (k int64, ok bool) {
 	return h.v3.key(messageID), true
 }
 
-// openIndex opens the index in v2 or v3 mode. With VERSION present it is v3 without a lock
-// (unless a leftover init MANIFEST must be removed); otherwise the directory is classified
-// under the exclusive init lock.
+// errV3JobRunning: an open of an existing index found history.init.lock held exclusively for
+// longer than v3JobLockGrace
+var errV3JobRunning = errors.New("a history job is running (history-rebuild -v3-rebuild holds this lock for its whole run): start again when it is done")
+
+// v3JobLockGrace is how long an open of an index with VERSION present retries the init lock
+// before it refuses (a process finishing an init holds it exclusively for a moment). Tests
+// lower it.
+var v3JobLockGrace = 10 * time.Second
+
+// v3TestHook (tests only, nil in production) is called by openV3Locked at "before-lock" (VERSION
+// was read once, the shared lock is not taken yet) and at "locked" (under the shared lock, right
+// before the files are opened)
+var v3TestHook func(point string)
+
+// openIndex opens the index in v2 or v3 mode. With VERSION present it is v3: VERSION and
+// MANIFEST are read again and the 16 files opened under a shared hold of the init lock
+// (openV3Locked), so a rebuild, which holds the lock exclusively for its whole run, can not
+// publish in between; a lock held exclusively refuses. Otherwise the directory is classified
+// under the exclusive init lock (waiting for it).
 func (h *History) openIndex() error {
 	dir := h.config.HistoryDir
 	ver, err := readV3Version(dir)
 	if err != nil {
 		return err
 	}
-	locked := false
-	if ver == nil {
-		unlock, err := lockV3Init(filepath.Join(dir, V3InitLockFile))
-		if err != nil {
-			return fmt.Errorf("history init lock: %w", err)
+	if ver != nil {
+		if h.config.Format == HistoryFormatV2 {
+			return fmt.Errorf("history directory %s holds a v3 index (VERSION): v2 mode refused", dir)
 		}
-		defer unlock()
-		if ver, err = readV3Version(dir); err != nil {
+		if done, err := h.openV3Locked(dir); done || err != nil {
 			return err
 		}
-		if ver == nil {
-			return h.classifyAndOpen(dir)
-		}
-		locked = true
+		// VERSION disappeared meanwhile: classify the directory as below
+	}
+	unlock, err := lockV3Init(filepath.Join(dir, V3InitLockFile))
+	if err != nil {
+		return fmt.Errorf("history init lock: %w", err)
+	}
+	defer unlock()
+	if ver, err = readV3Version(dir); err != nil {
+		return err
+	}
+	if ver == nil {
+		return h.classifyAndOpen(dir)
 	}
 	if h.config.Format == HistoryFormatV2 {
 		return fmt.Errorf("history directory %s holds a v3 index (VERSION): v2 mode refused", dir)
 	}
-	if ver, err = v3CheckManifest(dir, ver, locked); err != nil {
+	if ver, err = v3CheckManifest(dir, ver); err != nil {
 		return err
 	}
 	return h.openV3(ver.Salt)
 }
 
-// v3CheckManifest checks MANIFEST in a directory with VERSION present. A rebuild keeps VERSION
-// and replaces the files by rename, and a migration may have written VERSION but not finished
-// its cleanup: with MANIFEST kind=migrate or rebuild the open is refused (a process started
-// meanwhile would write into files about to be replaced). kind=init is an init that wrote
-// VERSION and crashed before removing MANIFEST: it is removed under the init lock (taken here
-// when the caller does not hold it; VERSION is read again under it). An unreadable or invalid
-// MANIFEST refuses. Returns the VERSION to open.
-func v3CheckManifest(dir string, ver *V3Version, locked bool) (*V3Version, error) {
+// openV3Locked opens an index with VERSION present under a shared hold of the init lock: VERSION
+// is read again and MANIFEST checked under it, and all 16 files are opened before it is released
+// (a rebuild that takes the lock afterwards finds this process by its open files). A leftover
+// init MANIFEST is removed under the exclusive lock instead (taken the same way). done is false
+// with a nil error when VERSION disappeared meanwhile: the caller classifies the directory.
+func (h *History) openV3Locked(dir string) (done bool, err error) {
+	path := filepath.Join(dir, V3InitLockFile)
+	if v3TestHook != nil {
+		v3TestHook("before-lock")
+	}
+	unlock, err := lockV3InitNoWait(path, false)
+	if err != nil {
+		return false, fmt.Errorf("history init lock: %w", err)
+	}
+	ver, err := readV3Version(dir)
+	if err != nil || ver == nil {
+		unlock()
+		return err != nil, err
+	}
+	if m, merr := readV3Manifest(dir); merr != nil || m == nil || m.Kind != V3ManifestInit {
+		defer unlock()
+		if ver, err = v3CheckManifest(dir, ver); err != nil {
+			return true, err
+		}
+		if v3TestHook != nil {
+			v3TestHook("locked")
+		}
+		return true, h.openV3(ver.Salt)
+	}
+	unlock()
+	if unlock, err = lockV3InitNoWait(path, true); err != nil {
+		return false, fmt.Errorf("history init lock: %w", err)
+	}
+	defer unlock()
+	if ver, err = readV3Version(dir); err != nil || ver == nil {
+		return err != nil, err
+	}
+	if ver, err = v3CheckManifest(dir, ver); err != nil {
+		return true, err
+	}
+	return true, h.openV3(ver.Salt)
+}
+
+// v3CheckManifest checks MANIFEST in a directory with VERSION present (the caller holds the
+// init lock, exclusively when MANIFEST may be kind=init). A rebuild keeps VERSION and replaces
+// the files by rename, and a migration may have written VERSION but not finished its cleanup:
+// with MANIFEST kind=migrate or rebuild the open is refused (a process started meanwhile would
+// write into files about to be replaced). kind=init is an init that wrote VERSION and crashed
+// before removing MANIFEST: it is removed. An unreadable or invalid MANIFEST refuses. Returns
+// the VERSION to open.
+func v3CheckManifest(dir string, ver *V3Version) (*V3Version, error) {
 	m, err := readV3Manifest(dir)
 	if err != nil {
 		return nil, fmt.Errorf("history directory %s holds VERSION and an unreadable or invalid MANIFEST, refusing: %w", dir, err)
@@ -153,21 +217,6 @@ func v3CheckManifest(dir string, ver *V3Version, locked bool) (*V3Version, error
 	case V3ManifestInit:
 	default:
 		return nil, fmt.Errorf("history directory %s: MANIFEST of unknown kind %q, refusing", dir, m.Kind)
-	}
-	if !locked {
-		unlock, err := lockV3Init(filepath.Join(dir, V3InitLockFile))
-		if err != nil {
-			return nil, fmt.Errorf("history init lock: %w", err)
-		}
-		defer unlock()
-		again, err := readV3Version(dir)
-		if err != nil {
-			return nil, err
-		}
-		if again == nil {
-			return nil, fmt.Errorf("history directory %s: VERSION disappeared while opening, refusing", dir)
-		}
-		return v3CheckManifest(dir, again, true)
 	}
 	if m.Salt != ver.Salt {
 		return nil, fmt.Errorf("history directory %s: MANIFEST kind=init and VERSION hold different salts, refusing: check both files and remove the wrong one by hand", dir)
@@ -197,6 +246,14 @@ func (h *History) classifyAndOpen(dir string) error {
 		}
 		if h.config.Format == HistoryFormatV2 {
 			return fmt.Errorf("history directory %s: v3 init in progress (MANIFEST): v2 mode refused", dir)
+		}
+		// an init starts only in an empty directory: v2 files beside its MANIFEST mean that
+		// something else happened (a v2 index restored or moved back into the directory)
+		if v2, err := v3V2Names(dir); err != nil {
+			return err
+		} else if len(v2) > 0 {
+			return fmt.Errorf("history directory %s holds the MANIFEST of an unfinished v3 init (kind=init) and v2 history files, refusing: %s; "+
+				"if the v2 index is the one to keep, remove MANIFEST and the hist3_* files by hand", dir, v3ListNames(v2))
 		}
 		log.Printf("[HISTORY] finishing an interrupted v3 init in %s", dir)
 		if err := v3FinishInit(dir, m); err != nil {
@@ -546,6 +603,22 @@ func scanHistoryDir(dir string) (v3DirScan, error) {
 		s.other = append(s.other, sidecars...)
 	}
 	return s, nil
+}
+
+// v3V2Names lists the entries of dir with a v2 file or sidecar name (hashdb_X.sqlite3 and its
+// -wal/-shm/-journal), whatever their type
+func v3V2Names(dir string) ([]string, error) {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return nil, fmt.Errorf("read history directory: %w", err)
+	}
+	var out []string
+	for _, e := range entries {
+		if isV2FileName(e.Name()) || isV2SidecarName(e.Name()) {
+			out = append(out, e.Name())
+		}
+	}
+	return out, nil
 }
 
 func isV2FileName(name string) bool {

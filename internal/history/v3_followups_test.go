@@ -124,14 +124,14 @@ func TestV3ManifestWithVersion(t *testing.T) {
 		dir, salt := v3TestClosedIndex(t)
 		v3TestWriteManifest(t, dir, V3ManifestInit, salt)
 		ver := v3TestReadVersion(t, dir)
-		got, err := v3CheckManifest(dir, &ver, true)
+		got, err := v3CheckManifest(dir, &ver)
 		if err != nil || got == nil || got.Salt != salt {
 			t.Fatalf("v3CheckManifest = %v, %v", got, err)
 		}
 		if manifestExists(t, dir) {
 			t.Error("MANIFEST not removed")
 		}
-		if got, err := v3CheckManifest(dir, &ver, false); err != nil || got != &ver {
+		if got, err := v3CheckManifest(dir, &ver); err != nil || got != &ver {
 			t.Errorf("without MANIFEST: %v, %v; want the given VERSION", got, err)
 		}
 	})
@@ -587,5 +587,17 @@ func TestV3ScanIgnored(t *testing.T) {
 	}
 	if h := v3TestOpen(t, v3TestConfig(dir)); h.IsV3() {
 		t.Error("v2 directory with ignored entries: v3")
+	}
+}
+
+// TestV3InitManifestBesideV2Refused: a MANIFEST kind=init without VERSION beside v2 files is not
+// finished into a v3 index (round-0 review note N3): refused, nothing created or removed
+func TestV3InitManifestBesideV2Refused(t *testing.T) {
+	dir := dir0V2(t)
+	v3TestWriteManifest(t, dir, V3ManifestInit, [V3SaltSize]byte{1, 2, 3})
+	before := v3TestEntries(t, dir)
+	v3TestOpenErr(t, v3TestConfig(dir), "v2 history files")
+	if after := v3TestEntries(t, dir); !reflect.DeepEqual(after, before) {
+		t.Fatalf("refused open changed the directory: %v -> %v", before, after)
 	}
 }

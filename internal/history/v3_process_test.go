@@ -7,6 +7,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -21,7 +22,8 @@ import (
 const (
 	v3HelperDirEnv   = "PUGLEAF_V3_HELPER_DIR"
 	v3HelperGroupEnv = "PUGLEAF_V3_HELPER_GROUP"
-	v3HelperGoFile   = "helpers-go" // the helpers start their work when this file exists
+	v3HelperRefuse   = "PUGLEAF_V3_HELPER_REFUSE" // the open must be refused: a history job holds the lock
+	v3HelperGoFile   = "helpers-go"               // the helpers start their work when this file exists
 	v3HelperIDs      = 300
 	v3HelperProbe    = "<probe@v3.test>"
 )
@@ -48,6 +50,19 @@ func TestV3HelperProcess(t *testing.T) {
 	cfg := v3TestConfig(dir)
 	cfg.BatchSize = 7 // many small transactions interleave with the other process
 	cfg.BatchTimeout = 5
+	if os.Getenv(v3HelperRefuse) != "" {
+		v3JobLockGrace = 0
+		h, err := NewHistory(cfg, nil)
+		if err == nil {
+			h.Close()
+			t.Fatal("NewHistory opened the index while a history job holds the lock")
+		}
+		if !errors.Is(err, errV3JobRunning) {
+			t.Fatalf("NewHistory error %v, want %v", err, errV3JobRunning)
+		}
+		fmt.Printf("REFUSED %v\n", err)
+		return
+	}
 	h, err := NewHistory(cfg, nil)
 	if err != nil {
 		t.Fatalf("NewHistory: %v", err)

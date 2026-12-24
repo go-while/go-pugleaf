@@ -3,8 +3,9 @@
 package history
 
 // Init lock of the v3 classification (plan history-v3 section 7): every process that finds no
-// VERSION takes an exclusive flock on history.init.lock before it looks at the directory. The
-// kernel releases it when the process exits.
+// VERSION takes an exclusive flock on history.init.lock before it looks at the directory; with
+// VERSION present the directory is checked and the 16 files are opened under a shared flock
+// (lockV3InitNoWait). The kernel releases it when the process exits.
 
 import (
 	"errors"
@@ -61,6 +62,42 @@ func lockV3Init(path string) (unlock func(), err error) {
 	}
 	return func() {
 		_ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN) // closing the file releases it as well
+		f.Close()
+	}, nil
+}
+
+// lockV3InitNoWait takes the flock on path, shared or exclusive, for an open of an index with
+// VERSION present: it retries for v3JobLockGrace (another process finishing an init holds the
+// lock exclusively for a moment) and then refuses with errV3JobRunning instead of waiting
+// (history-rebuild -v3-rebuild holds the lock exclusively for its whole run). Shared holders
+// never block each other, so services that start together all open.
+func lockV3InitNoWait(path string, exclusive bool) (unlock func(), err error) {
+	f, err := openLockFile(path)
+	if err != nil {
+		return nil, err
+	}
+	how := syscall.LOCK_SH
+	if exclusive {
+		how = syscall.LOCK_EX
+	}
+	deadline := time.Now().Add(v3JobLockGrace)
+	for {
+		err = syscall.Flock(int(f.Fd()), how|syscall.LOCK_NB)
+		if err == nil {
+			break
+		}
+		if !errors.Is(err, syscall.EWOULDBLOCK) && !errors.Is(err, syscall.EAGAIN) && !errors.Is(err, syscall.EINTR) {
+			f.Close()
+			return nil, err
+		}
+		if !time.Now().Before(deadline) {
+			f.Close()
+			return nil, fmt.Errorf("%s is held exclusively by another process: %w", path, errV3JobRunning)
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	return func() {
+		_ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
 		f.Close()
 	}, nil
 }

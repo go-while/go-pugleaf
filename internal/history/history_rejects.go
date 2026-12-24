@@ -177,8 +177,9 @@ func (h *History) rejectDays() int {
 
 // AddReject queues "messageID was rejected" (INN remembertrash): the row gets the reject
 // token r<unixday> instead of a group token, so Exists reports it as known and peers stop
-// offering it, while LookupGroups/LookupLocations return nothing for it. A row that already
-// holds group tokens is left alone. An id that is offered and refused again refreshes its day:
+// offering it, while LookupGroups/LookupLocations return a non-nil empty slice for it (known,
+// no location; nil means unknown), in v2 and in v3 mode alike. A row that already holds group
+// tokens is left alone (v3: a key with locations gets no reject row). An id that is offered and refused again refreshes its day:
 // the HistoryRejectDays retention counts from the last refusal.
 // Idempotent; blocks when the queue is full (backpressure). No-op if history is disabled.
 func (h *History) AddReject(messageID string) {
