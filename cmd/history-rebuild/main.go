@@ -324,6 +324,40 @@ func runGroups(ctx context.Context, db *database.Database, h historyIndex, dataD
 	}
 	fmt.Printf("Found %d newsgroups to process\n\n", len(groups))
 
+	// The progress marker (resume point) names the last group whose history adds are
+	// committed, not only queued: the writer commits in queue order, so a group is durable
+	// once the ops that left the queue cover every add queued up to it. A failed group or a
+	// dropped history write freezes the marker before it; the rest of the run goes on.
+	type queuedGroup struct {
+		name  string
+		added int64 // history adds queued up to and including this group
+	}
+	var queued []queuedGroup
+	markerFrozen := false
+	markDone := func(group string) {
+		if validateOnly || markerFrozen {
+			return
+		}
+		hs := h.GetStats() // the only producer is this goroutine: TotalAdds is exact
+		if hs.Errors > 0 {
+			markerFrozen = true
+			return
+		}
+		queued = append(queued, queuedGroup{group, hs.TotalAdds})
+		left := hs.TotalAdds - hs.Pending // ops that left the queue
+		last := ""
+		for len(queued) > 0 && queued[0].added <= left {
+			last = queued[0].name
+			queued = queued[1:]
+		}
+		if last != "" {
+			if err := writeRebuildProgress(historyDir, last); err != nil {
+				log.Printf("Failed to write progress file: %v", err)
+				stats.Errors++
+			}
+		}
+	}
+
 	for _, group := range groups {
 		if ctx.Err() != nil {
 			break
@@ -337,12 +371,7 @@ func runGroups(ctx context.Context, db *database.Database, h historyIndex, dataD
 				log.Printf("[REBUILD] Skipping group '%s': no group DB file", group.Name)
 			}
 			stats.GroupsSkipped++
-			if !validateOnly {
-				if err := writeRebuildProgress(historyDir, group.Name); err != nil {
-					log.Printf("Failed to write progress file: %v", err)
-					stats.Errors++
-				}
-			}
+			markDone(group.Name)
 			continue
 		}
 
@@ -350,18 +379,14 @@ func runGroups(ctx context.Context, db *database.Database, h historyIndex, dataD
 		if err != nil {
 			log.Printf("Error processing group '%s': %v", group.Name, err)
 			stats.Errors++
+			markerFrozen = true // a resume must not skip this group
 			continue
 		}
 		if !completed {
 			break // interrupted inside the group: do not mark it done
 		}
 		stats.GroupsProcessed++
-		if !validateOnly {
-			if err := writeRebuildProgress(historyDir, group.Name); err != nil {
-				log.Printf("Failed to write progress file: %v", err)
-				stats.Errors++
-			}
-		}
+		markDone(group.Name)
 		stats.PrintProgress(h, validateOnly)
 	}
 
