@@ -12,7 +12,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/go-while/go-pugleaf/internal/common"
 	"github.com/go-while/go-pugleaf/internal/nntp"
+	"github.com/go-while/go-pugleaf/internal/processor"
 	"github.com/go-while/nntp-testkit/fakeserver"
 )
 
@@ -316,5 +318,50 @@ func TestRequeuedBatchIsRequeuedOnce(t *testing.T) {
 		}
 	default:
 		t.Fatal("the second send was not answered")
+	}
+}
+
+// TestTakeThisReplyQueueFullEndsOnLostConnection (review r2 finding 1): the reply reader of
+// the TAKETHIS worker is gone and its queue is full (a peer that reads the articles and
+// withholds the replies) when the connection ends. Queueing the next reply request returns
+// an error instead of blocking for good with the connection locked, which kept the worker
+// from exiting.
+func TestTakeThisReplyQueueFullEndsOnLostConnection(t *testing.T) {
+	txIHaveMode(t, "never")
+	db := txIHaveOpenDB(t)
+	group := "tx.tt.replyqueue"
+	ids := txIHaveSeed(t, db, group, 1)
+	articles, err := db.GetArticlesByIDs(&group, ids)
+	if err != nil || len(articles) != 1 {
+		t.Fatalf("GetArticlesByIDs = %d articles, %v", len(articles), err)
+	}
+	s := txIHavePeer(t, &fakeserver.PeerOptions{})
+	conn := txSettleConn(t, txIHavePool(t, s), s)
+	errChan := make(chan struct{}, 9)
+	demuxer := nntp.NewResponseDemuxer(conn, errChan) // not started: no reply is read
+	replies := make(chan *nntp.ReadRequest, 1)
+	replies <- &nntp.ReadRequest{} // full: the reader waits for an older reply
+	t.Cleanup(func() {
+		for len(replies) > 0 {
+			<-replies // a send still blocked completes and unlocks the connection
+		}
+	})
+	common.SignalErrChan(errChan) // the connection ended
+	progress, offsetQ := txIHaveProgress(&group)
+	job := txIHaveJob(&group, ids, progress, offsetQ)
+	done := make(chan error, 1)
+	go func() {
+		conn.Lock() // as sendArticlesBatchViaTakeThis holds it
+		_, _, err, _ := conn.SendTakeThisArticleStreaming(articles[0], &processor.LocalNNTPHostname, group, demuxer, replies, job, 0, 1)
+		conn.Unlock()
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatal("the reply request was queued although the connection had ended")
+		}
+	case <-time.After(txIHaveWait):
+		t.Fatal("SendTakeThisArticleStreaming still blocks on the full reply queue after the connection ended")
 	}
 }
