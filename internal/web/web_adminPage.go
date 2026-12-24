@@ -524,6 +524,10 @@ func (s *WebServer) adminPage(c *Context) {
 	if err != nil {
 		log.Printf("Failed to get FromSearchPublic: %v", err)
 	}
+	lazyThreading, err := s.DB.GetConfigValue(config.CFG_KEY_LAZY_THREADING)
+	if err != nil {
+		log.Printf("Failed to get LazyThreading: %v", err)
+	}
 	recordInpaths, err := s.DB.GetConfigValue(config.CFG_KEY_INPATHS)
 	if err != nil {
 		log.Printf("Failed to get RecordInpaths: %v", err)
@@ -627,6 +631,8 @@ func (s *WebServer) adminPage(c *Context) {
 		FromSearchPublic:              fromSearchPublic == "true",
 		FromSearchGroups:              fromSearchGroups,
 		FormFieldFromSearchPublic:     config.FORM_FIELD_FROMSEARCH_PUBLIC,
+		LazyThreading:                 lazyThreading == "true",
+		FormFieldLazyThreading:        config.FORM_FIELD_LAZY_THREADING,
 		RecordInpaths:                 recordInpaths == "true",
 		FormFieldInpaths:              config.FORM_FIELD_INPATHS,
 		PostQueue:                     postQueue,

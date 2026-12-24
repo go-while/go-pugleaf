@@ -476,6 +476,29 @@
                         </td>
                     </tr>
 
+                    <!-- Lazy threading -->
+                    <tr>
+                        <td>
+                            <strong><i class="bi bi-diagram-3 me-1" aria-hidden="true"></i>Lazy Threading</strong>
+                            {{if .LazyThreading}}
+                            <span class="pl-badge pl-badge-accent">On</span>
+                            {{else}}
+                            <span class="pl-badge adm-badge-off">Off</span>
+                            {{end}}
+                            <div class="adm-help">On: new articles are stored first and threaded later in chunks, when a group's backlog reaches a chunk or its queue is empty.
+                                Each process that writes articles (web, nntp-server, fetcher, importers) reads this at start: restart all of them together to apply a change.
+                                Switching off: articles a stop left unthreaded stay so; run recover-db -data DIR -force -thread-pending once while the writers are stopped.</div>
+                        </td>
+                        <td>
+                            <form action="/admin/settings" method="post" class="d-inline">
+                                <input type="hidden" name="setting" value="{{.FormFieldLazyThreading}}">
+                                <input type="hidden" name="{{.FormFieldLazyThreading}}" value="{{if .LazyThreading}}false{{else}}true{{end}}">
+                                <button type="submit" class="pl-btn pl-btn-sm">
+                                    {{if .LazyThreading}}Switch off{{else}}Switch on{{end}}
+                                </button>
+                            </form>
+                        </td>
+                    </tr>
                     <!-- Inpaths recording -->
                     <tr>
                         <td>
