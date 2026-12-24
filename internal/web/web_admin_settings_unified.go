@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/go-while/go-pugleaf/internal/common"
 	"github.com/go-while/go-pugleaf/internal/config"
 	"github.com/go-while/go-pugleaf/internal/processor"
 )
@@ -218,6 +219,24 @@ func (s *WebServer) adminUpdateSettings(c *Context) {
 					return "Bad IPs list cleared (using defaults)"
 				}
 				return "Bad IPs list updated: " + value
+			},
+			EmptyAllowed: true,
+		},
+		config.FORM_FIELD_PATHCLUSTER: {
+			FormField: config.FORM_FIELD_PATHCLUSTER,
+			ConfigKey: config.CFG_KEY_PATHCLUSTER,
+			Validator: func(value string) error {
+				if value != "" && !common.ValidPathIdentity(value) {
+					return fmt.Errorf("Invalid Path cluster: one Path identity without '!', ',' or spaces (empty = off)")
+				}
+				return nil
+			},
+			Processor: nil, // Uses config key directly; intake reads it through the config cache
+			SuccessMsg: func(value string) string {
+				if value == "" {
+					return "Path cluster cleared (off)"
+				}
+				return "Path cluster set to: " + value + " (intake picks it up within 5 minutes)"
 			},
 			EmptyAllowed: true,
 		},

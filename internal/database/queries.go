@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"database/sql"
+	"errors"
 	"fmt"
 	"log"
 	"path/filepath"
@@ -150,10 +151,16 @@ const query_HierarchyRecount = `INSERT INTO hierarchies (name, description, grou
 		VALUES (?, '', (SELECT COUNT(*) FROM newsgroups WHERE hierarchy = ? AND active = 1), CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
 		ON CONFLICT(name) DO UPDATE SET group_count = excluded.group_count, last_updated = CURRENT_TIMESTAMP`
 
+// InsertNewsgroup inserts g into the main newsgroups table and counts it into its hierarchy.
+// A blank (after trim) g.Status is stored, and set in g, as "y", the column default: NNTP
+// intake accepts only y, m and n and would drop every article for a group with an empty status.
 func (db *Database) InsertNewsgroup(g *models.Newsgroup) error {
 	// Auto-populate hierarchy from newsgroup name if not set
 	if g.Hierarchy == "" {
 		g.Hierarchy = ExtractHierarchyFromGroupName(g.Name)
+	}
+	if strings.TrimSpace(g.Status) == "" {
+		g.Status = "y"
 	}
 	// The group and its hierarchy count go in one transaction: the hierarchies table is
 	// what the Usenet page lists, and until 2026-10-23 only the admin button filled it.
@@ -254,7 +261,7 @@ func (db *Database) GetUsersCount() int64 {
 // GetAdminUsersCount gets the total number of admin users
 const query_GetAdminUsersCount = `SELECT COUNT(DISTINCT u.id) FROM users u
 LEFT JOIN user_permissions up ON u.id = up.user_id
-WHERE u.disabled = 0 AND (u.id = 1 OR up.permission = 'admin')`
+WHERE u.disabled = 0 AND up.permission = 'admin'`
 
 func (db *Database) GetAdminUsersCount() int64 {
 	var count int64
@@ -491,6 +498,75 @@ func (db *Database) BulkUpdateNewsgroupActive(names []string, active bool) (int,
 	}
 	db.recountHierarchies(names...)
 
+	return int(rowsAffected), nil
+}
+
+// NewsgroupBulkSettings are the columns BulkUpdateNewsgroupSettings writes. A nil field is
+// left unchanged; the caller validates the values.
+type NewsgroupBulkSettings struct {
+	ExpiryDays  *int
+	MaxArticles *int
+	Status      *string
+	MaxArtSize  *int
+}
+
+// BulkUpdateNewsgroupSettings sets the given columns of the named newsgroups in one
+// transaction and returns how many newsgroups matched. Names without a row are not counted.
+// The column list comes from fixed strings only; names and values are bound as parameters.
+func (db *Database) BulkUpdateNewsgroupSettings(names []string, s NewsgroupBulkSettings) (int, error) {
+	if len(names) == 0 {
+		return 0, nil
+	}
+
+	var sets []string
+	var args []interface{}
+	if s.ExpiryDays != nil {
+		sets = append(sets, "expiry_days = ?")
+		args = append(args, *s.ExpiryDays)
+	}
+	if s.MaxArticles != nil {
+		sets = append(sets, "max_articles = ?")
+		args = append(args, *s.MaxArticles)
+	}
+	if s.Status != nil {
+		sets = append(sets, "status = ?")
+		args = append(args, *s.Status)
+	}
+	if s.MaxArtSize != nil {
+		sets = append(sets, "max_art_size = ?")
+		args = append(args, *s.MaxArtSize)
+	}
+	if len(sets) == 0 {
+		return 0, fmt.Errorf("BulkUpdateNewsgroupSettings: no settings given")
+	}
+
+	placeholders := make([]string, len(names))
+	for i, name := range names {
+		placeholders[i] = "?"
+		args = append(args, name)
+	}
+	query := fmt.Sprintf(`UPDATE newsgroups SET %s WHERE name IN (%s)`,
+		strings.Join(sets, ", "), strings.Join(placeholders, ","))
+
+	var rowsAffected int64
+	err := RetryableTransactionExec(db.mainDB, func(tx *sql.Tx) error {
+		// RetryableTransactionExec re-runs this body after a retryable error, including one
+		// from the commit, so the count of an earlier attempt must not leak out.
+		rowsAffected = 0
+		result, err := tx.Exec(query, args...)
+		if err != nil {
+			return fmt.Errorf("failed to update settings of %d newsgroups: %w", len(names), err)
+		}
+		n, err := result.RowsAffected()
+		if err != nil {
+			return fmt.Errorf("failed to get rows affected for %d newsgroups: %w", len(names), err)
+		}
+		rowsAffected = n
+		return nil
+	})
+	if err != nil {
+		return 0, err
+	}
 	return int(rowsAffected), nil
 }
 
@@ -1594,7 +1670,7 @@ func (db *Database) GetSectionGroupsByName(newsgroupName string) ([]*models.Sect
 	return out, nil
 }
 
-const query_GetProviderByName = `SELECT id, name, grp, host, port, ssl, username, password, max_conns, enabled, priority, max_art_size, posting, compress, COALESCE(routing,''), proxy_enabled, proxy_type, proxy_host, proxy_port, proxy_username, proxy_password
+const query_GetProviderByName = `SELECT id, COALESCE(name,''), COALESCE(grp,''), COALESCE(host,''), port, ssl, COALESCE(username,''), COALESCE(password,''), max_conns, enabled, priority, max_art_size, posting, compress, COALESCE(routing,''), proxy_enabled, COALESCE(proxy_type,''), COALESCE(proxy_host,''), proxy_port, COALESCE(proxy_username,''), COALESCE(proxy_password,'')
 	          FROM providers WHERE name = ? ORDER by id ASC LIMIT 1`
 
 func (db *Database) GetProviderByName(name string) (*models.Provider, error) {
@@ -1612,7 +1688,7 @@ func (db *Database) GetProviderByName(name string) (*models.Provider, error) {
 	return &provider, nil
 }
 
-const query_GetProviderByID = `SELECT id, name, grp, host, port, ssl, username, password, max_conns, enabled, priority, max_art_size, posting, compress, COALESCE(routing,''), proxy_enabled, proxy_type, proxy_host, proxy_port, proxy_username, proxy_password
+const query_GetProviderByID = `SELECT id, COALESCE(name,''), COALESCE(grp,''), COALESCE(host,''), port, ssl, COALESCE(username,''), COALESCE(password,''), max_conns, enabled, priority, max_art_size, posting, compress, COALESCE(routing,''), proxy_enabled, COALESCE(proxy_type,''), COALESCE(proxy_host,''), proxy_port, COALESCE(proxy_username,''), COALESCE(proxy_password,'')
 	          FROM providers WHERE id = ? LIMIT 1`
 
 func (db *Database) GetProviderByID(id int64) (*models.Provider, error) {
@@ -3002,7 +3078,7 @@ func (db *Database) RestoreHierarchyDescriptions() error {
 }
 
 // GetNewsgroupsByHierarchy returns newsgroups belonging to a specific hierarchy with sorting
-const query_GetNewsgroupsByHierarchy1 = `SELECT COUNT(*) FROM newsgroups WHERE name LIKE ? AND active = 1`
+const query_GetNewsgroupsByHierarchy1 = `SELECT COUNT(*) FROM newsgroups WHERE name LIKE ? ESCAPE '\' AND active = 1`
 const query_GetNewsgroupsByHierarchy2 = `SELECT COUNT(*) FROM newsgroups WHERE hierarchy = ? AND active = 1`
 
 func (db *Database) GetNewsgroupsByHierarchy(hierarchy string, page, pageSize int, sortBy string) ([]*models.Newsgroup, int, error) {
@@ -3012,7 +3088,7 @@ func (db *Database) GetNewsgroupsByHierarchy(hierarchy string, page, pageSize in
 
 	if strings.Contains(hierarchy, ".") {
 		// For sub-hierarchies like "gmane.comp", find groups that start with "gmane.comp."
-		pattern := hierarchy + ".%"
+		pattern := escapeLike(hierarchy) + ".%"
 		countQuery = query_GetNewsgroupsByHierarchy1
 		queryArgs = append(queryArgs, pattern)
 	} else {
@@ -3047,8 +3123,8 @@ func (db *Database) GetNewsgroupsByHierarchy(hierarchy string, page, pageSize in
 
 	if strings.Contains(hierarchy, ".") {
 		// For sub-hierarchies, use LIKE pattern
-		pattern := hierarchy + ".%"
-		whereClause = "WHERE name LIKE ? AND active = 1"
+		pattern := escapeLike(hierarchy) + ".%"
+		whereClause = `WHERE name LIKE ? ESCAPE '\' AND active = 1`
 		mainQueryArgs = append(mainQueryArgs, pattern)
 	} else {
 		// For top-level hierarchies, use hierarchy column
@@ -3692,6 +3768,36 @@ func (db *Database) SearchUserByComputedHash(targetHash string, nonce string) (*
 		}
 	}
 
+	// NNTP posts hash the nntp_users username (nntp-cmd-posting.go): return the linked web user
+	rows, err := RetryableQuery(db.mainDB, `SELECT username, web_user_id FROM nntp_users WHERE web_user_id IS NOT NULL`)
+	if err != nil {
+		return nil, fmt.Errorf("failed to query nntp users: %v", err)
+	}
+	defer rows.Close()
+	var webUserID int64
+	for rows.Next() {
+		var username string
+		var id int64
+		if err := rows.Scan(&username, &id); err != nil {
+			return nil, fmt.Errorf("failed to scan nntp user: %v", err)
+		}
+		if fmt.Sprintf("%x", sha256.Sum256([]byte(usersalt+username+nonce))) == targetHash {
+			webUserID = id
+			break
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("failed to iterate nntp users: %v", err)
+	}
+	if webUserID > 0 {
+		rows.Close()
+		user, err := db.GetUserByID(webUserID)
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, nil
+		}
+		return user, err
+	}
+
 	// No matching user found
 	return nil, nil
 }
@@ -3793,8 +3899,9 @@ func (db *Database) GetMessageIDsWithDateFilter(ctx context.Context, ng *models.
 		}
 
 		if endTime != nil {
-			whereConditions = append(whereConditions, "date_sent <= ?")
-			args = append(args, endTime.UTC().Format("2006-01-02 15:04:05"))
+			// the whole end second, also a date_sent stored with an offset ("... 23:59:59+00:00")
+			whereConditions = append(whereConditions, "date_sent < ?")
+			args = append(args, endTime.UTC().Add(time.Second).Format("2006-01-02 15:04:05"))
 		}
 
 		whereClause := ""
@@ -3877,8 +3984,9 @@ func (db *Database) GetArticlesBatchWithDateFilter(ng *models.Newsgroup, offset 
 		}
 
 		if endTime != nil {
-			whereConditions = append(whereConditions, "date_sent <= ?")
-			args = append(args, endTime.UTC().Format("2006-01-02 15:04:05"))
+			// the whole end second, also a date_sent stored with an offset ("... 23:59:59+00:00")
+			whereConditions = append(whereConditions, "date_sent < ?")
+			args = append(args, endTime.UTC().Add(time.Second).Format("2006-01-02 15:04:05"))
 		}
 
 		whereClause := ""
@@ -3939,8 +4047,9 @@ func (db *Database) GetArticleCountWithDateFilter(groupDB *GroupDB, startTime, e
 		}
 
 		if endTime != nil {
-			whereConditions = append(whereConditions, "date_sent <= ?")
-			args = append(args, endTime.UTC().Format("2006-01-02 15:04:05"))
+			// the whole end second, also a date_sent stored with an offset ("... 23:59:59+00:00")
+			whereConditions = append(whereConditions, "date_sent < ?")
+			args = append(args, endTime.UTC().Add(time.Second).Format("2006-01-02 15:04:05"))
 		}
 
 		whereClause := ""

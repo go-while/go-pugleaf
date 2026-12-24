@@ -430,6 +430,31 @@ func (c *BackendConn) Connect() error {
 	return c.ConnectContext(context.Background())
 }
 
+// ConnectStreamContext bounds the entire outbound feed setup, including
+// the mode switch, even when individual socket reads keep succeeding.
+// A refusal of streaming leaves the connection usable for IHAVE.
+func (c *BackendConn) ConnectStreamContext(ctx context.Context) (int, error) {
+	ct := c.Backend.ConnectTimeout
+	if ct == 0 {
+		ct = config.DefaultConnectTimeout
+	}
+	if ct > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, ct)
+		defer cancel()
+	}
+	stop := context.AfterFunc(ctx, c.closeSock)
+	if err := c.ConnectContext(ctx); err != nil {
+		stop()
+		return 0, err
+	}
+	code, err := c.ModeStreamCode()
+	if !stop() || ctx.Err() != nil {
+		return 0, ctx.Err()
+	}
+	return code, err
+}
+
 // ConnectContext is Connect that also ends when ctx is done: the dial, the SOCKS negotiation
 // and the TLS handshake take ctx, a cancel right after the dial aborts before the greeting,
 // and the sleep after a failed AUTHINFO returns on ctx. (A read of the greeting or the login
@@ -517,7 +542,7 @@ func (c *BackendConn) ConnectContext(ctx context.Context) error {
 
 	// Read welcome message: 200 (posting allowed) or 201 (no posting), RFC 3977 §5.1.1
 	code, message, err := c.TextConn.ReadCodeLine(2)
-	if err != nil && code == 0 {
+	if err != nil { // also a "200-" multi-line greeting: its other lines would shift every reply
 		log.Printf("[NNTP-CONN] Error reading welcome from %s:%d: %v", c.Backend.Host, c.Backend.Port, err)
 		c.abortConnect()
 		return err

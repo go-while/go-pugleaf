@@ -71,6 +71,7 @@ type AdminPageData struct {
 	GroupSearchCacheSize          int                                   // GroupSearchCacheSize config key (cached /groups?q= terms, 0 = off)
 	GroupSearchCacheTTLMinutes    int                                   // GroupSearchCacheTTLMinutes config key
 	GroupSearchCacheStats         groupSearchCacheStats                 // entries and hit/miss counters of the group search cache
+	PathCluster                   string                                // PathCluster config key (INN pathcluster, "" = off)
 	AbuseMail                     string                                // Added for abuse email configuration
 	WebLocalNNTPServerAddrInfo    string                                // Added for NNTP server address info configuration
 	ReverseProxyAddr              string                                // Added for reverse proxy address configuration
@@ -86,6 +87,7 @@ type AdminPageData struct {
 	FormFieldPeerDateMaxFuture    string                                // PeerArticleMaxFutureHours form field name
 	FormFieldGroupSearchCacheSize string                                // GroupSearchCacheSize form field name
 	FormFieldGroupSearchCacheTTL  string                                // GroupSearchCacheTTLMinutes form field name
+	FormFieldPathCluster          string                                // PathCluster form field name
 	FormFieldAbuseMail            string                                // Abuse email form field name
 	FormFieldWebLocalNNTP         string                                // Web local NNTP server form field name
 	FormFieldReverseProxy         string                                // Reverse proxy form field name

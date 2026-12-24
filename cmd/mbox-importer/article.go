@@ -332,6 +332,13 @@ func hasNonBlankContinuation(head []string, i int) bool {
 // when it has a readable one (fallbackDateLine), else it is skipped as no-date. The Title and
 // date fields stay in the header block.
 func rewriteHead(msgid string, head []string) (newhead []string, reason skipReason) {
+	return rewriteHeadXref(msgid, head, false)
+}
+
+// rewriteHeadXref is rewriteHead; with keepXref (copy/xref mode, docs/copy-xref-mode.md)
+// the Xref field and its continuations are kept, cleaned and repaired ("Xref : v" becomes
+// "Xref: v") like every other field, instead of being dropped.
+func rewriteHeadXref(msgid string, head []string, keepXref bool) (newhead []string, reason skipReason) {
 	if len(head) > maxHeaderLines {
 		return nil, skipTooManyHeaders
 	}
@@ -386,7 +393,12 @@ func rewriteHead(msgid string, head []string) (newhead []string, reason skipReas
 			continue
 		}
 		switch strings.ToLower(key) {
-		case "xref", "expires", "x-mbox2nntp-format":
+		case "xref":
+			if !keepXref {
+				continue
+			}
+			// copy/xref mode: kept and repaired like any other field below
+		case "expires", "x-mbox2nntp-format":
 			continue
 		case "message-id":
 			if !hasMsgID {
@@ -564,8 +576,8 @@ func foreignSkips(opts *runOptions) bool {
 }
 
 // groupOfSpoolDir returns the listed group whose spool path the directory ends with
-// ("SPOOL/alt/test" holds alt.test; case does not matter, as on ISO 9660 images), the
-// longest when several match; "" when none does.
+// ("SPOOL/alt/test" or "utzoo/alt.test" holds alt.test; case does not matter, as on ISO
+// 9660 images), the longest when several match; "" when none does.
 func groupOfSpoolDir(dir string, listed []string) string {
 	if dir == "" || dir == "." {
 		return ""
@@ -573,9 +585,11 @@ func groupOfSpoolDir(dir string, listed []string) string {
 	dir = strings.ToLower(dir)
 	best := ""
 	for _, g := range listed {
-		p := strings.ToLower(strings.ReplaceAll(g, ".", "/"))
-		if (dir == p || strings.HasSuffix(dir, "/"+p)) && len(g) > len(best) {
-			best = g
+		lg := strings.ToLower(g)
+		for _, p := range []string{strings.ReplaceAll(lg, ".", "/"), lg} {
+			if (dir == p || strings.HasSuffix(dir, "/"+p)) && len(g) > len(best) {
+				best = g
+			}
 		}
 	}
 	return best

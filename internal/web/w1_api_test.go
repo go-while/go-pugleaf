@@ -115,30 +115,6 @@ func TestW1APIThreadsPaged(t *testing.T) {
 	}
 }
 
-func TestW1APIThreadTreeUnknownGroup(t *testing.T) {
-	w1APIEnable(t) // /api/thread-tree is behind requireAPIEnabled since audit-delta-fixes D3
-	name := w0Name("w1api.unknown")
-	rec := w0Do(t, w0Req{Path: "/api/thread-tree?group=" + url.QueryEscape(name) + "&thread_root=1"})
-	if rec.Code != http.StatusNotFound {
-		t.Fatalf("status %d, want 404; body %s", rec.Code, rec.Body.String())
-	}
-	w1APINoGroupFile(t, name)
-}
-
-func TestW1APIThreadTreeInactiveGroup(t *testing.T) {
-	w1APIEnable(t) // /api/thread-tree is behind requireAPIEnabled since audit-delta-fixes D3
-	group := w0NewGroup(t, false)
-	path := "/api/thread-tree?group=" + url.QueryEscape(group) + "&thread_root=1"
-	if rec := w0Do(t, w0Req{Path: path}); rec.Code != http.StatusNotFound {
-		t.Fatalf("anonymous: status %d, want 404", rec.Code)
-	}
-	_, cookie := w0NewUser(t, false)
-	if rec := w0Do(t, w0Req{Path: path, Cookies: []*http.Cookie{cookie}}); rec.Code != http.StatusNotFound {
-		t.Fatalf("non-admin: status %d, want 404", rec.Code)
-	}
-	w1APINoGroupFile(t, group)
-}
-
 func TestW1APISectionTreeGroupNotInSection(t *testing.T) {
 	db := w0DB(t)
 	sectionName := fmt.Sprintf("w1apisec%d", w0Seq.Add(1))

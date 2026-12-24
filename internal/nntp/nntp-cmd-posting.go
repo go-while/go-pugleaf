@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/go-while/go-pugleaf/internal/common"
+	"github.com/go-while/go-pugleaf/internal/config"
 	"github.com/go-while/go-pugleaf/internal/history"
 	"github.com/go-while/go-pugleaf/internal/models"
 )
@@ -47,6 +48,12 @@ func (c *ClientConnection) handlePost() error {
 	// Check if user has posting permission
 	if c.user != nil && !c.user.Posting {
 		return c.sendResponse(440, "Posting not permitted for this user")
+	}
+	// A web user muted by the admin (users.no_posting) may not post over NNTP either.
+	if c.user != nil && c.user.WebUserID > 0 && c.server.DB != nil {
+		if u, err := c.server.DB.GetUserByID(c.user.WebUserID); err == nil && u.NoPosting != 0 {
+			return c.sendResponse(440, "Posting not permitted for this user")
+		}
 	}
 
 	// Start article reception
@@ -100,6 +107,9 @@ func (c *ClientConnection) handlePost() error {
 	reply, text, closeConn := intakeReply(intakePost, code, perr, messageID)
 	if reply == 240 {
 		c.server.noteArrival(messageID, groups)
+	}
+	if reply == 441 {
+		c.rateLimitOnError()
 	}
 	if closeConn {
 		return c.closeAfterReply(reply, text)
@@ -160,7 +170,11 @@ func (c *ClientConnection) handleIHave(args []string) error {
 		return err
 	}
 
-	head, body, err := c.readArticleBlock(c.feedArticleBytes())
+	var wire *models.TransitBody
+	head, body, err := c.readBlock(c.feedArticleBytes(), &wire)
+	if wire != nil {
+		defer func() { wire.Recycle() }()
+	}
 	switch {
 	case errors.Is(err, ErrArticleDrainLimit):
 		log.Printf("[NNTP] IHAVE %s: article too large to drain, closing the connection", messageID)
@@ -175,7 +189,7 @@ func (c *ClientConnection) handleIHave(args []string) error {
 		return err // I/O error: nothing can be written
 	}
 	// The wire size of what the peer transferred, taken before the hand-off below.
-	size := feedWireSize(head, body)
+	size := transitWireSize(head, body, wire)
 	// Loop and in_patterns are decided here, so the article never reaches the processor;
 	// the id is remembered as rejected, so the peer stops offering it (plan nntp-peering).
 	if reason := c.feedCheck(head); reason != "" {
@@ -187,10 +201,12 @@ func (c *ClientConnection) handleIHave(args []string) error {
 	}
 	head = c.feedPath(head)
 
-	article, err := c.buildIncomingArticle(head, body)
+	article, err := c.buildFeedArticle(head, body, wire)
 	if err != nil {
 		log.Printf("[NNTP] IHAVE %s: invalid article: %v", messageID, err)
-		c.rememberReject(messageID)
+		if errors.Is(err, errTooManyGroups) {
+			c.rememberReject(messageID) // policy refusal, like the processor's (review F1)
+		}
 		c.rateLimitOnError()
 		text := "Rejected (invalid article)"
 		c.peerStatsFeed(offer, messageID, 437, size, false, text)
@@ -199,16 +215,18 @@ func (c *ClientConnection) handleIHave(args []string) error {
 	c.setIntakePolicy(article, size)
 	if !reconcileMessageID(article, messageID) {
 		log.Printf("IHAVE message-id mismatch: command '%s' article '%s'", messageID, article.MessageID)
-		c.rememberReject(messageID)
 		text := "Rejected (Message-ID mismatch)"
 		c.peerStatsFeed(offer, messageID, 437, size, false, text)
 		return c.sendResponse(437, text)
 	}
 
-	groups := articleGroupNames(article) // before the hand-off, see handlePost
-	code, perr := c.server.Processor.ProcessIncomingArticle(article)
+	var groups []string
+	if !c.server.PureTransit {
+		groups = articleGroupNames(article)
+	}
+	code, perr := c.submitFeedArticle(article, &wire)
 	reply, text, closeConn := intakeReply(intakeIHave, code, perr, messageID)
-	if reply == 235 {
+	if reply == 235 && !c.server.PureTransit {
 		c.server.noteArrival(messageID, groups)
 	}
 	// The processor's rejections (e.g. a control message) are logged here with their reason.
@@ -267,6 +285,10 @@ func reconcileMessageID(article *models.Article, cmdMessageID string) bool {
 
 // handleTakeThis handles the TAKETHIS command for streaming article transfer (RFC 4644 §2.5).
 // Every reply carries the message-id argument.
+// errTooManyGroups marks an article refused for more Newsgroups than MaxCrossPosts:
+// a policy refusal, so a peer's offer of it is remembered as rejected.
+var errTooManyGroups = errors.New("too many newsgroups")
+
 func (c *ClientConnection) handleTakeThis(args []string) error {
 	id := ""
 	if len(args) > 0 {
@@ -275,10 +297,22 @@ func (c *ClientConnection) handleTakeThis(args []string) error {
 	allowed := c.feedAllowed() && len(args) == 1 && common.ValidMessageID(id)
 
 	// Streaming mode: the client sends the article without waiting, so it is always
-	// consumed (bounded) before the reply, also for the early error replies.
-	head, body, err := c.readArticleBlock(c.feedArticleBytes())
+	// consumed (bounded) before the reply, also for the early error replies. An article
+	// that is not allowed is read with limit 1: its lines are discarded, never kept.
+	// A peer keeps its normal bound (a refused article from a peer is drained, not a
+	// reason to close the stream; review F2).
+	limit := int64(1)
+	if c.feedAllowed() {
+		limit = c.feedArticleBytes()
+	}
+	var wire *models.TransitBody
+	head, body, err := c.readBlock(limit, &wire)
 	if !allowed {
-		head, body = nil, nil // never keep an article this client may not send
+		wire.Recycle()
+		head, body, wire = nil, nil, nil // never keep an article this client may not send
+	}
+	if wire != nil {
+		defer func() { wire.Recycle() }()
 	}
 	reply := func(code int, text string) error {
 		if id == "" {
@@ -316,7 +350,7 @@ func (c *ClientConnection) handleTakeThis(args []string) error {
 	offer := c.peerStatsOffer(false, id)
 	// The wire size of what the peer transferred, taken before the hand-off below
 	// (0 when the article was not kept).
-	size := feedWireSize(head, body)
+	size := transitWireSize(head, body, wire)
 	if !common.ValidMessageID(id) {
 		c.rateLimitOnError()
 		text := "Rejected (invalid message-id)"
@@ -342,6 +376,13 @@ func (c *ClientConnection) handleTakeThis(args []string) error {
 		c.peerStatsFeed(offer, id, 439, size, true, text)
 		return reply(439, text)
 	case history.CaseRetry:
+		if c.server.PureTransit {
+			// A full queue can trigger a slow connection drain.
+			wire.Recycle()
+			wire = nil
+			c.peerStatsAdd(peerFeedCounters(offer, 400, size, false))
+			return c.closeAfterReply(400, "Service temporarily unavailable")
+		}
 		text := "In progress"
 		c.peerStatsFeed(offer, id, 439, size, false, text)
 		return reply(439, text)
@@ -360,10 +401,12 @@ func (c *ClientConnection) handleTakeThis(args []string) error {
 	}
 	head = c.feedPath(head)
 
-	article, err := c.buildIncomingArticle(head, body)
+	article, err := c.buildFeedArticle(head, body, wire)
 	if err != nil {
 		log.Printf("Failed to parse TAKETHIS article data: %v", err)
-		c.rememberReject(id)
+		if errors.Is(err, errTooManyGroups) {
+			c.rememberReject(id) // policy refusal, like the processor's (review F1)
+		}
 		text := "Rejected (invalid article)"
 		c.peerStatsFeed(offer, id, 439, size, false, text)
 		return reply(439, text)
@@ -371,16 +414,18 @@ func (c *ClientConnection) handleTakeThis(args []string) error {
 	c.setIntakePolicy(article, size)
 	if !reconcileMessageID(article, id) {
 		log.Printf("TAKETHIS message-id mismatch: command '%s' article '%s'", id, article.MessageID)
-		c.rememberReject(id)
 		text := "Transfer failed (Message-ID mismatch)"
 		c.peerStatsFeed(offer, id, 439, size, false, text)
 		return reply(439, text)
 	}
 
-	groups := articleGroupNames(article) // before the hand-off, see handlePost
-	code, perr := c.server.Processor.ProcessIncomingArticle(article)
+	var groups []string
+	if !c.server.PureTransit {
+		groups = articleGroupNames(article)
+	}
+	code, perr := c.submitFeedArticle(article, &wire)
 	r, text, closeConn := intakeReply(intakeTakeThis, code, perr, id)
-	if r == 239 {
+	if r == 239 && !c.server.PureTransit {
 		c.server.noteArrival(id, groups)
 	}
 	// The processor's rejections (e.g. a control message) are logged here with their reason;
@@ -390,6 +435,19 @@ func (c *ClientConnection) handleTakeThis(args []string) error {
 		return c.closeAfterReply(r, text)
 	}
 	return c.sendResponse(r, text)
+}
+
+// Until submission the command handler owns the wire body, including on
+// early refusals. Disarm its deferred cleanup before the processor can
+// publish to a worker. Only a confirmed failure leaves the body with us.
+func (c *ClientConnection) submitFeedArticle(article *models.Article, wire **models.TransitBody) (int, error) {
+	body := *wire
+	*wire = nil
+	code, err := c.server.Processor.ProcessIncomingArticle(article)
+	if code != history.CasePass || err != nil {
+		body.Recycle()
+	}
+	return code, err
 }
 
 // intakeDuplicate reports whether an intake result is an article the store already had
@@ -481,6 +539,7 @@ func (c *ClientConnection) closeAfterReply(code int, text string) error {
 		if cw, ok := c.conn.(interface{ CloseWrite() error }); ok {
 			_ = cw.CloseWrite()
 		}
+		c.drainingReply = true
 		_ = c.conn.SetReadDeadline(time.Now().Add(closeDrainTimeout))
 		_, _ = io.CopyN(io.Discard, c.textConn.R, 1<<20)
 	}
@@ -524,6 +583,10 @@ func (c *ClientConnection) injectProtoArticle(head []string) ([]string, error) {
 	hasMsgID, hasDate := present("Message-ID"), present("Date")
 	if present("Injection-Date") && (!hasMsgID || !hasDate) {
 		return nil, rejected("invalid injection date")
+	}
+	// No moderator role exists here: a poster must not approve its own article (H-07).
+	if present("Approved") {
+		return nil, rejected("approved header not allowed")
 	}
 
 	out := make([]string, 0, len(head)+4)
@@ -579,7 +642,9 @@ func (c *ClientConnection) injectProtoArticle(head []string) ([]string, error) {
 	if old == "" {
 		old = "not-for-mail"
 	}
-	return common.ReplaceHeader(out, "Path", identity+"!.POSTED!"+old), nil
+	// "<identity>!.POSTED!", with "<PathCluster>!" in front when set (the processor's
+	// path column gets the same prefix, so the stored header matches it)
+	return common.ReplaceHeader(out, "Path", common.PrependPathIdentity(".POSTED!"+old, c.pathCluster(), identity)), nil
 }
 
 // buildIncomingArticle parses raw head/body lines and maps the newsgroups to pointers.
@@ -587,9 +652,54 @@ func (c *ClientConnection) injectProtoArticle(head []string) ([]string, error) {
 // only syntactically valid names get a pointer (parseIncomingArticleLines), and the
 // processor rebuilds the list with the groups it resolved.
 func (c *ClientConnection) buildIncomingArticle(headLines, bodyLines []string) (*models.Article, error) {
-	article, newsgroups, err := parseIncomingArticleLines(headLines, bodyLines)
+	return c.buildFeedArticle(headLines, bodyLines, nil)
+}
+
+func transitWireSize(head, body []string, wire *models.TransitBody) int64 {
+	if wire == nil {
+		return feedWireSize(head, body)
+	}
+	return int64(common.WireArticleSize(head, nil) + wire.UnstuffedBytes())
+}
+
+func (c *ClientConnection) buildFeedArticle(headLines, bodyLines []string, wire *models.TransitBody) (*models.Article, error) {
+	var article *models.Article
+	var newsgroups []string
+	var err error
+	if c.server.PureTransit {
+		// Skip the legacy parser's header map, combined line slice and
+		// reference parsing. The processor validates the original lines.
+		newsgroups, err = common.ParseNewsgroups(common.HeaderValue(headLines, "Newsgroups"))
+		article = &models.Article{NNTPhead: headLines, NNTPbody: bodyLines, TransitBody: wire,
+			Lines: len(bodyLines), Bytes: common.WireArticleSize(headLines, bodyLines),
+			MessageID: common.HeaderValue(headLines, "Message-ID"), Path: common.HeaderValue(headLines, "Path"),
+			Subject: common.HeaderValue(headLines, "Subject"), FromHeader: common.HeaderValue(headLines, "From")}
+		if wire != nil {
+			article.Lines = wire.Lines()
+			article.Bytes += wire.UnstuffedBytes()
+		} else {
+			article.BodyText = strings.Join(bodyLines, "\n")
+		}
+	} else {
+		article, newsgroups, err = parseIncomingArticleLines(headLines, bodyLines)
+	}
 	if err != nil {
 		return nil, err
+	}
+	// Refused before any name is interned by GetNewsgroupPointer (never freed). A database
+	// without its config cache (unit tests) has no settings: the default applies.
+	maxCross := config.DefaultMaxCrossPosts
+	if c.server.DB.ConfigCache != nil {
+		maxCross = c.server.DB.MaxCrossPosts()
+	}
+	if len(newsgroups) > maxCross {
+		return nil, fmt.Errorf("%w: %d newsgroups (max %d)", errTooManyGroups, len(newsgroups), maxCross)
+	}
+	if c.server.PureTransit {
+		// The processor needs a primary name. No group pointer interning or
+		// article number map is needed for an article that never enters a batch.
+		article.NewsgroupsPtr = []*string{&newsgroups[0]}
+		return article, nil
 	}
 	article.ArticleNums = make(map[*string]int64, len(newsgroups))
 	for _, ng := range newsgroups {

@@ -161,12 +161,14 @@ type Article struct {
 	Spam        int                                    `json:"spam" db:"spam"` // Simple spam counter
 	Hide        int                                    `json:"hide" db:"hide"` // Simple hide counter
 	Sanitized   bool                                   `json:"-" db:"-"`
+	BodyMissing bool                                   `json:"-" db:"-"` // NNTP reader saw a NULL body_text
 	MsgIdItem   *history.MessageIdItem                 `json:"-" db:"-"` // Cached MessageIdItem for history lookups
 
 	// Temporary fields for parsing - not stored in database
 	Headers       map[string][]string `json:"-" db:"-"` // Raw headers during parsing
 	ArticleNums   map[*string]int64   `json:"-" db:"-"` // key is newsgroup pointer, value is article number
 	NNTPhead      []string            `json:"-" db:"-"` // used for peering
+	TransitBody   *TransitBody        `json:"-" db:"-"` // only for pure NNTP relay, immutable after intake
 	NNTPbody      []string            `json:"-" db:"-"` // used for peering
 	IsThrRoot     bool                `json:"-" db:"-"` // used in db_batch
 	IsReply       bool                `json:"-" db:"-"` // used in db_batch
@@ -219,6 +221,7 @@ func RecycleArticle(art *Article) {
 	art.ReplyCount = 0
 	art.HeadersJSON = ""
 	art.BodyText = ""
+	art.BodyMissing = false
 	art.Path = ""
 	art.ImportedAt = time.Time{}
 	art.Spam = 0
@@ -229,6 +232,7 @@ func RecycleArticle(art *Article) {
 	art.ArticleNums = nil
 	art.NNTPhead = nil
 	art.NNTPbody = nil
+	art.TransitBody = nil
 	art.IsThrRoot = false
 	art.IsReply = false
 	art.RefSlice = nil
@@ -617,7 +621,10 @@ type Peer struct {
 	OutPassword    string    `json:"-" db:"out_password"`
 	OutPatterns    string    `json:"out_patterns" db:"out_patterns"` // wildmat list we send
 	OutFlags       string    `json:"out_flags" db:"out_flags"`       // INN newsfeeds flag subset
+	OutExcludes    string    `json:"out_excludes" db:"out_excludes"` // comma list of Path identities: a Path naming one is not fed (INN newsfeeds exclude)
 	MaxConns       int       `json:"max_conns" db:"max_conns"`       // outgoing connections
+	MaxConnsIn     int       `json:"max_conns_in" db:"max_conns_in"` // inbound connections (0 = unlimited)
+	StandbyFor     int64     `json:"standby_for" db:"standby_for"`   // id of the peer whose queue we send while it is down (0 = none)
 	Enabled        bool      `json:"enabled" db:"enabled"`
 	Notes          string    `json:"notes" db:"notes"`
 	CreatedAt      time.Time `json:"created_at" db:"created_at"`

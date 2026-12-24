@@ -225,7 +225,7 @@ body.pl-body {
     border-radius: var(--pl-radius);
     box-shadow: var(--pl-shadow);
 }
-.pl-menu-list a {
+.pl-menu-list a, .pl-menu-list button {
     display: flex;
     align-items: center;
     gap: 8px;
@@ -234,7 +234,9 @@ body.pl-body {
     color: var(--pl-text);
     text-decoration: none;
 }
-.pl-menu-list a:hover { background: var(--pl-hover); }
+.pl-menu-list a:hover, .pl-menu-list button:hover { background: var(--pl-hover); }
+.pl-menu-list form { margin: 0; }
+.pl-menu-list button { width: 100%; border: 0; background: none; font: inherit; cursor: pointer; }
 
 /* Shell: sidebar + main */
 .pl-shell {

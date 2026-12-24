@@ -45,6 +45,38 @@ func testDeadline() time.Duration {
 	return testkit.Deadline()
 }
 
+func TestPostQueueMissingOldestMakesProgress(t *testing.T) {
+	gid := adfOptGroup(t, "flpq.postmgr.expired", true)
+	old := adfOptQueue(t, gid, "<expired@flpq.invalid>")
+	fake := flPqFakeNNTP(t, 240)
+	pm := NewPosterManager(adfOptDB, []*nntp.Pool{flPqPool(t, "flpq-expired", fake.port())})
+	process := func() {
+		t.Helper()
+		if n, err := pm.ProcessPendingPosts(1); err != nil || n != 1 {
+			t.Fatalf("processed %d, %v, want 1, nil", n, err)
+		}
+	}
+	process()
+	if n, _ := flPqAttempts(t, old); n != 0 {
+		t.Fatalf("fresh web post awaiting commit used %d attempts", n)
+	}
+	if _, err := adfOptDB.GetMainDB().Exec("UPDATE post_queue SET created = datetime('now', '-1 day') WHERE id = ?", old); err != nil {
+		t.Fatal(err)
+	}
+	next := flPqQueuedArticle(t, "flpq.postmgr.next", "<next@flpq.invalid>")
+	limit := adfOptDB.PostQueueMaxAttempts()
+	for i := 0; i < limit; i++ {
+		process()
+	}
+	if n, _ := flPqAttempts(t, old); n != limit {
+		t.Fatalf("missing article used %d attempts, want %d", n, limit)
+	}
+	process()
+	if posted, active := adfOptFlags(t, next); !posted || active || fake.posts.Load() != 1 {
+		t.Fatalf("next post blocked: posted=%v active=%v requests=%d", posted, active, fake.posts.Load())
+	}
+}
+
 func TestMain(m *testing.M) {
 	if runtime.GOOS != "windows" && os.Geteuid() < 1000 {
 		fmt.Println("postmgr: skipped: OpenDatabase refuses to run with euid < 1000")

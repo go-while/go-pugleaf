@@ -42,15 +42,9 @@ for year in $(seq $START_YEAR $((END_YEAR - 1))); do
         # Start date for this month
         start_date="${year}-${month_padded}-01"
 
-        # Calculate end date (first day of next month)
-        if [ $month -eq 12 ]; then
-            next_year=$((year + 1))
-            next_month="01"
-            end_date="${next_year}-${next_month}-01"
-        else
-            next_month=$(printf "%02d" $((month + 1)))
-            end_date="${year}-${next_month}-01"
-        fi
+        # End date: last second of this month (both ends are inclusive, so the
+        # next month's first midnight would select an article twice)
+        end_date="${year}-${month_padded}-$(days_in_month "$year" "$month")T23:59:59"
         test -e ".stop" && exit 123
         # Generate the command
         echo -n "$(date) --- Processing $start_date to $end_date:"

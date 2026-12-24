@@ -3,6 +3,7 @@ package postmgr
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"log"
@@ -18,8 +19,8 @@ import (
 // ended the batch before every selected entry was worked on; those entries are back to pending.
 var ErrStopped = errors.New("post queue processing stopped")
 
-// errPostRejected marks a provider's 441 answer: the provider refused this article. Only a
-// rejection by every pool counts as a post_queue attempt (see processEntry).
+// errPostRejected marks a provider's 441 answer: the provider refused this article. A provider
+// rejection counts only when every pool rejected the article.
 var errPostRejected = errors.New("article rejected by provider (441)")
 
 // defaultIdlePause is Run's pause after a batch that did not fill the limit.
@@ -135,8 +136,9 @@ func (pm *PosterManager) Stop() {
 
 // ProcessPendingPosts processes all pending posts in the queue.
 // It returns the number of entries it worked on (posted or failed). Every failed entry goes back
-// to pending with its last_error; a rejection by every provider (441) also counts an attempt, and
-// an entry that reaches PostQueueMaxAttempts is parked. On stop it returns early with ErrStopped
+// to pending with its last_error. A rejection by every provider (441) or a missing local
+// article after the initial grace period counts an attempt. PostQueueMaxAttempts parks the row.
+// On stop it returns early with ErrStopped
 // and resets the entries not yet worked on to pending, so the next run picks them up. A stop also
 // interrupts the entry being posted: it fails, and because the stop is seen after its failure it
 // goes back to pending without an attempt or last_error (the failure is the stop's own doing).
@@ -196,9 +198,13 @@ func (pm *PosterManager) ProcessPendingPosts(limit int) (int, error) {
 		}
 		failed++
 		rejected := errors.Is(err, errPostRejected)
+		// Web posts enter the queue before their asynchronous article batch
+		// necessarily commits. Give fresh posts time to appear. Once old,
+		// missing rows must not hold the oldest batch ahead of newer posts.
+		missing := errors.Is(err, sql.ErrNoRows) && time.Since(entry.Created) >= time.Minute
 		log.Printf("Failed to process entry %d (message: %s, rejected=%v): %v", entry.ID, entry.MessageID, rejected, err)
 		// RecordPostQueueFailure also clears in_processing; when it fails, reset the flag below.
-		if rerr := pm.DB.RecordPostQueueFailure(entry.ID, err.Error(), rejected); rerr != nil {
+		if rerr := pm.DB.RecordPostQueueFailure(entry.ID, err.Error(), rejected || missing); rerr != nil {
 			log.Printf("Failed to record failure of entry %d: %v", entry.ID, rerr)
 			failedEntryIDs = append(failedEntryIDs, entry.ID)
 		}
@@ -233,7 +239,7 @@ func (pm *PosterManager) processEntry(entry database.PostQueueEntry) error {
 	// Get the article from the local database
 	article, err := pm.getArticleByMessageID(entry.MessageID, newsgroup.Name)
 	if err != nil {
-		return fmt.Errorf("failed to get article '%s': %v", entry.MessageID, err)
+		return fmt.Errorf("failed to get article '%s': %w", entry.MessageID, err)
 	}
 
 	// Post to all available providers

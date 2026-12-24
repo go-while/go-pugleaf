@@ -433,6 +433,16 @@ func (sq *SQ3batch) CheckNoMoreWorkInMaps() bool {
 		}
 		return false
 	}
+	// issues.md #6: a capture counted by NoteCaptured may still be on its way to a BATCHchan
+	// (capture goroutine, BatchDivider) while every queue looks empty. Checked before the
+	// tasks: a batch settles while BATCHprocessing is set and clears it only after its
+	// history adds, so all settled plus no task processing means every history add is queued.
+	if group, ok := sq.unsettledCapture(); ok {
+		if shutdownLogLimiter.allow("captures") {
+			log.Printf("[CRON-SHUTDOWN] Captured articles of '%s' not yet written", group)
+		}
+		return false
+	}
 	sq.GMux.RLock()         // Lock the mutex to ensure thread safety
 	defer sq.GMux.RUnlock() // Ensure we unlock the mutex when done
 	// Check if all maps are empty and not processing
@@ -456,6 +466,19 @@ func (sq *SQ3batch) CheckNoMoreWorkInMaps() bool {
 
 	//log.Printf("[CRON-SHUTDOWN] All clear! No more work!")
 	return true
+}
+
+// unsettledCapture returns a group with an article counted by NoteCaptured whose batch has not
+// been committed or dropped yet (commit barrier counters, db_batch_commit.go).
+func (sq *SQ3batch) unsettledCapture() (string, bool) {
+	sq.commitMu.Lock()
+	defer sq.commitMu.Unlock()
+	for group, c := range sq.commits {
+		if c.settled < c.captured {
+			return group, true
+		}
+	}
+	return "", false
 }
 
 const LockLimitBlocking = true
@@ -1516,6 +1539,9 @@ type threadIntakePlan struct {
 	parentCounts map[string]int
 }
 
+// threadIntakeMaxRefs is how many references, nearest first, the intake walk looks up.
+const threadIntakeMaxRefs = 64
+
 // query_threadIntakeLookup answers "which thread of THIS group is the article with this
 // message-id in, and at what depth?". A root's own row is (root, NULL, root, 0), so the join on
 // child_article covers roots and replies alike; idx_threads_child (migration 0001) serves it.
@@ -1673,8 +1699,10 @@ func (sq *SQ3batch) batchThreadPlacements(groupDB *GroupDB, candidates []threadI
 	for i := range candidates {
 		links[i].batchParent = -1
 		candidate := &candidates[i]
-		// Nearest reference first: the last reference is the article this one answers.
-		for r := len(candidate.refs) - 1; r >= 0; r-- {
+		// Nearest reference first: the last reference is the article this one answers. Only the
+		// nearest threadIntakeMaxRefs: a header with thousands of references must not cost a
+		// lookup each.
+		for r := len(candidate.refs) - 1; r >= 0 && r >= len(candidate.refs)-threadIntakeMaxRefs; r-- {
 			ref := candidate.refs[r]
 			if ref == candidate.messageID {
 				continue // a self-reference is no parent (the rebuild makes such an article a root too)

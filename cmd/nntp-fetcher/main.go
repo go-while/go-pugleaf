@@ -162,11 +162,16 @@ func main() {
 		convertPS         = flag.Bool("convert-pagesize", false, "rewrite a group database whose page size differs from -sqlite-page-size when the run first opens it (VACUUM, needs up to about twice its size in extra disk space while it runs; only when no other process has the file open, else it is skipped, logged once and tried again on a later open; a failure leaves the database as it was and the fetch goes on)")
 		convertPSMinMB    = flag.Int("convert-pagesize-min-mb", database.DefaultConvertPageSizeMinMB, "with -convert-pagesize: leave group databases smaller than this many MiB as they are, only counted in the log (0 = no minimum): every table and index takes at least one page, so a small database grows (an empty one from about 151 KB to 2.2 MB with 64 KiB pages)")
 		convertPSMaxMB    = flag.Int("convert-pagesize-max-mb", database.DefaultConvertPageSizeMaxMB, "with -convert-pagesize: leave group databases larger than this many MiB as they are (0 = no limit); the writer of a group waits while its file is converted, convert larger ones offline with recover-db")
+		acceptControl     = flag.Bool("accept-control", false, "store control messages (Control: header, e.g. control.cancel) as ordinary articles in their group instead of refusing them, for an archive; they are never carried out; default: refused")
 		laxMsgID          = flag.Bool("laxmid", false, "accept RFC 3977 message-ids without '@' (like INN's laxmid), e.g. <12799969_70875456> of old mailing-list gateways; default: RFC 5536 msg-id only")
 	)
 	flag.Parse()
 	history.ENABLE_HISTORY = *useHistory
 	common.SetLaxMessageID(*laxMsgID)
+	processor.AcceptControl.Store(*acceptControl)
+	if *acceptControl {
+		log.Printf("[FETCHER]: -accept-control: control messages are stored as ordinary articles, never carried out")
+	}
 	if *laxMsgID {
 		log.Printf("[FETCHER]: -laxmid: message-ids without '@' are accepted (RFC 3977 syntax)")
 	}
@@ -1005,17 +1010,99 @@ func runPass(proc *processor.Processor, pool *nntp.Pool, bq *processor.BatchQueu
 		done, isFollowUp := covered[groupInfo.Name]
 		mux.Unlock()
 		if isFollowUp {
-			// a follow-up range: always from the progress the group's previous range wrote
-			// (a date start or rescan only decides the first range of a run); its ARTICLE
-			// retries ran before the first range
-			log.Printf("[FETCHER]: Downloading articles for newsgroup: '%s' (%d - %d) (next range, %d articles covered in this run)", groupInfo.Name, groupInfo.FetchStart, groupInfo.FetchEnd, done)
-			if err := proc.DownloadArticles(groupInfo.Name, DLParChan, progressDB, groupInfo.FetchStart, groupInfo.FetchEnd, common.ShutdownChan); err != nil {
-				if err != processor.ErrUpToDate {
-					log.Printf("[FETCHER]: DownloadArticles10 failed: %v", err)
-				}
-				return nil, false
+			// The follow-up ranges (from the progress the first range wrote; its ARTICLE
+			// retries ran before it) run as a pipeline: a producer lists the next range
+			// with XHDR while the current one downloads (one range ahead: chunks is
+			// unbuffered), and the ranges download and commit in order. A listed range not
+			// downloaded (stop, error, a range that did not move the progress) is dropped:
+			// the next run lists it again. The worker does not wait for a listing in flight:
+			// the producer ends once its XHDR returns.
+			type listedRange struct {
+				start, end int64
+				lines      []nntp.HeaderLine
+				stats      nntp.XHdrRangeStats
+				err        error
 			}
-			return followUp(groupInfo), false
+			chunks, stop := make(chan *listedRange), make(chan struct{})
+			defer close(stop) // the producer sends only while the consumer receives
+			go func(start, end, done int64) {
+				defer close(chunks)
+				for {
+					select {
+					case <-stop:
+						return // the consumer is gone: no further XHDR
+					default:
+					}
+					c := &listedRange{start: start, end: end}
+					listIn, errc := make(chan nntp.HeaderLine, processor.MaxBatchSize), make(chan error, 1)
+					go func() {
+						errc <- pool.XHdrFetchRangeStats(groupInfo.Name, start, end, listIn, common.ShutdownChan, &c.stats)
+					}()
+					for hdr := range listIn {
+						c.lines = append(c.lines, hdr)
+					}
+					c.err = <-errc
+					select {
+					case chunks <- c:
+					case <-stop:
+						return
+					}
+					var limited *nntp.XHdrContinuationLimit
+					if errors.As(c.err, &limited) {
+						end = limited.Last
+					} else if c.err != nil {
+						return // the consumer fails this range and stops
+					}
+					var ok bool
+					if start, end, done, ok = nextGroupRange(start, end, groupInfo.Last, done, o.articlesPerGroup, processor.MaxBatchSize); !ok {
+						return
+					}
+				}
+			}(groupInfo.FetchStart, groupInfo.FetchEnd, done)
+			for {
+				var c *listedRange
+				select {
+				case c = <-chunks: // nil once the producer is done
+				case <-common.ShutdownChan:
+				}
+				if c == nil {
+					return nil, common.WantShutdown()
+				}
+				if common.WantShutdown() || db.IsDBshutdown() {
+					return nil, true
+				}
+				log.Printf("[FETCHER]: Downloading articles for newsgroup: '%s' (%d - %d) (next range, listed ahead)", groupInfo.Name, c.start, c.end)
+				err := proc.DownloadListed(groupInfo.Name, DLParChan, progressDB, c.start, c.end, common.ShutdownChan, func(listIn chan<- nntp.HeaderLine, st *nntp.XHdrRangeStats) error {
+					defer close(listIn)
+					for _, hdr := range c.lines {
+						listIn <- hdr
+					}
+					*st = c.stats
+					return c.err
+				})
+				if err != nil {
+					if err != processor.ErrUpToDate {
+						log.Printf("[FETCHER]: DownloadArticles10 failed: %v", err)
+					}
+					return nil, false
+				}
+				// the next listed range starts after this one: only go on if its progress is written
+				cursor, err := progressDB.GetLastArticle(providerName, groupInfo.Name)
+				if err != nil {
+					log.Printf("[FETCHER]: '%s': no follow-up range: %v", groupInfo.Name, err)
+					return nil, false
+				}
+				if cursor < c.start {
+					return nil, false
+				}
+				mux.Lock()
+				rangesRun[groupInfo.Name]++
+				n := rangesRun[groupInfo.Name]
+				mux.Unlock()
+				if n%rangeLogEvery == 0 {
+					log.Printf("[FETCHER]: '%s': %d ranges in this run, at %d of %d", groupInfo.Name, n, cursor, groupInfo.Last)
+				}
+			}
 		}
 		/*
 			realMem, err := getRealMemoryUsage()

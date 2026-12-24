@@ -6,6 +6,7 @@ import (
 	"html/template"
 	"log"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -78,7 +79,7 @@ func (s *WebServer) adminPage(c *Context) {
 
 	// Get newsgroups with pagination and search
 	page := 1
-	pageSize := 50 // Static page size for newsgroups (cache efficiency)
+	pageSize := adminNewsgroupPageSize(c)
 	searchTerm := c.Query("search")
 	searchDescription := c.Query("search_description") == "on"
 
@@ -93,7 +94,7 @@ func (s *WebServer) adminPage(c *Context) {
 
 	if searchTerm != "" {
 		// Use search function with description option if search term provided
-		newsgroups, err = s.DB.SearchNewsgroupsWithOptions(searchTerm, 1000, 0, true, searchDescription) // High limit for admin
+		newsgroups, err = s.DB.SearchNewsgroupsWithOptions(searchTerm, pageSize, (page-1)*pageSize, true, searchDescription)
 		if errors.Is(err, database.ErrTooManyWildcards) {
 			s.renderError(c, http.StatusBadRequest, "Search Error", fmt.Sprintf("Use at most %d wildcards (* or %%) in a search.", database.MaxNewsgroupSearchWildcards))
 			return
@@ -107,18 +108,6 @@ func (s *WebServer) adminPage(c *Context) {
 		if err != nil {
 			s.renderError(c, http.StatusInternalServerError, "Database Error", "Failed to count search results")
 			return
-		}
-
-		// Apply manual pagination to search results
-		start := (page - 1) * pageSize
-		end := start + pageSize
-		if start >= len(newsgroups) {
-			newsgroups = []*models.Newsgroup{}
-		} else {
-			if end > len(newsgroups) {
-				end = len(newsgroups)
-			}
-			newsgroups = newsgroups[start:end]
 		}
 	} else {
 		// Use paginated function for normal listing
@@ -593,6 +582,7 @@ func (s *WebServer) adminPage(c *Context) {
 		GroupSearchCacheSize:       gsCacheSize,
 		GroupSearchCacheTTLMinutes: gsCacheTTL,
 		GroupSearchCacheStats:      gsCacheStats,
+		PathCluster:                s.DB.PathCluster(),
 		AbuseMail:                  abuseMail,
 		WebLocalNNTPServerAddrInfo: webLocalNNTPServerAddrInfo,
 		ReverseProxyAddr:           reverseProxyAddr,
@@ -610,6 +600,7 @@ func (s *WebServer) adminPage(c *Context) {
 		FormFieldPeerDateMaxFuture:    config.FORM_FIELD_PEERDATEMAXFUTURE,
 		FormFieldGroupSearchCacheSize: config.FORM_FIELD_GROUPSEARCH_CACHE_SIZE,
 		FormFieldGroupSearchCacheTTL:  config.FORM_FIELD_GROUPSEARCH_CACHE_TTL,
+		FormFieldPathCluster:          config.FORM_FIELD_PATHCLUSTER,
 		FormFieldAbuseMail:            config.FORM_FIELD_ABUSEMAIL,
 		FormFieldWebLocalNNTP:         config.FORM_FIELD_WEBLOCALNNTP,
 		FormFieldReverseProxy:         config.FORM_FIELD_REVERSEPROXY,
@@ -629,13 +620,58 @@ func (s *WebServer) adminPage(c *Context) {
 		ActiveTab:                     activeTab,
 	}
 
+	// Copy/xref mode of the settings tab (docs/copy-xref-mode.md)
+	view := adminPageView{AdminPageData: data}
+	if view.CopyXrefMode, err = s.DB.IsCopyXrefMode(); err != nil {
+		log.Printf("[WEB] Failed to read %s: %v", database.CFG_KEY_COPYXREFMODE, err)
+	} else if !view.CopyXrefMode {
+		if view.CopyXrefModeAvailable, err = s.DB.CopyXrefModeAllowed(); err != nil {
+			log.Printf("[WEB] Failed to check whether copy/xref mode can be enabled: %v", err)
+		}
+	}
+
 	// Render the modular admin templates (cached under the "admin" name with adminTemplateFuncs)
-	s.renderTemplateSet(c, http.StatusOK, "admin", adminTemplateFuncs, "base.html", data, adminTemplateFiles...)
+	s.renderTemplateSet(c, http.StatusOK, "admin", adminTemplateFuncs, "base.html", view, adminTemplateFiles...)
+}
+
+// adminPageView is AdminPageData with the copy/xref mode state of the settings tab.
+type adminPageView struct {
+	AdminPageData
+	CopyXrefMode          bool // main DB key CopyXrefMode is on (permanent)
+	CopyXrefModeAvailable bool // off and no newsgroup holds articles: it can be enabled
+}
+
+// adminEnableCopyXrefMode turns copy/xref mode on (docs/copy-xref-mode.md). The mode is
+// permanent: no handler turns it off, and EnableCopyXrefMode refuses it while a newsgroup holds
+// articles (checked in the same statement that sets it). The confirm checkbox must be ticked.
+func (s *WebServer) adminEnableCopyXrefMode(c *Context) {
+	if !s.requireAdminAuth(c) {
+		return
+	}
+	session := s.getWebSession(c)
+	if c.PostForm("confirm") != "on" {
+		session.SetError("Copy/xref mode not enabled: tick the confirmation box")
+		c.Redirect(http.StatusSeeOther, "/admin?tab=settings")
+		return
+	}
+	err := s.DB.EnableCopyXrefMode()
+	switch {
+	case errors.Is(err, database.ErrCopyXrefModeNotFresh):
+		session.SetError("Copy/xref mode not enabled: " + err.Error())
+	case err != nil:
+		log.Printf("[WEB] Failed to enable copy/xref mode: %v", err)
+		session.SetError("Failed to enable copy/xref mode: " + err.Error())
+	default:
+		log.Printf("[WEB] copy/xref mode enabled (permanent)")
+		session.SetSuccess("Copy/xref mode enabled (permanent). Restart running fetchers, importers, nntp-server and nntp-transfer to pick it up.")
+	}
+	c.Redirect(http.StatusSeeOther, "/admin?tab=settings")
 }
 
 // adminTemplateFuncs are the template functions of the admin page. They hold no request state,
 // so the parsed set can be cached.
 var adminTemplateFuncs = template.FuncMap{
+	"ngPageSizes": func() []int { return adminNewsgroupPageSizes },
 	"since": func(t time.Time) int64 {
 		return int64(time.Since(t).Seconds())
 	},
@@ -665,4 +701,25 @@ var adminTemplateFiles = []string{
 	"admin_settings.html",
 	"admin_crons.html",
 	"admin_postqueue.html",
+}
+
+// adminNewsgroupPageSizes are the page sizes the admin newsgroups list offers.
+var adminNewsgroupPageSizes = []int{50, 100, 250, 500, 1000, 2500, 5000}
+
+// adminNewsgroupPageSize is the ng_size of the request, else the one remembered in the ng_size
+// cookie, else 50; a size from the request is remembered for the forms that redirect back.
+func adminNewsgroupPageSize(c *Context) int {
+	v, fromQuery := c.Query("ng_size"), true
+	if v == "" {
+		v, _ = c.Cookie("ng_size")
+		fromQuery = false
+	}
+	n, _ := strconv.Atoi(v)
+	if !slices.Contains(adminNewsgroupPageSizes, n) {
+		return 50
+	}
+	if fromQuery {
+		http.SetCookie(c.Writer, &http.Cookie{Name: "ng_size", Value: v, Path: "/admin", MaxAge: 365 * 24 * 3600, HttpOnly: true, SameSite: http.SameSiteLaxMode})
+	}
+	return n
 }

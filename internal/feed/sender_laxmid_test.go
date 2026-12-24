@@ -215,3 +215,21 @@ func TestFeedLaxmidStrictPeer501(t *testing.T) {
 	}
 	sndCheckResult(t, res, 0, "<lxp4@test.invalid>", 0, OutcomeDefer)
 }
+
+func TestTransitRollingStrictPeer501(t *testing.T) {
+	common.SetLaxMessageID(true)
+	t.Cleanup(func() { common.SetLaxMessageID(false) })
+	srv := fakeserver.New(t, fakeserver.Options{Handler: sndStrictPeerHandler(false)})
+	s, q := rollingSender(t, srv, TransitPipeline{Checks: 4, Takes: 2, Bytes: 1 << 20},
+		"<before@test.invalid>", sndLaxID, "<after@test.invalid>")
+	defer s.Stop()
+	testkit.WaitFor(t, sndWait, "settled or deferred", func() bool {
+		p := q.peers[1]
+		p.mu.Lock()
+		defer p.mu.Unlock()
+		return len(p.pending) == 0 || len(p.deferred) != 0
+	})
+	if depth, _ := q.Depth(1); depth != 0 || srv.Accepted() != 1 {
+		t.Fatalf("lax refusal disrupted neighbors: depth %d connections %d", depth, srv.Accepted())
+	}
+}

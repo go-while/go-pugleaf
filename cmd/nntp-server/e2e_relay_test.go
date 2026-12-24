@@ -248,7 +248,7 @@ func relayPeerStats(t *testing.T, dataDir string, peerID int64, dir string) rela
 // relaySeed writes the two groups and the two peers into the scratch main database and returns
 // the peer ids. The peers are inserted by SQL because the database package refuses a second
 // open in this test binary (the in-process server of server_e2e_test.go holds the first).
-func relaySeed(t *testing.T, dataDir string, portA, portB int) (idA, idB int64) {
+func relaySeed(t *testing.T, dataDir string, portA, portB int, flags string) (idA, idB int64) {
 	t.Helper()
 	db, err := sql.Open("sqlite3", filepath.Join(dataDir, "cfg", "pugleaf.sq3"))
 	if err != nil {
@@ -263,12 +263,10 @@ func relaySeed(t *testing.T, dataDir string, portA, portB int) (idA, idB int64) 
 		VALUES(?,'',0,0,1,'relay','y',1,0),(?,'',0,0,1,'relay','y',1,0)`, relayGroupA, relayGroupB); err != nil {
 		t.Fatalf("seed the groups: %v", err)
 	}
-	insert := func(name, token, hosts string, port int, flags string) int64 {
-		// max_conns 1 is load-bearing: one connWorker per peer means one claim at a time,
-		// so the order in which the articles are offered is the queue order.
+	insert := func(name, token, hosts string, port int, flags string, maxConns int) int64 {
 		res, err := db.Exec(`INSERT INTO peers(name, path_token, hosts, in_patterns, in_max_size,
-			out_enabled, out_host, out_port, out_patterns, out_flags, max_conns, enabled)
-			VALUES(?, ?, ?, '*', 0, 1, '127.0.0.1', ?, '*', ?, 1, 1)`, name, token, hosts, port, flags)
+			out_enabled, out_host, out_port, out_patterns, out_flags, max_conns, max_conns_in, enabled)
+			VALUES(?, ?, ?, '*', 0, 1, '127.0.0.1', ?, '*', ?, ?, 8, 1)`, name, token, hosts, port, flags, maxConns)
 		if err != nil {
 			t.Fatalf("seed peer %s: %v", name, err)
 		}
@@ -280,8 +278,13 @@ func relaySeed(t *testing.T, dataDir string, portA, portB int) (idA, idB int64) 
 	}
 	// Peer A may feed us from 127.0.0.1 (the test's own connections); peer B has no hosts
 	// entry, so it is never matched inbound and only ever receives.
-	idA = insert("e2e-relay-a", relayTokenA, "127.0.0.1", portA, "")
-	idB = insert("e2e-relay-b", relayTokenB, "", portB, relayOutFlags)
+	// Peer A's max_conns_in 8 (the column default) is its inbound limit, and every connection
+	// from 127.0.0.1 counts: the runner's readiness probe, the feed session and the reader, plus
+	// room for a closed one whose slot is not released yet. A is never fed (its token is in the Path).
+	// Peer B's max_conns 1 is load-bearing: one connWorker per peer means one claim at a
+	// time, so the order in which the articles are offered is the queue order.
+	idA = insert("e2e-relay-a", relayTokenA, "127.0.0.1", portA, "", 8)
+	idB = insert("e2e-relay-b", relayTokenB, "", portB, flags, 1)
 	return idA, idB
 }
 
@@ -418,7 +421,7 @@ func TestE2ERelayBinary(t *testing.T) {
 	}); code != 0 {
 		t.Fatalf("nntpmgr -list: exit %d\n%s", code, e2eTail(out, 20))
 	}
-	peerA, peerB := relaySeed(t, data, srvA.Port(), srvB.Port())
+	peerA, peerB := relaySeed(t, data, srvA.Port(), srvB.Port(), relayOutFlags)
 	t.Logf("peers: A #%d (%s, fake peer %s), B #%d (%s, fake peer %s, out_flags %q)",
 		peerA, relayTokenA, srvA.Addr(), peerB, relayTokenB, srvB.Addr(), relayOutFlags)
 
@@ -611,4 +614,106 @@ func TestE2ERelayBinary(t *testing.T) {
 		t.Errorf("peer statistics out of peer B %+v, want offered 6, accepted 5, refused 1, rejected 0, deferred 0", out)
 	}
 	t.Logf("peer statistics: A in %+v, B out %+v", in, out)
+}
+
+// TestPureTransitBinary exercises the actual boot flag, admission, sender,
+// reader gate and filesystem effects using the same peers as the disk relay.
+func TestPureTransitBinary(t *testing.T) {
+	if testing.Short() || os.Getenv("PUGLEAF_E2E_ADDR") != "" || os.Geteuid() < 1000 {
+		t.Skip("requires local non-root binary fixture")
+	}
+	host, err := xrefHostname()
+	if err != nil {
+		t.Skip(err)
+	}
+	run := t.TempDir()
+	data := filepath.Join(run, "data-test-pure-transit")
+	if err := os.MkdirAll(data, 0755); err != nil {
+		t.Fatal(err)
+	}
+	server := e2eBuild(t, "github.com/go-while/go-pugleaf/cmd/nntp-server")
+	mgr := e2eBuild(t, "github.com/go-while/go-pugleaf/cmd/nntpmgr")
+	if out, code := proc.Run(t, proc.RunOptions{Path: mgr, Args: []string{"-data", data, "-list"}, Dir: run, Timeout: testWait}); code != 0 {
+		t.Fatalf("nntpmgr: exit %d %s", code, e2eTail(out, 20))
+	}
+	srvA, recA := relayFakePeer(t, nil, nil)
+	srvB, recB := relayFakePeer(t, nil, nil)
+	relaySeed(t, data, srvA.Port(), srvB.Port(), "G1,H4")
+	port := testkit.FreePort(t)
+	addr := fmt.Sprintf("127.0.0.1:%d", port)
+	p := proc.StartTCP(t, proc.Options{Path: server, Dir: run, Deadline: testWait, StopTimeout: testWait,
+		Args: []string{"-data", data, "-pure-transit", "-transit-id-minutes", "1", "-transit-max-ids", "5", "-maxartsize", "2097152",
+			"-nntphostname", host, "-nntpbind", "127.0.0.1", "-nntptcpport", strconv.Itoa(port), "-nntptlsport", "0", "-errordelay", "0"}}, addr)
+	c := client.DialWith(t, addr, testWait)
+	cmd := func(command string, want int) {
+		t.Helper()
+		if code, line, err := c.TryCmd("%s", command); err != nil || code != want {
+			t.Fatalf("%s: %q %v, want %d", command, line, err, want)
+		}
+	}
+	a := relayArticle(t, "<relay-one@test.invalid>", relayGroupA, relayTokenA, nil)
+	cmd("CHECK "+a.MessageID(), 238)
+	c.ExpectIhave(235, a.MessageID(), a.Bytes())
+	cmd("CHECK "+a.MessageID(), 438)
+	cmd("ARTICLE "+a.MessageID(), 430)
+	cmd("GROUP "+relayGroupA, 502)
+	cmd("POST", 440)
+	b := relayArticle(t, "<relay-two@test.invalid>", relayGroupA+","+relayGroupB, relayTokenA, nil)
+	c.ExpectIhave(235, b.MessageID(), b.Bytes()) // G1 excludes B, still remembered
+	cmd("IHAVE "+b.MessageID(), 435)
+	body := make([]string, 6144)
+	for i := range body {
+		body[i] = "." + strings.Repeat("x", 126) + "\xff"
+	}
+	large := relayArticle(t, "<large@test.invalid>", relayGroupA, relayTokenA, body)
+	if code, line, _ := c.Takethis(large.MessageID(), large.Bytes()); code != 239 {
+		t.Fatalf("TAKETHIS: %s", line)
+	}
+	// Wire-format intake must enforce body policy before it forwards a
+	// buffer. Build valid articles and change only their body bytes.
+	for i, bad := range []string{"bad\x00line", strings.Repeat("x", 999)} {
+		id := fmt.Sprintf("<invalid-body-%d@test.invalid>", i)
+		raw := relayArticle(t, id, relayGroupA, relayTokenA, []string{"replace-body"}).Bytes()
+		raw = []byte(strings.Replace(string(raw), "replace-body", bad, 1))
+		if code, line, _ := c.Takethis(id, raw); code != 439 {
+			t.Fatalf("invalid wire body %d accepted: %s", i, line)
+		}
+		cmd("CHECK "+id, 438)
+	}
+	cmd("CHECK <another@test.invalid>", 431)
+	cmd("IHAVE <another@test.invalid>", 436)
+	testkit.WaitFor(t, testWait, "outgoing in-memory delivery", func() bool { return len(recB.ids()) >= 2 })
+	c.Close()
+	p.Stop()
+	if len(recA.ids()) != 0 || len(recB.ids()) != 2 {
+		t.Fatalf("deliveries A=%v B=%v", recA.ids(), recB.ids())
+	}
+	recB.mu.Lock()
+	raw := string(recB.wire[large.MessageID()])
+	recB.mu.Unlock()
+	_, gotBody, ok := strings.Cut(raw, "\r\n\r\n")
+	if !ok || gotBody != strings.Repeat("."+body[0]+"\r\n", len(body)) {
+		t.Fatal("binary relay changed body or dot stuffing")
+	}
+	got := recB.article(a.MessageID())
+	if got == nil || got.Get("Path") != host+"!"+relayTokenA+"!not-for-mail" || got.Get("Subject") != a.Get("Subject") {
+		t.Fatal("relay headers changed")
+	}
+	for _, dir := range []string{"db", "history"} {
+		err := filepath.WalkDir(filepath.Join(data, dir), func(path string, d os.DirEntry, err error) error {
+			if errors.Is(err, os.ErrNotExist) {
+				return nil
+			}
+			if err == nil && !d.IsDir() {
+				t.Errorf("unexpected storage: %s", path)
+			}
+			return err
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := os.Stat(feed.QueuePath(data)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("reader queue: %v", err)
+	}
 }

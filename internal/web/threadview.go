@@ -416,7 +416,7 @@ type ThreadRow struct {
 // threadRow returns the row of article num with overview ov (nil: no row in the database).
 // A hidden article seen by a non-admin (showHidden false) keeps only its number and
 // structure: placeholder subject, no author, date, sizes, counters or link (the same rule
-// treeForViewer applies to the /api/thread-tree JSON and GetThreadTreeHTMLFor to the HTML tree).
+// GetThreadTreeHTMLFor applies to the HTML tree).
 func threadRow(num, root int64, depth int, ov *models.Overview, ls ListState, showHidden bool) ThreadRow {
 	row := ThreadRow{ArticleNum: num, Root: root, Depth: depth, Selected: ls.Selected > 0 && num == ls.Selected}
 	switch {

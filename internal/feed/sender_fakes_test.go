@@ -8,6 +8,7 @@ package feed
 // same package.
 
 import (
+	"database/sql"
 	"fmt"
 	"os"
 	"sync"
@@ -68,11 +69,13 @@ type sndDefer struct {
 	MessageID string
 	Err       string
 	Next      time.Time
+	Released  bool // Queue.Release (not offered) instead of Queue.Defer
 }
 
 type sndRow struct {
-	item Item
-	next time.Time
+	item     Item
+	next     time.Time
+	released bool // ClaimAny may take it before next
 }
 
 // sndQueue is an in-memory Queue.
@@ -84,8 +87,10 @@ type sndQueue struct {
 	defers  []sndDefer
 	dropped []int64
 	claims  int
-	writes  int
-	prunes  int
+	// claimsBy counts Claim and ClaimAny calls per peer id argument.
+	claimsBy map[int64]int
+	writes   int
+	prunes   int
 
 	claimErr error
 	doneErr  error
@@ -106,9 +111,21 @@ func (q *sndQueue) Enqueue(items []Item) error {
 }
 
 func (q *sndQueue) Claim(peerID int64, max int, now time.Time, lease time.Duration) ([]Item, error) {
+	return q.claim(peerID, max, now, lease, false)
+}
+
+func (q *sndQueue) ClaimAny(peerID int64, max int, now time.Time, lease time.Duration) ([]Item, error) {
+	return q.claim(peerID, max, now, lease, true)
+}
+
+func (q *sndQueue) claim(peerID int64, max int, now time.Time, lease time.Duration, withReleased bool) ([]Item, error) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	q.claims++
+	if q.claimsBy == nil {
+		q.claimsBy = make(map[int64]int)
+	}
+	q.claimsBy[peerID]++
 	if q.claimErr != nil {
 		return nil, q.claimErr
 	}
@@ -117,10 +134,10 @@ func (q *sndQueue) Claim(peerID int64, max int, now time.Time, lease time.Durati
 		if len(out) >= max {
 			break
 		}
-		if r.next.After(now) {
+		if r.next.After(now) && !(withReleased && r.released) {
 			continue
 		}
-		r.next = now.Add(lease)
+		r.next, r.released = now.Add(lease), false
 		out = append(out, r.item)
 	}
 	return out, nil
@@ -148,14 +165,22 @@ func (q *sndQueue) Done(peerID int64, messageIDs []string) error {
 }
 
 func (q *sndQueue) Defer(peerID int64, messageID string, lastErr string, next time.Time) error {
+	return q.deferRow(peerID, messageID, lastErr, next, false)
+}
+
+func (q *sndQueue) Release(peerID int64, messageID string, lastErr string, next time.Time) error {
+	return q.deferRow(peerID, messageID, lastErr, next, true)
+}
+
+func (q *sndQueue) deferRow(peerID int64, messageID string, lastErr string, next time.Time, released bool) error {
 	q.mu.Lock()
 	defer q.mu.Unlock()
-	q.defers = append(q.defers, sndDefer{PeerID: peerID, MessageID: messageID, Err: lastErr, Next: next})
+	q.defers = append(q.defers, sndDefer{PeerID: peerID, MessageID: messageID, Err: lastErr, Next: next, Released: released})
 	for _, r := range q.rows[peerID] {
 		if r.item.MessageID == messageID {
 			r.item.Attempts++
 			r.item.LastError = lastErr
-			r.next = next
+			r.next, r.released = next, released
 		}
 	}
 	return nil
@@ -170,9 +195,12 @@ func (q *sndQueue) Depth(peerID int64) (int64, error) {
 	return int64(len(q.rows[peerID])), nil
 }
 
-func (q *sndQueue) DropPeer(peerID int64) error {
+func (q *sndQueue) DropPeer(peerID int64, peers PeerSource) error {
 	q.mu.Lock()
 	defer q.mu.Unlock()
+	if err := confirmPeerDrop(peers, peerID); err != nil {
+		return err
+	}
 	q.dropped = append(q.dropped, peerID)
 	delete(q.rows, peerID)
 	delete(q.stats, peerID)
@@ -240,6 +268,12 @@ func (q *sndQueue) claimCount() int {
 	return q.claims
 }
 
+func (q *sndQueue) claimsOf(peerID int64) int {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	return q.claimsBy[peerID]
+}
+
 func (q *sndQueue) pruneCalls() int {
 	q.mu.Lock()
 	defer q.mu.Unlock()
@@ -268,6 +302,19 @@ func (p *sndPeerSource) GetPeers() ([]*models.Peer, error) {
 		out = append(out, &c)
 	}
 	return out, nil
+}
+
+func (p *sndPeerSource) GetPeerByID(id int64) (*models.Peer, error) {
+	rows, err := p.GetPeers()
+	if err != nil {
+		return nil, err
+	}
+	for _, peer := range rows {
+		if peer.ID == id {
+			return peer, nil
+		}
+	}
+	return nil, sql.ErrNoRows
 }
 
 func (p *sndPeerSource) set(peers ...*models.Peer) {

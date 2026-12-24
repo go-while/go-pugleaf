@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/go-while/go-pugleaf/internal/common"
@@ -13,6 +14,10 @@ import (
 	"github.com/go-while/go-pugleaf/internal/history"
 	"github.com/go-while/go-pugleaf/internal/models"
 )
+
+// testBeforeCapture, when set (tests only), runs in the capture goroutine of ProcessArticle
+// before the article is handed to the batch writer.
+var testBeforeCapture atomic.Pointer[func()]
 
 // ComputeMessageIDHash computes MD5 hash of a message-ID
 func ComputeMessageIDHash(messageID string) string {
@@ -76,7 +81,8 @@ func (proc *Processor) processArticle(article *models.Article, legacyNewsgroup s
 	// A-tools-1: one capture slot per article, taken before article.Mux is locked (a waiting
 	// producer holds no article mutex, so there is no lock cycle with the capture goroutines).
 	// Every return that does not hand the article to the capture goroutine frees the slot.
-	acquired := captureLimit().acquire(true, proc.DB.IsDBshutdown)
+	transit := !bulkmode && proc.Transit != nil
+	acquired := !transit && captureLimit().acquire(true, proc.DB.IsDBshutdown)
 	handedOff := false
 	defer func() {
 		if !handedOff {
@@ -87,9 +93,12 @@ func (proc *Processor) processArticle(article *models.Article, legacyNewsgroup s
 		}
 	}()
 
-	msgIdItem := history.MsgIdCache.GetORCreate(article.MessageID)
-	if msgIdItem == nil {
-		return history.CaseError, fmt.Errorf("error in ProcessArticle: msgIdItem is nil")
+	var msgIdItem *history.MessageIdItem
+	if !transit {
+		msgIdItem = history.MsgIdCache.GetORCreate(article.MessageID)
+		if msgIdItem == nil {
+			return history.CaseError, fmt.Errorf("error in ProcessArticle: msgIdItem is nil")
+		}
 	}
 	var newsgroups []string
 	var intakeGroups []*database.IntakeGroup // non-bulk: resolved groups, same order as newsgroups
@@ -98,10 +107,11 @@ func (proc *Processor) processArticle(article *models.Article, legacyNewsgroup s
 	defer article.Mux.Unlock()
 
 	// Pipeline safety: Implement CaseWrite/CaseDupes logic for deduplication
-	if !bulkmode { // rslight legacy importer runs in bulkmode! so we skip history checks here!!!
+	if !bulkmode && !transit { // rslight legacy importer runs in bulkmode! so we skip history checks here!!!
 
 		// claim the message-id first, then check history: only one goroutine can hold the claim
-		msgIdItem.Mux.Lock()
+		// (LockLive: never an entry the cache sweep dropped meanwhile)
+		msgIdItem = history.MsgIdCache.LockLive(article.MessageID)
 		switch msgIdItem.Response {
 		case history.CaseLock, history.CaseWrite:
 			// being processed by another goroutine: the sender may retry later (INT-2)
@@ -174,6 +184,12 @@ func (proc *Processor) processArticle(article *models.Article, legacyNewsgroup s
 			proc.setCaseDupes(msgIdItem, bulkmode)
 			return history.CaseError, rejected("article contains NUL")
 		}
+		// RFC 5322 §2.1.1: a body line over 998 octets refuses the article (441/437/439)
+		if (article.TransitBody != nil && article.TransitBody.LongestLine() > common.MaxLineOctets) || common.HasLongBodyLine(article.NNTPbody, article.BodyText) {
+			log.Printf("[INTAKE] article %s rejected: body line longer than 998 octets", article.MessageID)
+			proc.setCaseDupes(msgIdItem, bulkmode)
+			return history.CaseError, common.ErrLineTooLong
+		}
 		// only now is the article accepted far enough for "accepted but includes ..."
 		logHeaderDefects(article.MessageID, defects)
 		names, err := common.ParseNewsgroups(common.HeaderValue(lines, "Newsgroups"))
@@ -224,6 +240,21 @@ func (proc *Processor) processArticle(article *models.Article, legacyNewsgroup s
 			}
 			proc.setCaseDupes(msgIdItem, bulkmode)
 			return history.CaseError, err
+		}
+		if transit {
+			if article.Subject == "" || article.FromHeader == "" {
+				return history.CaseError, rejected("missing mandatory header")
+			}
+			// feedPath already prepended our identity. Keep the complete group list
+			// for outgoing poison patterns and strip the upstream Xref as on disk.
+			// The archive formatter treats pre-1979 timestamps as missing.
+			// Here the original Date already passed intake (possibly on the
+			// strength of Injection-Date). Give the formatter an RFC fallback.
+			if dateSent.Year() < 1979 {
+				article.DateString = dateSent.UTC().Format(time.RFC1123Z)
+			}
+			article.HeadersJSON = strings.Join(proc.storedXrefLines(lines), "\n")
+			return proc.Transit.Accept(article, names, groups)
 		}
 		intakeGroups = groups
 		for _, g := range groups {
@@ -279,23 +310,23 @@ func (proc *Processor) processArticle(article *models.Article, legacyNewsgroup s
 		article.IsReply = true
 	}
 
+	// Ensure the path is prefixed with "<PathCluster>!<hostname>!" (the cluster only when set)
 	if article.Path == "" {
 		//log.Printf("[WARN:OLD] Article '%s' empty path... ?! headers='%#v'", article.MessageID, article.Headers)
-		article.Path = LocalNNTPHostname + "!unknown!not-for-mail"
+		article.Path = common.PrependPathIdentity("unknown!not-for-mail", proc.DB.PathCluster(), LocalNNTPHostname)
 	} else {
-		if !strings.HasPrefix(article.Path, LocalNNTPHostname+"!") {
-			article.Path = LocalNNTPHostname + "!" + article.Path // Ensure path is prefixed with hostname
-		}
+		article.Path = common.PrependPathIdentity(article.Path, proc.DB.PathCluster(), LocalNNTPHostname)
 	}
 
-	// Store the checked header block without a foreign Xref (INT-4, A-intake-6). Non-bulk
+	// Store the checked header block without a foreign Xref (INT-4, A-intake-6; copy/xref
+	// mode keeps it: storedXrefLines). Non-bulk
 	// stores the strict-validated block as received (the NNTP layer puts the prefixed Path
 	// into it before the processor sees it); bulk gets its Path line synced to the path
 	// column (D7). A bulk article without a header block (HeadersJSON "") is left alone.
 	if !bulkmode {
-		article.HeadersJSON = strings.Join(stripXrefLines(lines), "\n")
+		article.HeadersJSON = strings.Join(proc.storedXrefLines(lines), "\n")
 	} else if lines != nil {
-		article.HeadersJSON = strings.Join(syncStoredPath(stripXrefLines(lines), article.Path), "\n")
+		article.HeadersJSON = strings.Join(syncStoredPath(proc.storedXrefLines(lines), article.Path), "\n")
 	}
 
 	// Free memory from transient fields after extracting what we need
@@ -387,6 +418,9 @@ func (proc *Processor) processArticle(article *models.Article, legacyNewsgroup s
 		go func(ptrs []*string, acquired bool) {
 			if acquired {
 				defer captureLimit().release()
+			}
+			if hook := testBeforeCapture.Load(); hook != nil {
+				(*hook)() // tests only: hold the capture before it is handed over
 			}
 			for _, ptr := range ptrs {
 				proc.DB.Batch.BatchCaptureOverviewForLater(ptr, article)

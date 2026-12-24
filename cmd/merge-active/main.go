@@ -15,6 +15,7 @@ import (
 
 	"github.com/go-while/go-pugleaf/internal/common"
 	"github.com/go-while/go-pugleaf/internal/config"
+	"github.com/go-while/go-pugleaf/internal/preloader"
 	"github.com/go-while/go-pugleaf/internal/processor"
 )
 
@@ -319,9 +320,9 @@ func parseActiveLine(line string, lineNum int, source string) (*ActiveEntry, err
 		return nil, fmt.Errorf("empty group name at line %d", lineNum)
 	}
 
-	// Validate status (should be single character: y, n, m, j, x, =...)
-	if len(status) != 1 {
-		return nil, fmt.Errorf("invalid status '%s' at line %d (should be single character)", status, lineNum)
+	// Validate status (y, n, m, j, x or an alias =group, as the import accepts)
+	if !preloader.ValidActiveStatus(status) {
+		return nil, fmt.Errorf("invalid status '%s' at line %d (should be y, n, m, j, x or =group)", status, lineNum)
 	}
 
 	return &ActiveEntry{

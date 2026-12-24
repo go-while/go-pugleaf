@@ -27,8 +27,10 @@ var ErrRelayHeadersIncomplete = errors.New("stored header block incomplete")
 
 // EnsureLocalPathPrefix returns path with the local identity localHost as its
 // first element: unchanged when it already starts with it (the intake prefixes
-// stored paths), else "<localHost>!" is prepended once. An empty path becomes
-// "<localHost>!not-for-mail"; an empty localHost leaves path unchanged.
+// stored paths), else "<localHost>!" is prepended once. A path whose second element
+// is localHost is unchanged too: an intake with the PathCluster setting stored
+// "<cluster>!<localHost>!...", and the cluster may have changed since. An empty path
+// becomes "<localHost>!not-for-mail"; an empty localHost leaves path unchanged.
 func EnsureLocalPathPrefix(path, localHost string) string {
 	if localHost == "" {
 		return path
@@ -36,27 +38,31 @@ func EnsureLocalPathPrefix(path, localHost string) string {
 	if path == "" {
 		return localHost + "!not-for-mail"
 	}
-	if path == localHost || strings.HasPrefix(path, localHost+"!") {
+	if path == localHost {
 		return path
 	}
-	return localHost + "!" + path
+	if _, rest, ok := strings.Cut(path, "!"); ok && (rest == localHost || strings.HasPrefix(rest, localHost+"!")) {
+		return path
+	}
+	return PrependPathIdentity(path, "", localHost)
 }
 
 // RelayHeaders returns the stored header block of article (HeadersJSON) for
 // relaying: the lines in stored order and unchanged, except that the Path
 // field is replaced in place by one "Path: " + EnsureLocalPathPrefix line
-// (inserted first when absent), Xref fields are dropped, X-Goo* fields are
+// (inserted first when absent), Xref fields are dropped (kept unchanged when
+// CopyXrefMode is set), X-Goo* fields are
 // dropped when IgnoreGoogleHeaders is set, and a Date value that is not an RFC
 // date is replaced by outboundDate. Errors wrap ErrRelayHeadersInvalid (skip
 // the article) or ErrRelayHeadersIncomplete (fall back to ReconstructHeaders);
 // unsafe checks run first.
 func RelayHeaders(article *models.Article, localHost string) ([]string, error) {
-	return relayHeaders(article, localHost, IgnoreGoogleHeaders)
+	return relayHeaders(article, localHost, IgnoreGoogleHeaders, CopyXrefMode)
 }
 
-// relayHeaders is RelayHeaders with the X-Goo* switch as an argument (tests
-// use it, so the package flag is never mutated).
-func relayHeaders(article *models.Article, localHost string, ignoreGoogle bool) ([]string, error) {
+// relayHeaders is RelayHeaders with the X-Goo* and copy/xref switches as
+// arguments (tests use it, so the package flags are never mutated).
+func relayHeaders(article *models.Article, localHost string, ignoreGoogle, keepXref bool) ([]string, error) {
 	// relayField is one header field of the stored block: the field line and
 	// its continuation lines, and its lower-case name ("" when malformed).
 	type relayField struct {
@@ -201,7 +207,7 @@ func relayHeaders(article *models.Article, localHost string, ignoreGoogle bool) 
 		switch {
 		case f == pathField:
 			out = append(out, pathLine)
-		case f.name == "xref":
+		case f.name == "xref" && !keepXref:
 			// dropped (RFC 5537 §3.6 allows it; Xref is local to the sender)
 		case ignoreGoogle && strings.HasPrefix(f.name, "x-goo"):
 			// dropped (-ignore-google-headers)

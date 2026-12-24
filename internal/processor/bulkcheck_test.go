@@ -73,6 +73,12 @@ func TestBulkCheckSameReasonsAsProcessArticle(t *testing.T) {
 	}{
 		{name: "good"},
 		{name: "nul in body", body: "a\x00b", reason: "article contains NUL"},
+		// no 998-octet line limit on the bulk path (go-while 2026-12-13)
+		{name: "body line 998", body: strings.Repeat("b", 998)},
+		{name: "body line 5000", body: strings.Repeat("b", 5000)},
+		{name: "header line 998", extra: []string{"X-Long: " + strings.Repeat("h", 990)}},
+		{name: "header line 5000", extra: []string{"X-Long: " + strings.Repeat("h", 4992)}},
+		{name: "path line 1200", replace: map[string]string{"Path": strings.Repeat("p", 1200)}},
 		{name: "duplicate subject", extra: []string{"Subject: second subject"}, reason: "invalid header block"},
 		{name: "message-id header differs", replace: map[string]string{"Message-ID": "<other@test.invalid>"}, reason: "invalid message-id"},
 		{name: "control", extra: []string{"Control: cancel <victim@test.invalid>"}, reason: "control messages not accepted"},
@@ -139,16 +145,25 @@ func TestBulkCheckPassingArticleStored(t *testing.T) {
 		replace  map[string]string
 		extra    []string
 		headers  map[string]string // put into the parsed header map (the parser keeps only a few)
+		wire     bool              // split the article from wire text as the rslight importer does
 		wantDate string            // date_sent as stored (UTC)
 	}{
 		{name: "date header", wantDate: "2026-10-11 12:00:00"},
 		{name: "date fallback", replace: map[string]string{"Date": "garbage"},
 			headers: map[string]string{"nntp-posting-date": "Mon, 12 Oct 2026 08:30:00 +0000"}, wantDate: "2026-10-12 08:30:00"},
 		{name: "dropped junk line", extra: []string{"junk line without a colon"}, wantDate: "2026-10-11 12:00:00"},
+		// issues.md #9: the parser keeps the fallback date headers of the raw article
+		{name: "future date, parsed date-received", replace: map[string]string{"Date": "Thu, 01 Jan 2099 00:00:00 +0000"},
+			extra: []string{"Date-Received: Mon, 12 Oct 2026 08:30:00 +0000"}, wantDate: "2026-10-12 08:30:00"},
+		{name: "1969 date, parsed injection-date", replace: map[string]string{"Date": "Wed, 31 Dec 1969 18:59:59 -0500"},
+			extra: []string{"Injection-Date: Tue, 13 Oct 2026 09:00:00 +0000"}, wire: true, wantDate: "2026-10-13 09:00:00"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			msgid := fmt.Sprintf("<bc-pass-%d@test.invalid>", time.Now().UnixNano())
 			lines := bcLines(msgid, group, tc.replace, tc.extra, "stored body")
+			if tc.wire {
+				lines, _ = parseArticleTextToSlice(strings.Join(lines, "\r\n") + "\r\n.\r\n")
+			}
 			build := func() *models.Article {
 				art := bcArticle(t, msgid, lines)
 				for k, v := range tc.headers {
@@ -184,6 +199,54 @@ func TestBulkCheckPassingArticleStored(t *testing.T) {
 				t.Errorf("stored headers %q: want %q, the Subject and no junk line", headers, wantPath)
 			}
 		})
+	}
+}
+
+// TestBulkCheckAcceptControl: with AcceptControl (nntp-fetcher -accept-control) the bulk path
+// stores a control message as an ordinary article in its group; without it the same article
+// is refused as before.
+func TestBulkCheckAcceptControl(t *testing.T) {
+	history.NewMsgIdItemCache()
+	db := flNntpdbOpenDB(t)
+	h := wiringTestHistory(t)
+	proc := &Processor{DB: db, History: h, MsgIdCache: history.MsgIdCache}
+	db.Batch.SetProcessor(proc)
+	group := fmt.Sprintf("bc.control.%d", time.Now().UnixNano())
+	if err := db.InsertNewsgroup(&models.Newsgroup{Name: group, Description: "bulk control", Active: true, Status: "y", LowWater: 1}); err != nil {
+		t.Fatalf("InsertNewsgroup: %v", err)
+	}
+	ctl := []string{"Control: cancel <victim@test.invalid>"}
+
+	refused := fmt.Sprintf("<bc-ctl-off-%d@test.invalid>", time.Now().UnixNano())
+	if err := proc.CheckBulkArticle(bcArticle(t, refused, bcLines(refused, group, nil, ctl, "cancel"))); !errors.Is(err, common.ErrIntakeRejected) {
+		t.Fatalf("without AcceptControl: CheckBulkArticle = %v, want ErrIntakeRejected", err)
+	}
+
+	AcceptControl.Store(true)
+	t.Cleanup(func() { AcceptControl.Store(false) })
+	msgid := fmt.Sprintf("<bc-ctl-on-%d@test.invalid>", time.Now().UnixNano())
+	lines := bcLines(msgid, group, nil, ctl, "cancel")
+	if err := proc.CheckBulkArticle(bcArticle(t, msgid, lines)); err != nil {
+		t.Fatalf("with AcceptControl: CheckBulkArticle = %v, want nil", err)
+	}
+	mark := db.Batch.CommitMark(group)
+	if code, err := proc.ProcessArticle(bcArticle(t, msgid, lines), group, true); code != history.CasePass || err != nil {
+		t.Fatalf("with AcceptControl: ProcessArticle = %d, %v; want CasePass, nil", code, err)
+	}
+	if err := db.Batch.WaitCommitted(mark, nil, testWait); err != nil {
+		t.Fatalf("WaitCommitted: %v", err)
+	}
+	g, err := db.GetGroupDB(group)
+	if err != nil {
+		t.Fatalf("GetGroupDB: %v", err)
+	}
+	defer g.Return()
+	var headers string
+	if err := g.DB.QueryRow(`SELECT COALESCE(headers_json, '') FROM articles WHERE message_id = ?`, msgid).Scan(&headers); err != nil {
+		t.Fatalf("read stored control article: %v", err)
+	}
+	if !strings.Contains(headers, "Control: cancel <victim@test.invalid>") {
+		t.Errorf("stored headers %q: want the Control header kept", headers)
 	}
 }
 

@@ -124,6 +124,11 @@ const (
 	GroupSearchCacheTTLMaxLimit       = 1440 // largest accepted TTL in minutes (one day)
 )
 
+// CFG_KEY_PATHCLUSTER is the Path identity of the cluster this server belongs to (INN
+// inn.conf pathcluster): intake writes "<cluster>!<identity>!" in front of the Path, once.
+// Empty or missing = off.
+const CFG_KEY_PATHCLUSTER string = "PathCluster"
+
 // Admin settings form field names
 const FORM_FIELD_HOSTNAME string = "local_nntp_hostname"
 const FORM_FIELD_WEBPOSTSIZE string = "web_post_size"
@@ -142,6 +147,7 @@ const FORM_FIELD_BLOCKBADBOTS string = "block_bad_bots"
 const FORM_FIELD_BADIPS string = "bad_ips"
 const FORM_FIELD_BLOCKBADIPS string = "block_bad_ips"
 const FORM_FIELD_API_ENABLED string = "api_toogle"
+const FORM_FIELD_PATHCLUSTER string = "path_cluster"
 
 // Config holds the main configuration for go-pugleaf
 type MainConfig struct {

@@ -563,3 +563,26 @@ func TestPeerStatsFeedCounters(t *testing.T) {
 		}
 	}
 }
+
+func TestPeerStatsLargeCheckWindow(t *testing.T) {
+	c := ClientConnection{pstats: &connPeerStats{}}
+	id := func(i int) string { return fmt.Sprintf("<%d@test.invalid>", i) }
+	for _, n := range []int{4097, 1 << 17} {
+		for i := 0; i < n; i++ {
+			if !c.peerStatsOffer(true, id(i)) {
+				t.Fatalf("missed CHECK %d", i)
+			}
+		}
+		for i := n - 1; i >= 0; i-- {
+			if c.peerStatsOffer(false, id(i)) || !c.peerStatsOffer(false, id(i)) {
+				t.Fatalf("wrong offer count at %d of %d", i, n)
+			}
+		}
+	}
+	for i := 0; i <= peerStatsCheckedMax; i++ {
+		c.peerStatsOffer(true, id(i))
+	}
+	if len(c.pstats.checked) != peerStatsCheckedMax || c.peerStatsOffer(false, id(peerStatsCheckedMax)) {
+		t.Fatal("overflow must retain a bounded window including the latest offer")
+	}
+}

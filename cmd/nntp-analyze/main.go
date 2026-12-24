@@ -672,24 +672,24 @@ func writeSummaryToFile(filename string, groupNames []string, successCount, erro
 	return nil
 }
 
-// writeSizeDistributionToFile writes article size distribution to file
+// writeSizeDistributionToFile writes article size distribution to file: the count and
+// the percentage of all articles per size range, as PrintSizeDistribution does.
 func writeSizeDistributionToFile(file *os.File, stats *processor.ArticleSizeStats) {
-	fmt.Fprintf(file, "< 4KB:       %8s articles (%s)\n",
-		formatNumberWithCommas(stats.Under4K), formatBytes(stats.Under4K*2*1024))
-	fmt.Fprintf(file, "4KB-16KB:    %8s articles (%s)\n",
-		formatNumberWithCommas(stats.Size4to16K), formatBytes(stats.Size4to16K*10*1024))
-	fmt.Fprintf(file, "16KB-32KB:   %8s articles (%s)\n",
-		formatNumberWithCommas(stats.Size16to32K), formatBytes(stats.Size16to32K*24*1024))
-	fmt.Fprintf(file, "32KB-64KB:   %8s articles (%s)\n",
-		formatNumberWithCommas(stats.Size32to64K), formatBytes(stats.Size32to64K*48*1024))
-	fmt.Fprintf(file, "64KB-128KB:  %8s articles (%s)\n",
-		formatNumberWithCommas(stats.Size64to128K), formatBytes(stats.Size64to128K*96*1024))
-	fmt.Fprintf(file, "128KB-256KB: %8s articles (%s)\n",
-		formatNumberWithCommas(stats.Size128to256K), formatBytes(stats.Size128to256K*192*1024))
-	fmt.Fprintf(file, "256KB-512KB: %8s articles (%s)\n",
-		formatNumberWithCommas(stats.Size256to512K), formatBytes(stats.Size256to512K*384*1024))
-	fmt.Fprintf(file, "> 512KB:     %8s articles (%s)\n",
-		formatNumberWithCommas(stats.Over512K), formatBytes(stats.Over512K*768*1024))
+	row := func(label string, n int64) {
+		pct := 0.0
+		if stats.TotalCount > 0 {
+			pct = float64(n) * 100 / float64(stats.TotalCount)
+		}
+		fmt.Fprintf(file, "%-12s %8s articles (%5.1f%%)\n", label, formatNumberWithCommas(n), pct)
+	}
+	row("< 4KB:", stats.Under4K)
+	row("4KB-16KB:", stats.Size4to16K)
+	row("16KB-32KB:", stats.Size16to32K)
+	row("32KB-64KB:", stats.Size32to64K)
+	row("64KB-128KB:", stats.Size64to128K)
+	row("128KB-256KB:", stats.Size128to256K)
+	row("256KB-512KB:", stats.Size256to512K)
+	row("> 512KB:", stats.Over512K)
 }
 
 // writeTopGroupsByArticlesToFile writes top groups by article count to file

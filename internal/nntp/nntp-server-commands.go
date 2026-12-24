@@ -55,7 +55,7 @@ func (c *ClientConnection) authinfoAdvertised() bool {
 // the client is anonymous or an authenticated user with posting rights. It says nothing
 // about feeding (plan nntp-peering: nntp_users.posting means POST and nothing else).
 func (c *ClientConnection) postingAllowed() bool {
-	if c.server == nil || c.server.Processor == nil {
+	if c.server == nil || c.server.PureTransit || c.server.Processor == nil {
 		return false
 	}
 	return !c.authenticated || c.user == nil || c.user.Posting

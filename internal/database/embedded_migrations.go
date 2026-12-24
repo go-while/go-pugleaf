@@ -4,7 +4,7 @@ import (
 	"embed"
 	"fmt"
 	"io/fs"
-	"path/filepath"
+	"path"
 	"sort"
 	"strconv"
 	"strings"
@@ -116,8 +116,8 @@ func parseEmbeddedMigrationFileName(fileName string) (*MigrationFile, error) {
 		Version:     version,
 		Type:        migrationType,
 		Description: strings.Join(parts[2:], "_"),
-		FilePath:    filepath.Join("migrations", fileName), // Virtual path for embedded files
-		IsEmbedded:  true,                                  // Mark as embedded
+		FilePath:    path.Join("migrations", fileName), // embed.FS names always use '/', also on Windows
+		IsEmbedded:  true,                              // Mark as embedded
 	}, nil
 }
 

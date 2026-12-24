@@ -286,6 +286,8 @@ func TestIntkInjectProtoArticle(t *testing.T) {
 			{"garbage-date", intkHead(id, "garbage"), "invalid date"},
 			{"future-date", intkHead(id, date(25*time.Hour)), "date in the future"},
 			{"old-date", intkHead(id, date(-73*time.Hour)), "date too old"},
+			// H-07: no moderator role, so a poster cannot approve its own article
+			{"approved", intkHead(id, date(0), "Approved: mod@test.invalid"), "approved header not allowed"},
 		} {
 			out, err := c.injectProtoArticle(tc.head)
 			if err == nil {
@@ -422,9 +424,49 @@ func TestIntkFeedPath(t *testing.T) {
 	if out := c.feedPath(noPath); strings.Join(out, "\n") != strings.Join(noPath, "\n") {
 		t.Fatalf("Path invented: %q", out)
 	}
+	for _, blank := range []string{"Path:", "Path:  \t", "Path: \t "} {
+		if got := common.HeaderValue(c.feedPath([]string{blank}), "Path"); got != "" {
+			t.Fatalf("blank Path acquired a value %q", got)
+		}
+	}
+	fold := []string{"Path:", " peer.intk.invalid!origin.invalid"}
+	if v := common.HeaderValue(c.feedPath(fold), "Path"); v != host+"!peer.intk.invalid!origin.invalid" {
+		t.Fatalf("folded Path %q", v)
+	}
 	c3, _ := intkConn(t, nil, 1024, "", true)
 	if out := c3.feedPath(head); strings.Join(out, "\n") != strings.Join(head, "\n") {
 		t.Fatalf("head changed without an identity: %q", out)
+	}
+}
+
+// TestIntkFeedPathCluster (plan peer-fallback-feed, cluster): with PathCluster set the prefix
+// is "<cluster>!<identity>!", a leftmost cluster element is written once, and for a peer of
+// the same cluster ("<cluster>!<its host>!") the token is compared with the second element.
+func TestIntkFeedPathCluster(t *testing.T) {
+	const id, cl, tok = "news.intk.invalid", "cl.intk.invalid", "peer.intk.invalid"
+	for _, c := range []struct{ old, cluster, token, want string }{
+		// no cluster: exactly the feedPath of TestIntkFeedPath
+		{tok + "!o!not-for-mail", "", tok, id + "!" + tok + "!o!not-for-mail"},
+		{"else!not-for-mail", "", tok, id + "!" + tok + ".MISMATCH!else!not-for-mail"},
+		// an outside peer
+		{tok + "!o!not-for-mail", cl, tok, cl + "!" + id + "!" + tok + "!o!not-for-mail"},
+		{"else!not-for-mail", cl, tok, cl + "!" + id + "!" + tok + ".MISMATCH!else!not-for-mail"},
+		// an internal cluster peer: the cluster is dropped, its host matches the token
+		{cl + "!" + tok + "!o!not-for-mail", cl, tok, cl + "!" + id + "!" + tok + "!o!not-for-mail"},
+		{"CL.INTK.INVALID!" + tok + "!o", cl, tok, cl + "!" + id + "!" + tok + "!o"},
+		// a cluster peer that did not write its own host
+		{cl + "!else!o", cl, tok, cl + "!" + id + "!" + tok + ".MISMATCH!else!o"},
+		// no peer token (not a peer)
+		{cl + "!else!o", cl, "", cl + "!" + id + "!else!o"},
+	} {
+		if got := feedPathValue(c.old, c.cluster, id, c.token); got != c.want {
+			t.Errorf("feedPathValue(%q, %q, token %q) = %q, want %q", c.old, c.cluster, c.token, got, c.want)
+		}
+	}
+	// the connection's DB has no main DB here: the cluster reads as off
+	c, _ := intkConn(t, nil, 1024, id, true)
+	if v := common.HeaderValue(c.feedPath([]string{"Path: " + tok + "!o"}), "Path"); v != id+"!"+tok+"!o" {
+		t.Fatalf("feedPath without a cluster setting %q", v)
 	}
 }
 

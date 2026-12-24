@@ -268,9 +268,19 @@ func TestE2EFetchArticlesPerGroup(t *testing.T) {
 		}
 		t.Logf("fetcher exit after SIGTERM: %v", werr)
 		routeE2EContains(t, out.String(), "sigChan received shutdown signal")
+		// The follow-up ranges run as a pipeline: 21-30 may be listed ahead while 11-20 is
+		// handled (whether its XHDR goes out before the fetcher has seen the signal is a race),
+		// but no range after the shutdown is downloaded.
 		got := e.ranges()
-		if len(got) != 2 || got[0] != "1-10" || got[1] != "11-20" {
-			t.Errorf("XHDR ranges %v, want [1-10 11-20] (no range after the shutdown)\n%s", got, routeE2ETail(out.String(), 40))
+		if len(got) < 2 || len(got) > 3 || got[0] != "1-10" || got[1] != "11-20" || (len(got) == 3 && got[2] != "21-30") {
+			t.Errorf("XHDR ranges %v, want [1-10 11-20] or [1-10 11-20 21-30] (no range after the shutdown)\n%s", got, routeE2ETail(out.String(), 40))
+		}
+		for _, id := range routeE2EArticleIDs(e.srv.Lines()) {
+			for i := 21; i <= pgE2EArticles; i++ {
+				if id == routeE2EArticle("p", pgE2EGroup, i).MessageID {
+					t.Errorf("ARTICLE %s fetched: a range after the shutdown was downloaded", id)
+				}
+			}
 		}
 		if p := e.progress(t); p != 10 && p != 20 {
 			t.Errorf("progress %d, want 10 or 20 (the end of a committed range)", p)

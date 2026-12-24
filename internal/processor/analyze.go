@@ -35,6 +35,9 @@ type GroupAnalysis struct {
 	CacheExists    bool
 	CachedArticles int64
 	SizeStats      *ArticleSizeStats // Article size distribution statistics
+	// CountsFromCache: TotalArticles, FirstArticle and LastArticle were taken from the
+	// cache file (-cache-stats), not from the server's GROUP reply.
+	CountsFromCache bool
 }
 
 // DateRangeResult contains information about articles in a specific date range
@@ -147,10 +150,8 @@ func (proc *Processor) AnalyzeGroup(groupName string, options *AnalyzeOptions) (
 	if err := validateAnalyzeRange(groupInfo.First, groupInfo.Last); err != nil {
 		return nil, fmt.Errorf("group '%s': %w", groupName, err)
 	}
-	var totalArticles int64
-	if groupInfo.Last >= groupInfo.First {
-		totalArticles = groupInfo.Last - groupInfo.First + 1 // bounded by validateAnalyzeRange
-	}
+	// The server's article count: a sparse group has fewer articles than Last-First+1.
+	totalArticles := max(groupInfo.Count, 0)
 
 	analysis := &GroupAnalysis{
 		GroupName:     groupName,
@@ -162,7 +163,7 @@ func (proc *Processor) AnalyzeGroup(groupName string, options *AnalyzeOptions) (
 		SizeStats:     &ArticleSizeStats{}, // Initialize size statistics
 	}
 
-	log.Printf("Group '%s' has articles from %d to %d (%d total)", groupName, groupInfo.First, groupInfo.Last, analysis.TotalArticles)
+	log.Printf("Group '%s' has articles from %d to %d (%d reported by the server)", groupName, groupInfo.First, groupInfo.Last, analysis.TotalArticles)
 
 	// Check if we have cached data
 	analysis.CacheExists = proc.cacheFileExists(cacheFile)
@@ -479,7 +480,7 @@ func (proc *Processor) analyzeFromCache(cacheFile string, analysis *GroupAnalysi
 	scanner := newAnalyzeCacheScanner(file)
 	var totalBytes int64
 	var oldestDate, newestDate time.Time
-	var cachedCount int64
+	var cachedCount, firstNum, lastNum int64
 
 	for scanner.Scan() {
 		line := scanner.Text()
@@ -534,6 +535,12 @@ func (proc *Processor) analyzeFromCache(cacheFile string, analysis *GroupAnalysi
 			bytes = 0
 		}
 
+		if cachedCount == 0 || articleNum < firstNum {
+			firstNum = articleNum
+		}
+		if cachedCount == 0 || articleNum > lastNum {
+			lastNum = articleNum
+		}
 		totalBytes += bytes
 		analysis.SizeStats.AddArticleSize(bytes) // Track article size distribution
 		cachedCount++
@@ -552,6 +559,11 @@ func (proc *Processor) analyzeFromCache(cacheFile string, analysis *GroupAnalysi
 	analysis.OldestDate = oldestDate
 	analysis.NewestDate = newestDate
 	analysis.CachedArticles = cachedCount
+	if analysis.CountsFromCache {
+		analysis.TotalArticles = cachedCount
+		analysis.FirstArticle = firstNum
+		analysis.LastArticle = lastNum
+	}
 
 	return analysis, nil
 }
@@ -843,6 +855,8 @@ func (proc *Processor) GetCacheStats(groupName string) (*GroupAnalysis, error) {
 		CacheExists:  true,
 		AnalyzedAt:   time.Now(),
 		SizeStats:    &ArticleSizeStats{}, // Initialize size statistics
+		// no GROUP reply: count and range come from the cache
+		CountsFromCache: true,
 	}
 
 	options := &AnalyzeOptions{}
@@ -869,6 +883,7 @@ func (proc *Processor) ValidateCacheIntegrity(groupName string) error {
 	scanner := newAnalyzeCacheScanner(file)
 	lineNum := 0
 	validLines := 0
+	invalidLines, firstInvalid := 0, 0
 
 	for scanner.Scan() {
 		lineNum++
@@ -881,23 +896,27 @@ func (proc *Processor) ValidateCacheIntegrity(groupName string) error {
 		parts := strings.Split(line, "\t")
 		if len(parts) < 8 {
 			log.Printf("Warning: Invalid cache line %d in group '%s': insufficient fields", lineNum, groupName)
+		} else if _, err := strconv.ParseInt(parts[0], 10, 64); err != nil {
+			log.Printf("Warning: Invalid cache line %d in group '%s': invalid article number", lineNum, groupName)
+		} else {
+			validLines++
 			continue
 		}
-
-		// Validate article number
-		if _, err := strconv.ParseInt(parts[0], 10, 64); err != nil {
-			continue
+		if invalidLines == 0 {
+			firstInvalid = lineNum
 		}
-
-		validLines++
+		invalidLines++
 	}
 
 	if err := scanner.Err(); err != nil {
 		return fmt.Errorf("error reading cache file: %w", err)
 	}
 
-	log.Printf("Cache validation for group '%s': %d total lines, %d valid lines", groupName, lineNum, validLines)
+	log.Printf("Cache validation for group '%s': %d total lines, %d valid lines, %d malformed", groupName, lineNum, validLines, invalidLines)
 
+	if invalidLines > 0 {
+		return fmt.Errorf("cache file has %d malformed lines (first at line %d)", invalidLines, firstInvalid)
+	}
 	if validLines == 0 {
 		return fmt.Errorf("cache file contains no valid data")
 	}
@@ -1212,13 +1231,17 @@ func printAnalysisResults(analysis *GroupAnalysis, exportFormat string, outDir s
 	fmt.Println("\n=== Analysis Results ===")
 	fmt.Printf("Group: %s\n", analysis.GroupName)
 	fmt.Printf("Provider: %s\n", analysis.ProviderName)
-	fmt.Printf("Group Size: %s articles (range %d - %d)\n", formatNumberWithCommas(analysis.TotalArticles), analysis.FirstArticle, analysis.LastArticle)
+	if analysis.CountsFromCache {
+		fmt.Printf("Group Size (cached): %s articles (cached range %d - %d)\n", formatNumberWithCommas(analysis.TotalArticles), analysis.FirstArticle, analysis.LastArticle)
+	} else {
+		fmt.Printf("Group Size (server estimate): %s articles (range %d - %d)\n", formatNumberWithCommas(analysis.TotalArticles), analysis.FirstArticle, analysis.LastArticle)
+	}
 	fmt.Printf("Analyzed Articles: %s\n", formatNumberWithCommas(analysis.CachedArticles))
 
 	// Show warning if analysis was limited
 	if analysis.CachedArticles < analysis.TotalArticles {
 		missing := analysis.TotalArticles - analysis.CachedArticles
-		fmt.Printf("⚠ Analysis processed %s of %s articles (%s missing/unavailable)\n",
+		fmt.Printf("⚠ Analysis processed %s of an estimated %s articles (%s missing/unavailable)\n",
 			formatNumberWithCommas(analysis.CachedArticles),
 			formatNumberWithCommas(analysis.TotalArticles),
 			formatNumberWithCommas(missing))

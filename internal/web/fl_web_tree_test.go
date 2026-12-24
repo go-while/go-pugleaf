@@ -1,8 +1,7 @@
 package web
 
-// Tests for slice fl-web of plan followup-leftovers, thread tree items:
-//   - /api/thread-tree returns the display From of visible nodes (models.DisplayFrom, the
-//     helper behind PrintSanitized("fromheader") that the HTML tree uses), never the address;
+// Tests for slice fl-web of plan followup-leftovers, thread tree items (the /api/thread-tree
+// parts went with the route, Gemini audit H-12):
 //   - the reader's thread view (where the old tree page now redirects) shows nothing of a hidden
 //     root to non-admins (404, like a missing root), and everything to admins;
 //   - a node whose overview does not load is filled from the article's flags: a hidden one
@@ -11,16 +10,13 @@ package web
 // Identifiers use the flWeb/TestFlWeb prefixes.
 
 import (
-	"encoding/json"
 	"fmt"
 	"net/http"
-	"net/url"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/go-while/go-pugleaf/internal/database"
-	"github.com/go-while/go-pugleaf/internal/models"
 )
 
 // flWebArt is one article row of a flWebSeed group.
@@ -97,85 +93,6 @@ func flWebMID(tag string) string {
 	return fmt.Sprintf("<fl-web-%s-%d@test.invalid>", tag, w0Seq.Add(1))
 }
 
-// flWebTreeNode is the part of a /api/thread-tree node the tests read.
-type flWebTreeNode struct {
-	ArticleNum int64 `json:"article_num"`
-	Overview   *struct {
-		Subject    string `json:"subject"`
-		FromHeader string `json:"from_header"`
-		Hide       int    `json:"hide"`
-	} `json:"overview"`
-	Children []flWebTreeNode `json:"children"`
-}
-
-// flWebTreeAPI fetches /api/thread-tree of group/root (API enabled) and returns the root node.
-func flWebTreeAPI(t *testing.T, group string, root int64, cookies []*http.Cookie) (flWebTreeNode, string) {
-	t.Helper()
-	path := "/api/thread-tree?group=" + url.QueryEscape(group) + "&thread_root=" + fmt.Sprint(root)
-	rec := w0Do(t, w0Req{Path: path, Cookies: cookies})
-	if rec.Code != http.StatusOK {
-		t.Fatalf("GET %s = %d: %s", path, rec.Code, rec.Body.String())
-	}
-	var resp struct {
-		Tree struct {
-			RootNode flWebTreeNode `json:"root_node"`
-		} `json:"tree"`
-	}
-	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
-		t.Fatalf("decode %s: %v", rec.Body.String(), err)
-	}
-	return resp.Tree.RootNode, rec.Body.String()
-}
-
-// flWebChild returns the child num of node, or fails.
-func flWebChild(t *testing.T, node flWebTreeNode, num int64) flWebTreeNode {
-	t.Helper()
-	for _, c := range node.Children {
-		if c.ArticleNum == num {
-			return c
-		}
-	}
-	t.Fatalf("node %d has no child %d", node.ArticleNum, num)
-	return flWebTreeNode{}
-}
-
-// TestFlWebTreeAPIDisplayFrom: visible nodes carry the display From (the one the HTML tree
-// shows), for anonymous viewers and admins alike; no address reaches the JSON.
-func TestFlWebTreeAPIDisplayFrom(t *testing.T) {
-	f := adfHideSeed(t)
-	lo1CoreSetAPIEnabled(t, "true")
-	const rawVisibleFrom = "visible <visible@test.invalid>"
-	want := models.DisplayFrom(rawVisibleFrom)
-	if want != "visible" {
-		t.Fatalf("DisplayFrom(%q) = %q, want visible", rawVisibleFrom, want)
-	}
-	// The HTML tree prints the same text for this From.
-	if got := string((&models.Overview{FromHeader: rawVisibleFrom}).PrintSanitized("fromheader")); got != want {
-		t.Fatalf("PrintSanitized(fromheader) = %q, DisplayFrom = %q: the API would differ from the HTML tree", got, want)
-	}
-
-	root, body := flWebTreeAPI(t, f.group, 1, nil)
-	if strings.Contains(body, "@test.invalid>") || strings.Contains(body, "visible@") {
-		t.Fatalf("anonymous /api/thread-tree carries an address: %s", body)
-	}
-	child := flWebChild(t, root, 2)
-	if child.Overview == nil || child.Overview.FromHeader != want {
-		t.Fatalf("anonymous: visible reply from_header = %+v, want %q", child.Overview, want)
-	}
-
-	_, adminCookie := w0NewUser(t, true)
-	root, body = flWebTreeAPI(t, f.group, 1, []*http.Cookie{adminCookie})
-	if strings.Contains(body, adfHideSecretFrom) || strings.Contains(body, "visible@") {
-		t.Fatalf("admin /api/thread-tree carries an address: %s", body)
-	}
-	if root.Overview == nil || root.Overview.FromHeader != models.DisplayFrom("Secret <"+adfHideSecretFrom+">") {
-		t.Fatalf("admin: hidden root from_header = %+v, want the display name", root.Overview)
-	}
-	if child := flWebChild(t, root, 2); child.Overview == nil || child.Overview.FromHeader != want {
-		t.Fatalf("admin: visible reply from_header = %+v, want %q", child.Overview, want)
-	}
-}
-
 // flWebRowTag returns the opening <tr> tag of article n in a reader page, or "".
 func flWebRowTag(body string, n int) string {
 	start := strings.Index(body, fmt.Sprintf(`<tr id="article-%d"`, n))
@@ -242,7 +159,7 @@ func TestFlWebTreeHiddenRootPlaceholder(t *testing.T) {
 
 // TestFlWebTreeOverviewUnavailable: the overview rows of 2 (hidden) and 3 (visible) of the
 // thread 1-3 stop loading (a "downloaded" value that does not scan; the article row and its
-// flags stay readable), after /api/thread-tree cached the tree with both nodes. The reader's
+// flags stay readable). The reader's
 // batched overview read then fails as a whole and falls back to one read per article: the
 // hidden one stays hidden for non-admins, the visible one shows a linked placeholder, and
 // marking it hidden takes effect. (Before the fix the tree rendered "Unknown Subject" with an
@@ -258,10 +175,6 @@ func TestFlWebTreeOverviewUnavailable(t *testing.T) {
 		!strings.Contains(rec.Body.String(), "fl web unavail visible") {
 		t.Fatalf("warm-up thread view = %d, want 200 with the three rows", rec.Code)
 	}
-	// The API's tree is built and cached with all nodes before the rows break.
-	lo1CoreSetAPIEnabled(t, "true")
-	flWebTreeAPI(t, group, 1, nil)
-
 	groupDB, err := w0DB(t).GetGroupDB(group)
 	if err != nil {
 		t.Fatalf("GetGroupDB: %v", err)
@@ -295,15 +208,6 @@ func TestFlWebTreeOverviewUnavailable(t *testing.T) {
 		t.Errorf("anonymous: visible article 3 without overview lacks the placeholder or its link")
 	}
 
-	// The API: no overview for the hidden node, the placeholder for the visible one.
-	root, _ := flWebTreeAPI(t, group, 1, nil)
-	if n := flWebChild(t, root, 2); n.Overview != nil {
-		t.Errorf("anonymous API: hidden node 2 has an overview %+v", n.Overview)
-	}
-	if n := flWebChild(t, root, 3); n.Overview == nil || n.Overview.Subject != treeOverviewUnavailable {
-		t.Errorf("anonymous API: node 3 overview = %+v, want the placeholder", n.Overview)
-	}
-
 	// Admins see both placeholders with links; the visible one's article page works, so it
 	// can be hidden there.
 	_, adminCookie := w0NewUser(t, true)
@@ -327,39 +231,5 @@ func TestFlWebTreeOverviewUnavailable(t *testing.T) {
 	body = w0Do(t, w0Req{Path: treePath}).Body.String()
 	if !hiddenRow(body, 3) || strings.Contains(body, link(3)) {
 		t.Errorf("anonymous: article 3 hidden by the admin is still shown as visible")
-	}
-}
-
-// TestFlWebTreeForViewerLeavesSource: the per-viewer copy never changes the (cached) tree.
-func TestFlWebTreeForViewerLeavesSource(t *testing.T) {
-	parent := int64(1)
-	rootOv := &models.Overview{ArticleNum: 1, Subject: "s", FromHeader: "A <a@b.invalid>", Hide: 1}
-	childOv := &models.Overview{ArticleNum: 2, Subject: "c", FromHeader: "B <b@b.invalid>"}
-	child := &database.TreeNode{ArticleNum: 2, ParentArticle: &parent, Depth: 1, Overview: childOv}
-	missing := &database.TreeNode{ArticleNum: 3, ParentArticle: &parent, Depth: 1}
-	root := &database.TreeNode{ArticleNum: 1, Overview: rootOv, Children: []*database.TreeNode{child, missing}}
-	tree := &database.ThreadTree{ThreadRoot: 1, RootNode: root, NodeMap: map[int64]*database.TreeNode{1: root, 2: child, 3: missing}}
-
-	fill := func(num int64) *models.Overview { return &models.Overview{ArticleNum: num, Subject: "filled", Hide: 1} }
-	cp := treeForViewer(tree, fill, true, true)
-	if cp.RootNode.Overview != nil || cp.NodeMap[3].Overview != nil {
-		t.Errorf("redacted copy keeps a hidden overview")
-	}
-	if got := cp.NodeMap[2].Overview.FromHeader; got != "B" {
-		t.Errorf("copy From = %q, want B", got)
-	}
-	if cp.RootNode.Children[0] != cp.NodeMap[2] {
-		t.Errorf("copy: Children and NodeMap point to different nodes")
-	}
-	if root.Overview != rootOv || childOv.FromHeader != "B <b@b.invalid>" || missing.Overview != nil || tree.NodeMap[2] != child {
-		t.Errorf("treeForViewer modified the source tree")
-	}
-	// Admin HTML path: no redaction, no From rewrite, the filled overview is kept.
-	cp = treeForViewer(tree, fill, false, false)
-	if cp.RootNode.Overview != rootOv || cp.NodeMap[3].Overview == nil || cp.NodeMap[3].Overview.Subject != "filled" {
-		t.Errorf("unredacted copy: root %+v, filled %+v", cp.RootNode.Overview, cp.NodeMap[3].Overview)
-	}
-	if treeForViewer(nil, fill, true, true) != nil {
-		t.Errorf("treeForViewer(nil) != nil")
 	}
 }
