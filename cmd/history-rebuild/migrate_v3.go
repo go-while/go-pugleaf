@@ -58,9 +58,10 @@ var v3V2Sidecars = []string{"-wal", "-shm", "-journal"}
 
 // v3Group is one newsgroup of the main DB and the path of its group DB file
 type v3Group struct {
-	ID   int64
-	Name string
-	Path string
+	ID       int64
+	Name     string
+	Path     string
+	Articles int64 // message_count of the main DB
 }
 
 type v3MigrateOptions struct {
@@ -194,7 +195,7 @@ func v3MigrateMain(ctx context.Context, dataDir, historyDir, tmpDir, memStr stri
 	if tmpDir != "" {
 		// SQLite's temp files (index sorts of the bulk build) go to -tmp, set before the first
 		// connection of this process
-		if err := v3CheckTmpDir(tmpDir, historyDir); err != nil {
+		if err := v3CheckTmpDir(tmpDir, dataDir, historyDir); err != nil {
 			log.Printf("%s %v", v3Log, err)
 			return 1
 		}
@@ -246,7 +247,7 @@ func v3LoadGroups(dataDir string) ([]v3Group, error) {
 	}
 	out := make([]v3Group, 0, len(groups))
 	for _, g := range groups {
-		out = append(out, v3Group{ID: g.ID, Name: g.Name, Path: groupDBFilePath(dataDir, g.Name)})
+		out = append(out, v3Group{ID: g.ID, Name: g.Name, Path: groupDBFilePath(dataDir, g.Name), Articles: g.MessageCount})
 	}
 	return out, nil
 }
@@ -290,7 +291,7 @@ func (m *v3Migration) run(ctx context.Context) error {
 	if o.TmpDir == "" {
 		return errors.New("-v3-migrate needs -tmp DIR (a scratch directory outside the history dataset)")
 	}
-	if err := v3CheckTmpDir(o.TmpDir, m.hd); err != nil {
+	if err := v3CheckTmpDir(o.TmpDir, o.DataDir, m.hd); err != nil {
 		return err
 	}
 	if o.MemBytes < v3RecSize {
@@ -835,31 +836,56 @@ func v3LogSourceDiff(old, cur string) {
 	}
 }
 
-// v3CheckTmpDir creates -tmp if needed and refuses one inside the history directory
-func v3CheckTmpDir(tmp, hd string) error {
+// v3CheckTmpDir creates -tmp if needed and refuses one that equals, contains or is inside the data
+// root, the history directory or the cfg and db directories: the jobs remove their work directory
+// in -tmp recursively, which must never reach the data. dataDir may be empty (tests without one).
+func v3CheckTmpDir(tmp, dataDir, hd string) error {
 	absT, err := filepath.Abs(tmp)
 	if err != nil {
 		return err
 	}
-	absH, err := filepath.Abs(hd)
-	if err != nil {
+	var protected []string // absolute paths, plus their resolved form where they exist
+	add := func(p string) error {
+		abs, err := filepath.Abs(p)
+		if err != nil {
+			return err
+		}
+		protected = append(protected, abs)
+		resolved, err := filepath.EvalSymlinks(abs)
+		switch {
+		case err == nil:
+			protected = append(protected, resolved)
+		case !errors.Is(err, os.ErrNotExist):
+			return err
+		}
+		return nil
+	}
+	if err := add(hd); err != nil {
 		return err
 	}
-	realH, err := filepath.EvalSymlinks(absH)
-	if err != nil {
-		return err
+	if _, err := filepath.EvalSymlinks(protected[0]); err != nil {
+		return err // the history directory must exist
 	}
-	inside := func(p string) bool {
-		for _, h := range []string{absH, realH} {
-			if p == h || strings.HasPrefix(p, h+string(filepath.Separator)) {
-				return true
+	if dataDir != "" {
+		for _, p := range []string{dataDir, filepath.Join(dataDir, "cfg"), filepath.Join(dataDir, "db")} {
+			if err := add(p); err != nil {
+				return err
 			}
 		}
-		return false
 	}
-	refuse := fmt.Errorf("-tmp %s is inside the history directory %s: use a scratch directory outside the history dataset", tmp, hd)
-	if inside(absT) {
-		return refuse
+	within := func(p, dir string) bool {
+		return p == dir || strings.HasPrefix(p, dir+string(filepath.Separator))
+	}
+	check := func(t string) error {
+		for _, d := range protected {
+			if within(t, d) || within(d, t) {
+				return fmt.Errorf("-tmp %s overlaps %s (the data root, history, cfg or db directory): use a scratch directory outside the data root and the history dataset", tmp, d)
+			}
+		}
+		return nil
+	}
+	if err := check(absT); err != nil {
+		return err
 	}
 	if err := os.MkdirAll(absT, 0700); err != nil {
 		return fmt.Errorf("-tmp: %w", err)
@@ -868,10 +894,7 @@ func v3CheckTmpDir(tmp, hd string) error {
 	if err != nil {
 		return err
 	}
-	if inside(realT) {
-		return refuse
-	}
-	return nil
+	return check(realT)
 }
 
 // checkSpace refuses when the history or -tmp filesystem lacks the space the remaining work needs
@@ -1248,8 +1271,9 @@ func v3HistoryRoot(hd string) (string, error) {
 
 // v3CheckWorkDir refuses a work directory that a job on another history directory made (its
 // owner file names that directory): it may hold the spill of that job's interrupted run, which
-// is neither read nor removed. A work directory without an owner file is a stale one of no
-// identifiable job and may be removed.
+// is neither read nor removed. A non-empty directory without an owner file was not made by this
+// tool (or by a version without owner files) and is refused too: the jobs remove their work
+// directory recursively. An empty one (a job stopped between mkdir and the owner file) may go.
 func v3CheckWorkDir(workDir, root string) error {
 	k, err := v3PathKind(workDir)
 	switch {
@@ -1263,7 +1287,14 @@ func v3CheckWorkDir(workDir, root string) error {
 	data, err := os.ReadFile(filepath.Join(workDir, v3WorkOwnerFile))
 	switch {
 	case errors.Is(err, os.ErrNotExist):
-		return nil
+		ents, rerr := os.ReadDir(workDir)
+		if rerr != nil {
+			return fmt.Errorf("work directory %s: %w", workDir, rerr)
+		}
+		if len(ents) == 0 {
+			return nil
+		}
+		return fmt.Errorf("%s exists without the owner file %s of history-rebuild: not removing it; give another -tmp, or remove the directory by hand when nothing in it is needed", workDir, v3WorkOwnerFile)
 	case err != nil:
 		return fmt.Errorf("work directory %s: %w", workDir, err)
 	}

@@ -62,6 +62,7 @@ type v3RebuildOptions struct {
 	TmpDir     string
 	MemBytes   int64
 	NewSalt    bool
+	Force      bool // -new-salt: build even when group DBs of groups with articles are missing
 	Verbose    bool
 	LoadGroups func() ([]v3Group, error)
 
@@ -125,14 +126,14 @@ func (s v3NoH2Sink) add(r v3Rec) error {
 }
 
 // v3RebuildMain runs -v3-rebuild for main() and returns the exit code
-func v3RebuildMain(ctx context.Context, dataDir, historyDir, tmpDir, memStr string, newSalt, verbose bool) int {
+func v3RebuildMain(ctx context.Context, dataDir, historyDir, tmpDir, memStr string, newSalt, force, verbose bool) int {
 	mem, err := v3ParseBytes(memStr)
 	if err != nil || mem < 1<<20 {
 		log.Printf("%s -mem %q: want a size of at least 1M (e.g. 512M, 1G)", v3Log, memStr)
 		return 1
 	}
 	if tmpDir != "" {
-		if err := v3CheckTmpDir(tmpDir, historyDir); err != nil {
+		if err := v3CheckTmpDir(tmpDir, dataDir, historyDir); err != nil {
 			log.Printf("%s %v", v3Log, err)
 			return 1
 		}
@@ -148,6 +149,7 @@ func v3RebuildMain(ctx context.Context, dataDir, historyDir, tmpDir, memStr stri
 		TmpDir:     tmpDir,
 		MemBytes:   mem,
 		NewSalt:    newSalt,
+		Force:      force,
 		Verbose:    verbose,
 		LoadGroups: func() ([]v3Group, error) { return v3LoadGroups(dataDir) },
 	}
@@ -199,7 +201,7 @@ func runV3Rebuild(ctx context.Context, o *v3RebuildOptions) (*v3RebuildStats, er
 	if o.TmpDir == "" {
 		return st, errors.New("-v3-rebuild needs -tmp DIR (a scratch directory outside the history dataset)")
 	}
-	if err := v3CheckTmpDir(o.TmpDir, hd); err != nil {
+	if err := v3CheckTmpDir(o.TmpDir, o.DataDir, hd); err != nil {
 		return st, err
 	}
 	if o.MemBytes < v3RecSize {
@@ -339,6 +341,9 @@ func (r *v3Rebuild) run(ctx context.Context) error {
 	}
 	text, hash, err := r.buildSources()
 	if err != nil {
+		return err
+	}
+	if err := r.checkGroupDBsPresent(); err != nil {
 		return err
 	}
 	r.mig.srcHash = hash
@@ -512,6 +517,32 @@ func (r *v3Rebuild) buildSources() (text, hash string, err error) {
 	text = b.String()
 	sum := sha256.Sum256([]byte(text))
 	return text, hex.EncodeToString(sum[:]), nil
+}
+
+// checkGroupDBsPresent: -new-salt builds the index from the group DBs alone and replaces the old
+// one, so a group DB missing for a group the main DB counts articles for (an unmounted dataset)
+// would lose all its locations. Refused unless -force (then logged).
+func (r *v3Rebuild) checkGroupDBsPresent() error {
+	if !r.o.NewSalt {
+		return nil // the index rows stay the first source: a missing group DB loses nothing
+	}
+	var missing []string
+	for i, g := range r.mig.groups {
+		if i < len(r.mig.groupFP) && r.mig.groupFP[i].missing && g.Articles > 0 {
+			missing = append(missing, g.Name)
+		}
+	}
+	if len(missing) == 0 {
+		return nil
+	}
+	shown := missing[:min(len(missing), 5)]
+	if r.o.Force {
+		log.Printf("%s WARNING: -force: %d groups with articles in the main DB have no group DB file (%s): their locations are not in the new index",
+			v3Log, len(missing), strings.Join(shown, ", "))
+		return nil
+	}
+	return fmt.Errorf("-new-salt: %d groups with articles in the main DB have no group DB file (%s): is the group DB dataset mounted? "+
+		"The new index is built from the group DBs alone and would lose their locations; -force builds it anyway", len(missing), strings.Join(shown, ", "))
 }
 
 // checkSpace refuses when the history or -tmp filesystem lacks the space the remaining work needs

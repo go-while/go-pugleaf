@@ -155,7 +155,7 @@ func runV3Trim(ctx context.Context, o *v3TrimOptions, db *database.Database, rm 
 	if o.TmpDir == "" {
 		return st, errors.New("-trim and -validate-only in v3 mode need -tmp DIR (a scratch directory outside the history dataset for the spill files)")
 	}
-	if err := v3CheckTmpDir(o.TmpDir, o.HistoryDir); err != nil {
+	if err := v3CheckTmpDir(o.TmpDir, o.DataDir, o.HistoryDir); err != nil {
 		return st, err
 	}
 	unlock, err := v3LockInit(filepath.Join(o.TmpDir, v3TrimWorkDir+".lock"))
@@ -182,7 +182,13 @@ func runV3Trim(ctx context.Context, o *v3TrimOptions, db *database.Database, rm 
 	if err := t.checkSpace(); err != nil {
 		return st, err
 	}
-	if err := os.RemoveAll(t.workDir); err != nil {
+	// the work directory is replaced only when it is one of this tool's (owner file) for this
+	// history directory, or empty: never an unidentified directory (v3CheckWorkDir)
+	root, err := v3HistoryRoot(o.HistoryDir)
+	if err != nil {
+		return st, err
+	}
+	if err := v3NewWorkDir(t.workDir, root); err != nil {
 		return st, err
 	}
 	t.runDir = filepath.Join(t.workDir, "runs")
@@ -346,7 +352,7 @@ var v3IsTmpfsFn = v3IsTmpfs
 // v3TrimTmpDir picks the spill directory: -tmp when given (refused when it is a tmpfs and the
 // estimate is above v3TrimRAMTmpMax), else a new private directory in $TMPDIR, only when the
 // estimate is at most v3TrimRAMTmpMax. cleanup removes a directory made here.
-func v3TrimTmpDir(tmpDir, hd string) (dir string, cleanup func(), err error) {
+func v3TrimTmpDir(tmpDir, dataDir, hd string) (dir string, cleanup func(), err error) {
 	_, _, need := v3TrimSpillEstimate(hd)
 	advice := "give -tmp DIR outside the history dataset (not a tmpfs)"
 	if tmpDir == "" {
@@ -365,7 +371,7 @@ func v3TrimTmpDir(tmpDir, hd string) (dir string, cleanup func(), err error) {
 			}
 		}, nil
 	}
-	if err := v3CheckTmpDir(tmpDir, hd); err != nil {
+	if err := v3CheckTmpDir(tmpDir, dataDir, hd); err != nil {
 		return "", nil, err
 	}
 	if need > v3TrimRAMTmpMax {
@@ -990,7 +996,7 @@ func v3TrimMain(dataDir, historyDir, tmpDir, memStr string, validate, verbose, f
 		log.Printf("%s %v", v3Log, err)
 		return 1
 	}
-	tmpDir, cleanup, err := v3TrimTmpDir(tmpDir, historyDir)
+	tmpDir, cleanup, err := v3TrimTmpDir(tmpDir, dataDir, historyDir)
 	if err != nil {
 		log.Printf("%s %v", v3Log, err)
 		return 1

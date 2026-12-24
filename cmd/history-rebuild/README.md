@@ -84,9 +84,12 @@ default 100000), `-batch-size N` (article_num range per query, default 10000), `
 `-history-page-size N` (v2 only: page size of v2 history files a rebuild creates and the target
 of `-convert-pagesize`, a power of two 4096-65536; a v3 index always has 16 KiB pages),
 `-tmp DIR` (scratch directory for spill files, outside the history dataset; created when
-missing, refused inside the history directory), `-mem SIZE` (sort memory budget, default `1G`;
-e.g. `512M`), `-history-init` (default mode only, see below), `-force` (`-trim` on a v3 index:
-remove the locations of group IDs missing from the main DB, see below).
+missing; refused when it equals, contains or lies inside the data root, the history, `cfg` or
+`db` directory; a work directory in it that holds files but no owner file of this tool is never
+removed: the run refuses), `-mem SIZE` (sort memory budget, default `1G`; e.g. `512M`),
+`-history-init` (default mode only, see below), `-force` (`-trim` on a v3 index: remove the
+locations of group IDs missing from the main DB; `-v3-rebuild -new-salt`: build even when group
+DBs are missing, see below).
 
 **Main DB:** every mode that reads the group catalog opens `<data>/cfg/pugleaf.sq3` the way the
 services do, so it applies the main DB's pending schema migrations: run the tool from the same
@@ -264,8 +267,11 @@ history-rebuild -data /path/to/data -v3-migrate -tmp /scratch/pugleaf-tmp [-mem 
 2. In the history directory remove the 16 placeholder directories `hashdb_X.sqlite3/`, `VERSION`
    and the `hist3_X.sqlite3*` files.
 3. Move `v2-pre-migration/hashdb_X.sqlite3*` back into the history directory.
-4. Run a v2 top-up (`history-rebuild -data ...` without a mode flag) so the locations written in
-   v3 mode come back from the group DBs. Rejects remembered during the v3 period are lost.
+4. Run a v2 top-up over every group with `-restart` (`history-rebuild -data ... -restart`, no mode
+   flag) so the locations written in v3 mode come back from the group DBs. `-restart` is required:
+   a `rebuild.progress` left by an interrupted v3 top-up would make the v2 run skip the groups up
+   to its name, whose v3-period articles are not in the restored v2 files. Rejects remembered
+   during the v3 period are lost.
 
 Delete `v2-pre-migration/` only after a verified v3 index (`-validate-only`) and a backup of the
 history directory with `VERSION`.
@@ -299,7 +305,9 @@ history-rebuild -data /path/to/data -v3-rebuild -tmp /scratch/pugleaf-tmp [-mem 
 - `-new-salt`: builds the index from the group DBs alone with a new random salt (a new salt needs
   the message-ids). **Remembered rejects and expired-not-trimmed "seen" entries are lost**, so
   peers can offer those message-ids again and they are accepted. This is the rotation path for
-  the salt. Back up the history directory first.
+  the salt. Back up the history directory first. The run refuses when a group the main DB counts
+  articles for has no group DB file (an unmounted group DB dataset would give an empty index);
+  `-force` builds anyway and logs the groups whose locations are lost.
 - Free space: the new files (about the size of the current ones) on the history filesystem
   while the old ones stay, plus the spill (about 32 bytes per location and group DB row) on
   `-tmp`.

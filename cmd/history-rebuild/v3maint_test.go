@@ -295,7 +295,7 @@ func TestV3TrimRefusals(t *testing.T) {
 	}
 	o = fx.opts(true)
 	o.TmpDir = filepath.Join(fx.hd, "scratch")
-	if _, err := runV3Trim(context.Background(), o, fx.db, nil); err == nil || !strings.Contains(err.Error(), "inside the history directory") {
+	if _, err := runV3Trim(context.Background(), o, fx.db, nil); err == nil || !strings.Contains(err.Error(), "overlaps") {
 		t.Fatalf("-tmp inside: %v", err)
 	}
 	o = fx.opts(false)
@@ -331,16 +331,16 @@ func TestV3TrimTmpDir(t *testing.T) {
 	hd := t.TempDir()
 
 	need = v3TrimRAMTmpMax + 1
-	if _, _, err := v3TrimTmpDir("", hd); err == nil || !strings.Contains(err.Error(), "give -tmp DIR outside the history dataset (not a tmpfs)") {
+	if _, _, err := v3TrimTmpDir("", "", hd); err == nil || !strings.Contains(err.Error(), "give -tmp DIR outside the history dataset (not a tmpfs)") {
 		t.Fatalf("over the limit without -tmp: %v", err)
 	}
 	given := filepath.Join(t.TempDir(), "scratch")
 	tmpfs = true
-	if _, _, err := v3TrimTmpDir(given, hd); err == nil || !strings.Contains(err.Error(), "is a tmpfs") {
+	if _, _, err := v3TrimTmpDir(given, "", hd); err == nil || !strings.Contains(err.Error(), "is a tmpfs") {
 		t.Fatalf("-tmp on a tmpfs over the limit: %v", err)
 	}
 	tmpfs = false
-	if dir, cleanup, err := v3TrimTmpDir(given, hd); err != nil || dir != given {
+	if dir, cleanup, err := v3TrimTmpDir(given, "", hd); err != nil || dir != given {
 		t.Fatalf("-tmp on disk: %q %v", dir, err)
 	} else {
 		cleanup()
@@ -348,12 +348,12 @@ func TestV3TrimTmpDir(t *testing.T) {
 
 	need = v3TrimRAMTmpMax
 	tmpfs = true
-	if dir, cleanup, err := v3TrimTmpDir(given, hd); err != nil || dir != given {
+	if dir, cleanup, err := v3TrimTmpDir(given, "", hd); err != nil || dir != given {
 		t.Fatalf("-tmp on a tmpfs within the limit: %q %v", dir, err)
 	} else {
 		cleanup()
 	}
-	dir, cleanup, err := v3TrimTmpDir("", hd)
+	dir, cleanup, err := v3TrimTmpDir("", "", hd)
 	if err != nil || !strings.HasPrefix(filepath.Base(dir), "history-rebuild-") {
 		t.Fatalf("within the limit without -tmp: %q %v", dir, err)
 	}

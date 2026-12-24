@@ -819,7 +819,7 @@ func TestV3MigrateRefusals(t *testing.T) {
 
 	o = fx.opts()
 	o.TmpDir = filepath.Join(fx.hd, "scratch")
-	refuse("-tmp in history", o, "inside the history directory")
+	refuse("-tmp in history", o, "overlaps")
 	noManifest("-tmp in history")
 	if _, err := os.Lstat(o.TmpDir); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("-tmp created inside the history directory (%v)", err)
