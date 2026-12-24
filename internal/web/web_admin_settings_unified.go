@@ -258,6 +258,24 @@ func (s *WebServer) adminUpdateSettings(c *Context) {
 			},
 			EmptyAllowed: false,
 		},
+		config.FORM_FIELD_INPATHS: {
+			FormField: config.FORM_FIELD_INPATHS,
+			ConfigKey: config.CFG_KEY_INPATHS,
+			Validator: func(value string) error {
+				if value != "true" && value != "false" {
+					return fmt.Errorf("Invalid inpaths setting: true (record) or false (off)")
+				}
+				return nil
+			},
+			Processor: nil, // Uses config key directly; nntp-server and nntp-fetcher read it at start
+			SuccessMsg: func(value string) string {
+				if value == "true" {
+					return "Inpaths recording on (restart nntp-server and nntp-fetcher to apply)"
+				}
+				return "Inpaths recording off (restart nntp-server and nntp-fetcher to apply; -inpaths still turns it on)"
+			},
+			EmptyAllowed: false,
+		},
 		config.FORM_FIELD_API_ENABLED: {
 			FormField:    config.FORM_FIELD_API_ENABLED,
 			ConfigKey:    config.CFG_KEY_API_ENABLED,

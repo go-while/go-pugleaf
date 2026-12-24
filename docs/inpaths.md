@@ -1,7 +1,9 @@
 # Inpaths statistics
 
-Enable `-inpaths` on `nntp-server`, `nntp-fetcher`, or both. The option
-defaults to off. The recorder counts relay identities and adjacent hops in
+Enable `-inpaths` on `nntp-server`, `nntp-fetcher`, or both, or turn on
+"Record inpaths (Path statistics)" in the web admin settings for both. Both
+default to off; either one turns recording on. The processes read the
+setting at start, so restart them after a change. The recorder counts relay identities and adjacent hops in
 the Path of newly committed articles. It counts a crosspost at its first
 committed group copy, skips local crosspost copies made by the fetcher, and
 omits the final Path element. Only stored articles count: a server with

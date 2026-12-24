@@ -438,7 +438,7 @@ reason of a reject can be looked up by message-id. Both files are appended to an
 logrotate moves them; they must be two different files. The logging is best effort: a failed write
 (missing directory, full disk) drops that batch of lines and logs a `[PEERSTATS]` error.
 
-`-inpaths` (nntp-server and nntp-fetcher, default off) counts the Path of the articles the process
+`-inpaths` (nntp-server and nntp-fetcher, default off; or the admin setting "Record inpaths", read at start) counts the Path of the articles the process
 stores, like INN's ninpaths, and writes daily dumps to `<data>/logs/path`; `sendinpaths -n`
 previews the top1000 report from them. See [docs/inpaths.md](docs/inpaths.md).
 

@@ -113,7 +113,7 @@ func showUsageExamples() {
 	fmt.Println("                         run ends; never because of the total over all groups; 0 = 3s, at most 4m [2m0s]")
 	fmt.Println("  -download-max-par N    groups downloaded in parallel [1]")
 	fmt.Println("  -history=false         do not use the message-id history index [true]")
-	fmt.Println("  -inpaths               collect committed Path statistics under <data>/logs/path [off]")
+	fmt.Println("  -inpaths               collect committed Path statistics under <data>/logs/path [off, or the admin setting]")
 	fmt.Println("  -reuse-crossposts=false  download crossposts again instead of copying them (needs -history) [true]")
 	fmt.Println("  -useshorthashlen N     history short hash length 2-7, fixed after the first run [7]")
 	fmt.Println("  -laxmid                accept message-ids without '@' (RFC 3977 syntax, INN's laxmid) [false]")
@@ -153,7 +153,7 @@ func main() {
 		updateListForce    = flag.Bool("fetch-newsgroups-force", false, "use with -fetch-newsgroups-from-remote to really add the new groups to the database (as inactive)")
 		dataDir            = flag.String("data", "./data", "Directory to store database files")
 		reuseCrossposts    = flag.Bool("reuse-crossposts", true, "copy crossposted articles already stored in another group (needs history) instead of downloading them again")
-		countPaths         = flag.Bool("inpaths", false, "collect committed Path statistics under <data>/logs/path")
+		countPaths         = flag.Bool("inpaths", false, "collect committed Path statistics under <data>/logs/path; also on when the admin setting \"Record inpaths\" is on")
 		// Download options with date filtering
 		downloadStartDate = flag.String("download-start-date", "", "Rescan from this date (YYYY-MM-DD), ignoring the stored progress")
 		resetProgress     = flag.Int64("reset-progress", 0, "Set the stored last article number of the primary provider (or -provider) to N for the -group selection (names, 'prefix.*' = the groups in the database with that prefix, empty/$all = every group in the database) and exit; 0 = off")
@@ -509,7 +509,7 @@ func main() {
 	log.Printf("[FETCHER]: Starting fetch for %d newsgroups", total)
 
 	var pathRecorder *inpaths.Recorder
-	if *countPaths {
+	if inpaths.Enabled(*countPaths, db.GetConfigValue) {
 		pathRecorder, err = inpaths.Open(*dataDir, "fetcher")
 		if err != nil {
 			fetcherShutdown(db)
