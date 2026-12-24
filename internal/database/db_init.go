@@ -63,6 +63,8 @@ type Database struct {
 	ConfigCache    *ConfigCache    // Configuration values cache with 5-minute refresh
 	Batch          *SQ3batch       // sqlite3 Batch operations
 
+	committedPathHook atomic.Pointer[func(path, crosspostID string)]
+
 	WG       *sync.WaitGroup
 	StopChan chan struct{} // Channel to signal shutdown
 

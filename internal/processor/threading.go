@@ -140,6 +140,7 @@ func (proc *Processor) processArticle(article *models.Article, legacyNewsgroup s
 	// Read once per article, at the first check that needs it (the header checks before it
 	// need no database): the same value bounds the accepted groups and sizes ProcessQueue.
 	var maxCross int
+	article.PathCrossposted = false
 
 	if bulkmode {
 		msgIdItem.Mux.Lock()
@@ -160,6 +161,7 @@ func (proc *Processor) processArticle(article *models.Article, legacyNewsgroup s
 		lines = checked.lines
 		maxCross = checked.maxCross
 		article.DateSent = checked.dateSent
+		article.PathCrossposted = checked.crossposted
 		newsgroups = append(newsgroups, legacyNewsgroup)
 
 	} else if !RunRSLIGHTImport {
