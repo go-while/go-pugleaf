@@ -25,7 +25,9 @@ var (
 	dayAfterMonthRe  = regexp.MustCompile(`(?i)\b(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\.?[-\s/.,]*(0?[1-9]|[12]\d|3[01])(?:\s?(?:st|nd|rd|th))?\b`)
 	ampmRe           = regexp.MustCompile(`(?i)\d\s*([ap])\.?m\b`)
 	numOffsetRe      = regexp.MustCompile(`(?:^|\s)([+-])(\d{2}):?(\d{2})\b`)
-	gmtOffsetRe      = regexp.MustCompile(`(?i)\b(?:GMT|UTC)\s*([+-])\s*(\d{1,2})(?::?(\d{2}))?\b`)
+	// a zone name followed by a numeric offset ("GMT+1", "BST-1", "23:23:00BST-1"): the
+	// offset wins, as in INN's lax parser; group 1 is the character before the name
+	zoneOffsetRe = regexp.MustCompile(`(?i)(^|[^A-Za-z])(?:` + zoneAbbrAlternation() + `)\s*([+-])\s*(\d{1,2})(?::?(\d{2}))?\b`)
 	// "91May07 11:07 pm": YYMonDD as written by some BBS gateways
 	yyMonDDRe = regexp.MustCompile(`^(\d{2})([A-Za-z]{3})(\d{2})\b`)
 	// an RFC 5322 §4.3 obs-year (two or three digits) in the year position: after the
@@ -573,7 +575,8 @@ func ParseNNTPDateStrict(dateStr string) (time.Time, bool) {
 			return t, true
 		}
 	}
-	// Remove trailing parenthesized timezone, e.g., " (NZDT)"
+	// Remove RFC 5322 comments, e.g. " (NZDT)" or "(via BST-1)"
+	dateStr = stripDateComments(dateStr)
 	dateStr = parenRe.ReplaceAllString(dateStr, "")
 	dateStr = strings.TrimSpace(dateStr)
 
@@ -612,6 +615,37 @@ func ParseNNTPDateStrict(dateStr string) (time.Time, bool) {
 		}
 	}
 	return t, ok
+}
+
+// stripDateComments replaces each RFC 5322 comment of a Date value, nested ones and
+// quoted-pairs included, with a space, so a zone written in a comment ("(via BST-1)") is
+// never read as the date's own. With unbalanced parentheses s is returned unchanged.
+func stripDateComments(s string) string {
+	if !strings.Contains(s, "(") {
+		return s
+	}
+	var b strings.Builder
+	depth := 0
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		switch {
+		case depth > 0 && c == '\\':
+			i++ // quoted-pair
+		case c == '(':
+			depth++
+		case c == ')' && depth > 0:
+			depth--
+			if depth == 0 {
+				b.WriteByte(' ')
+			}
+		case depth == 0:
+			b.WriteByte(c)
+		}
+	}
+	if depth != 0 {
+		return s
+	}
+	return b.String()
 }
 
 // zoneOffsets maps time zone abbreviations (and the spelled-out US names) to the numeric
@@ -668,17 +702,21 @@ func normalizeDateString(dateStr string) string {
 			break
 		}
 	}
-	if m := gmtOffsetRe.FindStringSubmatchIndex(dateStr); m != nil {
-		sign := dateStr[m[2]:m[3]]
-		h := dateStr[m[4]:m[5]]
+	if m := zoneOffsetRe.FindStringSubmatchIndex(dateStr); m != nil {
+		pre := dateStr[m[2]:m[3]]
+		if pre != "" && pre != " " {
+			pre += " " // "23:23:00BST-1" -> "23:23:00 -0100"
+		}
+		sign := dateStr[m[4]:m[5]]
+		h := dateStr[m[6]:m[7]]
 		if len(h) == 1 {
 			h = "0" + h
 		}
 		mm := "00"
-		if m[6] >= 0 {
-			mm = dateStr[m[6]:m[7]]
+		if m[8] >= 0 {
+			mm = dateStr[m[8]:m[9]]
 		}
-		dateStr = dateStr[:m[0]] + sign + h + mm + dateStr[m[1]:]
+		dateStr = dateStr[:m[0]] + pre + sign + h + mm + dateStr[m[1]:]
 	}
 	dateStr = zoneAbbrRe.ReplaceAllStringFunc(dateStr, func(abbr string) string {
 		return zoneOffsets[strings.ToUpper(abbr)]
