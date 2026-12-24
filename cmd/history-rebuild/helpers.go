@@ -154,9 +154,17 @@ type HistoryAnalysis struct {
 	MaxGroups       int
 }
 
-// analyzeHistoryDir scans all history database files read-only: rows per table / file and a histogram
+// analyzeHistoryDir scans all v2 history database files read-only: rows per table / file and a histogram
 // of the number of groups stored per message-id. Missing files are reported, not treated as errors.
 func analyzeHistoryDir(historyDir string) (*HistoryAnalysis, error) {
+	// a v3 directory holds no v2 files (their names are placeholder directories after a migration)
+	ver, err := v3ReadVersion(historyDir)
+	switch {
+	case err != nil:
+		return nil, fmt.Errorf("%s: VERSION unreadable, refusing the v2 analysis: %w", historyDir, err)
+	case ver != nil:
+		return nil, fmt.Errorf("%s holds a v3 index (VERSION): the v2 analysis does not apply", historyDir)
+	}
 	numDBs, tablesPerDB, _ := history.GetShardConfig(history.SHARD_16_256)
 	res := &HistoryAnalysis{
 		HistoryDir:      historyDir,

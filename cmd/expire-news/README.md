@@ -50,6 +50,7 @@ The `expire-news` tool manages article lifecycle in newsgroups by providing two 
 | `-force` | Required for actual deletions | false |
 | `-batch-size` | Articles to process per batch (1-10000) | 1000 |
 | `-trim-history` | Trim history locations at least 24 hours after article deletion | false |
+| `-history-init` | With `-trim-history`: allow creating a new empty v3 history index although group databases with articles exist (an empty history directory beside them is otherwise refused as a likely unmounted dataset). Use it for one run only, then remove it: kept in a cron line or unit file it disables that guard. Only for a deliberately empty history: convert an existing v2 index with `history-rebuild -v3-migrate`; without a v2 index, index the group databases with `history-rebuild -v3-migrate -v3-migrate-from-groupdbs` | false |
 | `-data` | Data directory | `./data` |
 | `-help` | Show usage examples and exit | false |
 
@@ -138,6 +139,9 @@ A later deletion without `-trim-history` cancels any older scheduled trim
 for that location. Run large trim backlogs off-peak. The command holds the
 group write transaction while each batch of history removals commits, so
 writers for that group may wait.
+
+The trim works the same on a v2 and a v3 history index (history-v3): it goes
+through the history API, which removes the group's location by message-id.
 
 ```bash
 ./expire-news -group '$all' -days 30 -force -trim-history

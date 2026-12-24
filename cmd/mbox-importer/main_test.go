@@ -124,12 +124,29 @@ func miNewProcessor(db *database.Database, hashLen int) (*processor.Processor, e
 }
 
 func miNewProcessorWithBatch(db *database.Database, hashLen, batchSize int) (*processor.Processor, error) {
+	return miNewProcessorMode(db, hashLen, batchSize, false)
+}
+
+// miNewProcessorMode is miNewProcessorWithBatch with the history format chosen: v2 (an empty
+// directory gets the v2 files) or v3 (an empty directory gets a new v3 index, as with
+// -history-init).
+func miNewProcessorMode(db *database.Database, hashLen, batchSize int, v3 bool) (*processor.Processor, error) {
 	cfg := history.DefaultConfig()
 	cfg.HistoryDir = filepath.Join(db.GetDataDir(), "history")
 	cfg.BatchSize = batchSize
 	cfg.BatchTimeout = 50 // ms
 	cfg.MaxConnections = 4
 	cfg.UseShortHashLen = hashLen
+	if v3 {
+		cfg.AllowInit = true
+	} else {
+		cfg.Format = history.HistoryFormatV2
+	}
+	return miNewProcessorCfg(db, cfg)
+}
+
+// miNewProcessorCfg builds the test processor around a history index opened with cfg.
+func miNewProcessorCfg(db *database.Database, cfg *history.HistoryConfig) (*processor.Processor, error) {
 	hist, err := history.NewHistory(cfg, db.WG)
 	if err != nil {
 		return nil, err
@@ -244,6 +261,10 @@ func miWithHistory(t *testing.T, dir string, fn func(*history.History)) {
 	cfg.HistoryDir = filepath.Join(dir, "history")
 	cfg.BatchTimeout = 50
 	cfg.UseShortHashLen = 7 // the value the runs lock (-useshorthashlen default)
+	// it reopens the index a run created (v2 or v3), never creates one
+	if !miExists(filepath.Join(cfg.HistoryDir, history.V3VersionFile)) && !miExists(filepath.Join(cfg.HistoryDir, history.V2FileName(0))) {
+		t.Fatalf("no history index in %s", cfg.HistoryDir)
+	}
 	h, err := history.NewHistory(cfg, nil)
 	if err != nil {
 		t.Fatalf("NewHistory: %v", err)
