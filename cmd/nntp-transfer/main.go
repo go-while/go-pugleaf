@@ -2243,44 +2243,7 @@ forever:
 						if len(rs.jobs) > 0 {
 							log.Printf("transfer worker (%d) try requeue %d jobs", workerID, len(rs.jobs))
 							for _, job := range rs.jobs {
-								if job != nil {
-									// copy articles pointer
-									job.Mux.Lock()
-									if len(job.MessageIDs) == 0 {
-										log.Printf("ERROR in transfer worker (%d) job #%d has no articles, skipping requeue", workerID, job.JobID)
-										job.Mux.Unlock()
-										continue
-									}
-									rqj := &nntp.CHTTJob{
-										JobID:       job.JobID,
-										Newsgroup:   job.Newsgroup,
-										MessageIDs:  job.MessageIDs,
-										OffsetQ:     job.OffsetQ,
-										NGTProgress: job.NGTProgress,
-									}
-									job.Mux.Unlock()
-
-									jobRequeueMutex.Lock()
-									jobRequeue[rqj.Newsgroup] = append(jobRequeue[rqj.Newsgroup], rqj)
-									jobRequeueMutex.Unlock()
-									log.Printf("transfer worker (%d) did requeue job #%d with %d articles for newsgroup '%s'", workerID, rqj.JobID, len(rqj.MessageIDs), *rqj.Newsgroup)
-									// unlink pointers
-									job.Mux.Lock()
-									select {
-									case job.ResponseChan <- nil:
-									default:
-									}
-									if job.TTMode != nil {
-										job.TTMode.Newsgroup = nil
-									}
-									job.Newsgroup = nil
-									job.TTMode = nil
-									job.MessageIDs = nil
-									job.WantedIDs = nil
-									job.OffsetQ = nil
-									job.NGTProgress = nil
-									job.Mux.Unlock()
-								}
+								requeueJob(workerID, job)
 							}
 							log.Printf("transfer worker (%d) did requeue %d jobs", workerID, len(rs.jobs))
 						}
@@ -2332,6 +2295,50 @@ forever:
 	} // end forever
 	log.Printf("BootConnWorkers: quit")
 } // end func BootConnWorkers
+
+// requeueJob puts a copy of job, which the exited transfer worker workerID did not send,
+// into jobRequeue for its newsgroup (processRequeuedJobs sends it again) and unlinks job.
+func requeueJob(workerID int, job *nntp.CHTTJob) {
+	if job == nil {
+		return
+	}
+	// copy articles pointer
+	job.Mux.Lock()
+	if len(job.MessageIDs) == 0 {
+		log.Printf("ERROR in transfer worker (%d) job #%d has no articles, skipping requeue", workerID, job.JobID)
+		job.Mux.Unlock()
+		return
+	}
+	rqj := &nntp.CHTTJob{
+		JobID:       job.JobID,
+		Newsgroup:   job.Newsgroup,
+		MessageIDs:  job.MessageIDs,
+		OffsetQ:     job.OffsetQ,
+		NGTProgress: job.NGTProgress,
+	}
+	job.Mux.Unlock()
+
+	jobRequeueMutex.Lock()
+	jobRequeue[rqj.Newsgroup] = append(jobRequeue[rqj.Newsgroup], rqj)
+	jobRequeueMutex.Unlock()
+	log.Printf("transfer worker (%d) did requeue job #%d with %d articles for newsgroup '%s'", workerID, rqj.JobID, len(rqj.MessageIDs), *rqj.Newsgroup)
+	// unlink pointers
+	job.Mux.Lock()
+	select {
+	case job.ResponseChan <- nil:
+	default:
+	}
+	if job.TTMode != nil {
+		job.TTMode.Newsgroup = nil
+	}
+	job.Newsgroup = nil
+	job.TTMode = nil
+	job.MessageIDs = nil
+	job.WantedIDs = nil
+	job.OffsetQ = nil
+	job.NGTProgress = nil
+	job.Mux.Unlock()
+}
 
 var DefaultCheckTicker = 5 * time.Second
 
