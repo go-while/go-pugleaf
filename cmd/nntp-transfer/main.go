@@ -1167,6 +1167,7 @@ func runTransfer(db *database.Database, newsgroups []*models.Newsgroup, batchChe
 	maxThreadsChan := make(chan struct{}, maxThreads)
 	var wg sync.WaitGroup
 	var noWorkers atomic.Bool
+	var failedGroups atomic.Int64 // groups whose transfer returned an error: the run fails
 	log.Printf("Todo: %d newsgroups", len(newsgroups))
 	// Process each newsgroup
 	for _, ng := range newsgroups {
@@ -1202,6 +1203,7 @@ func runTransfer(db *database.Database, newsgroups []*models.Newsgroup, batchChe
 			nntp.ResultsMutex.Lock()
 			NewsgroupsToProcess--
 			if err != nil {
+				failedGroups.Add(1)
 				log.Printf("Error transferring newsgroup %s: %v", ng.Name, err)
 			} else {
 				log.Printf("Newsgroup: '%s' | completed transferNewsgroup() remaining newsgroups: %d", ng.Name, NewsgroupsToProcess)
@@ -1228,6 +1230,9 @@ func runTransfer(db *database.Database, newsgroups []*models.Newsgroup, batchChe
 	log.Printf("Debug: StructChansCap1: %d/%d", len(common.StructChansCap1), cap(common.StructChansCap1))
 	if noWorkers.Load() {
 		return fmt.Errorf("batches not sent: %w", errNoWorkers)
+	}
+	if n := failedGroups.Load(); n > 0 {
+		return fmt.Errorf("%d newsgroups not transferred completely (errors logged above)", n)
 	}
 	return nil
 }
