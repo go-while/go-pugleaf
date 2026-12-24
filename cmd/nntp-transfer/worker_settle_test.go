@@ -365,3 +365,34 @@ func TestTakeThisReplyQueueFullEndsOnLostConnection(t *testing.T) {
 		t.Fatal("SendTakeThisArticleStreaming still blocks on the full reply queue after the connection ended")
 	}
 }
+
+// TestCHTTWorkerTakeThis400FailsJob (review r2 finding 4): the peer answers the job's only
+// TAKETHIS with 400. The article was not taken: the job is answered with an error, so its
+// newsgroup fails and the run exits 1 (it was answered as done, and the run exited 0).
+func TestCHTTWorkerTakeThis400FailsJob(t *testing.T) {
+	txIHaveMode(t, "never")
+	txIHaveQueues(t, 1)
+	db := txIHaveOpenDB(t)
+	group := "tx.chtt.tt400"
+	t.Cleanup(func() { txSettleForget(group) })
+	ids := txIHaveSeed(t, db, group, 1)
+	s := txIHavePeer(t, &fakeserver.PeerOptions{
+		BeforeReply: func(c *fakeserver.Conn, cmd, line, status string) {
+			if cmd == "TAKETHIS" {
+				// this reply comes first; the peer's own one is never read
+				_, _ = c.Raw().Write([]byte("400 Service temporarily unavailable\r\n"))
+			}
+		},
+	})
+	rs := txSettleRS()
+	go CHTTWorker(db, 0, txSettleConn(t, txIHavePool(t, s), s), rs)
+	progress, offsetQ := txIHaveProgress(&group)
+	job := txIHaveJob(&group, ids, progress, offsetQ)
+	job.TTMode = &nntp.TakeThisMode{Newsgroup: &group, CheckMode: true}
+
+	resp := txIHaveSendJob(t, job)
+	if resp == nil || resp.Err == nil {
+		t.Fatalf("job answered with %+v, want an error", resp)
+	}
+	txSettleExit(t, rs)
+}

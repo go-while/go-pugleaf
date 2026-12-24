@@ -2938,6 +2938,8 @@ func CHTTWorker(db *database.Database, workerID int, conn *nntp.BackendConn, rs 
 				case 400, 480, 500, 501, 502, 503, 504:
 					log.Printf("ERROR Newsgroup: '%s' | Failed to transfer article '%s': response=%d", *rr.Job.Newsgroup, *rr.MsgID, respData.Code)
 					rr.Job.NGTProgress.Increment(nntp.IncrFLAG_TX_ERRORS, 1)
+					// before the wait is released: the job and its newsgroup fail (exit 1)
+					rr.Job.Response(true, fmt.Errorf("TAKETHIS '%s': the peer answered %d", *rr.MsgID, respData.Code))
 					rr.Job.PendingResponses.Done() // Mark response handled (error case)
 					rr.ClearReadRequest(respData)
 					return
