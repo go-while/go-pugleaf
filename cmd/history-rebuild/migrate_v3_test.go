@@ -370,7 +370,7 @@ func v3CheckLayout(t *testing.T, fx *v3Fixture, withV2 bool) {
 	if err != nil || fi.Mode().Perm() != 0600 {
 		t.Fatalf("VERSION: %v mode %v", err, fi)
 	}
-	gone := []string{history.V3ManifestFile, history.V3SourcesFile}
+	gone := []string{history.V3ManifestFile, history.V3SourcesFile, rebuildProgressFileName}
 	for f := 0; f < 16; f++ {
 		gone = append(gone, history.V3DoneFileName(f), history.V3NewFileName(f))
 		if k, _ := v3PathKind(filepath.Join(fx.hd, history.V3FileName(f))); k != 1 {
@@ -607,6 +607,10 @@ func TestV3MigrateFixture(t *testing.T) {
 			o.FromGroupDBs = tc.noV2
 			if tc.mem > 0 {
 				o.MemBytes = tc.mem
+			}
+			// an interrupted v2 rebuild's progress must not make the first v3 top-up skip groups
+			if err := writeRebuildProgress(fx.hd, "v3mig.g05"); err != nil {
+				t.Fatal(err)
 			}
 			st := v3Run(t, o)
 			v3CheckAnswers(t, fx)

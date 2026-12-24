@@ -681,3 +681,28 @@ func TestV3ModeDetection(t *testing.T) {
 		}
 	}
 }
+
+// TestV3ReadFilesHideSalt: a VERSION or MANIFEST with the salt under a misspelled key is refused
+// without the salt in the error (the readers go through history.V3SafeErr)
+func TestV3ReadFilesHideSalt(t *testing.T) {
+	const salt = "00112233445566778899aabbccddeeff"
+	hd := t.TempDir()
+	version := history.V3VersionLine + "\nformat 1\nfiles 16\nsalz " + salt + "\ncreated 2026-12-24T00:00:00Z\n"
+	manifest := "pugleaf-history v3 manifest\nkind migrate\nrun-id x\nsalz " + salt + "\ncreated 2026-12-24T00:00:00Z\n"
+	if err := os.WriteFile(filepath.Join(hd, history.V3VersionFile), []byte(version), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(hd, history.V3ManifestFile), []byte(manifest), 0600); err != nil {
+		t.Fatal(err)
+	}
+	_, verr := v3ReadVersion(hd)
+	_, merr := v3ReadManifest(hd)
+	for name, err := range map[string]error{"VERSION": verr, "MANIFEST": merr} {
+		if err == nil {
+			t.Fatalf("%s with a misspelled salt key accepted", name)
+		}
+		if strings.Contains(strings.ToLower(err.Error()), salt[:16]) {
+			t.Errorf("%s error shows the salt: %v", name, err)
+		}
+	}
+}

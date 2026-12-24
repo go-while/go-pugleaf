@@ -449,7 +449,7 @@ func (m *v3Migration) scanState() error {
 	case err == nil:
 		man, err := history.V3ParseManifest(string(data))
 		if err != nil {
-			return fmt.Errorf("MANIFEST: %w", err)
+			return history.V3SafeErr("MANIFEST", err)
 		}
 		if man.Kind != history.V3ManifestMigrate {
 			return fmt.Errorf("MANIFEST kind=%s: an unfinished %s, not a migration: finish it first", man.Kind, man.Kind)
@@ -1356,6 +1356,11 @@ func (m *v3Migration) pass3() error {
 	if m.o.crashAt == "pass3-renamed" {
 		return errV3SimulatedCrash
 	}
+	// a v2 rebuild.progress would make the first v3 top-up skip groups up to its name; the
+	// migration merged every group DB row, so the top-up starts with the first group
+	if err := removeRebuildProgress(hd); err != nil {
+		return err
+	}
 	v := history.V3Version{Format: history.V3FormatVersion, Files: history.V3NumFiles, Salt: m.salt, Created: m.o.now()}
 	if err := v3WriteFileAtomic(hd, history.V3VersionFile, history.V3FormatVersionFile(v), 0600); err != nil {
 		return fmt.Errorf("write VERSION: %w", err)
@@ -1445,7 +1450,7 @@ func v3FinishAfterVersion(o *v3MigrateOptions) error {
 		return fmt.Errorf("read VERSION: %w", err)
 	}
 	if _, err := history.V3ParseVersionFile(string(data)); err != nil {
-		return err
+		return history.V3SafeErr("VERSION", err)
 	}
 	// a MANIFEST next to VERSION may belong to another job (kind=rebuild): touch nothing then
 	mdata, err := os.ReadFile(filepath.Join(hd, history.V3ManifestFile))
@@ -1453,7 +1458,7 @@ func v3FinishAfterVersion(o *v3MigrateOptions) error {
 	case err == nil:
 		man, perr := history.V3ParseManifest(string(mdata))
 		if perr != nil {
-			return fmt.Errorf("VERSION present and MANIFEST unreadable (%v): not touching anything", perr)
+			return fmt.Errorf("VERSION present and MANIFEST unreadable (%v): not touching anything", history.V3SafeErr("MANIFEST", perr))
 		}
 		switch man.Kind {
 		case history.V3ManifestMigrate:
@@ -1558,9 +1563,9 @@ func v3WriteFileAtomic(dir, name, content string, perm os.FileMode) error {
 	if err != nil {
 		return err
 	}
-	_, err = f.WriteString(content)
+	err = f.Chmod(perm) // before the write: an old temp file keeps its mode through O_TRUNC
 	if err == nil {
-		err = f.Chmod(perm)
+		_, err = f.WriteString(content)
 	}
 	if err == nil {
 		err = f.Sync()

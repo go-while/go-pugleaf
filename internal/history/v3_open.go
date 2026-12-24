@@ -498,6 +498,10 @@ func v3SafeErr(path string, err error) error {
 	return fmt.Errorf("%s: %w: %s", path, ErrV3Version, safe)
 }
 
+// V3SafeErr is v3SafeErr for tools that parse VERSION or MANIFEST themselves
+// (cmd/history-rebuild): path is prefixed, the salt never appears in the result.
+func V3SafeErr(path string, err error) error { return v3SafeErr(path, err) }
+
 // v3QuotedKeyOnly replaces a quoted VERSION/MANIFEST line or value by its key alone (known
 // keys only) or "<redacted>"; the fixed first lines of both files stay as they are.
 func v3QuotedKeyOnly(q string) string {

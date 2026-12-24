@@ -51,7 +51,7 @@ func v3ReadVersion(hd string) (*history.V3Version, error) {
 	}
 	v, err := history.V3ParseVersionFile(string(data))
 	if err != nil {
-		return nil, fmt.Errorf("%s: %w", path, err)
+		return nil, history.V3SafeErr(path, err)
 	}
 	return &v, nil
 }
@@ -68,7 +68,7 @@ func v3ReadManifest(hd string) (*history.V3Manifest, error) {
 	}
 	m, err := history.V3ParseManifest(string(data))
 	if err != nil {
-		return nil, fmt.Errorf("%s: %w", path, err)
+		return nil, history.V3SafeErr(path, err)
 	}
 	return &m, nil
 }
