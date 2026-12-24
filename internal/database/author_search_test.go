@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"sort"
+	"strings"
 	"testing"
 	"time"
 
@@ -420,4 +421,112 @@ func TestNewGroupDBGetsAuthorKey(t *testing.T) {
 	}
 	defer os.Remove(path)
 	check(true)
+}
+
+// authorSearchGroup creates a group with author_key whose articles of poster@example.org carry
+// the given date_sent values (stored as given), hidden every 7th, spam one, plus articles of
+// another author, and returns it with its group database (returned at cleanup).
+func authorSearchGroup(t *testing.T, dates []any) (string, *GroupDB) {
+	t.Helper()
+	db := w0DB(t)
+	var arts []authorArt
+	for i := range dates {
+		arts = append(arts, authorArt{mid: fmt.Sprintf("<p%02d@x>", i), from: "Poster <poster@example.org>", hide: i%7 == 3})
+	}
+	for i := range 5 {
+		arts = append(arts, authorArt{mid: fmt.Sprintf("<o%02d@x>", i), from: "other@example.org", min: i})
+	}
+	group := authorGroup(t, arts)
+	gdb, err := db.GetGroupDB(group)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(gdb.Return)
+	if err := AddAuthorKey(context.Background(), gdb.DB); err != nil {
+		t.Fatal(err)
+	}
+	for i, d := range dates {
+		if _, err := RetryableExec(gdb.DB, `UPDATE articles SET date_sent = ? WHERE message_id = ?`, d, fmt.Sprintf("<p%02d@x>", i)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := RetryableExec(gdb.DB, `UPDATE articles SET spam = 1 WHERE message_id = '<p05@x>'`); err != nil {
+		t.Fatal(err)
+	}
+	return group, gdb
+}
+
+// TestSearchAuthorQueryPlans: without ANALYZE stats the From search reads the author index, never
+// idx_articles_spam_hide (a scan of the whole table); the floor query takes its order from the
+// index (no temp B-tree), and the page query sorts only an index range.
+func TestSearchAuthorQueryPlans(t *testing.T) {
+	_, gdb := authorSearchGroup(t, []any{"2001-05-06 07:00:00", "2001-05-06 08:00:00+02:00"})
+	floor := w2DBPerfPlan(t, gdb.DB, query_searchAuthorFloor, "poster@example.org", 50)
+	if !strings.Contains(floor, "USING INDEX idx_articles_author (author_key=?)") || strings.Contains(floor, "TEMP B-TREE") {
+		t.Errorf("floor query plan %q: want idx_articles_author (author_key=?) and no temp B-tree", floor)
+	}
+	since := w2DBPerfPlan(t, gdb.DB, query_searchAuthorSince, "poster@example.org", "2001-05-03", 51)
+	if !strings.Contains(since, "USING INDEX idx_articles_author (author_key=? AND date_sent>?)") {
+		t.Errorf("page query plan %q: want the range idx_articles_author (author_key=? AND date_sent>?)", since)
+	}
+	all := w2DBPerfPlan(t, gdb.DB, query_searchAuthor, "poster@example.org", 51)
+	if !strings.Contains(all, "USING INDEX idx_articles_author (author_key=?)") {
+		t.Errorf("short author query plan %q: want idx_articles_author (author_key=?)", all)
+	}
+}
+
+// TestSearchAuthorMixedDateFormats: dates stored with offsets up to 14 hours (stored order is not
+// date order), equal instants in both formats, hidden, spam and undated articles: every limit
+// gives the first articles of the full sort by normalized date, then message_id.
+func TestSearchAuthorMixedDateFormats(t *testing.T) {
+	var dates []any
+	for i := range 60 {
+		at := authorBase.Add(time.Duration(i/2) * 7 * time.Hour) // pairs share an instant
+		switch i % 4 {
+		case 0:
+			dates = append(dates, at.Format("2006-01-02 15:04:05"))
+		case 1:
+			dates = append(dates, at.In(time.FixedZone("", 14*3600)).Format("2006-01-02 15:04:05-07:00"))
+		case 2:
+			dates = append(dates, at.In(time.FixedZone("", -14*3600-59*60)).Format("2006-01-02 15:04:05-07:00"))
+		case 3:
+			dates = append(dates, at.Format("2006-01-02 15:04:05.000")+"+00:00")
+		}
+	}
+	dates[10], dates[20], dates[30] = nil, "garbage", "2001-05-06 25:00:00"
+	group, gdb := authorSearchGroup(t, dates)
+
+	rows, err := gdb.DB.Query(`SELECT message_id FROM articles WHERE author_key = 'poster@example.org' AND hide = 0 AND spam = 0
+		ORDER BY COALESCE(datetime(date_sent), '') DESC, message_id`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var want []string
+	for rows.Next() {
+		var mid string
+		if err := rows.Scan(&mid); err != nil {
+			t.Fatal(err)
+		}
+		want = append(want, mid)
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
+	}
+	rows.Close()
+	if len(want) != 60-9-1 {
+		t.Fatalf("%d visible articles, want 50", len(want))
+	}
+	for limit := 1; limit <= len(want)+2; limit++ {
+		hits, err := w0DB(t).SearchAuthorInGroup(group, "poster@example.org", limit)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var got []string
+		for _, h := range hits {
+			got = append(got, h.MessageID)
+		}
+		if exp := want[:min(limit, len(want))]; !reflect.DeepEqual(got, exp) {
+			t.Fatalf("limit %d:\n got %v\nwant %v", limit, got, exp)
+		}
+	}
 }

@@ -34,7 +34,8 @@ type execer interface {
 const query_hasAuthorKey = `SELECT COUNT(*) FROM pragma_table_xinfo('articles') WHERE name = 'author_key'`
 
 // query_addAuthorKey adds the column; query_addAuthorKeyIndex builds the index (date_sent second,
-// so a search lists an address newest first from the index alone).
+// so a search reads an address in stored date order from the index and sorts only the newest
+// days of it, see query_searchAuthorFloor).
 const query_addAuthorKey = `ALTER TABLE articles ADD COLUMN author_key TEXT GENERATED ALWAYS AS (` + common.AuthorKeySQL + `) VIRTUAL`
 const query_addAuthorKeyIndex = `CREATE INDEX IF NOT EXISTS idx_articles_author ON articles(author_key, date_sent)`
 
@@ -625,19 +626,49 @@ type AuthorHit struct {
 // query_searchAuthor lists the visible articles of an author key, newest first, from the
 // author index. The order key is the date normalized by SQLite (stored dates come with and
 // without an offset), then message_id: the web merges the groups by the same DateKey and
-// message_id.
+// message_id. The unary + on hide and spam keeps SQLite (no ANALYZE stats) from scanning the
+// whole table by idx_articles_spam_hide instead of the author index.
 const query_searchAuthor = `SELECT message_id, COALESCE(subject, ''), COALESCE(datetime(date_sent), '') AS dkey FROM articles
-	WHERE author_key = ? AND hide = 0 AND spam = 0 ORDER BY dkey DESC, message_id LIMIT ?`
+	WHERE author_key = ? AND +hide = 0 AND +spam = 0 ORDER BY dkey DESC, message_id LIMIT ?`
+
+// query_searchAuthorSince is query_searchAuthor for the articles stored at or after a day
+// (date_sent >= 'YYYY-MM-DD'): a range of the author index, so only that range is sorted.
+const query_searchAuthorSince = `SELECT message_id, COALESCE(subject, ''), COALESCE(datetime(date_sent), '') AS dkey FROM articles
+	WHERE author_key = ? AND date_sent >= ? AND +hide = 0 AND +spam = 0 ORDER BY dkey DESC, message_id LIMIT ?`
+
+// query_searchAuthorFloor returns the day 3 days before the stored day of the limit-th visible
+// dated article of an author key in stored order (the author index order, read backwards, no
+// sort). The stored date is "YYYY-MM-DD HH:MM:SS" with or without an offset, and the offset
+// moves the normalized date by under 15 hours: these limit articles all have a normalized date
+// above the floor day + 2 days, so every article of the first limit by normalized date is
+// stored on or after the floor day.
+const query_searchAuthorFloor = `SELECT date(substr(date_sent, 1, 10), '-3 days') FROM articles
+	WHERE author_key = ? AND datetime(date_sent) IS NOT NULL AND +hide = 0 AND +spam = 0
+	ORDER BY date_sent DESC LIMIT 1 OFFSET ?`
 
 // SearchAuthorInGroup returns up to limit visible articles of group (an existing newsgroup)
 // whose From address has key, newest first. A group database without author_key fails.
+// An author with at least limit dated articles gets only the index range from the floor day of
+// query_searchAuthorFloor sorted, not all of his articles.
 func (db *Database) SearchAuthorInGroup(group, key string, limit int) ([]AuthorHit, error) {
 	gdb, err := db.GetGroupDB(group)
 	if err != nil {
 		return nil, err
 	}
 	defer gdb.Return()
-	rows, err := RetryableQuery(gdb.DB, query_searchAuthor, key, limit)
+	var floor sql.NullString
+	if limit > 0 {
+		err := RetryableQueryRowScan(gdb.DB, query_searchAuthorFloor, []any{key, limit - 1}, &floor)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return nil, err
+		}
+	}
+	var rows *sql.Rows
+	if floor.Valid {
+		rows, err = RetryableQuery(gdb.DB, query_searchAuthorSince, key, floor.String, limit)
+	} else {
+		rows, err = RetryableQuery(gdb.DB, query_searchAuthor, key, limit)
+	}
 	if err != nil {
 		return nil, err
 	}
