@@ -11,7 +11,7 @@ live INN; the judges open the go-pugleaf databases read-only.
 | `cfjudge/` | Go CLI around go-cleanfeed-ng: judge (or `-export` for Perl) the articles of a data root by group + date range, or by message-id (`-lookup`) |
 | `cfperl-judge.pl` | loads cleanfeed-ng's `filter_innd.pl` like innd and calls `filter_art` per article of an `-export` stream |
 | `cfreport.py` | `perl-log` (INN news + news.notice -> Perl decisions), `lookup-list`, `report` (per-rule counts, disagreement lists with message-ids, daily series) |
-| `setup-arc1-ca.sh` | `check` / `apply` / `undo` of the capture peer on the go-pugleaf side |
+| `setup-arc1-ca.sh` | `check` / `apply` / `undo` of the capture peer on the go-pugleaf side (apply refuses address overlaps and foreign rows; undo removes only its own row) |
 | `selftest/` | `ct100-selftest.sh`: the whole chain on a test host with scratch data |
 
 ## Build cfjudge (test or judge host only, never nuc)
@@ -48,6 +48,11 @@ is updated.
     # 5. report
     python3 -I cfreport.py report --perl perl.tsv --go go-range.tsv go-lookup.tsv go-sent.tsv \
         --capture-log capture-artlog --codes cleanfeed-ng/docs/REASON-CODES.md --out report-2026-12-25
+
+Memory: cfjudge streams the articles (one in memory at a time) and keeps one md5 key per judged
+message-id for the crosspost dedup, about 50 bytes each (1 M articles ~ 50 MB per run).
+cfperl-judge.pl wants a new or empty scratch dir (not a link) and runs the filter with the
+caller's permissions: run it as an unprivileged user.
 
 Cross-check of the reconstruction (Perl over the captured articles must repeat web-can1's verdicts,
 apart from state-dependent rules):

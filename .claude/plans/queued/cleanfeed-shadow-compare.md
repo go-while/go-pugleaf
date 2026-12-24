@@ -132,18 +132,22 @@ INN feeds only articles it accepted: articles Perl refuses on web-can1 never rea
   `report` (agreement categories, Perl rule -> Go outcome table, Go codes, audits, rules that never fired from
   REASON-CODES.md, daily series; lists perl_only, go_only, code_diff, audit_diff, perl_reject_not_judged,
   not_captured with message-ids).
-- `setup-arc1-ca.sh` (`check` read-only, `apply`, `undo`, each change after a main-DB backup) and `selftest/`
+- `setup-arc1-ca.sh` (`check` without DB writes, `apply`, `undo`, each change after a main-DB backup; apply refuses
+  bad numbers, a foreign row of the same name and any address overlap with an existing peer; undo deletes only the
+  row with its marker and exactly the applied values) and `selftest/`
   (`ct100-selftest.sh` plays feeder, capture node and judges with scratch data on a test host).
 
 ## Setup for the lead (arc1-ca and web-can1 changes are per event: the user decides)
 1. arc1-ca, read-only first: `DATA=<nntp-server -data root> ACTIVE=<copy of web-can1's active> PEER_TOKEN=<web-can1
-   pathhost> bash setup-arc1-ca.sh check`. It shows the nntp-server flags (`-nntphostname` = the capture's Path
+   pathhost> PEER_HOSTS=<web-can1 IPs> [MISSING_OUT=<file>] bash setup-arc1-ca.sh check`. It shows the nntp-server flags (`-nntphostname` = the capture's Path
    identity for `cfjudge -self`, plus PathCluster), MaxCrossPosts, the peer date limits, size settings, existing peers
    (a warning when peers with an outgoing feed exist: `-feed` would pass web-can1's articles on to them) and web-can1's
    groups that arc1-ca does not carry (articles only in those are refused at capture with "no valid newsgroup").
 2. Peer row (after the user's OK): `DATA=... PEER_TOKEN=<web-can1 pathhost> PEER_HOSTS=<web-can1 IPv4,IPv6> bash
    setup-arc1-ca.sh apply`: name web-can1-cfcompare, in_patterns `*`, in_max_size 1048576, header_check relay,
-   max_conns_in 4, no outgoing feed; backup first; live within 30 s, no restart. The path_token must be exactly
+   max_conns_in 4, no outgoing feed; backup first; live within 30 s, no restart. Refused when PEER_HOSTS overlaps
+   an existing peer's hosts (the first matching passwordless peer by name decides groups and limits). `undo` takes
+   the same environment and removes only that row; connections already open keep the peer until they close. The path_token must be exactly
    web-can1's pathhost, else go-pugleaf writes `<token>.MISMATCH` into the Path (cfjudge strips that too).
    Intake limits that stay: MaxCrossPosts 9 (web-can1 refuses more than 8 groups anyway), PeerArticleMaxAgeHours
    240 / FutureHours 24, control messages refused at intake (excluded in the feed below).

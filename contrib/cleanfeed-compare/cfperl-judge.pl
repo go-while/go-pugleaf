@@ -8,7 +8,9 @@
 # <config dir> is the CLEANFEED_CONFIG_DIR innd uses (cleanfeed.local, bad_* lists); it is
 # only read: the harness copies its files into <scratch dir>/etc and appends a block to the
 # copy of cleanfeed.local that points every output of cleanfeed (statistics, metrics,
-# saveart, EMP dumps, log directory) into <scratch dir>. [active] is the INN active file
+# saveart, EMP dumps, log directory) into <scratch dir>/out. <scratch dir> must not exist or
+# be an empty directory, not a link. The filter and its config run with the caller's
+# permissions: run the harness as an unprivileged user. [active] is the INN active file
 # INN::newsgroup answers from (moderation); best the feeder's own.
 #
 # Input records: "ART <len> <epoch> <seq> <group>\n" + <len bytes>: header lines + CRLF, an
@@ -40,7 +42,7 @@ BEGIN {
     *CORE::GLOBAL::time = sub () { defined $main::FAKE_NOW ? $main::FAKE_NOW : CORE::time() };
 }
 use Time::HiRes qw(clock_gettime CLOCK_MONOTONIC);
-use File::Copy qw(copy);
+use Fcntl qw(O_WRONLY O_CREAT O_EXCL O_NOFOLLOW);
 use POSIX qw(strftime);
 
 our @LOG;
@@ -75,37 +77,66 @@ if ($active) {
     close $fh;
 }
 
-# The config copy: every plain file of the config dir, and an override block at the end of
-# cleanfeed.local that runs after the site's local_config().
-my $etc = "$scratch/etc";
-for my $d ($scratch, $etc, "$scratch/out") { -d $d or mkdir($d, 0700) or die "mkdir $d: $!\n"; }
-opendir(my $dh, $cfgdir) or die "config dir $cfgdir: $!\n";
-for my $f (readdir $dh) {
-    next if $f =~ /^\./ or not -f "$cfgdir/$f";
-    copy("$cfgdir/$f", "$etc/$f") or die "copy $f: $!\n";
+# The scratch dir must be new or an empty directory (never a link): the harness creates
+# everything in it itself, with O_EXCL|O_NOFOLLOW, so it never writes through a link it finds.
+die "scratch dir $scratch is a symbolic link\n" if -l $scratch;
+if (-e $scratch) {
+    opendir(my $sd, $scratch) or die "scratch dir $scratch: $!\n";
+    my @in = grep { $_ ne '.' and $_ ne '..' } readdir $sd;
+    closedir $sd;
+    die "scratch dir $scratch is not empty\n" if @in;
+} else {
+    mkdir($scratch, 0700) or die "mkdir $scratch: $!\n";
 }
-closedir $dh;
-my $activecfg = defined $active ? $active : '';
-open(my $lf, '>>', "$etc/cleanfeed.local") or die "cleanfeed.local copy: $!\n";
-print $lf <<"EOF";
+my $etc = "$scratch/etc";
+my $outdir = "$scratch/out";
+for my $d ($etc, $outdir) { mkdir($d, 0700) or die "mkdir $d: $!\n"; }
 
-# --- appended by cfperl-judge.pl: every output of cleanfeed goes to $scratch/out ---
+sub slurp {
+    my ($f) = @_;
+    open(my $in, '<:raw', $f) or die "read $f: $!\n";
+    local $/;
+    my $c = <$in>;
+    close $in;
+    return defined $c ? $c : '';
+}
+
+sub write_new {
+    my ($f, $content) = @_;
+    sysopen(my $out, $f, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600) or die "create $f: $!\n";
+    binmode $out;
+    print $out $content or die "write $f: $!\n";
+    close $out or die "close $f: $!\n";
+}
+
+# The config copy: every plain file of the config dir; cleanfeed.local gets a block at its end
+# that runs after the site's local_config() and points every output of cleanfeed into
+# <scratch>/out. The block reads its paths from the environment: nothing is interpolated.
+opendir(my $dh, $cfgdir) or die "config dir $cfgdir: $!\n";
+my @cfgfiles = grep { !/^\./ and $_ ne 'cleanfeed.local' and -f "$cfgdir/$_" } readdir $dh;
+closedir $dh;
+write_new("$etc/$_", slurp("$cfgdir/$_")) for @cfgfiles;
+my $site_local = -f "$cfgdir/cleanfeed.local" ? slurp("$cfgdir/cleanfeed.local") : '';
+write_new("$etc/cleanfeed.local", $site_local . <<'END_OVERRIDE');
+
+# --- appended by cfperl-judge.pl: every output of cleanfeed goes to $ENV{CFJ_OUT_DIR} ---
 {
     no warnings 'redefine';
-    my \$cfj_site = defined &local_config ? \\&local_config : undef;
+    my $cfj_site = defined &local_config ? \&local_config : undef;
     *local_config = sub {
-        \$cfj_site->() if \$cfj_site;
-        \$config_local{\$_} = '' for qw(statfile html_statfile metrics_status_file metrics_csv_file emp_dump_file);
-        \$config_local{metrics_enabled} = 0;
-        \$config_local{do_emp_dump} = 0;
-        \$config_local{debug_batch_directory} = '$scratch/out';
-        \$config_local{log_directory} = '$scratch/out';
-        \$config_local{active_file} = '$activecfg';
+        $cfj_site->() if $cfj_site;
+        $config_local{$_} = '' for qw(statfile html_statfile metrics_status_file metrics_csv_file emp_dump_file);
+        $config_local{metrics_enabled} = 0;
+        $config_local{do_emp_dump} = 0;
+        $config_local{debug_batch_directory} = $ENV{CFJ_OUT_DIR};
+        $config_local{log_directory} = $ENV{CFJ_OUT_DIR};
+        $config_local{active_file} = $ENV{CFJ_ACTIVE_FILE};
     };
 }
 1;
-EOF
-close $lf;
+END_OVERRIDE
+$ENV{CFJ_OUT_DIR} = $outdir;
+$ENV{CFJ_ACTIVE_FILE} = defined $active ? $active : '';
 $ENV{CLEANFEED_CONFIG_DIR} = $etc;
 
 my ($NEWS, $NOTICE);

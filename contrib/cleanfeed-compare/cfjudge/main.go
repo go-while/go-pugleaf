@@ -26,6 +26,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"net/url"
 	"os"
 	"path"
 	"path/filepath"
@@ -154,16 +155,27 @@ func create(name string) (*os.File, error) {
 }
 
 // openRO opens an SQLite file read-only; a missing file is an error (mode=ro never creates).
+// The path is URI-escaped (cmd/mbox-importer iafetchDSN): the driver hands a "file:" DSN to
+// SQLite's URI parser, so a '?' or '#' in a concatenated path would cut it short, drop mode=ro
+// and open (or create) another file read-write.
 func openRO(file string) (*sql.DB, error) {
 	if _, err := os.Stat(file); err != nil {
 		return nil, err
 	}
-	db, err := sql.Open("sqlite3", "file:"+file+"?mode=ro&_busy_timeout=10000")
+	abs, err := filepath.Abs(file)
+	if err != nil {
+		return nil, err
+	}
+	db, err := sql.Open("sqlite3", roDSN(abs))
 	if err != nil {
 		return nil, err
 	}
 	db.SetMaxOpenConns(1)
 	return db, nil
+}
+
+func roDSN(path string) string {
+	return "file:" + (&url.URL{Path: path}).EscapedPath() + "?mode=ro&_busy_timeout=10000"
 }
 
 func loadFilter(profile string, repeatBody, repeatPoster int) (*cleanfeed.Filter, error) {
@@ -354,7 +366,9 @@ func runRange(o options, mainDB *sql.DB, selfSet, feederSet map[string]bool, sin
 		return err
 	}
 	log.Printf("[CFJUDGE] %d groups, %s in [%s, %s)", len(groups), o.by, from.Format(time.RFC3339), to.Format(time.RFC3339))
-	seen := map[string]bool{}
+	// One md5 key per message-id judged in this run (about 50 bytes each with the map's
+	// overhead: 1 M articles ~ 50 MB), so a crossposted article is judged once.
+	seen := map[[16]byte]struct{}{}
 	for _, g := range groups {
 		file := groupDBFile(o.data, g)
 		db, err := openRO(file)
@@ -362,27 +376,34 @@ func runRange(o options, mainDB *sql.DB, selfSet, feederSet map[string]bool, sin
 			stats["group-db-missing"]++
 			continue
 		}
-		var keep []row
+		emit := func(r row) (bool, error) {
+			if o.by == "imported" && (r.imported.Before(from) || !r.imported.Before(to)) {
+				return true, nil
+			}
+			key := md5.Sum([]byte(r.msgid))
+			if _, dup := seen[key]; dup {
+				stats["crosspost-copy"]++
+				return true, nil
+			}
+			seen[key] = struct{}{}
+			if _, _, via := rebuildHead(r.head, selfSet, feederSet); !via && !o.allSources {
+				stats["not-via-feeder"]++
+				return true, nil
+			}
+			return true, sink(r)
+		}
 		var rows *sql.Rows
 		if o.by == "sent" {
 			rows, err = db.Query(selectCols+`WHERE date_sent >= ? AND date_sent < ? ORDER BY date_sent`,
 				from.Format("2006-01-02 15:04:05"), to.Format("2006-01-02 15:04:05"))
 		} else {
-			rows, err = db.Query(selectCols + `ORDER BY article_num DESC`)
+			var first int64
+			if first, err = firstInWindow(db, from, o.slack); err == nil && first > 0 {
+				rows, err = db.Query(selectCols+`WHERE article_num >= ? ORDER BY article_num`, first)
+			}
 		}
-		if err == nil {
-			err = scanRows(rows, g, func(r row) (bool, error) {
-				if o.by == "imported" {
-					if r.imported.Before(from.Add(-o.slack)) {
-						return false, nil // older than the range: the rest of the group is too
-					}
-					if r.imported.Before(from) || !r.imported.Before(to) {
-						return true, nil
-					}
-				}
-				keep = append(keep, r)
-				return true, nil
-			})
+		if err == nil && rows != nil {
+			err = scanRows(rows, g, emit) // streams: one article in memory at a time
 		}
 		if cerr := db.Close(); err == nil {
 			err = cerr
@@ -390,27 +411,36 @@ func runRange(o options, mainDB *sql.DB, selfSet, feederSet map[string]bool, sin
 		if err != nil {
 			return fmt.Errorf("%s: %w", file, err)
 		}
-		if o.by == "imported" { // scanned newest first
-			for i, j := 0, len(keep)-1; i < j; i, j = i+1, j-1 {
-				keep[i], keep[j] = keep[j], keep[i]
-			}
-		}
-		for _, r := range keep {
-			if seen[r.msgid] {
-				stats["crosspost-copy"]++
-				continue
-			}
-			seen[r.msgid] = true
-			if _, _, via := rebuildHead(r.head, selfSet, feederSet); !via && !o.allSources {
-				stats["not-via-feeder"]++
-				continue
-			}
-			if err := sink(r); err != nil {
-				return err
-			}
-		}
 	}
 	return nil
+}
+
+// firstInWindow returns the lowest article number of the group that arrived at or after from,
+// 0 when none did. There is no index on imported_at: it reads only (article_num, imported_at)
+// from the newest article down and stops slack below from (imported_at follows the article
+// number only roughly: batches).
+func firstInWindow(db *sql.DB, from time.Time, slack time.Duration) (int64, error) {
+	rows, err := db.Query(`SELECT article_num, COALESCE(CAST(imported_at AS TEXT), '') FROM articles ORDER BY article_num DESC`)
+	if err != nil {
+		return 0, err
+	}
+	defer rows.Close()
+	var first int64
+	for rows.Next() {
+		var num int64
+		var imp string
+		if err := rows.Scan(&num, &imp); err != nil {
+			return 0, err
+		}
+		t := parseTime(imp)
+		if t.Before(from.Add(-slack)) {
+			break
+		}
+		if !t.Before(from) {
+			first = num
+		}
+	}
+	return first, rows.Err()
 }
 
 func runLookup(o options, mainDB *sql.DB, sink func(row) error, w *bufio.Writer) error {

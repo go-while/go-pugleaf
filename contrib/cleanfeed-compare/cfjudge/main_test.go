@@ -1,6 +1,10 @@
 package main
 
 import (
+	"database/sql"
+	"net/url"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -95,5 +99,48 @@ func TestBodyLines(t *testing.T) {
 	}
 	if got := strings.Join(bodyLines("a\r\nb\nc"), "|"); got != "a|b|c" {
 		t.Errorf("bodyLines %q", got)
+	}
+}
+
+// A '#' or '?' in the data root must neither cut the path short nor drop mode=ro.
+func TestOpenROEscapesPath(t *testing.T) {
+	base := t.TempDir()
+	dir := filepath.Join(base, "a#b?c")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	file := filepath.Join(dir, "g.db")
+	rw, err := sql.Open("sqlite3", "file:"+(&url.URL{Path: file}).EscapedPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := rw.Exec(`CREATE TABLE articles (article_num INTEGER PRIMARY KEY, imported_at DATETIME)`); err != nil {
+		t.Fatal(err)
+	}
+	for i, ts := range []string{"2026-12-01 00:00:00", "2026-12-24 09:00:00", "2026-12-24 08:59:00", "2026-12-24 11:00:00"} {
+		if _, err := rw.Exec(`INSERT INTO articles VALUES (?, ?)`, i+1, ts); err != nil {
+			t.Fatal(err)
+		}
+	}
+	rw.Close()
+	db, err := openRO(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if _, err := db.Exec(`INSERT INTO articles VALUES (9, '2026-12-24 12:00:00')`); err == nil {
+		t.Fatal("write through openRO succeeded")
+	}
+	from := time.Date(2026, 12, 24, 9, 0, 0, 0, time.UTC)
+	// article 3 is a minute early but inside the slack: the scan goes past it to article 2
+	if first, err := firstInWindow(db, from, time.Hour); err != nil || first != 2 {
+		t.Fatalf("firstInWindow = %d, %v; want 2", first, err)
+	}
+	if first, _ := firstInWindow(db, from.Add(24*time.Hour), time.Hour); first != 0 {
+		t.Fatalf("firstInWindow after the newest = %d; want 0", first)
+	}
+	entries, _ := os.ReadDir(base)
+	if len(entries) != 1 {
+		t.Fatalf("files below the temp dir: %v (a truncated path was created)", entries)
 	}
 }

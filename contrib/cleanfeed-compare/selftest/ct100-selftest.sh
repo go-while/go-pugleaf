@@ -11,9 +11,13 @@
 #   S1 cfjudge unit tests, vet, gofmt
 #   S2 every article the feeder accepted and the capture node stored is found by the range run
 #   S3 Perl over the captured articles (Path stripped, rebuilt from the group DBs) gives the
-#      feeder's verdict again for every one of them
+#      feeder's verdict again for every one of them, and no stored article is missing
 #   S4 the lookup run finds the refused articles the other source delivered
 #   S5 cfreport.py perl-log reproduces the feeder's decisions from its logs
+#   S6 the private LAX1 profile (if given) loads and judges
+#   S7 setup-arc1-ca.sh on the scratch main DB: refusals (overlap, bad numbers, foreign row),
+#      apply, idempotent apply, undo of its own row only
+#   S8 cfperl-judge.pl refuses a non-empty and a linked scratch dir
 #
 # Inputs in $W/in: go-pugleaf.tar (git archive of this tree), go-cleanfeed-ng.tar (9fc1346+),
 # cleanfeed-ng.tar (cleanfeed + docs/REASON-CODES.md), optional lax1-profile.json (only loaded
@@ -24,7 +28,7 @@ W=${W:?}
 PORT=${PORT:-31419}
 CAP=${CAP:-example.org} # capture Path identity: -nntphostname must resolve (net.LookupIP)
 case "$W" in /srv/pugleaf/agents/?*) ;; *) echo "W must be below /srv/pugleaf/agents"; exit 2 ;; esac
-export PATH=/usr/local/go/bin:$PATH GOMAXPROCS=16 GOTOOLCHAIN=local
+export PATH=/usr/local/go/bin:$PATH GOMAXPROCS=16 GOTOOLCHAIN=local TMPDIR=$W/tmp
 R=$W/run
 DATA=$R/data-test-cleanfeed-compare
 FAILS=0
@@ -32,8 +36,8 @@ pass() { echo "PASS $*"; }
 fail() { echo "FAIL $*"; FAILS=$((FAILS + 1)); }
 die() { echo "SETUP FAILED: $*"; exit 2; }
 
-rm -rf "$W/src" "$R"
-mkdir -p "$W/src/go-pugleaf" "$W/src/go-cleanfeed-ng" "$W/src/cleanfeed-ng" "$R/etc" "$R/feeder-logs" || die mkdir
+rm -rf "$W/src" "$R" "$W/tmp"
+mkdir -p "$W/tmp" "$W/src/go-pugleaf" "$W/src/go-cleanfeed-ng" "$W/src/cleanfeed-ng" "$R/etc" "$R/feeder-logs" || die mkdir
 tar -xf "$W/in/go-pugleaf.tar" -C "$W/src/go-pugleaf" &&
 	tar -xf "$W/in/go-cleanfeed-ng.tar" -C "$W/src/go-cleanfeed-ng" &&
 	tar -xf "$W/in/cleanfeed-ng.tar" -C "$W/src/cleanfeed-ng" || die untar
@@ -132,14 +136,16 @@ stored=$(grep -c ' 235' "$R/feed-accepted.log")
 judged=$(grep -vc '^#' "$R/go-range.tsv")
 [ "$stored" -gt 0 ] && [ "$stored" = "$judged" ] && pass "S2 range run judged all $judged articles the feeder delivered" ||
 	fail "S2 feeder stored $stored, range judged $judged"
-python3 -I - "$R/feeder.tsv" "$R/perl-capture.tsv" <<'EOF' && pass "S3 offline Perl over the capture repeats the feeder's verdicts" || fail "S3 verdicts differ"
+python3 -I - "$R/feeder.tsv" "$R/perl-capture.tsv" "$R/feed-accepted.log" <<'EOF' && pass "S3 offline Perl over the capture repeats the feeder's verdicts" || fail "S3 verdicts differ or articles missing"
 import sys
 def load(p):
     return {x[1]: (x[2], x[3], x[4]) for x in (l.rstrip("\n").split("\t") for l in open(p)) if not x[0].startswith("#")}
 a, b = load(sys.argv[1]), load(sys.argv[2])
+stored = {l.split()[0] for l in open(sys.argv[3]) if l.startswith("<") and l.split()[1] == "235"}
 bad = [(m, a.get(m), v) for m, v in b.items() if a.get(m) != v]
-print("S3: %d captured, %d differ %s" % (len(b), len(bad), bad[:5]))
-sys.exit(1 if bad or not b else 0)
+lost = sorted(stored - set(b))
+print("S3: %d stored, %d replayed, %d differ %s, %d missing %s" % (len(stored), len(b), len(bad), bad[:5], len(lost), lost[:5]))
+sys.exit(1 if bad or lost or not b or set(b) != stored else 0)
 EOF
 other=$(grep -c ' 235' "$R/feed-other.log")
 found=$(grep -v '^#' "$R/go-lookup.tsv" | awk -F'\t' '$2 != "missing"' | wc -l)
@@ -165,10 +171,51 @@ if [ -f "$W/in/lax1-profile.json" ]; then
 	rm -f "$W/in/lax1-profile.json"
 fi
 
+# ---- S7: setup-arc1-ca.sh against the scratch main DB (server stopped)
+S=$T/setup-arc1-ca.sh
+st() { env DATA="$DATA" PEER_TOKEN=news-can.example PEER_HOSTS=192.0.2.10 "$@"; }
+s7=0
+step() { # step <want exit> <label> <command...>
+	local want=$1 label=$2
+	shift 2
+	"$@" >>"$R/setup.log" 2>&1
+	local rc=$?
+	echo "S7 $label: exit $rc (want $want)" >>"$R/setup.log"
+	[ "$rc" = "$want" ] || { echo "S7 step failed: $label (exit $rc, want $want)"; s7=1; }
+}
+q "INSERT INTO peers(name,path_token,hosts,in_patterns,max_conns,enabled) VALUES('z-restricted','z.example','192.0.2.0/24','comp.*',4,1),
+   ('a-same-name-other','x.example','198.51.100.1','*',4,1)"
+step 0 check st bash "$S" check
+step 1 "apply refused: overlap with z-restricted" st bash "$S" apply
+q "DELETE FROM peers WHERE name = 'z-restricted'"
+step 2 "apply refused: MAX_CONNS_IN=4.5" st MAX_CONNS_IN=4.5 bash "$S" apply
+step 2 "apply refused: IN_MAX_SIZE=1e6" st IN_MAX_SIZE=1e6 bash "$S" apply
+step 2 "apply refused: IN_MAX_SIZE=512" st IN_MAX_SIZE=512 bash "$S" apply
+step 1 "apply refused: name of another peer" st PEER_NAME=a-same-name-other PEER_HOSTS=203.0.113.9 bash "$S" apply
+step 1 "undo refused: not this setup's row" st PEER_NAME=a-same-name-other PEER_HOSTS=198.51.100.1 bash "$S" undo
+step 0 apply st bash "$S" apply
+step 0 "apply again: already applied" st bash "$S" apply
+step 1 "undo refused: other values" st MAX_CONNS_IN=5 bash "$S" undo
+step 0 undo st bash "$S" undo
+left=$(q "SELECT group_concat(name) FROM peers WHERE name IN ('web-can1-cfcompare','a-same-name-other')")
+[ "$s7" = 0 ] && [ "$left" = a-same-name-other ] && pass "S7 setup-arc1-ca.sh: refusals, apply, idempotent apply, undo of its own row only" ||
+	fail "S7 setup-arc1-ca.sh (rows left: $left; see $R/setup.log)"
+
+# ---- S8: the Perl harness refuses a non-empty or linked scratch dir
+mkdir -p "$R/s8-busy" && touch "$R/s8-busy/x" && ln -s "$R/s8-busy" "$R/s8-link"
+if ! perl "$T/cfperl-judge.pl" "$CF" "$R/etc" "$R/s8-busy" </dev/null >/dev/null 2>"$R/s8.err" &&
+	! perl "$T/cfperl-judge.pl" "$CF" "$R/etc" "$R/s8-link" </dev/null >/dev/null 2>>"$R/s8.err" &&
+	[ "$(ls "$R/s8-busy")" = x ]; then
+	pass "S8 harness refuses a non-empty and a linked scratch dir"
+else
+	fail "S8 harness scratch dir checks ($(cat "$R/s8.err"))"
+fi
+rm -rf "$R/s8-busy" "$R/s8-link"
+
 echo "--- report-live/report.md (head)"
 head -40 "$R/report-live/report.md"
 echo "--- report-offline agreement"
 sed -n '/## Agreement/,/## Perl reject/p' "$R/report-offline/report.md"
-rm -rf "$DATA" "$W/src" "$R/perl-feeder" "$R/perl-capture"
+rm -rf "$DATA" "$W/src" "$W/tmp" "$R/perl-feeder" "$R/perl-capture"
 echo "selftest done: $FAILS failure(s); results in $R"
 exit $((FAILS > 0))

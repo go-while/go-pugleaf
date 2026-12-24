@@ -56,7 +56,7 @@ def cmd_perl_log(a):
     Times in the logs are taken as UTC (set the host's TZ or --utc-offset if not)."""
     now = datetime.datetime.now(datetime.timezone.utc)
     year = a.year or now.year
-    off = a.utc_offset * 3600
+    off = int(round(a.utc_offset * 3600))
     rec = {}
 
     def get(mid):
@@ -182,7 +182,7 @@ def load_codes(path):
 
 def day(epoch):
     try:
-        return datetime.datetime.fromtimestamp(int(epoch), datetime.timezone.utc).strftime("%Y-%m-%d")
+        return datetime.datetime.fromtimestamp(int(float(epoch)), datetime.timezone.utc).strftime("%Y-%m-%d")
     except (ValueError, OverflowError, OSError):
         return "?"
 
@@ -246,6 +246,9 @@ def cmd_report(a):
             k = "Go judged, no Perl record (log gap or not from the feeder)"
         elif not judged:
             k = "Perl %s, not judged" % pd
+        elif pd not in ("accept", "audit", "reject"):
+            # inn-reject, junk, cancel, unknown: no cleanfeed verdict to compare with
+            k = "Perl %s (no cleanfeed verdict), Go %s" % (pd, gd)
         elif prej and grej:
             k = "both reject, same code" if pcode == g["reject"] else "both reject, other code"
             if pcode != g["reject"]:
