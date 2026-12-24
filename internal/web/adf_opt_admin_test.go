@@ -382,6 +382,27 @@ func TestAdfOptNewsgroupAssignSection(t *testing.T) {
 	}
 }
 
+// TestAdminAssignSectionKeepsOldOnFailure: a move to a section that does not exist (a stale
+// form after the section was deleted) fails and leaves the group in its old section.
+func TestAdminAssignSectionKeepsOldOnFailure(t *testing.T) {
+	db := w0DB(t)
+	_, cookie := w0NewUser(t, true)
+	s1 := adfOptSection(t)
+	group := w0NewGroup(t, true)
+	if err := db.CreateSectionGroup(&models.SectionGroup{SectionID: s1, NewsgroupName: group, CreatedAt: time.Now()}); err != nil {
+		t.Fatalf("CreateSectionGroup(%d, %s): %v", s1, group, err)
+	}
+	gone := s1 + 100000
+	_, success, failure := adfOptPost(t, cookie, "/admin/newsgroups/assign-section",
+		url.Values{"newsgroup_name": {group}, "section_id": {fmt.Sprint(gone)}})
+	if success != "" || failure == "" {
+		t.Errorf("move to missing section %d: success=%q error=%q, want an error", gone, success, failure)
+	}
+	if ids := adfOptAssignments(t, group); len(ids) != 1 || ids[0] != s1 {
+		t.Errorf("assignments of %s after the failed move = %v, want [%d]", group, ids, s1)
+	}
+}
+
 // TestAdfOptHideFuturePosts (A-web-16): the future-article query (now RetryableQuery with
 // rows.Err) finds only the article dated beyond the 48 h cutoff.
 func TestAdfOptHideFuturePosts(t *testing.T) {

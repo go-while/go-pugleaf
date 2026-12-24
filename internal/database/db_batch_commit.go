@@ -315,6 +315,24 @@ func (sq *SQ3batch) requestFlush(group string) {
 	sq.flushGroups[group] = struct{}{}
 }
 
+// RequestFlush asks orchestrator 1 to write the pending articles of all groups at its next
+// tick, together: each group is written on its own there, so a group whose write waits for
+// its database cannot hold back the others, as it does when it is asked for alone (a tick
+// ends only when all its writes ended). Requests are used up as with requestFlush.
+func (sq *SQ3batch) RequestFlush(groups ...string) {
+	if sq == nil {
+		return
+	}
+	sq.commitMu.Lock()
+	defer sq.commitMu.Unlock()
+	if sq.flushGroups == nil {
+		sq.flushGroups = make(map[string]struct{})
+	}
+	for _, group := range groups {
+		sq.flushGroups[group] = struct{}{}
+	}
+}
+
 // takeFlushRequests returns the groups requested since the last call and clears them.
 func (sq *SQ3batch) takeFlushRequests() map[string]struct{} {
 	sq.commitMu.Lock()
