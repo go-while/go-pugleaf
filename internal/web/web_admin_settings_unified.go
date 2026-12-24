@@ -258,6 +258,24 @@ func (s *WebServer) adminUpdateSettings(c *Context) {
 			},
 			EmptyAllowed: false,
 		},
+		config.FORM_FIELD_LAZY_THREADING: {
+			FormField: config.FORM_FIELD_LAZY_THREADING,
+			ConfigKey: config.CFG_KEY_LAZY_THREADING,
+			Validator: func(value string) error {
+				if value != "true" && value != "false" {
+					return fmt.Errorf("Invalid lazy threading value: true (on) or false (off)")
+				}
+				return nil
+			},
+			Processor: nil, // Uses config key directly; each process reads it once at start
+			SuccessMsg: func(value string) string {
+				if value == "true" {
+					return "Lazy threading on: applies after a restart of every process that writes articles"
+				}
+				return "Lazy threading off: applies after a restart of every process that writes articles"
+			},
+			EmptyAllowed: false,
+		},
 		config.FORM_FIELD_API_ENABLED: {
 			FormField:    config.FORM_FIELD_API_ENABLED,
 			ConfigKey:    config.CFG_KEY_API_ENABLED,

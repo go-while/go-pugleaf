@@ -116,7 +116,8 @@ type DBConfig struct {
 	// LazyThreadChunk > 0 makes the batch writer thread lazily (thread_lazy.go): a batch only
 	// inserts, and the group's unthreaded articles above its thread mark are threaded in chunks
 	// of this many articles, one transaction each, once the backlog reaches a chunk or the
-	// group's queue is empty. 0 threads every batch inline. DisableThreading wins.
+	// group's queue is empty. 0 threads every batch inline. DisableThreading wins. OpenDatabase
+	// sets it from the admin setting LazyThreading when it is 0 (applyLazyThreadSetting).
 	LazyThreadChunk int
 
 	// ConvertPageSize rewrites a group database whose page size differs from PageSize the first
@@ -262,6 +263,11 @@ func OpenDatabase(dbconfig *DBConfig) (*Database, error) {
 		if err := db.SetConfigValue(config.CFG_KEY_ABUSEMAIL, "abuse@invalid.invalid"); err != nil {
 			return closeOnErr(fmt.Errorf("failed to set AbuseMail config: %w", err))
 		}
+	}
+
+	// Before the batch writer starts: it reads LazyThreadChunk without a lock.
+	if err := db.applyLazyThreadSetting(); err != nil {
+		return closeOnErr(err)
 	}
 
 	// Nothing below can fail: start caches and background tasks

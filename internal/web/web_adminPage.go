@@ -524,6 +524,10 @@ func (s *WebServer) adminPage(c *Context) {
 	if err != nil {
 		log.Printf("Failed to get FromSearchPublic: %v", err)
 	}
+	lazyThreading, err := s.DB.GetConfigValue(config.CFG_KEY_LAZY_THREADING)
+	if err != nil {
+		log.Printf("Failed to get LazyThreading: %v", err)
+	}
 	fromSearchGroups := -1
 	if b := s.authorBloom.Load(); b != nil {
 		fromSearchGroups = b.Len()
@@ -623,6 +627,8 @@ func (s *WebServer) adminPage(c *Context) {
 		FromSearchPublic:              fromSearchPublic == "true",
 		FromSearchGroups:              fromSearchGroups,
 		FormFieldFromSearchPublic:     config.FORM_FIELD_FROMSEARCH_PUBLIC,
+		LazyThreading:                 lazyThreading == "true",
+		FormFieldLazyThreading:        config.FORM_FIELD_LAZY_THREADING,
 		PostQueue:                     postQueue,
 		QueueStats:                    queueStats,
 		StatusFilter:                  statusFilter,

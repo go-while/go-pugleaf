@@ -6,6 +6,7 @@ import (
 	"log"
 	"strings"
 
+	"github.com/go-while/go-pugleaf/internal/config"
 	"github.com/go-while/go-pugleaf/internal/utils"
 )
 
@@ -43,6 +44,25 @@ import (
 // LazyThreadDefaultChunk is the chunk size (articles per transaction) recover-db
 // -thread-pending uses by default.
 const LazyThreadDefaultChunk = 10000
+
+// applyLazyThreadSetting sets DBConfig.LazyThreadChunk from the admin setting LazyThreading
+// (config.CFG_KEY_LAZY_THREADING): "true" = LazyThreadDefaultChunk, missing or anything else =
+// 0 (off). OpenDatabase calls it once, so a change applies after a restart. A value the caller
+// already set (> 0) wins.
+func (db *Database) applyLazyThreadSetting() error {
+	if db.dbconfig.LazyThreadChunk > 0 {
+		return nil
+	}
+	on, err := db.GetConfigBool(config.CFG_KEY_LAZY_THREADING)
+	if err != nil {
+		return fmt.Errorf("failed to get %s config: %w", config.CFG_KEY_LAZY_THREADING, err)
+	}
+	if on {
+		db.dbconfig.LazyThreadChunk = LazyThreadDefaultChunk
+		log.Printf("[THR-LAZY] lazy threading on (admin setting %s): chunks of %d articles", config.CFG_KEY_LAZY_THREADING, LazyThreadDefaultChunk)
+	}
+	return nil
+}
 
 // query_threadMark reads the highest threaded article number; idx_threads_child serves the MAX.
 const query_threadMark = `SELECT COALESCE(MAX(child_article), 0) FROM threads`
