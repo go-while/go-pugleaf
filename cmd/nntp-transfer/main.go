@@ -1274,6 +1274,10 @@ func processRequeuedJobs(newsgroup string, ttMode *nntp.TakeThisMode, ttResponse
 		}
 
 		log.Printf("Newsgroup: '%s' | Processing requeued job %d/%d with %d articles", newsgroup, i+1, len(queuedJobs), len(job.MessageIDs))
+		// the copy holds a slot like a new batch (requeueJob gave back the first job's)
+		if job.OffsetQ != nil {
+			job.OffsetQ.Add(1)
+		}
 		// pass articles to CHECK or TAKETHIS queue (async!)
 		responseChan, err := processBatch(ttMode, job.MessageIDs, redisCli, job.OffsetStart, job.OffsetQ, job.NGTProgress)
 		if err != nil {
@@ -2310,6 +2314,8 @@ func requeueJob(workerID int, job *nntp.CHTTJob) {
 	if job == nil {
 		return
 	}
+	// the producer may wait for the job's slot; processRequeuedJobs reserves one for the copy
+	job.ReleaseOffset()
 	// copy articles pointer
 	job.Mux.Lock()
 	if len(job.MessageIDs) == 0 {
@@ -2508,7 +2514,7 @@ func CHTTWorker(db *database.Database, workerID int, conn *nntp.BackendConn, rs 
 						// continues waiting loop
 					}
 				}
-				currentJob.OffsetQ.OffsetBatchDone()
+				currentJob.ReleaseOffset()
 				currentJob.TTMode.FlipMode(LowerLevel, UpperLevel)
 				if currentJob.TTMode.UseCHECK() {
 					//log.Printf("Newsgroup: '%s' | CheckWorker (%d): job #%d waits to check %d message IDs in batches of %d", *currentJob.Newsgroup, workerID, currentJob.JobID, len(currentJob.MessageIDs), BatchCheck)
@@ -3171,6 +3177,7 @@ func failOpenJobs(rs *ReturnSignal, ttReplies chan *nntp.ReadRequest) {
 	rs.open = nil
 	rs.Mux.Unlock()
 	for _, j := range lost {
+		j.ReleaseOffset() // a job taken from rs.jobs may have exited before its release
 		if !j.Responded() {
 			j.Response(true, errConnLost)
 		}

@@ -327,6 +327,8 @@ type CHTTJob struct {
 	BatchEnd    int64
 	OffsetQ     *OffsetQueue
 	NGTProgress *NewsgroupTransferProgress
+
+	offsetDone bool // the job's OffsetQ slot was given back (ReleaseOffset)
 }
 
 // GetResponseChan returns the ResponseChan for the job
@@ -341,7 +343,7 @@ func (job *CHTTJob) GetResponseChan() chan *TTResponse {
 
 // QuitResponseChan signals that no more responses will be sent and returns the closed ResponseChan
 func (job *CHTTJob) QuitResponseChan() chan *TTResponse {
-	job.OffsetQ.OffsetBatchDone()
+	job.ReleaseOffset()
 	job.Response(true, nil)
 	job.Mux.RLock()
 	defer job.Mux.RUnlock()
@@ -350,6 +352,20 @@ func (job *CHTTJob) QuitResponseChan() chan *TTResponse {
 		return job.ResponseChan
 	}
 	return nil
+}
+
+// ReleaseOffset gives back the OffsetQ slot reserved for the job before processBatch
+// (OffsetQueue.Add). Only the first call releases it: a job that is taken by a worker and
+// later requeued or answered on another path gives its slot back exactly once.
+func (job *CHTTJob) ReleaseOffset() {
+	job.Mux.Lock()
+	q := job.OffsetQ
+	release := q != nil && !job.offsetDone
+	job.offsetDone = true
+	job.Mux.Unlock()
+	if release {
+		q.OffsetBatchDone()
+	}
 }
 
 // Responded reports whether the job's response was sent (Response sends it once).

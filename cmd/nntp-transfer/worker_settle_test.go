@@ -36,6 +36,19 @@ func txSettleRS() *ReturnSignal {
 	}
 }
 
+// txSettleQueue hands job to the worker of slot 0, as processBatch does.
+func txSettleQueue(t *testing.T, job *nntp.CHTTJob) {
+	t.Helper()
+	QueuesMutex.RLock()
+	queue := CheckQueues[0]
+	QueuesMutex.RUnlock()
+	select {
+	case queue <- job:
+	case <-time.After(txIHaveWait):
+		t.Fatalf("the worker did not take job #%d", job.JobID)
+	}
+}
+
 // txSettleExit waits until the worker of rs has exited.
 func txSettleExit(t *testing.T, rs *ReturnSignal) {
 	t.Helper()
@@ -43,6 +56,19 @@ func txSettleExit(t *testing.T, rs *ReturnSignal) {
 	case <-rs.ExitChan:
 	case <-time.After(txIHaveWait):
 		t.Fatal("the transfer worker did not exit after its connection ended")
+	}
+}
+
+// txSettleRequeue waits until the worker of rs has exited and requeues the jobs it did not
+// send, as the monitor of BootConnWorkers does.
+func txSettleRequeue(t *testing.T, rs *ReturnSignal) {
+	t.Helper()
+	txSettleExit(t, rs)
+	rs.Mux.Lock()
+	unsent := append([]*nntp.CHTTJob(nil), rs.jobs...)
+	rs.Mux.Unlock()
+	for _, job := range unsent {
+		requeueJob(0, job)
 	}
 }
 
@@ -56,6 +82,18 @@ func txSettleForget(group string) {
 		}
 	}
 	jobRequeueMutex.Unlock()
+}
+
+// txWaitFor waits until cond holds; txIHaveWait only stops a hung test.
+func txWaitFor(t *testing.T, what string, cond func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(txIHaveWait)
+	for !cond() {
+		if time.Now().After(deadline) {
+			t.Fatalf("still waiting until %s", what)
+		}
+		time.Sleep(time.Millisecond)
+	}
 }
 
 // TestCHTTWorkerLostTakeThisReplyFailsJob (finding 1): the peer reads the article of the
@@ -87,4 +125,55 @@ func TestCHTTWorkerLostTakeThisReplyFailsJob(t *testing.T) {
 		t.Fatalf("job answered with %+v, want errConnLost", resp)
 	}
 	txSettleExit(t, rs)
+}
+
+// TestWorkerExitGivesBackUnsentSlots (finding 2): the CHECK sender waits for the
+// connection (held here as a long TAKETHIS send holds it), so the other jobs stay in
+// rs.jobs with the OffsetQueue slots the producer reserved for them. The connection ends:
+// the worker exits, and requeueing its jobs as BootConnWorkers does gives every slot back,
+// so the producer's Wait returns and it can send the copies.
+func TestWorkerExitGivesBackUnsentSlots(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		jobs int
+	}{
+		{"unsent", 3},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			txIHaveMode(t, "never")
+			txIHaveQueues(t, 1)
+			db := txIHaveOpenDB(t)
+			group := "tx.chtt.slots." + tc.name
+			t.Cleanup(func() { txSettleForget(group) })
+			ids := txIHaveSeed(t, db, group, tc.jobs)
+			s := txIHavePeer(t, &fakeserver.PeerOptions{})
+			conn := txSettleConn(t, txIHavePool(t, s), s)
+			rs := txSettleRS()
+			rs.ConnMux.Lock()
+			go CHTTWorker(db, 0, conn, rs)
+			progress, offsetQ := txIHaveProgress(&group)
+			ttMode := &nntp.TakeThisMode{Newsgroup: &group, CheckMode: true}
+			for i := range tc.jobs {
+				job := txIHaveJob(&group, ids[i:i+1], progress, offsetQ)
+				job.JobID = uint64(i + 1)
+				job.TTMode = ttMode
+				txSettleQueue(t, job)
+			}
+			conn.ForceCloseConn()
+			txWaitFor(t, "the connection is closed", func() bool { return !conn.IsConnected() })
+			rs.ConnMux.Unlock() // the CHECK sender's send fails: it exits
+			txSettleRequeue(t, rs)
+
+			released := make(chan struct{})
+			go func() {
+				offsetQ.Wait(1) // returns once no slot is held
+				close(released)
+			}()
+			select {
+			case <-released:
+			case <-time.After(txIHaveWait):
+				t.Fatal("the producer still waits for the slots of the requeued jobs")
+			}
+		})
+	}
 }
