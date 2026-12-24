@@ -92,6 +92,7 @@ func (w *PostQueueWorker) pre_processArticle(article *models.Article) error {
 
 	log.Printf("PostQueueWorker: Processing article %s for newsgroups: %v", article.MessageID, newsgroups)
 	errs := 0
+	source := "" // the first newsgroup that took the post: the post queue reads it from there
 	// Process the article for each newsgroup
 	for _, newsgroup := range newsgroups {
 		// copy article; each copy gets its own Headers map: ProcessArticle drops its
@@ -117,51 +118,58 @@ func (w *PostQueueWorker) pre_processArticle(article *models.Article) error {
 			// applies no POST-only group policy, so nothing else changes.
 			Posted: true,
 		}
-		err := w.processArticleForNewsgroup(copiedArticle, newsgroup)
+		took, err := w.processArticleForNewsgroup(copiedArticle, newsgroup)
 		if err != nil {
 			errs++
 			log.Printf("PostQueueWorker: Error processing article %s for newsgroup %s: %v",
 				article.MessageID, newsgroup, err)
 			// Continue with other newsgroups even if one fails
+		} else if took && source == "" {
+			source = newsgroup
 		}
 	}
 	if errs == len(newsgroups) {
 		return fmt.Errorf("failed to process article %s for all newsgroups", article.MessageID)
 	}
+	if source == "" {
+		log.Printf("PostQueueWorker: Article %s was taken by no newsgroup (all inactive), not queued for posting", article.MessageID)
+		return nil
+	}
 	// Record in post_queue table for tracking
 	// Get newsgroup ID
-	newsgroupModel, err := w.processor.DB.GetNewsgroupByName(newsgroups[0])
+	newsgroupModel, err := w.processor.DB.GetNewsgroupByName(source)
 	if err != nil {
-		log.Printf("Warning: Failed to get newsgroup %s for post queue recording: %v", newsgroups[0], err)
-		return fmt.Errorf("failed to get newsgroup %s: %v", newsgroups[0], err)
+		log.Printf("Warning: Failed to get newsgroup %s for post queue recording: %v", source, err)
+		return fmt.Errorf("failed to get newsgroup %s: %v", source, err)
 	}
 
 	// Insert into post_queue table
 	err = w.processor.DB.InsertPostQueueEntry(newsgroupModel.ID, article.MessageID)
 	if err != nil {
 		log.Printf("Warning: Failed to insert post_queue entry for newsgroup %s, message_id %s: %v",
-			newsgroups[0], article.MessageID, err)
+			source, article.MessageID, err)
 	}
 	return nil
 }
 
-// processArticleForNewsgroup processes an article for a specific newsgroup
-func (w *PostQueueWorker) processArticleForNewsgroup(article *models.Article, newsgroup string) error {
+// processArticleForNewsgroup processes an article for a specific newsgroup; took is false
+// when the newsgroup is not active (skipped).
+func (w *PostQueueWorker) processArticleForNewsgroup(article *models.Article, newsgroup string) (took bool, err error) {
 	// Get newsgroup from database
 	ng, err := w.processor.DB.GetNewsgroupByName(newsgroup)
 	if err != nil {
-		return err
+		return false, err
 	}
 
 	if !ng.Active {
 		log.Printf("PostQueueWorker: Newsgroup %s is not active, skipping", newsgroup)
-		return nil
+		return false, nil
 	}
 
 	// Get group database connection
 	groupDB, err := w.processor.DB.GetGroupDB(newsgroup)
 	if err != nil {
-		return err
+		return false, err
 	}
 	defer groupDB.Return()
 
@@ -172,11 +180,11 @@ func (w *PostQueueWorker) processArticleForNewsgroup(article *models.Article, ne
 	// Process through the threading system using the processor's method
 	_, err = w.processor.ProcessArticle(article, newsgroup, true)
 	if err != nil {
-		return err
+		return false, err
 	}
 
 	log.Printf("PostQueueWorker: sent article %s in newsgroup %s to ProcessArticle", article.MessageID, newsgroup)
-	return nil
+	return true, nil
 }
 
 // parseNewsgroups parses a comma-separated list of newsgroups.
