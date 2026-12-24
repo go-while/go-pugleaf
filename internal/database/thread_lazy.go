@@ -74,9 +74,13 @@ const query_threadMark = `SELECT COALESCE(MAX(child_article), 0) FROM threads`
 const query_threadPendingNums = `SELECT a.article_num FROM articles a WHERE a.article_num > ? AND a.article_num <= ? AND NOT EXISTS (SELECT 1 FROM threads t WHERE t.child_article = a.article_num) ORDER BY a.article_num LIMIT ?`
 
 // query_threadPendingRows reads the chunk inside its transaction, bounded by the range the
-// pre-scan found, and again only the articles without a threads row: another writer may have
-// threaded some of them in between.
-const query_threadPendingRows = `SELECT a.article_num, a.message_id, a."references", a.date_sent FROM articles a WHERE a.article_num BETWEEN ? AND ? AND NOT EXISTS (SELECT 1 FROM threads t WHERE t.child_article = a.article_num) ORDER BY a.article_num`
+// pre-scan found and by the chunk size (articles that became pending in between, e.g. the
+// replies of a root expire-news removed, wait for the next chunk), and again only the articles
+// without a threads row: another writer may have threaded some of them in between. A
+// message_id longer than threadPendingMaxRefLen bytes reads as empty (no reference the threader
+// keeps can match it), so a chunk never holds an oversized id; the article itself is threaded
+// by its own references as usual.
+const query_threadPendingRows = `SELECT a.article_num, CASE WHEN length(CAST(a.message_id AS BLOB)) <= ? THEN a.message_id ELSE '' END, a."references", a.date_sent FROM articles a WHERE a.article_num BETWEEN ? AND ? AND NOT EXISTS (SELECT 1 FROM threads t WHERE t.child_article = a.article_num) ORDER BY a.article_num LIMIT ?`
 
 // query_threadPendingRootCache creates a new root's thread_cache row, the row
 // InitializeThreadCache writes for a root of the batch writer.
@@ -125,12 +129,12 @@ func (db *Database) ThreadPendingArticles(groupDB *GroupDB, after, upTo int64, c
 		if lo == 0 {
 			return threaded, nil
 		}
-		n, err := db.threadPendingChunk(groupDB, lo, hi)
+		n, last, err := db.threadPendingChunk(groupDB, lo, hi, chunk)
 		if err != nil {
 			return threaded, err
 		}
 		threaded += n
-		cursor = hi
+		cursor = last
 	}
 }
 
@@ -174,18 +178,19 @@ func threadPendingRange(groupDB *GroupDB, after, upTo int64, chunk int) (lo, hi 
 	return lo, hi, nil
 }
 
-// threadPendingChunk threads the unthreaded articles numbered lo..hi in one transaction and
-// tells the memory thread cache after the commit.
-func (db *Database) threadPendingChunk(groupDB *GroupDB, lo, hi int64) (int64, error) {
-	var placed int64
+// threadPendingChunk threads the first chunk unthreaded articles numbered lo..hi in one
+// transaction and tells the memory thread cache after the commit. last is the highest article
+// number it read (hi when it read none): the caller goes on above it.
+func (db *Database) threadPendingChunk(groupDB *GroupDB, lo, hi int64, chunk int) (placed, last int64, err error) {
 	var memUpdates []memThreadCacheUpdate
-	err := RetryableTransactionExec(groupDB.DB, func(tx *sql.Tx) error {
+	err = RetryableTransactionExec(groupDB.DB, func(tx *sql.Tx) error {
 		// Re-run from the top on a retryable failure: nothing of an earlier attempt counts.
-		placed, memUpdates = 0, nil
-		candidates, err := db.threadPendingCandidates(tx, lo, hi)
+		placed, last, memUpdates = 0, hi, nil
+		candidates, err := db.threadPendingCandidates(tx, lo, hi, chunk)
 		if err != nil || len(candidates) == 0 {
 			return err
 		}
+		last = candidates[len(candidates)-1].articleNum // read in article order, before the sort
 		sortThreadIntakeCandidates(candidates)
 		plan, err := threadPlacements(groupDB.Newsgroup, tx, candidates)
 		if err != nil {
@@ -242,22 +247,22 @@ func (db *Database) threadPendingChunk(groupDB *GroupDB, lo, hi int64) (int64, e
 		return nil
 	})
 	if err != nil {
-		return 0, fmt.Errorf("lazy threading of '%s' articles %d-%d: %w", groupDB.Newsgroup, lo, hi, err)
+		return 0, 0, fmt.Errorf("lazy threading of '%s' articles %d-%d: %w", groupDB.Newsgroup, lo, hi, err)
 	}
 	if db.MemThreadCache != nil {
 		for _, mem := range memUpdates {
 			db.MemThreadCache.UpdateThreadMetadata(groupDB.Newsgroup, mem.threadRoot, mem.messageCount, mem.lastActivity, mem.children)
 		}
 	}
-	return placed, nil
+	return placed, last, nil
 }
 
-// threadPendingCandidates reads the unthreaded articles numbered lo..hi inside tx, with the
+// threadPendingCandidates reads at most limit unthreaded articles numbered lo..hi inside tx, with the
 // fields the placement rule needs. References are split as intake splits them
 // (utils.ParseReferences, every token) and cut to the nearest-references window of the
 // placement rule (threadPendingRefs), so the rule sees the same tokens; a date_sent that cannot be read becomes the zero time, as in the rebuild.
-func (db *Database) threadPendingCandidates(tx *sql.Tx, lo, hi int64) ([]threadIntakeCandidate, error) {
-	rows, err := tx.Query(query_threadPendingRows, lo, hi)
+func (db *Database) threadPendingCandidates(tx *sql.Tx, lo, hi int64, limit int) ([]threadIntakeCandidate, error) {
+	rows, err := tx.Query(query_threadPendingRows, threadPendingMaxRefLen, lo, hi, limit)
 	if err != nil {
 		return nil, fmt.Errorf("read articles %d-%d: %w", lo, hi, err)
 	}

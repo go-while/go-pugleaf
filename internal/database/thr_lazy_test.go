@@ -148,7 +148,7 @@ func TestThrLazyThreadPendingResumes(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GetGroupDB: %v", err)
 	}
-	n, err := db.threadPendingChunk(groupDB, 1, 3) // the run stops after this chunk
+	n, _, err := db.threadPendingChunk(groupDB, 1, 3, LazyThreadDefaultChunk) // the run stops after this chunk
 	groupDB.Return()
 	if err != nil || n != 3 {
 		t.Fatalf("first chunk: threaded %d, err %v; want 3", n, err)
@@ -404,7 +404,7 @@ func TestThrLazyCandidateKeepsReferenceWindow(t *testing.T) {
 		groupDB.Return()
 		t.Fatalf("begin: %v", err)
 	}
-	candidates, err := db.threadPendingCandidates(tx, 1, 1<<40)
+	candidates, err := db.threadPendingCandidates(tx, 1, 1<<40, LazyThreadDefaultChunk)
 	if rbErr := tx.Rollback(); rbErr != nil {
 		t.Errorf("rollback: %v", rbErr)
 	}
@@ -489,5 +489,88 @@ func TestThrLazyUpperBoundLeavesRowsPending(t *testing.T) {
 	}
 	if rows := thrIntakeThreads(t, db, group); threaded != 5 || len(rows) != 10 {
 		t.Errorf("unbounded: threaded %d, %d threads rows, want 5 and 10", threaded, len(rows))
+	}
+}
+
+// thrLazyCandidates reads the pending candidates of group numbered lo..hi (at most limit) in a
+// transaction that is rolled back.
+func thrLazyCandidates(t *testing.T, db *Database, group string, lo, hi int64, limit int) []threadIntakeCandidate {
+	t.Helper()
+	groupDB, err := db.GetGroupDB(group)
+	if err != nil {
+		t.Fatalf("GetGroupDB: %v", err)
+	}
+	defer groupDB.Return()
+	tx, err := groupDB.DB.Begin()
+	if err != nil {
+		t.Fatalf("begin: %v", err)
+	}
+	candidates, err := db.threadPendingCandidates(tx, lo, hi, limit)
+	if rbErr := tx.Rollback(); rbErr != nil {
+		t.Errorf("rollback: %v", rbErr)
+	}
+	if err != nil {
+		t.Fatalf("threadPendingCandidates: %v", err)
+	}
+	return candidates
+}
+
+// TestThrLazyChunkReadIsLimited (review lazy-thread-setting r2 finding 2): the read inside the
+// chunk's transaction returns at most chunk rows even when more articles in the range are
+// pending (as after expire-news removed a root's thread), and ThreadPendingArticles still
+// threads them all, going on above the last article it read.
+func TestThrLazyChunkReadIsLimited(t *testing.T) {
+	db, group := thrLazyUnthreaded(t, newThrLazyIDs()) // articles 1-10, none threaded
+	candidates := thrLazyCandidates(t, db, group, 1, 10, 3)
+	if len(candidates) != 3 || candidates[0].articleNum != 1 || candidates[2].articleNum != 3 {
+		t.Fatalf("read of 1-10 with limit 3: %d candidates %+v, want articles 1-3", len(candidates), candidates)
+	}
+
+	groupDB, err := db.GetGroupDB(group)
+	if err != nil {
+		t.Fatalf("GetGroupDB: %v", err)
+	}
+	placed, last, err := db.threadPendingChunk(groupDB, 1, 10, 3)
+	groupDB.Return()
+	if err != nil || placed != 3 || last != 3 {
+		t.Fatalf("chunk 1-10 limit 3: placed %d, last %d, err %v; want 3, 3", placed, last, err)
+	}
+	if rest, _, err := db.ThreadPendingGroup(group, 3); err != nil || rest != 7 {
+		t.Fatalf("rest: threaded %d, err %v; want 7", rest, err)
+	}
+	if rows := thrIntakeThreads(t, db, group); len(rows) != 10 {
+		t.Errorf("%d threads rows, want 10", len(rows))
+	}
+}
+
+// TestThrLazyOversizedMessageIDNotKept (review lazy-thread-setting r2 finding 1): a pending
+// article whose stored message_id is longer than threadPendingMaxRefLen reads with an empty id
+// (a chunk never holds it), one of exactly the limit keeps its id, and both are threaded.
+func TestThrLazyOversizedMessageIDNotKept(t *testing.T) {
+	db, group := thrLazyUnthreaded(t, newThrLazyIDs()) // articles 1-10, none threaded
+	edge := "<" + strings.Repeat("e", threadPendingMaxRefLen-4) + "@x>"
+	huge := "<" + strings.Repeat("h", 512*1024) + "@x>"
+	groupDB, err := db.GetGroupDB(group)
+	if err != nil {
+		t.Fatalf("GetGroupDB: %v", err)
+	}
+	for num, id := range map[int64]string{6: huge, 8: edge} {
+		if _, err := RetryableExec(groupDB.DB, `UPDATE articles SET message_id = ? WHERE article_num = ?`, id, num); err != nil {
+			groupDB.Return()
+			t.Fatalf("set message_id of %d: %v", num, err)
+		}
+	}
+	groupDB.Return()
+
+	for _, c := range thrLazyCandidates(t, db, group, 1, 10, 10) {
+		switch {
+		case c.articleNum == 6 && c.messageID != "":
+			t.Errorf("article 6: oversized message_id kept (%d bytes)", len(c.messageID))
+		case c.articleNum == 8 && c.messageID != edge:
+			t.Errorf("article 8: message_id of exactly %d bytes not kept (%d bytes)", threadPendingMaxRefLen, len(c.messageID))
+		}
+	}
+	if threaded, _, err := db.ThreadPendingGroup(group, 0); err != nil || threaded != 10 {
+		t.Fatalf("ThreadPendingGroup: threaded %d, err %v; want 10", threaded, err)
 	}
 }
