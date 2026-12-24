@@ -16,7 +16,12 @@ arriving after its ID has been evicted or the process has restarted can
 count again.
 
 Each enabled process publishes nonempty INN ninpaths 3.1.1 dumps under
-`<data>/logs/path` at UTC day rollover and on graceful shutdown. Files
+`<data>/logs/path` at UTC day rollover and on graceful shutdown. The
+directory must be creatable at start: a process with recording on (flag or
+setting) refuses to start when it cannot create it. An article whose stored
+Path is longer than 1,023 bytes, or has a relay name longer than 127 bytes,
+is not counted (storage is not affected); with a local hostname longer than
+127 bytes nothing is counted. Files
 have distinct names beginning with `inpaths.`. A write failure is logged
 and the running process retries the pending dump. A bucket can span
 multiple UTC days during an extended write failure. At shutdown, the
