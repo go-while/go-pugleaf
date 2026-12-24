@@ -1952,7 +1952,15 @@ func (c *BackendConn) SendTakeThisArticleStreaming(article *models.Article, nntp
 	//log.Printf("Newsgroup: '%s' | TAKETHIS flushed CmdID=%d '%s' (flushing took: %v) total time: %v readTAKETHISResponsesChan=%d/%d", newsgroup, cmdID, article.MessageID, time.Since(startFlush), time.Since(start), len(readTAKETHISResponsesChan), cap(readTAKETHISResponsesChan))
 	// Queue ReadRequest IMMEDIATELY after command (like SendCheckMultiple does at line 1608)
 	//readTAKETHISResponsesChan <- &ReadRequest{CmdID: cmdID, Job: job, MsgID: &article.MessageID, N: 1, Reqs: 1}
-	readTAKETHISResponsesChan <- GetReadRequest(cmdID, job, &article.MessageID, n+1, reqs) // reuse global struct to reduce GC pressure
+	rr := GetReadRequest(cmdID, job, &article.MessageID, n+1, reqs) // reuse global struct to reduce GC pressure
+	select {
+	case readTAKETHISResponsesChan <- rr:
+	case <-demuxer.errChan:
+		// the connection ended: the reply reader is gone and its full queue stays full
+		common.SignalErrChan(demuxer.errChan)
+		rr.ClearReadRequest(nil)
+		return cmdID, txBytes, fmt.Errorf("connection ended before the reply of TAKETHIS '%s' was queued", article.MessageID), false
+	}
 	//log.Printf("Newsgroup: '%s' | TAKETHIS notified response reader CmdID=%d '%s' waited %v readTAKETHISResponsesChan=%d/%d", newsgroup, cmdID, article.MessageID, time.Since(chanStart), len(readTAKETHISResponsesChan), cap(readTAKETHISResponsesChan))
 	// Return command ID without reading response (streaming mode)
 	return cmdID, txBytes, nil, true

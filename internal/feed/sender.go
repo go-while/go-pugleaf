@@ -1142,7 +1142,8 @@ func (pf *peerFeed) deferAll(owner batchOwner, out []Outgoing, attempts map[stri
 
 // load reads the articles of a batch from their newsgroups (one query per newsgroup). An
 // article that is not stored any more (expired or deleted) is finished with a log line; a
-// newsgroup that cannot be read is temporary, so its items are deferred.
+// newsgroup that cannot be read, or a row without a body (overview only), is temporary, so
+// its items are deferred.
 func (pf *peerFeed) load(items []Item, cs *connStats, queue deliveryQueue) (out []Outgoing, done []string, deferred []deferItem) {
 	if w, ok := queue.(*transitWorker); ok {
 		out, done = w.loadBatch(items)
@@ -1206,6 +1207,14 @@ func (pf *peerFeed) load(items []Item, cs *connStats, queue deliveryQueue) (out 
 				pf.peer.Name, it.MessageID, it.Newsgroup)
 			done = append(done, it.MessageID)
 			missing++
+			continue
+		}
+		if a.BodyMissing {
+			// an overview-only row (NULL body) is no article to send: deferred like an
+			// unreadable group, the queue's give-up age drops it in the end
+			log.Printf("[FEED] peer %s: %s in %s has no body stored: deferred",
+				pf.peer.Name, it.MessageID, it.Newsgroup)
+			deferred = append(deferred, deferItem{id: it.MessageID, err: "no body stored in " + it.Newsgroup})
 			continue
 		}
 		out = append(out, Outgoing{Article: a, Newsgroup: it.Newsgroup})

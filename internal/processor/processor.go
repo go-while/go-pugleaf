@@ -56,6 +56,10 @@ type Processor struct {
 	// xrefMiss remembers group IDs of history tokens that the main DB does not know (a
 	// deleted group), so XrefLocations does not query and log them on every served article.
 	xrefMiss xrefMissCache
+
+	// capture hands the captures of ProcessArticle to the batch writer in call order
+	// (capture_order.go, plan artnum-intake-order).
+	capture captureOrder
 }
 
 // xrefMissTTL is how long XrefLocations skips a group ID the main DB did not know.

@@ -70,7 +70,7 @@ type ConsistencyReport struct {
 	ArticleCount        int64
 	OverviewCount       int64
 	ThreadCount         int64
-	MissingArticles     []int64
+	NumberGaps          int64 // numbers below ArticlesMaxNum without an article: expiry and deletes leave them, not an inconsistency
 	MissingOverviews    []int64
 	OrphanedOverviews   []int64 // New: overview entries without articles
 	OrphanedThreads     []int64
@@ -83,7 +83,6 @@ type ConsistencyReport struct {
 func (db *Database) CheckDatabaseConsistency(newsgroup string) (*ConsistencyReport, error) {
 	report := &ConsistencyReport{
 		Newsgroup:           newsgroup,
-		MissingArticles:     []int64{},
 		MissingOverviews:    []int64{},
 		OrphanedOverviews:   []int64{},
 		OrphanedThreads:     []int64{},
@@ -147,8 +146,9 @@ func (db *Database) CheckDatabaseConsistency(newsgroup string) (*ConsistencyRepo
 		report.Errors = append(report.Errors, fmt.Sprintf("Failed to get thread count: %v", err))
 	}
 
-	// 5. Find missing articles (gaps in article numbering)
-	report.MissingArticles = db.findMissingArticles(groupDB, report.ArticlesMaxNum)
+	// 5. Gaps in the numbering are counted, not listed: numbers are never reused, so a group
+	// keeps a gap for every expired or deleted article (from 1 up after an expiry).
+	report.NumberGaps = report.ArticlesMaxNum - report.ArticleCount
 
 	// Since overview is unified with articles, there are no missing or orphaned overviews
 	report.MissingOverviews = []int64{}  // No longer needed
@@ -156,14 +156,16 @@ func (db *Database) CheckDatabaseConsistency(newsgroup string) (*ConsistencyRepo
 	//report.OrphanedOverviews = db.findOrphanedOverviews(groupDB)
 
 	// 8. Find orphaned threads (threads pointing to non-existent articles)
-	report.OrphanedThreads = db.findOrphanedThreads(groupDB)
+	report.OrphanedThreads, err = db.findOrphanedThreads(groupDB)
+	if err != nil {
+		report.Errors = append(report.Errors, fmt.Sprintf("Failed to check thread roots: %v", err))
+	}
 
 	// Since overview is unified with articles, no message ID mismatches are possible
 	report.MessageIDMismatches = []string{} // No longer needed
 
 	// 10. Determine if there are inconsistencies (simplified for unified schema)
-	report.HasInconsistencies = len(report.MissingArticles) > 0 ||
-		len(report.OrphanedThreads) > 0 ||
+	report.HasInconsistencies = len(report.OrphanedThreads) > 0 ||
 		len(report.Errors) > 0 ||
 		report.MainDBLastArticle != report.ArticlesMaxNum
 		// Removed overview-related checks since overview is unified with articles
@@ -171,168 +173,25 @@ func (db *Database) CheckDatabaseConsistency(newsgroup string) (*ConsistencyRepo
 	return report, nil
 }
 
-// findMissingArticles finds gaps in article numbering using batched processing
-func (db *Database) findMissingArticles(groupDB *GroupDB, maxArticleNum int64) []int64 {
-	var missing []int64
-	if maxArticleNum <= 0 {
-		return missing
+// findOrphanedThreads returns the thread roots that point to no article: one query, each
+// root checked against the articles' primary key (no copy of the article numbers in memory).
+func (db *Database) findOrphanedThreads(groupDB *GroupDB) ([]int64, error) {
+	rows, err := RetryableQuery(groupDB.DB, `SELECT DISTINCT root_article FROM threads t
+		WHERE NOT EXISTS (SELECT 1 FROM articles a WHERE a.article_num = t.root_article)
+		ORDER BY root_article`)
+	if err != nil {
+		return nil, err
 	}
-
-	var offset int64 = 0
-	var totalProcessed int64 = 0
-
-	log.Printf("Checking for missing articles in batches of %d (max article: %d)", RescanBatchSize, maxArticleNum)
-
-	for offset < maxArticleNum {
-		// Get batch of article numbers
-		rows, err := RetryableQuery(groupDB.DB,
-			"SELECT article_num FROM articles WHERE article_num > ? ORDER BY article_num LIMIT ?",
-			offset, RescanBatchSize)
-		if err != nil {
-			log.Printf("Error fetching article batch starting at %d: %v", offset, err)
-			break
-		}
-
-		var batchArticles []int64
-		for rows.Next() {
-			var num int64
-			if err := rows.Scan(&num); err != nil {
-				continue
-			}
-			batchArticles = append(batchArticles, num)
-		}
-		rows.Close()
-
-		if len(batchArticles) == 0 {
-			break // No more articles
-		}
-
-		// Find gaps in this batch
-		expectedNum := offset + 1
-		for _, actualNum := range batchArticles {
-			for expectedNum < actualNum {
-				missing = append(missing, expectedNum)
-				expectedNum++
-			}
-			expectedNum = actualNum + 1
-		}
-
-		// Update offset to the last article number in this batch
-		offset = batchArticles[len(batchArticles)-1]
-		totalProcessed += int64(len(batchArticles))
-
-		// Progress reporting for large groups
-		if totalProcessed%10000 == 0 {
-			log.Printf("Processed %d articles, found %d missing so far", totalProcessed, len(missing))
-		}
-	}
-
-	log.Printf("Missing article check complete: processed %d articles, found %d missing", totalProcessed, len(missing))
-	return missing
-}
-
-// findOrphanedThreads finds thread entries pointing to non-existent articles using batched processing
-func (db *Database) findOrphanedThreads(groupDB *GroupDB) []int64 {
+	defer rows.Close()
 	var orphaned []int64
-
-	log.Printf("Building article index in batches of %d", RescanBatchSize)
-
-	// Build a map of existing article numbers using batched processing
-	articleNums := make(map[int64]bool)
-	var offset int64 = 0
-	var totalArticles int64 = 0
-
-	for {
-		// Get batch of article numbers
-		rows, err := RetryableQuery(groupDB.DB,
-			"SELECT article_num FROM articles WHERE article_num > ? ORDER BY article_num LIMIT ?",
-			offset, RescanBatchSize)
-		if err != nil {
-			log.Printf("Error fetching article batch for orphan check starting at %d: %v", offset, err)
-			return orphaned
+	for rows.Next() {
+		var root int64
+		if err := rows.Scan(&root); err != nil {
+			return nil, err
 		}
-
-		var batchCount int64
-		var lastArticle int64
-		for rows.Next() {
-			var num int64
-			if err := rows.Scan(&num); err != nil {
-				continue
-			}
-			articleNums[num] = true
-			lastArticle = num
-			batchCount++
-		}
-		rows.Close()
-
-		if batchCount == 0 {
-			break // No more articles
-		}
-
-		totalArticles += int64(batchCount)
-		offset = lastArticle
-
-		// Progress reporting for large groups
-		if totalArticles%10000 == 0 {
-			log.Printf("Indexed %d articles for orphan detection", totalArticles)
-		}
-
-		if batchCount < RescanBatchSize {
-			break // Last batch
-		}
+		orphaned = append(orphaned, root)
 	}
-
-	log.Printf("Article index complete: %d articles indexed", totalArticles)
-
-	// Now check thread roots in batches
-	offset = 0
-	var totalThreads int64 = 0
-
-	for {
-		// Get batch of distinct root_article numbers from threads table
-		rows, err := RetryableQuery(groupDB.DB,
-			"SELECT DISTINCT root_article FROM threads WHERE root_article > ? ORDER BY root_article LIMIT ?",
-			offset, RescanBatchSize)
-		if err != nil {
-			log.Printf("Error fetching thread batch for orphan check starting at %d: %v", offset, err)
-			return orphaned
-		}
-
-		var batchCount int64
-		var lastRoot int64
-		for rows.Next() {
-			var rootArticle int64
-			if err := rows.Scan(&rootArticle); err != nil {
-				continue
-			}
-			// Check if this root_article exists in articles table
-			if !articleNums[rootArticle] {
-				orphaned = append(orphaned, rootArticle)
-			}
-			lastRoot = rootArticle
-			batchCount++
-		}
-		rows.Close()
-
-		if batchCount == 0 {
-			break // No more threads
-		}
-
-		totalThreads += int64(batchCount)
-		offset = lastRoot
-
-		// Progress reporting for large groups
-		if totalThreads%50000 == 0 {
-			log.Printf("Checked %d thread roots, found %d orphaned so far", totalThreads, len(orphaned))
-		}
-
-		if batchCount < RescanBatchSize {
-			break // Last batch
-		}
-	}
-
-	log.Printf("Orphaned thread check complete: checked %d thread roots, found %d orphaned", totalThreads, len(orphaned))
-	return orphaned
+	return orphaned, rows.Err()
 }
 
 // PrintConsistencyReport prints a human-readable consistency report
@@ -358,8 +217,8 @@ func (report *ConsistencyReport) PrintReport() {
 	fmt.Printf("Thread Count:         %d\n", report.ThreadCount)
 	fmt.Printf("\n")
 
-	if len(report.MissingArticles) > 0 {
-		fmt.Printf("Missing Articles (%d): %v\n", len(report.MissingArticles), report.MissingArticles)
+	if report.NumberGaps > 0 {
+		fmt.Printf("Number gaps:          %d (expired or deleted articles, informational)\n", report.NumberGaps)
 	}
 
 	if len(report.MissingOverviews) > 0 {

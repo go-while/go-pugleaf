@@ -179,6 +179,7 @@ func (s *WebServer) getGroupOverview(c *Context) {
 	defer groupDB.Return()
 
 	// Handle page-based to cursor conversion for compatibility
+	pastEnd := false // the page lies behind the last article: it is empty, not the first page
 	if page > 1 && lastArticleNum == 0 {
 		skipCount := (page - 1) * LIMIT_listGroups
 		var cursorArticleNum int64
@@ -187,10 +188,15 @@ func (s *WebServer) getGroupOverview(c *Context) {
 			WHERE hide = 0
 			ORDER BY article_num DESC
 			LIMIT 1 OFFSET ?`, []interface{}{skipCount - 1}, &cursorArticleNum)
-		if err != nil {
-			lastArticleNum = 0
-		} else {
+		switch {
+		case err == nil:
 			lastArticleNum = cursorArticleNum
+		case errors.Is(err, sql.ErrNoRows):
+			pastEnd = true
+		default:
+			log.Printf("[API]: getGroupOverview group='%s' page %d: %v", groupName, page, err)
+			c.JSON(http.StatusInternalServerError, H{"error": "Internal server error"})
+			return
 		}
 	}
 
@@ -199,6 +205,9 @@ func (s *WebServer) getGroupOverview(c *Context) {
 		log.Printf("[API]: getGroupOverview group='%s': %v", groupName, err)
 		c.JSON(http.StatusInternalServerError, H{"error": "Internal server error"})
 		return
+	}
+	if pastEnd {
+		overviews = nil
 	}
 
 	var totalPages int
