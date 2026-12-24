@@ -2834,6 +2834,9 @@ func CHTTWorker(db *database.Database, workerID int, conn *nntp.BackendConn, rs 
 				}
 				if !conn.IsConnected() {
 					log.Printf("TTResponseWorker (%d): connection lost, exiting", workerID)
+					// The reply is lost: answer the job before its wait is released, or its
+					// completion would report it transferred (Response sends once).
+					rr.Job.Response(true, errConnLost)
 					rr.Job.PendingResponses.Done() // Mark response as handled (error case)
 					rr.ClearReadRequest(nil)
 					return
@@ -2848,7 +2851,8 @@ func CHTTWorker(db *database.Database, workerID int, conn *nntp.BackendConn, rs 
 					// Got response from demuxer
 				case <-errChan:
 					log.Printf("TTResponseWorker (%d): got errChan while waiting for response", workerID)
-					rr.Job.PendingResponses.Done() // Mark response as handled (error case)
+					rr.Job.Response(true, errConnLost) // before the wait is released, see above
+					rr.Job.PendingResponses.Done()     // Mark response as handled (error case)
 					rr.ClearReadRequest(respData)
 					return
 				}
@@ -2856,7 +2860,8 @@ func CHTTWorker(db *database.Database, workerID int, conn *nntp.BackendConn, rs 
 				// Verify we got the expected command ID
 				if respData.CmdID != rr.CmdID {
 					log.Printf("ERROR TTResponseWorker (%d): Command ID mismatch! Expected %d, got %d", workerID, rr.CmdID, respData.CmdID)
-					rr.Job.PendingResponses.Done() // Mark response as handled (error case)
+					rr.Job.Response(true, errConnLost) // before the wait is released, see above
+					rr.Job.PendingResponses.Done()     // Mark response as handled (error case)
 					rr.ClearReadRequest(respData)
 					return
 				}
@@ -2864,7 +2869,8 @@ func CHTTWorker(db *database.Database, workerID int, conn *nntp.BackendConn, rs 
 				if respData.Err != nil {
 					log.Printf("ERROR TTResponseWorker (%d): Failed to read TAKETHIS response for %s: %v", workerID, *rr.MsgID, respData.Err)
 					rr.Job.NGTProgress.Increment(nntp.IncrFLAG_CONN_ERRORS, 1)
-					rr.Job.PendingResponses.Done() // Mark response as handled (error case)
+					rr.Job.Response(true, errConnLost) // before the wait is released, see above
+					rr.Job.PendingResponses.Done()     // Mark response as handled (error case)
 					rr.ClearReadRequest(respData)
 					return
 				}
