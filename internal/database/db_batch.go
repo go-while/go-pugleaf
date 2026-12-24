@@ -2447,9 +2447,16 @@ func (sq *SQ3batch) BatchDivider() {
 		case newsgroupPtr = <-article.ProcessQueue:
 			article.Mux.Unlock()
 		default:
+			// unreachable (every capture sends its group before the article); the group is
+			// unknown, so settle the article as dropped in all its groups: no commit barrier
+			// waiter and no shutdown check waits for it for good
+			groups := slices.Clone(article.NewsgroupsPtr)
 			article.Mux.Unlock()
 			log.Printf("Error in BatchDivider, received task (%#v) but no newsgroupPtr", article)
 			cancelHistoryReservations([]*models.Article{article})
+			for _, g := range groups {
+				sq.settleArticles(g, 1, true) // commit barrier: never stored
+			}
 			continue
 		}
 
