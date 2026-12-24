@@ -28,9 +28,9 @@ var (
 	// a zone name followed by a numeric offset ("GMT+1", "BST-1", "23:23:00BST-1"): the
 	// offset wins, as in INN's lax parser; group 1 is the character before the name
 	zoneOffsetRe = regexp.MustCompile(`(?i)(^|[^A-Za-z])(?:` + zoneAbbrAlternation() + `)\s*([+-])\s*(\d{1,2})(?::?(\d{2}))?\b`)
-	// several numeric offsets in a row ("CET-1 +0100" -> "-0100 +0100"): the last one wins,
-	// as in INN's lax parser; group 1 is the space before the run, group 2 the last offset
-	offsetRunRe = regexp.MustCompile(`(^|\s)(?:[+-]\d{4}\s+)+([+-]\d{4})\b`)
+	// several numeric offsets in a row ("CET-1 +01:00" -> "-0100 +01:00"), each "+hhmm",
+	// "+hh:mm" or "+hmm": the last valid one wins, as in INN's lax parser
+	offsetRunRe = regexp.MustCompile(`(^|\s)(?:[+-](?:\d{2}:?\d{2}|\d{3})\s+)+[+-](?:\d{2}:?\d{2}|\d{3})\b`)
 	// "91May07 11:07 pm": YYMonDD as written by some BBS gateways
 	yyMonDDRe = regexp.MustCompile(`^(\d{2})([A-Za-z]{3})(\d{2})\b`)
 	// an RFC 5322 §4.3 obs-year (two or three digits) in the year position: after the
@@ -703,7 +703,7 @@ func normalizeDateString(dateStr string) string {
 			break
 		}
 	}
-	if m := zoneOffsetRe.FindStringSubmatchIndex(dateStr); m != nil {
+	for m := zoneOffsetRe.FindStringSubmatchIndex(dateStr); m != nil; m = zoneOffsetRe.FindStringSubmatchIndex(dateStr) {
 		pre := dateStr[m[2]:m[3]]
 		if pre != "" && pre != " " {
 			pre += " " // "23:23:00BST-1" -> "23:23:00 -0100"
@@ -719,7 +719,22 @@ func normalizeDateString(dateStr string) string {
 		}
 		dateStr = dateStr[:m[0]] + pre + sign + h + mm + dateStr[m[1]:]
 	}
-	dateStr = offsetRunRe.ReplaceAllString(dateStr, "${1}${2}")
+	dateStr = offsetRunRe.ReplaceAllStringFunc(dateStr, func(run string) string {
+		f := strings.Fields(run)
+		for i := len(f) - 1; i >= 0; i-- {
+			o := strings.Replace(f[i], ":", "", 1)
+			if len(o) == 4 {
+				o = o[:1] + "0" + o[1:] // "+100" -> "+0100"
+			}
+			if o[1:3] <= "14" && o[3:] < "60" { // the hours and minutes bruteForceDateParseOK accepts
+				if strings.HasPrefix(run, " ") {
+					o = " " + o
+				}
+				return o
+			}
+		}
+		return run
+	})
 	dateStr = zoneAbbrRe.ReplaceAllStringFunc(dateStr, func(abbr string) string {
 		return zoneOffsets[strings.ToUpper(abbr)]
 	})
