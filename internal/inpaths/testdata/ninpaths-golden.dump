@@ -1,0 +1,10 @@
+!!NINP 3.1.1 1798090559 1798090559 20 5467 1798090559
+leaf-number-three.long-name.example 30 .POSTED 1505 leaf-number-seven.long-name.example 3 leaf-number-eight.long-name.example 2
+leaf-number-one.long-name.example 50 lonely-below-threshold.example 1 news.origin.example 2000 fetch.provider.example 600 relay.big.example 3500
+own.example 5472 news.peer-b.example 1605 feed.other.example 800 news.peer-b.example.MISMATCH 600 leaf-number-five.long-name.example 10
+news.peer-a.example 3900 injector.example 400 leaf-number-four.long-name.example 20 leaf-number-two.long-name.example 40 hub.example 1161
+leaf-number-six.long-name.example 5 
+!!NLREC
+:7!12,600:8!1,1500!6,2000:9!18,161!1,5!7,600!10,805!14,3900:10!9,5!11,800:12!18,600:14!18,400!8,3500:18!5!3,2!2,3!19,5!13,10!16,20!0,30!17,40!4,50!15,400
+
+!!NLEND 23
