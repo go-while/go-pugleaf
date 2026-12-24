@@ -22,6 +22,7 @@
 set -uo pipefail
 W=${W:?}
 PORT=${PORT:-31419}
+CAP=${CAP:-example.org} # capture Path identity: -nntphostname must resolve (net.LookupIP)
 case "$W" in /srv/pugleaf/agents/?*) ;; *) echo "W must be below /srv/pugleaf/agents"; exit 2 ;; esac
 export PATH=/usr/local/go/bin:$PATH GOMAXPROCS=16 GOTOOLCHAIN=local
 R=$W/run
@@ -70,7 +71,7 @@ echo "feeder verdicts: $(grep -v '^#' "$R/feeder.tsv" | cut -f3 | sort | uniq -c
 # ---- the capture node: scratch nntp-server
 PID=
 start() {
-	(exec timeout 900 "$R/nntp-server" -data "$DATA" -nntptcpport "$PORT" -nntphostname arc1.test \
+	(exec timeout 900 "$R/nntp-server" -data "$DATA" -nntptcpport "$PORT" -nntphostname "$CAP" \
 		-inn-artlog "$R/capture-artlog") >>"$R/server.log" 2>&1 &
 	PID=$!
 	for _ in $(seq 1 60); do
@@ -110,7 +111,7 @@ echo "capture replies: $(grep '^<' "$R/feed-accepted.log" "$R/feed-other.log" | 
 
 # ---- judges and report
 FROM=$(date -u -d '-1 hour' +%Y-%m-%dT%H:%M:%SZ)
-J=(-data "$DATA" -self arc1.test -feeder news-can.test -profile "$T/selftest/profile.json" -active "$R/active")
+J=(-data "$DATA" -self "$CAP" -feeder news-can.test -profile "$T/selftest/profile.json" -active "$R/active")
 timeout 300 "$R/cfjudge" "${J[@]}" -groups 'test.*' -from "$FROM" -out "$R/go-range.tsv" 2>"$R/go-range.err" ||
 	die "cfjudge range: $(tail -3 "$R/go-range.err")"
 timeout 120 python3 -I "$T/cfreport.py" perl-log --news "$R/feeder-logs/news" --notice "$R/feeder-logs/news.notice" -o "$R/perl-live.tsv" ||
@@ -155,7 +156,7 @@ EOF
 
 # ---- the private LAX1 profile: does it load and judge with this go-cleanfeed-ng? (then deleted)
 if [ -f "$W/in/lax1-profile.json" ]; then
-	if timeout 300 "$R/cfjudge" -data "$DATA" -self arc1.test -feeder news-can.test -profile "$W/in/lax1-profile.json" \
+	if timeout 300 "$R/cfjudge" -data "$DATA" -self "$CAP" -feeder news-can.test -profile "$W/in/lax1-profile.json" \
 		-repeat-poster 0 -active "$R/active" -groups 'test.*' -from "$FROM" -out "$R/go-range-lax1.tsv" 2>"$R/go-range-lax1.err"; then
 		pass "S6 LAX1 profile loads: $(tail -1 "$R/go-range-lax1.err")"
 	else

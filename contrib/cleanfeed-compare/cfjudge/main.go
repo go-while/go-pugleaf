@@ -421,12 +421,16 @@ func runLookup(o options, mainDB *sql.DB, sink func(row) error, w *bufio.Writer)
 	defer f.Close()
 	s := bufio.NewScanner(f)
 	s.Buffer(make([]byte, 64*1024), 1<<20)
-	dbs := map[string]*sql.DB{}
-	defer func() {
-		for _, db := range dbs {
-			db.Close()
+	dbs := map[string]*sql.DB{} // nil value: no database for that group here
+	closeAll := func() {
+		for g, db := range dbs {
+			if db != nil {
+				db.Close()
+			}
+			delete(dbs, g)
 		}
-	}()
+	}
+	defer closeAll()
 	for s.Scan() {
 		x := strings.Split(s.Text(), "\t")
 		if len(x) < 2 || strings.HasPrefix(x[0], "#") {
@@ -440,13 +444,10 @@ func runLookup(o options, mainDB *sql.DB, sink func(row) error, w *bufio.Writer)
 			db, ok := dbs[g]
 			if !ok {
 				if len(dbs) >= 256 { // bound the open files
-					for k, d := range dbs {
-						d.Close()
-						delete(dbs, k)
-					}
+					closeAll()
 				}
 				db, _ = openRO(groupDBFile(o.data, g))
-				dbs[g] = db // nil: no such group here
+				dbs[g] = db
 			}
 			if db == nil {
 				continue
