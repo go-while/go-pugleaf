@@ -3181,7 +3181,7 @@ wait:
 			lastPrint = time.Now()
 		}
 	}
-	failOpenJobs(rs, readTAKETHISResponsesChan)
+	failOpenJobs(rs, WorkersTTChannel, readTAKETHISResponsesChan)
 } // end func CHTTWorker
 
 // errConnLost answers a job whose CHECK or TAKETHIS replies were still due when its
@@ -3192,8 +3192,17 @@ var errConnLost = errors.New("connection ended while the job waited for replies"
 // not answered and not in rs.jobs (BootConnWorkers requeues those) waits for replies that
 // will not come: it is answered with errConnLost, or its newsgroup would wait until
 // shutdown. Then the waits for the TAKETHIS replies still queued are released; their
-// Response(true, nil) is skipped, a job is answered once.
-func failOpenJobs(rs *ReturnSignal, ttReplies chan *nntp.ReadRequest) {
+// Response(true, nil) is skipped, a job is answered once. The jobs still queued for the
+// TAKETHIS worker (ttJobs, kept with the slot) are open jobs answered here: they are taken
+// out first, or the next worker on the slot would send them.
+func failOpenJobs(rs *ReturnSignal, ttJobs chan *nntp.CHTTJob, ttReplies chan *nntp.ReadRequest) {
+	for drained := false; !drained; {
+		select {
+		case <-ttJobs:
+		default:
+			drained = true
+		}
+	}
 	rs.Mux.Lock()
 	requeued := make(map[*nntp.CHTTJob]bool, len(rs.jobs))
 	for _, j := range rs.jobs {

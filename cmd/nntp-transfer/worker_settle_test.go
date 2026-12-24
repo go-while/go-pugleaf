@@ -257,6 +257,14 @@ func TestCHTTWorkerHandoffEndsOnLostConnection(t *testing.T) {
 			t.Fatalf("job #%d was not answered", job.JobID)
 		}
 	}
+	// the answered jobs are out of the slot's TAKETHIS queue, which the next worker on the
+	// slot reads (review r2 finding 3)
+	QueuesMutex.RLock()
+	left := len(TakeThisQueues[0])
+	QueuesMutex.RUnlock()
+	if left != 0 {
+		t.Fatalf("%d answered jobs are still queued for the slot's TAKETHIS worker", left)
+	}
 }
 
 // TestRequeuedBatchIsRequeuedOnce (finding 4): an IHAVE peer that closes the connection on
