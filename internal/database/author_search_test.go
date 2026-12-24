@@ -531,3 +531,47 @@ func TestSearchAuthorMixedDateFormats(t *testing.T) {
 		}
 	}
 }
+
+// TestAuthorConvertPageSize: a group database under ConvertPageSizeMinMB keeps its page size in
+// the converted copy (as -convert-pagesize does); larger ones, and every one with no minimum,
+// get the configured page size.
+func TestAuthorConvertPageSize(t *testing.T) {
+	db := w0DB(t)
+	db.dbconfig.PageSize = 65536
+	db.dbconfig.ConvertPageSizeMinMB = 64
+	dir := t.TempDir()
+	header := func(name string, ps uint16, size int64) string {
+		p := filepath.Join(dir, name)
+		hdr := make([]byte, 100)
+		copy(hdr, "SQLite format 3\x00")
+		hdr[16], hdr[17] = byte(ps>>8), byte(ps)
+		if err := os.WriteFile(p, hdr, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Truncate(p, size); err != nil { // sparse
+			t.Fatal(err)
+		}
+		return p
+	}
+	small := header("small.db", 4096, 1<<20)
+	large := header("large.db", 4096, 64<<20)
+	junk := filepath.Join(dir, "junk.db")
+	if err := os.WriteFile(junk, []byte("not sqlite"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		path   string
+		minMB  int
+		expect int
+	}{
+		{small, 64, 4096},
+		{large, 64, 65536},
+		{junk, 64, 65536},
+		{small, 0, 65536},
+	} {
+		db.dbconfig.ConvertPageSizeMinMB = tc.minMB
+		if got := db.authorConvertPageSize(tc.path); got != tc.expect {
+			t.Errorf("%s with min %d MiB: page size %d, want %d", filepath.Base(tc.path), tc.minMB, got, tc.expect)
+		}
+	}
+}
