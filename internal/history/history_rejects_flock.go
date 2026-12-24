@@ -13,9 +13,10 @@ import (
 )
 
 // acquirePruneLock takes a non-blocking exclusive flock on path and returns the open file that
-// holds it. ok is false without an error when another process holds the lock.
+// holds it. ok is false without an error when another process holds the lock. The file is
+// opened read-only when read-write is denied (openLockFile).
 func acquirePruneLock(path string) (f *os.File, ok bool, err error) {
-	f, err = os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0644)
+	f, err = openLockFile(path)
 	if err != nil {
 		return nil, false, err
 	}

@@ -793,6 +793,10 @@ type XHdrRangeStats struct {
 	// it in its own window, so a partial checkpoint must stay below it. A record outside the
 	// whole range names a number the checkpoint never passes and only counts in Dropped.
 	MisplacedMin int64
+	// OutsideMin is the lowest article number (0: none) of any dropped record outside the
+	// request that named it, also outside the whole listed range (a record a reply to this
+	// listing names below it, which an earlier listing may have missed).
+	OutsideMin int64
 
 	rangeStart, rangeEnd int64 // the whole listed range, set by xhdrStreamed
 }
@@ -815,6 +819,9 @@ func (s *XHdrRangeStats) dropOutside(n int64) {
 		return
 	}
 	s.Dropped++
+	if s.OutsideMin == 0 || n < s.OutsideMin {
+		s.OutsideMin = n
+	}
 	if n >= s.rangeStart && n <= s.rangeEnd && (s.MisplacedMin == 0 || n < s.MisplacedMin) {
 		s.MisplacedMin = n
 	}

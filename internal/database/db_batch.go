@@ -1158,7 +1158,9 @@ retry1:
 	// where the article's last group copy is done and before its fields are cleared, and
 	// handed over after the loop so no article mutex is held while the hook runs.
 	onCommitted := loadFeedHook()
+	onPath := sq.db.committedPathHook.Load()
 	var feedSnaps []FeedArticle
+	var paths []struct{ path, crosspostID string }
 	for _, article := range batches {
 		if article == nil {
 			continue
@@ -1206,6 +1208,13 @@ retry1:
 		// be a duplicate while an earlier group's batch inserted it; both write it
 		// under article.Mux, so the batches of a crosspost see each other's answer.
 		if _, ok := inserted[article]; ok {
+			if onPath != nil && !article.FeedStored && !article.PathFromLocalCopy && article.Path != "" {
+				observation := struct{ path, crosspostID string }{path: article.Path}
+				if article.PathCrossposted {
+					observation.crosspostID = messageID
+				}
+				paths = append(paths, observation)
+			}
 			article.FeedStored = true
 		}
 		if len(article.NewsgroupsPtr) > 0 {
@@ -1256,6 +1265,9 @@ retry1:
 	// Outgoing feed: handed over with no article mutex held. The hook never blocks.
 	for _, snap := range feedSnaps {
 		onCommitted(snap)
+	}
+	for _, path := range paths {
+		(*onPath)(path.path, path.crosspostID)
 	}
 	//historyDuration := time.Since(start)
 	//log.Printf("[BATCH] processNewsgroupBatch Completed history/cache updates for group '%s' in %v", *task.Newsgroup, historyDuration)

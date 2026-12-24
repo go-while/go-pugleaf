@@ -103,6 +103,8 @@ type AdminPageData struct {
 	FormFieldFromSearchPublic     string                                // FromSearchPublic form field name
 	LazyThreading                 bool                                  // LazyThreading config key (lazy threading on, read at process start)
 	FormFieldLazyThreading        string                                // LazyThreading form field name
+	RecordInpaths                 bool                                  // RecordInpaths config key (inpaths recorder, read at process start)
+	FormFieldInpaths              string                                // RecordInpaths form field name
 	PostQueue                     []*database.PostQueueEntryWithDetails // Added for post queue management
 	QueueStats                    map[string]int                        // Added for post queue statistics
 	StatusFilter                  string                                // Added for post queue status filtering
