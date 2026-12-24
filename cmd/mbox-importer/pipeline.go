@@ -10,7 +10,7 @@ package main
 //     (parseArticle, checkedSink.checkArticle). A worker writes only into its job.
 //   - ONE submitter takes the jobs in file order, waits until each one is parsed, and does
 //     everything that touches shared state as handleLines does it: the counts, the reject
-//     memory, the group, the commit mark, the duplicate lookup (with a presenceSink: its
+//     memory, the group, the commit barrier, the duplicate lookup (with a presenceSink: its
 //     answer, see below), the history reservation and ProcessImportedArticle. So the
 //     articles reach the processor in file order, as without a pipeline.
 //
@@ -29,7 +29,7 @@ package main
 // needs the answer for the job it is at; each batch is one query per chunk
 // (GroupDB.LookupMsgIdsInArticlesDB), several batches run at once. The submitter still
 // hands the jobs to the sink one by one in file order (handlePresent with the answer), so
-// the commit marks, the history reservation, ProcessImportedArticle (and so the article
+// the commit barrier, the history reservation, ProcessImportedArticle (and so the article
 // numbers) and the counts stay where they were. A job without an answer (its lookup failed,
 // or the stop came) and a job whose message-id this input stored in the same group a short
 // while before (recentStored: the answer may predate that store) take the sink's own

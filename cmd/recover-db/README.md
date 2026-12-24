@@ -29,13 +29,21 @@ those. Groups without a database file are skipped.
 ## Merging case-variant newsgroups (`-merge-case-variants`)
 
 ```bash
-recover-db -data DIR -merge-case-variants [-group 'net.*']          # list only
+recover-db -data DIR -merge-case-variants [-group 'net.*']          # dry run: list only
 recover-db -data DIR -merge-case-variants -force [-group 'net.*']   # merge
 ```
 
 Every name that exists in more than one spelling (`net.general`, `NET.general`, `Net.General`)
 is merged into its lowercase spelling, which is created when missing. Names with one spelling
 (`digitalmars.D`) are not touched. `-group` is `$all`, `prefix*` or one name, compared lowercased.
+
+The dry run merges, creates and removes no group and opens no group database (the main
+database is opened as in every mode, which creates and migrates it when missing). Per name it
+prints the target with its article count or `(would be created)`, then every other spelling with
+its count and active flag, and at the end the totals: variants, their articles, targets to
+create. The counts are the stored `newsgroups.message_count`; the variant total also counts
+message-ids the target or another spelling already has, so it is an upper bound of what the
+merge adds (the merge logs the number it copied per variant).
 
 Per variant, over `ATTACH` in batches of 5000 articles: target rows without a body get the
 variant's complete row (same message-id, number kept), then the articles the target lacks are
