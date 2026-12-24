@@ -51,7 +51,12 @@ func v3R1WantRefusal(t *testing.T, what string, err error, want string) {
 func TestV3TrimTmpOverlapAndForeignWorkDir(t *testing.T) {
 	fx := newV3TrimFixture(t)
 	mainDB := filepath.Join(fx.dataDir, "cfg", "pugleaf.sq3")
+	h := v3mHistory(t, fx.hd) // the remover of -trim
 	for _, validate := range []bool{true, false} {
+		var rm v3KeyRemover
+		if !validate {
+			rm = h
+		}
 		for name, tmp := range map[string]string{
 			"contains the data root": filepath.Dir(fx.dataDir),
 			"inside the data root":   filepath.Join(fx.dataDir, "scratch"),
@@ -59,14 +64,14 @@ func TestV3TrimTmpOverlapAndForeignWorkDir(t *testing.T) {
 		} {
 			o := fx.opts(validate)
 			o.TmpDir = tmp
-			_, err := runV3Trim(context.Background(), o, fx.db, nil)
+			_, err := runV3Trim(context.Background(), o, fx.db, rm)
 			v3R1WantRefusal(t, name, err, "overlaps")
 		}
 		if _, err := os.Stat(mainDB); err != nil {
 			t.Fatalf("main DB gone: %v", err)
 		}
 		check := v3R1Keep(t, fx.tmp, v3TrimWorkDir)
-		_, err := runV3Trim(context.Background(), fx.opts(validate), fx.db, nil)
+		_, err := runV3Trim(context.Background(), fx.opts(validate), fx.db, rm)
 		v3R1WantRefusal(t, "work directory without owner file", err, "owner file")
 		check()
 	}
