@@ -2455,7 +2455,7 @@ func (sq *SQ3batch) BatchDivider() {
 			log.Printf("Error in BatchDivider, received task (%#v) but no newsgroupPtr", article)
 			cancelHistoryReservations([]*models.Article{article})
 			for _, g := range groups {
-				sq.settleArticles(g, 1, true) // commit barrier: never stored
+				sq.settleArticles(g, []*models.Article{article}, true) // commit barrier: never stored
 			}
 			continue
 		}
