@@ -414,7 +414,7 @@ func (proc *Processor) processArticle(article *models.Article, legacyNewsgroup s
 		// Commit barrier (A-tools-5b): counted here, synchronously, before the capture
 		// goroutine can reach the batch writer, so a WaitCommitted that starts after this
 		// call returned always sees the article.
-		proc.DB.Batch.NoteCaptured(capture)
+		proc.DB.Batch.NoteCapturedArticle(article, capture)
 		go func(ptrs []*string, acquired bool) {
 			if acquired {
 				defer captureLimit().release()
