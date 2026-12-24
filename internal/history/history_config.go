@@ -43,6 +43,9 @@ type SQLite3Opts struct {
 	timeout  int64
 	// mmapBytes is the PRAGMA mmap_size of every connection (0 = historyDefaultMmapBytes)
 	mmapBytes int64
+	// dsn, when set, is the complete DSN (a file: URI, v3) used instead of dbPath+params;
+	// dbPath stays the path for messages
+	dsn string
 }
 
 type MessageIdItem struct {
@@ -68,9 +71,13 @@ type History struct {
 	// Database backend (SQLite with sharding)
 	db *SQLite3ShardedDB
 
+	// v3 index state (plan history-v3); nil = v2 mode. Set once by NewHistory.
+	v3 *v3Index
+
 	// One write connection per database file with its prepared statements, kept across
-	// flushes (see dbWriter). Used only by executeDBTransaction, which runs one goroutine per
-	// file and never two for the same file; Close closes them after the writer's final flush.
+	// flushes (see dbWriter). Used only by executeDBTransaction (v3: v3ExecFile), which runs one
+	// goroutine per file and never two for the same file; Close closes them after the writer's
+	// final flush.
 	writers [historyNumDBs]*dbWriter
 
 	// Writer queue: small value ops, no shared pointers
@@ -172,7 +179,34 @@ type HistoryConfig struct {
 	// PageSize is the page size of a history database file this process creates (0 =
 	// NewShardPageSize); existing files keep theirs (cmd/history-rebuild -convert-pagesize).
 	PageSize int `yaml:"page_size" json:"page_size"`
+
+	// Index format (plan history-v3 section 7). Format is HistoryFormatAuto (0: classify the
+	// directory), HistoryFormatV2 (refuse a v3 directory) or HistoryFormatV3 (refuse v2 files).
+	// An empty directory becomes v3 only with AllowInit or when GroupDBs reports no group
+	// database with articles; a true or failing check refuses. Without both, HistoryFormatV3
+	// refuses and HistoryFormatAuto creates the v2 files as before with a WARN (until the
+	// callers wire the check), or refuses when RequireV3ForFreshInit is true.
+	Format int `yaml:"-" json:"-"`
+	// AllowInit creates a v3 index in an empty directory even when group databases with
+	// articles exist (-history-init).
+	AllowInit bool `yaml:"-" json:"-"`
+	// GroupDBs tells whether the data directory holds a group database with articles (an
+	// empty history directory beside them is likely an unmounted dataset). nil = unknown.
+	GroupDBs GroupDBChecker `yaml:"-" json:"-"`
 }
+
+// GroupDBChecker is the check of HistoryConfig.GroupDBs. An interface, not a func field, so
+// HistoryConfig stays comparable.
+type GroupDBChecker interface {
+	GroupDBsHaveArticles() (bool, error)
+}
+
+// History index formats for HistoryConfig.Format
+const (
+	HistoryFormatAuto = 0
+	HistoryFormatV2   = 2
+	HistoryFormatV3   = 3
+)
 
 const (
 	// historyDefaultCacheKiB is the page cache per connection when PageCacheMB is 0: the
@@ -286,6 +320,12 @@ func (c *HistoryConfig) ValidateConfig() error {
 
 	c.PageCacheMB = clampMB("PageCacheMB", c.PageCacheMB, MaxPageCacheMB)
 	c.MmapMB = clampMB("MmapMB", c.MmapMB, MaxMmapMB)
+
+	switch c.Format {
+	case HistoryFormatAuto, HistoryFormatV2, HistoryFormatV3:
+	default:
+		return fmt.Errorf("unknown history format %d", c.Format)
+	}
 	return nil
 }
 

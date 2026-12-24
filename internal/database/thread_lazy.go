@@ -4,8 +4,10 @@ import (
 	"database/sql"
 	"fmt"
 	"log"
+	"math"
 	"strings"
 
+	"github.com/go-while/go-pugleaf/internal/config"
 	"github.com/go-while/go-pugleaf/internal/utils"
 )
 
@@ -44,18 +46,41 @@ import (
 // -thread-pending uses by default.
 const LazyThreadDefaultChunk = 10000
 
+// applyLazyThreadSetting sets DBConfig.LazyThreadChunk from the admin setting LazyThreading
+// (config.CFG_KEY_LAZY_THREADING): "true" = LazyThreadDefaultChunk, missing or anything else =
+// 0 (off). OpenDatabase calls it once, so a change applies after a restart. A value the caller
+// already set (> 0) wins.
+func (db *Database) applyLazyThreadSetting() error {
+	if db.dbconfig.LazyThreadChunk > 0 {
+		return nil
+	}
+	on, err := db.GetConfigBool(config.CFG_KEY_LAZY_THREADING)
+	if err != nil {
+		return fmt.Errorf("failed to get %s config: %w", config.CFG_KEY_LAZY_THREADING, err)
+	}
+	if on {
+		db.dbconfig.LazyThreadChunk = LazyThreadDefaultChunk
+		log.Printf("[THR-LAZY] lazy threading on (admin setting %s): chunks of %d articles", config.CFG_KEY_LAZY_THREADING, LazyThreadDefaultChunk)
+	}
+	return nil
+}
+
 // query_threadMark reads the highest threaded article number; idx_threads_child serves the MAX.
 const query_threadMark = `SELECT COALESCE(MAX(child_article), 0) FROM threads`
 
 // query_threadPendingNums finds the next chunk of unthreaded articles. It runs outside the
 // chunk's transaction: in a group that is mostly threaded it may walk many rows before it finds
 // a chunk, and a WAL read blocks no writer.
-const query_threadPendingNums = `SELECT a.article_num FROM articles a WHERE a.article_num > ? AND NOT EXISTS (SELECT 1 FROM threads t WHERE t.child_article = a.article_num) ORDER BY a.article_num LIMIT ?`
+const query_threadPendingNums = `SELECT a.article_num FROM articles a WHERE a.article_num > ? AND a.article_num <= ? AND NOT EXISTS (SELECT 1 FROM threads t WHERE t.child_article = a.article_num) ORDER BY a.article_num LIMIT ?`
 
 // query_threadPendingRows reads the chunk inside its transaction, bounded by the range the
-// pre-scan found, and again only the articles without a threads row: another writer may have
-// threaded some of them in between.
-const query_threadPendingRows = `SELECT a.article_num, a.message_id, a."references", a.date_sent FROM articles a WHERE a.article_num BETWEEN ? AND ? AND NOT EXISTS (SELECT 1 FROM threads t WHERE t.child_article = a.article_num) ORDER BY a.article_num`
+// pre-scan found and by the chunk size (articles that became pending in between, e.g. the
+// replies of a root expire-news removed, wait for the next chunk), and again only the articles
+// without a threads row: another writer may have threaded some of them in between. A
+// message_id longer than threadPendingMaxRefLen bytes reads as empty (no reference the threader
+// keeps can match it), so a chunk never holds an oversized id; the article itself is threaded
+// by its own references as usual.
+const query_threadPendingRows = `SELECT a.article_num, CASE WHEN length(CAST(a.message_id AS BLOB)) <= ? THEN a.message_id ELSE '' END, a."references", a.date_sent FROM articles a WHERE a.article_num BETWEEN ? AND ? AND NOT EXISTS (SELECT 1 FROM threads t WHERE t.child_article = a.article_num) ORDER BY a.article_num LIMIT ?`
 
 // query_threadPendingRootCache creates a new root's thread_cache row, the row
 // InitializeThreadCache writes for a root of the batch writer.
@@ -78,13 +103,18 @@ func (db *Database) ThreadMark(groupDB *GroupDB) (int64, error) {
 	return mark, nil
 }
 
-// ThreadPendingArticles threads every article of groupDB numbered above after that is in no
-// thread yet, chunk articles per transaction (chunk <= 0: LazyThreadDefaultChunk), and returns
-// how many it threaded. It stops between two chunks once the database shuts down; what it
+// ThreadPendingArticles threads every article of groupDB numbered above after (and up to upTo;
+// upTo <= 0: no upper bound) that is in no thread yet, chunk articles per transaction
+// (chunk <= 0: LazyThreadDefaultChunk), and returns how many it threaded. The batch writer
+// passes its batch's highest number, so another process that keeps adding pending articles
+// cannot keep it here. It stops between two chunks once the database shuts down; what it
 // committed stays, the next call goes on from there.
-func (db *Database) ThreadPendingArticles(groupDB *GroupDB, after int64, chunk int) (int64, error) {
+func (db *Database) ThreadPendingArticles(groupDB *GroupDB, after, upTo int64, chunk int) (int64, error) {
 	if chunk <= 0 {
 		chunk = LazyThreadDefaultChunk
+	}
+	if upTo <= 0 {
+		upTo = math.MaxInt64
 	}
 	var threaded int64
 	cursor := after
@@ -92,19 +122,19 @@ func (db *Database) ThreadPendingArticles(groupDB *GroupDB, after int64, chunk i
 		if db.IsDBshutdown() {
 			return threaded, fmt.Errorf("lazy threading of '%s' stopped by shutdown after %d articles", groupDB.Newsgroup, threaded)
 		}
-		lo, hi, err := threadPendingRange(groupDB, cursor, chunk)
+		lo, hi, err := threadPendingRange(groupDB, cursor, upTo, chunk)
 		if err != nil {
 			return threaded, err
 		}
 		if lo == 0 {
 			return threaded, nil
 		}
-		n, err := db.threadPendingChunk(groupDB, lo, hi)
+		n, last, err := db.threadPendingChunk(groupDB, lo, hi, chunk)
 		if err != nil {
 			return threaded, err
 		}
 		threaded += n
-		cursor = hi
+		cursor = last
 	}
 }
 
@@ -120,14 +150,14 @@ func (db *Database) ThreadPendingGroup(newsgroup string, chunk int) (threaded in
 		return 0, false, fmt.Errorf("open group database of '%s': %w", newsgroup, err)
 	}
 	defer groupDB.Return()
-	threaded, err = db.ThreadPendingArticles(groupDB, 0, chunk)
+	threaded, err = db.ThreadPendingArticles(groupDB, 0, 0, chunk)
 	return threaded, false, err
 }
 
 // threadPendingRange returns the first and the last article number of the next chunk of
-// unthreaded articles above after (0, 0: none left).
-func threadPendingRange(groupDB *GroupDB, after int64, chunk int) (lo, hi int64, err error) {
-	rows, err := RetryableQuery(groupDB.DB, query_threadPendingNums, after, chunk)
+// unthreaded articles above after and up to upTo (0, 0: none left).
+func threadPendingRange(groupDB *GroupDB, after, upTo int64, chunk int) (lo, hi int64, err error) {
+	rows, err := RetryableQuery(groupDB.DB, query_threadPendingNums, after, upTo, chunk)
 	if err != nil {
 		return 0, 0, fmt.Errorf("find unthreaded articles of '%s': %w", groupDB.Newsgroup, err)
 	}
@@ -148,18 +178,19 @@ func threadPendingRange(groupDB *GroupDB, after int64, chunk int) (lo, hi int64,
 	return lo, hi, nil
 }
 
-// threadPendingChunk threads the unthreaded articles numbered lo..hi in one transaction and
-// tells the memory thread cache after the commit.
-func (db *Database) threadPendingChunk(groupDB *GroupDB, lo, hi int64) (int64, error) {
-	var placed int64
+// threadPendingChunk threads the first chunk unthreaded articles numbered lo..hi in one
+// transaction and tells the memory thread cache after the commit. last is the highest article
+// number it read (hi when it read none): the caller goes on above it.
+func (db *Database) threadPendingChunk(groupDB *GroupDB, lo, hi int64, chunk int) (placed, last int64, err error) {
 	var memUpdates []memThreadCacheUpdate
-	err := RetryableTransactionExec(groupDB.DB, func(tx *sql.Tx) error {
+	err = RetryableTransactionExec(groupDB.DB, func(tx *sql.Tx) error {
 		// Re-run from the top on a retryable failure: nothing of an earlier attempt counts.
-		placed, memUpdates = 0, nil
-		candidates, err := db.threadPendingCandidates(tx, lo, hi)
+		placed, last, memUpdates = 0, hi, nil
+		candidates, err := db.threadPendingCandidates(tx, lo, hi, chunk)
 		if err != nil || len(candidates) == 0 {
 			return err
 		}
+		last = candidates[len(candidates)-1].articleNum // read in article order, before the sort
 		sortThreadIntakeCandidates(candidates)
 		plan, err := threadPlacements(groupDB.Newsgroup, tx, candidates)
 		if err != nil {
@@ -216,22 +247,22 @@ func (db *Database) threadPendingChunk(groupDB *GroupDB, lo, hi int64) (int64, e
 		return nil
 	})
 	if err != nil {
-		return 0, fmt.Errorf("lazy threading of '%s' articles %d-%d: %w", groupDB.Newsgroup, lo, hi, err)
+		return 0, 0, fmt.Errorf("lazy threading of '%s' articles %d-%d: %w", groupDB.Newsgroup, lo, hi, err)
 	}
 	if db.MemThreadCache != nil {
 		for _, mem := range memUpdates {
 			db.MemThreadCache.UpdateThreadMetadata(groupDB.Newsgroup, mem.threadRoot, mem.messageCount, mem.lastActivity, mem.children)
 		}
 	}
-	return placed, nil
+	return placed, last, nil
 }
 
-// threadPendingCandidates reads the unthreaded articles numbered lo..hi inside tx, with the
+// threadPendingCandidates reads at most limit unthreaded articles numbered lo..hi inside tx, with the
 // fields the placement rule needs. References are split as intake splits them
 // (utils.ParseReferences, every token) and cut to the nearest-references window of the
 // placement rule (threadPendingRefs), so the rule sees the same tokens; a date_sent that cannot be read becomes the zero time, as in the rebuild.
-func (db *Database) threadPendingCandidates(tx *sql.Tx, lo, hi int64) ([]threadIntakeCandidate, error) {
-	rows, err := tx.Query(query_threadPendingRows, lo, hi)
+func (db *Database) threadPendingCandidates(tx *sql.Tx, lo, hi int64, limit int) ([]threadIntakeCandidate, error) {
+	rows, err := tx.Query(query_threadPendingRows, threadPendingMaxRefLen, lo, hi, limit)
 	if err != nil {
 		return nil, fmt.Errorf("read articles %d-%d: %w", lo, hi, err)
 	}
@@ -254,18 +285,26 @@ func (db *Database) threadPendingCandidates(tx *sql.Tx, lo, hi int64) ([]threadI
 	return out, nil
 }
 
+// threadPendingMaxRefLen is the longest reference token the lazy threader keeps: a message-id
+// is at most 250 octets (RFC 5536 3.1.3), so a longer token matches no article.
+const threadPendingMaxRefLen = 250
+
 // threadPendingRefs splits a stored References header as intake does (utils.ParseReferences)
 // and keeps only the nearest threadIntakeMaxRefs tokens, the only ones threadPlacements looks
 // at, each copied: a chunk holds the references of all its articles at once, and a slice of the
 // whole header (or a token sharing its string) would keep a huge header alive for the chunk.
+// Tokens longer than threadPendingMaxRefLen are dropped, so a chunk keeps at most
+// threadIntakeMaxRefs * threadPendingMaxRefLen bytes of references per article.
 func threadPendingRefs(header string) []string {
 	all := utils.ParseReferences(header)
 	if len(all) > threadIntakeMaxRefs {
 		all = all[len(all)-threadIntakeMaxRefs:]
 	}
-	refs := make([]string, len(all))
-	for i, ref := range all {
-		refs[i] = strings.Clone(ref)
+	refs := make([]string, 0, len(all))
+	for _, ref := range all {
+		if len(ref) <= threadPendingMaxRefLen {
+			refs = append(refs, strings.Clone(ref))
+		}
 	}
 	return refs
 }
@@ -273,7 +312,8 @@ func threadPendingRefs(header string) []string {
 // lazyThreadBatch is the batch writer's PHASE 2 with DBConfig.LazyThreadChunk > 0: instead of
 // threading the batch it threads the group's backlog above ThreadMark, once that backlog has
 // reached a chunk (maxArticleNum is the batch's highest new number) or the group's queue is
-// empty (drained). Failures are logged, not returned, as for inline threading (E6): the
+// empty (drained), and only up to maxArticleNum: pending articles another process adds above it
+// wait for a later batch. Failures are logged, not returned, as for inline threading (E6): the
 // articles are committed, and the next call or recover-db -thread-pending picks them up.
 func (sq *SQ3batch) lazyThreadBatch(groupDB *GroupDB, maxArticleNum int64, drained bool) {
 	chunk := sq.db.dbconfig.LazyThreadChunk
@@ -282,10 +322,10 @@ func (sq *SQ3batch) lazyThreadBatch(groupDB *GroupDB, maxArticleNum int64, drain
 		log.Printf("[THR-LAZY] %v", err)
 		return
 	}
-	if !drained && maxArticleNum-mark < int64(chunk) {
+	if maxArticleNum <= mark || (!drained && maxArticleNum-mark < int64(chunk)) {
 		return
 	}
-	threaded, err := sq.db.ThreadPendingArticles(groupDB, mark, chunk)
+	threaded, err := sq.db.ThreadPendingArticles(groupDB, mark, maxArticleNum, chunk)
 	if err != nil {
 		log.Printf("[THR-LAZY] group '%s': threaded %d articles, then: %v", groupDB.Newsgroup, threaded, err)
 		return

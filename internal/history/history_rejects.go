@@ -9,7 +9,8 @@ package history
 // refused again refreshes its day, so the retention counts from the last refusal, not from the
 // first one. A reject older than the HistoryRejectDays config key is pruned, by
 // `expire-news -trim-history` (PruneRejects) and by the prune goroutine of this package
-// (SetRejectDaysFunc + pruneWorker).
+// (SetRejectDaysFunc + pruneWorker). In v3 mode the rejects live in the rej table of each file
+// (v3_rejects.go); the schedule, the lock and the worker are the same.
 
 import (
 	"database/sql"
@@ -176,8 +177,9 @@ func (h *History) rejectDays() int {
 
 // AddReject queues "messageID was rejected" (INN remembertrash): the row gets the reject
 // token r<unixday> instead of a group token, so Exists reports it as known and peers stop
-// offering it, while LookupGroups/LookupLocations return nothing for it. A row that already
-// holds group tokens is left alone. An id that is offered and refused again refreshes its day:
+// offering it, while LookupGroups/LookupLocations return a non-nil empty slice for it (known,
+// no location; nil means unknown), in v2 and in v3 mode alike. A row that already holds group
+// tokens is left alone (v3: a key with locations gets no reject row). An id that is offered and refused again refreshes its day:
 // the HistoryRejectDays retention counts from the last refusal.
 // Idempotent; blocks when the queue is full (backpressure). No-op if history is disabled.
 func (h *History) AddReject(messageID string) {
@@ -240,13 +242,12 @@ func (h *History) PruneRejectsBefore(day int64, stop <-chan struct{}) (int64, er
 	}
 	var total int64
 	for dbIndex := 0; dbIndex < historyNumDBs; dbIndex++ {
-		for table := 0; table < historyTablesPerDB; table++ {
-			tableName := rejectTableName(table)
+		for table := 0; table < h.pruneTables(); table++ {
 			for first := true; ; first = false {
 				if stopped() {
 					return total, nil
 				}
-				n, more, err := h.pruneRejectTable(dbIndex, tableName, day, first)
+				n, more, err := h.prunePortion(dbIndex, table, day, first)
 				total += n
 				if err != nil {
 					return total, err
@@ -258,6 +259,22 @@ func (h *History) PruneRejectsBefore(day int64, stop <-chan struct{}) (int64, er
 		}
 	}
 	return total, nil
+}
+
+// pruneTables is the number of reject tables per file: 256 in v2, the one rej table in v3
+func (h *History) pruneTables() int {
+	if h.v3 != nil {
+		return 1
+	}
+	return historyTablesPerDB
+}
+
+// prunePortion deletes one portion of expired rejects of table (v2) or of the file (v3)
+func (h *History) prunePortion(dbIndex, table int, day int64, ensureIndex bool) (deleted int64, more bool, err error) {
+	if h.v3 != nil {
+		return h.v3PruneFile(dbIndex, day)
+	}
+	return h.pruneRejectTable(dbIndex, rejectTableName(table), day, ensureIndex)
 }
 
 // pruneRejectTable deletes at most pruneRejectBatch expired rejects of one table; with
@@ -442,7 +459,7 @@ func (h *History) pruneRejectStep() {
 			return
 		}
 		h.prune.day = unixDay(h.now()) - int64(days)
-		n, more, err := h.pruneRejectTable(h.prune.dbIndex, rejectTableName(h.prune.table), h.prune.day, !h.prune.indexDone)
+		n, more, err := h.prunePortion(h.prune.dbIndex, h.prune.table, h.prune.day, !h.prune.indexDone)
 		h.prune.indexDone = true
 		h.prune.deleted += n
 		if err != nil {
@@ -513,7 +530,7 @@ func (h *History) ensurePruneLock(now time.Time) bool {
 func (h *History) pruneRejectAdvance() {
 	h.prune.indexDone = false
 	h.prune.table++
-	if h.prune.table < historyTablesPerDB {
+	if h.prune.table < h.pruneTables() {
 		return
 	}
 	h.prune.table = 0

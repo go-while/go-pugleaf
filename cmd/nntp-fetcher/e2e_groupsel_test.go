@@ -217,30 +217,35 @@ func TestE2EFetchOneGroupPerConnection(t *testing.T) {
 		}
 	})
 
-	// A date start (-download-start-date): the start-by-date search reads several XOVER
-	// windows, then the range is listed and fetched. Before the fix every XOVER window sent
-	// its own GROUP.
+	// A date start (-download-start-date): the start-by-date search lists the Dates in several
+	// XHDR windows of 1000, then the range is listed and fetched. Before the fix every XOVER
+	// window of the earlier search sent its own GROUP.
 	t.Run("date-start", func(t *testing.T) {
-		const n = 300
+		const n = 2300 // one article per hour
 		day0 := time.Date(2025, 1, 1, 12, 0, 0, 0, time.UTC)
-		e := gsE2EStart(t, bin, host, 3, gsE2EGroup{name: "alt.dated", n: n, date: func(i int) time.Time { return day0.AddDate(0, 0, i) }})
-		start := day0.AddDate(0, 0, 200) // article 200 is the first one on the start date
+		e := gsE2EStart(t, bin, host, 3, gsE2EGroup{name: "alt.dated", n: n, date: func(i int) time.Time { return day0.Add(time.Duration(i) * time.Hour) }})
+		start := day0.Add(2200 * time.Hour) // the start date is the day of article 2200
 		out := e.fetch(t, "-max-batch", "15000", "-download-start-date", start.Format("2006-01-02"), "-group", "alt.dated")
-		xovers := e.srv.Count("XOVER")
-		if xovers < 3 {
-			t.Fatalf("%d XOVER windows, want several (the test needs a multi-window search)\noutput tail:\n%s", xovers, routeE2ETail(out, 40))
+		var windows int
+		for _, l := range e.xhdr() {
+			if f := strings.Fields(l); len(f) >= 2 && strings.EqualFold(f[1], "Date") {
+				windows++
+			}
+		}
+		if windows < 3 {
+			t.Fatalf("%d XHDR Date windows, want several (the test needs a multi-window search)\noutput tail:\n%s", windows, routeE2ETail(out, 40))
 		}
 		sel := e.selects(t)
 		if got := sel["alt.dated"]; got != 1 {
-			t.Errorf("GROUP alt.dated sent %d times for %d XOVER windows and the XHDR range, want exactly 1 (the check; search and XHDR reuse its connection)", got, xovers)
+			t.Errorf("GROUP alt.dated sent %d times for %d XHDR Date windows and the XHDR range, want exactly 1 (the check; search and XHDR reuse its connection)", got, windows)
 		}
 		if got := routeE2EProgress(t, e.data)[gsE2EProvider+"|alt.dated"]; got != n {
 			t.Errorf("progress of alt.dated %d, want %d", got, n)
 		}
-		if got := e.srv.Count("ARTICLE"); got < n-200+1 {
-			t.Errorf("%d ARTICLE commands, want at least %d (from the start date on)", got, n-200+1)
+		if got := e.srv.Count("ARTICLE"); got < n-2200+1 {
+			t.Errorf("%d ARTICLE commands, want at least %d (from the start date on)", got, n-2200+1)
 		}
-		t.Logf("%d XOVER windows, %d GROUP, %d ARTICLE", xovers, sel["alt.dated"], e.srv.Count("ARTICLE"))
+		t.Logf("%d XHDR Date windows, %d GROUP, %d ARTICLE", windows, sel["alt.dated"], e.srv.Count("ARTICLE"))
 	})
 
 	// Five groups downloaded in parallel (-download-max-par 4) over three connections, two

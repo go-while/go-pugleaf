@@ -23,6 +23,7 @@ import (
 	"github.com/go-while/go-pugleaf/internal/config"
 	"github.com/go-while/go-pugleaf/internal/database"
 	"github.com/go-while/go-pugleaf/internal/history"
+	"github.com/go-while/go-pugleaf/internal/inpaths"
 	"github.com/go-while/go-pugleaf/internal/models"
 	"github.com/go-while/go-pugleaf/internal/nntp"
 	"github.com/go-while/go-pugleaf/internal/processor"
@@ -112,11 +113,16 @@ func showUsageExamples() {
 	fmt.Println("                         run ends; never because of the total over all groups; 0 = 3s, at most 4m [2m0s]")
 	fmt.Println("  -download-max-par N    groups downloaded in parallel [1]")
 	fmt.Println("  -history=false         do not use the message-id history index [true]")
+	fmt.Println("  -inpaths               collect committed Path statistics under <data>/logs/path [off, or the admin setting]")
 	fmt.Println("  -reuse-crossposts=false  download crossposts again instead of copying them (needs -history) [true]")
 	fmt.Println("  -useshorthashlen N     history short hash length 2-7, fixed after the first run [7]")
+	fmt.Println("  -history-init          create a new empty v3 history index although group databases with articles")
+	fmt.Println("                         exist; for one start only, then remove it. Only for a deliberately empty history:")
+	fmt.Println("                         convert a v2 index with history-rebuild -v3-migrate, without a v2 index use")
+	fmt.Println("                         history-rebuild -v3-migrate -v3-migrate-from-groupdbs [false]")
 	fmt.Println("  -laxmid                accept message-ids without '@' (RFC 3977 syntax, INN's laxmid) [false]")
 	fmt.Printf("  -sqlite-page-size N    SQLite page size of new group databases, 4096-65536 [%d]\n", database.DefaultSQLitePageSize)
-	fmt.Printf("  -history-page-size N   SQLite page size of new history files, 4096-65536 [%d]\n", history.DefaultShardPageSize)
+	fmt.Printf("  -history-page-size N   SQLite page size of new v2 history files, 4096-65536 (a new v3 index always uses 16 KiB) [%d]\n", history.DefaultShardPageSize)
 	fmt.Println("  -convert-pagesize      rewrite a group database with another page size when first opened (VACUUM;")
 	fmt.Println("                         skipped while another process has it open) [false]")
 	fmt.Printf("  -convert-pagesize-min-mb N  with -convert-pagesize: leave group databases under N MiB alone, 0 = no minimum [%d]\n", database.DefaultConvertPageSizeMinMB)
@@ -144,6 +150,7 @@ func main() {
 		nntphostname       = flag.String("nntphostname", "", "Your NNTP hostname: required on the first run, later runs fall back to the value stored in the database")
 		useHistory         = flag.Bool("history", true, "maintain and use the message-id history index (<data>/history)")
 		useShortHashLenPtr = flag.Int("useshorthashlen", 7, "short hash length for history storage (2-7) - NOTE: cannot be changed once set!")
+		historyInit        = flag.Bool("history-init", false, database.HistoryInitFlagUsage)
 		fetchActiveOnly    = flag.Bool("fetch-active-only", true, "Download only active newsgroups; set to false to download ONLY the inactive newsgroups")
 		excludePrefix      = flag.String("exclude-prefix", "", "use with -fetch-newsgroups-from-remote: comma-separated names to exclude; a final * excludes a prefix, e.g. alt.*,comp.lang.c (default: empty = no exclusion)")
 		downloadMaxPar     = flag.Int("download-max-par", 1, "download this many groups in parallel, can eat your memory!")
@@ -151,6 +158,7 @@ func main() {
 		updateListForce    = flag.Bool("fetch-newsgroups-force", false, "use with -fetch-newsgroups-from-remote to really add the new groups to the database (as inactive)")
 		dataDir            = flag.String("data", "./data", "Directory to store database files")
 		reuseCrossposts    = flag.Bool("reuse-crossposts", true, "copy crossposted articles already stored in another group (needs history) instead of downloading them again")
+		countPaths         = flag.Bool("inpaths", false, "collect committed Path statistics under <data>/logs/path; also on when the admin setting \"Record inpaths\" is on")
 		// Download options with date filtering
 		downloadStartDate = flag.String("download-start-date", "", "Rescan from this date (YYYY-MM-DD), ignoring the stored progress")
 		resetProgress     = flag.Int64("reset-progress", 0, "Set the stored last article number of the primary provider (or -provider) to N for the -group selection (names, 'prefix.*' = the groups in the database with that prefix, empty/$all = every group in the database) and exit; 0 = off")
@@ -158,7 +166,7 @@ func main() {
 		routingDryRun     = flag.Bool("routing-dry-run", false, "Print the group -> provider assignment and the skipped groups of this run, then exit without fetching articles (refuses -reset-progress and -fetch-newsgroups-from-remote, exit code 2)")
 		showHelp          = flag.Bool("help", false, "Show usage examples and exit")
 		pageSize          = flag.Int("sqlite-page-size", database.DefaultSQLitePageSize, "SQLite page size of group databases created by this run (a power of two, 4096-65536; best equal to the ZFS recordsize of the dataset) and the target of -convert-pagesize; existing files keep theirs (a new main database always gets 4096)")
-		histPageSize      = flag.Int("history-page-size", history.DefaultShardPageSize, "SQLite page size of history index files created by this run (a power of two, 4096-65536); existing files keep theirs (history-rebuild -convert-pagesize)")
+		histPageSize      = flag.Int("history-page-size", history.DefaultShardPageSize, "SQLite page size of v2 history index files created by this run (a power of two, 4096-65536); a new v3 index always uses 16 KiB pages; existing files keep theirs (history-rebuild -convert-pagesize)")
 		convertPS         = flag.Bool("convert-pagesize", false, "rewrite a group database whose page size differs from -sqlite-page-size when the run first opens it (VACUUM, needs up to about twice its size in extra disk space while it runs; only when no other process has the file open, else it is skipped, logged once and tried again on a later open; a failure leaves the database as it was and the fetch goes on)")
 		convertPSMinMB    = flag.Int("convert-pagesize-min-mb", database.DefaultConvertPageSizeMinMB, "with -convert-pagesize: leave group databases smaller than this many MiB as they are, only counted in the log (0 = no minimum): every table and index takes at least one page, so a small database grows (an empty one from about 151 KB to 2.2 MB with 64 KiB pages)")
 		convertPSMaxMB    = flag.Int("convert-pagesize-max-mb", database.DefaultConvertPageSizeMaxMB, "with -convert-pagesize: leave group databases larger than this many MiB as they are (0 = no limit); the writer of a group waits while its file is converted, convert larger ones offline with recover-db")
@@ -167,6 +175,7 @@ func main() {
 	)
 	flag.Parse()
 	history.ENABLE_HISTORY = *useHistory
+	processor.HistoryAllowInit = *historyInit // read by processor.NewProcessorE
 	common.SetLaxMessageID(*laxMsgID)
 	processor.AcceptControl.Store(*acceptControl)
 	if *acceptControl {
@@ -505,6 +514,16 @@ func main() {
 	}
 	log.Printf("[FETCHER]: Starting fetch for %d newsgroups", total)
 
+	var pathRecorder *inpaths.Recorder
+	if inpaths.Enabled(*countPaths, db.GetConfigValue) {
+		pathRecorder, err = inpaths.Open(*dataDir, "fetcher")
+		if err != nil {
+			fetcherShutdown(db)
+			log.Fatalf("[INPATHS] %v", err)
+		}
+		db.SetCommittedPathHook(pathRecorder.Add)
+	}
+
 	proc, err := processor.NewProcessorE(db, passes[0].pool, useShortHashLen) // each pass sets proc.Pool
 	if err != nil {
 		log.Fatalf("[FETCHER]: Failed to create processor: %v", err)
@@ -576,6 +595,11 @@ func main() {
 		}
 	}
 	db.WG.Wait()
+	if pathRecorder != nil {
+		if err := pathRecorder.Close(); err != nil {
+			log.Printf("[INPATHS] closing recorder: %v", err)
+		}
+	}
 
 	if err := db.Shutdown(); err != nil {
 		log.Printf("[FETCHER]: Failed to shutdown database: %v", err)
@@ -1151,7 +1175,7 @@ func runPass(proc *processor.Processor, pool *nntp.Pool, bq *processor.BatchQueu
 		if useStartDate {
 			log.Printf("[FETCHER]: Starting ng: '%s' from date: %s", groupInfo.Name, startDate.Format("2006-01-02"))
 			//time.Sleep(3 * time.Second) // debug sleep
-			err := proc.DownloadArticlesFromDate(groupInfo.Name, startDate, DLParChan, progressDB, groupInfo, common.ShutdownChan)
+			err := downloadFromDate(proc, progressDB, groupInfo, startDate, DLParChan)
 			if err != nil {
 				if err == processor.ErrIsEmptyGroup {
 					if err := progressDB.UpdateProgress(providerName, groupInfo.Name, 0); err != nil {
@@ -1159,7 +1183,7 @@ func runPass(proc *processor.Processor, pool *nntp.Pool, bq *processor.BatchQueu
 					}
 					return nil, false
 				}
-				log.Printf("[FETCHER]: DownloadArticlesFromDate5 failed: %v", err)
+				log.Printf("[FETCHER]: downloadFromDate5 failed: %v", err)
 				return nil, false
 			}
 		} else if nga.ExpiryDays > 0 {
@@ -1170,12 +1194,20 @@ func runPass(proc *processor.Processor, pool *nntp.Pool, bq *processor.BatchQueu
 				log.Printf("[FETCHER]: Failed to get article count from main DB for '%s': %v", groupInfo.Name, err)
 				return nil, false
 			}
-			if articleCount == 0 {
+			// a provider cursor means the date start ran already (its range may have stored
+			// nothing, e.g. an article with an unreadable Date that intake rejects): continue
+			// from the cursor instead of searching and starting over on every run
+			cursor, err := progressDB.GetLastArticle(providerName, groupInfo.Name)
+			if err != nil {
+				log.Printf("[FETCHER]: Failed to get the progress of '%s' from provider '%s': %v", groupInfo.Name, providerName, err)
+				return nil, false
+			}
+			if articleCount == 0 && cursor == 0 {
 				// Initial download: use expiry_days to avoid downloading old articles
 				startDate := time.Now().AddDate(0, 0, -nga.ExpiryDays)
 				log.Printf("[FETCHER]: Initial download for group with expiry_days=%d, starting from calculated date: %s", nga.ExpiryDays, startDate.Format("2006-01-02"))
 				//time.Sleep(3 * time.Second) // debug sleep
-				err = proc.DownloadArticlesFromDate(groupInfo.Name, startDate, DLParChan, progressDB, groupInfo, common.ShutdownChan)
+				err = downloadFromDate(proc, progressDB, groupInfo, startDate, DLParChan)
 				if err != nil {
 					if err == processor.ErrIsEmptyGroup {
 						if err := progressDB.UpdateProgress(providerName, groupInfo.Name, 0); err != nil {
@@ -1183,7 +1215,7 @@ func runPass(proc *processor.Processor, pool *nntp.Pool, bq *processor.BatchQueu
 						}
 						return nil, false
 					}
-					log.Printf("[FETCHER]: DownloadArticlesFromDate6 failed: %v", err)
+					log.Printf("[FETCHER]: downloadFromDate6 failed: %v", err)
 					return nil, false
 				}
 			} else {
@@ -1207,7 +1239,7 @@ func runPass(proc *processor.Processor, pool *nntp.Pool, bq *processor.BatchQueu
 				return nil, false
 			}
 		}
-		// the first range (a date start included: DownloadArticlesFromDate leaves
+		// the first range (a date start included: downloadFromDate leaves
 		// the range it fetched in FetchStart-FetchEnd) ended without error
 		return followUp(groupInfo), false
 	}

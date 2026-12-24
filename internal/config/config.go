@@ -133,6 +133,16 @@ const CFG_KEY_PATHCLUSTER string = "PathCluster"
 // everyone, anything else (the default) = logged-in users only.
 const CFG_KEY_FROMSEARCH_PUBLIC string = "FromSearchPublic"
 
+// CFG_KEY_LAZY_THREADING switches the batch writer to lazy threading (database thread_lazy.go):
+// "true" = on, anything else (the default) = off. Every process that opens the database reads
+// it once at start, so a change applies after a restart.
+const CFG_KEY_LAZY_THREADING string = "LazyThreading"
+
+// CFG_KEY_INPATHS turns on the inpaths recorder (Path statistics, docs/inpaths.md) of
+// nntp-server and nntp-fetcher: "true" = on, anything else (the default) = off. Each process
+// reads it once at start (a restart applies a change); the -inpaths flag turns it on too.
+const CFG_KEY_INPATHS string = "RecordInpaths"
+
 // Admin settings form field names
 const FORM_FIELD_HOSTNAME string = "local_nntp_hostname"
 const FORM_FIELD_WEBPOSTSIZE string = "web_post_size"
@@ -153,6 +163,8 @@ const FORM_FIELD_BLOCKBADIPS string = "block_bad_ips"
 const FORM_FIELD_API_ENABLED string = "api_toogle"
 const FORM_FIELD_PATHCLUSTER string = "path_cluster"
 const FORM_FIELD_FROMSEARCH_PUBLIC string = "from_search_public"
+const FORM_FIELD_LAZY_THREADING string = "lazy_threading"
+const FORM_FIELD_INPATHS string = "record_inpaths"
 
 // Config holds the main configuration for go-pugleaf
 type MainConfig struct {
