@@ -13,6 +13,7 @@ import (
 	"os"
 	"os/exec"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -91,5 +92,47 @@ func TestE2EFetchDateStartNonMonotone(t *testing.T) {
 		})
 		out := e.fetch(t, "-max-batch", "100")
 		check(t, e, out)
+	})
+
+	// expiry_days with a first range that stores nothing (review r1 finding 2): article 1 has
+	// an unreadable Date (the date start begins there; intake rejects it), 2-10 are absent,
+	// 11-20 old, 21 recent. -max-batch 10 gives one range per run. The later runs continue from
+	// the provider's cursor; before the fix every run saw no stored article, searched again
+	// and fetched 1-10 again, so 21 was never reached.
+	t.Run("expiry-days-first-range-stores-nothing", func(t *testing.T) {
+		now := time.Now().UTC().Truncate(time.Hour)
+		bad := routeE2EArticleAt("g", gapE2EGroup, 1, now.Add(-48*time.Hour))
+		for i, h := range bad.Headers {
+			if strings.HasPrefix(h, "Date: ") {
+				bad.Headers[i] = "Date: not a date"
+			}
+		}
+		bad.Number = 1
+		var nums []int
+		for i := 11; i <= 21; i++ {
+			nums = append(nums, i)
+		}
+		e := gapE2EStart(t, bin, host, nums, func(i int) time.Time {
+			if i == 21 {
+				return now.Add(-48 * time.Hour)
+			}
+			return now.AddDate(-8, 0, 0).Add(time.Duration(i) * time.Hour)
+		}, fakeserver.StoreOptions{}, fakeserver.Faults{}, bad)
+		routeE2EWithDB(t, e.data, func(db *database.Database) {
+			if err := db.UpdateNewsgroupExpiry(gapE2EGroup, 30); err != nil {
+				t.Fatalf("UpdateNewsgroupExpiry: %v", err)
+			}
+		})
+		var out string
+		for run := 1; run <= 3; run++ {
+			out = e.fetch(t, "-max-batch", "10")
+		}
+		recentID := fmt.Sprintf("<g-%s-21@e2e-routing.invalid>", gapE2EGroup)
+		if asked := routeE2EArticleIDs(e.srv.Lines()); !slices.Contains(asked, recentID) {
+			t.Errorf("after 3 runs the recent article %s was never asked for (asked %v)\noutput tail:\n%s", recentID, asked, routeE2ETail(out, 40))
+		}
+		if got := e.progress(t); got != 21 {
+			t.Errorf("progress after 3 runs %d, want 21", got)
+		}
 	})
 }

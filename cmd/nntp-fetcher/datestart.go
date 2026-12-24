@@ -26,20 +26,28 @@ var dateStartChunk int64 = 10000
 // findDateStart returns the lowest article number in first..last whose Date is on or after
 // target, cannot be read or is missing: no article below it is on/after target (every number
 // below it was listed completely). When a chunk drops a reply line (malformed, or outside its
-// request) the start is that chunk's first number: the line may stand for any article in it.
+// request) the start is that chunk's first number, or the number of a record dropped below it
+// (a record an earlier chunk's reply missed): the line may stand for any article there.
 // Without such an article it returns last (everything is before target). Any XHDR failure
-// ends the search with the error, so the caller writes no progress.
+// ends the search with the error, so the caller writes no progress. A chunk is at most
+// processor.MaxBatchSize numbers (-max-batch), as the download's listing: a provider that
+// serves only part of a wider request (and 423 to the rest when it is empty) would otherwise
+// make numbers look empty that it never listed.
 func findDateStart(pool *nntp.Pool, group string, target time.Time, first, last int64, stop <-chan struct{}) (int64, error) {
 	if first < 1 {
 		first = 1
+	}
+	chunk := dateStartChunk
+	if processor.MaxBatchSize > 0 && processor.MaxBatchSize < chunk {
+		chunk = processor.MaxBatchSize
 	}
 	for from := first; from <= last; {
 		if common.WantShutdown() {
 			return 0, fmt.Errorf("date start '%s': shutdown", group)
 		}
 		to := last
-		if last-from >= dateStartChunk { // from+chunk-1 < last, no overflow
-			to = from + dateStartChunk - 1
+		if last-from >= chunk { // from+chunk-1 < last, no overflow
+			to = from + chunk - 1
 		}
 		lines := make(chan nntp.HeaderLine, 1000)
 		errc := make(chan error, 1)
@@ -65,8 +73,12 @@ func findDateStart(pool *nntp.Pool, group string, target time.Time, first, last 
 			return 0, fmt.Errorf("date start '%s': XHDR Date %d-%d: %w", group, from, to, err)
 		}
 		if stats.Dropped > 0 {
-			log.Printf("[FETCHER]: '%s': date start: XHDR Date %d-%d dropped %d reply lines, starting at %d", group, from, to, stats.Dropped, from)
-			return from, nil
+			start := from
+			if m := stats.OutsideMin; m > 0 && m < start {
+				start = max(m, first) // a record named in a later reply: the earlier listing missed it
+			}
+			log.Printf("[FETCHER]: '%s': date start: XHDR Date %d-%d dropped %d reply lines, starting at %d", group, from, to, stats.Dropped, start)
+			return start, nil
 		}
 		if hit > 0 {
 			return hit, nil

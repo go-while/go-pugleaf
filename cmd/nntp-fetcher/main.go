@@ -1170,7 +1170,15 @@ func runPass(proc *processor.Processor, pool *nntp.Pool, bq *processor.BatchQueu
 				log.Printf("[FETCHER]: Failed to get article count from main DB for '%s': %v", groupInfo.Name, err)
 				return nil, false
 			}
-			if articleCount == 0 {
+			// a provider cursor means the date start ran already (its range may have stored
+			// nothing, e.g. an article with an unreadable Date that intake rejects): continue
+			// from the cursor instead of searching and starting over on every run
+			cursor, err := progressDB.GetLastArticle(providerName, groupInfo.Name)
+			if err != nil {
+				log.Printf("[FETCHER]: Failed to get the progress of '%s' from provider '%s': %v", groupInfo.Name, providerName, err)
+				return nil, false
+			}
+			if articleCount == 0 && cursor == 0 {
 				// Initial download: use expiry_days to avoid downloading old articles
 				startDate := time.Now().AddDate(0, 0, -nga.ExpiryDays)
 				log.Printf("[FETCHER]: Initial download for group with expiry_days=%d, starting from calculated date: %s", nga.ExpiryDays, startDate.Format("2006-01-02"))
