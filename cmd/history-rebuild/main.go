@@ -82,7 +82,7 @@ func main() {
 	var (
 		batchSize        = flag.Int("batch-size", 10000, "Article number range scanned per query")
 		progressInterval = flag.Int("progress", 100000, "Show progress every N articles")
-		validateOnly     = flag.Bool("validate-only", false, "Only check that every article of every group is in the history index (no writes)")
+		validateOnly     = flag.Bool("validate-only", false, "Only check that every article of every group is in the history index (adds no entries, creates no catalog or history files)")
 		analyzeOnly      = flag.Bool("analyze-only", false, "Only analyze the history database files (read-only row counts and groups-per-message-id histogram)")
 		trim             = flag.Bool("trim", false, "Remove history entries whose article no longer exists in the group DB (slow full sweep)")
 		restart          = flag.Bool("restart", false, "Rebuild: ignore and remove the rebuild.committed file and start with the first group")
@@ -755,8 +755,8 @@ func checkTrimPaths(dataDir string) error {
 	return nil
 }
 
-// checkValidatePaths: -validate-only only reads, so a data directory without the group
-// catalog or without one of the history files is refused instead of getting them created
+// checkValidatePaths: -validate-only adds no history entries, so a data directory without the
+// group catalog or without one of the history files is refused instead of getting them created
 // empty (and every article reported missing, or none checked, with exit 0).
 func checkValidatePaths(dataDir, historyDir string) error {
 	catalog := filepath.Join(dataDir, "cfg", "pugleaf.sq3")
