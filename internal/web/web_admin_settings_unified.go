@@ -94,6 +94,29 @@ func (s *WebServer) adminUpdateSettings(c *Context) {
 			},
 			EmptyAllowed: false,
 		},
+		config.FORM_FIELD_GROUPSEARCH_CACHE_SIZE: {
+			FormField: config.FORM_FIELD_GROUPSEARCH_CACHE_SIZE,
+			ConfigKey: config.CFG_KEY_GROUPSEARCH_CACHE_SIZE,
+			Validator: s.validateGroupSearchCacheSize,
+			Processor: nil, // Uses config key directly; applied to the cache at once below
+			SuccessMsg: func(value string) string {
+				if n, _ := strconv.Atoi(value); n == 0 {
+					return "Group search cache disabled"
+				}
+				return "Group search cache set to: the last " + value + " searches"
+			},
+			EmptyAllowed: false,
+		},
+		config.FORM_FIELD_GROUPSEARCH_CACHE_TTL: {
+			FormField: config.FORM_FIELD_GROUPSEARCH_CACHE_TTL,
+			ConfigKey: config.CFG_KEY_GROUPSEARCH_CACHE_TTL,
+			Validator: s.validateGroupSearchCacheTTL,
+			Processor: nil, // Uses config key directly; applied to the cache at once below
+			SuccessMsg: func(value string) string {
+				return "Group search cache entries now expire after " + value + " minutes"
+			},
+			EmptyAllowed: false,
+		},
 		config.FORM_FIELD_ABUSEMAIL: {
 			FormField:    config.FORM_FIELD_ABUSEMAIL,
 			ConfigKey:    config.CFG_KEY_ABUSEMAIL,
@@ -309,6 +332,9 @@ func (s *WebServer) adminUpdateSettings(c *Context) {
 		if settingType == config.FORM_FIELD_WEBPOSTSIZE {
 			s.setPostBodyCap(value) // validated above: 1 KiB..16 MiB
 		}
+		if settingType == config.FORM_FIELD_GROUPSEARCH_CACHE_SIZE || settingType == config.FORM_FIELD_GROUPSEARCH_CACHE_TTL {
+			s.applyGroupSearchCacheSettings() // a smaller size drops the oldest entries now
+		}
 	}
 
 	// Set success message
@@ -407,6 +433,24 @@ func (s *WebServer) validatePeerDateHours(value string) error {
 func (s *WebServer) validateReverseProxyList(value string) error {
 	if _, _, err := parseTrustedProxyList(splitProxyList(value)); err != nil {
 		return fmt.Errorf("Reverse proxy list not saved: %v (use comma-separated IPs or CIDRs)", err)
+	}
+	return nil
+}
+
+// validateGroupSearchCacheSize accepts 0 (off)..config.GroupSearchCacheSizeLimit searches.
+func (s *WebServer) validateGroupSearchCacheSize(value string) error {
+	n, err := strconv.Atoi(value)
+	if err != nil || n < 0 || n > config.GroupSearchCacheSizeLimit {
+		return fmt.Errorf("Group search cache size must be a number between 0 (off) and %d", config.GroupSearchCacheSizeLimit)
+	}
+	return nil
+}
+
+// validateGroupSearchCacheTTL accepts config.GroupSearchCacheTTLMinLimit..MaxLimit minutes.
+func (s *WebServer) validateGroupSearchCacheTTL(value string) error {
+	n, err := strconv.Atoi(value)
+	if err != nil || n < config.GroupSearchCacheTTLMinLimit || n > config.GroupSearchCacheTTLMaxLimit {
+		return fmt.Errorf("Group search cache time must be a number of minutes between %d and %d", config.GroupSearchCacheTTLMinLimit, config.GroupSearchCacheTTLMaxLimit)
 	}
 	return nil
 }
