@@ -129,34 +129,43 @@ func TestFromSearch(t *testing.T) {
 }
 
 // TestFromSearchPagingEqualDates: 52 posts of one address with the same date over two pages:
-// every post shows exactly once (the SQL limit and the merge order agree on ties).
+// every post shows exactly once (the SQL limit and the merge order agree on ties). The posts go
+// in once with Message-IDs rising with the article number and once falling, so the test does
+// not depend on the order SQLite returns equal index keys in.
 func TestFromSearchPagingEqualDates(t *testing.T) {
 	db := w0DB(t)
 	b := database.NewAuthorBloom()
-	var arts [][3]string
-	var mins []int
-	for i := 1; i <= 52; i++ {
-		arts = append(arts, [3]string{fmt.Sprintf("<pg%02d@x>", i), "tie@example.org", "tie"})
-		mins = append(mins, 0)
-	}
-	fromSearchGroup(t, b, arts, mins, "")
-	w0Srv.authorBloom.Store(b)
-	t.Cleanup(func() { w0Srv.authorBloom.Store(nil) })
 	old, _ := db.GetConfigValue(config.CFG_KEY_FROMSEARCH_PUBLIC)
 	t.Cleanup(func() { _ = db.SetConfigValue(config.CFG_KEY_FROMSEARCH_PUBLIC, old) })
 	if err := db.SetConfigValue(config.CFG_KEY_FROMSEARCH_PUBLIC, "true"); err != nil {
 		t.Fatal(err)
 	}
-	seen := map[int]int{}
-	for _, page := range []string{"1", "2"} {
-		body := strings.ToLower(w0Do(t, w0Req{Path: "/search", Form: url.Values{"from": {"tie@example.org"}, "page": {page}}}).Body.String())
+	for _, rising := range []bool{true, false} {
+		from := fmt.Sprintf("tie-%v@example.org", rising)
+		var arts [][3]string
+		var mins []int
 		for i := 1; i <= 52; i++ {
-			seen[i] += strings.Count(body, fmt.Sprintf("/message/%%3cpg%02d@x%%3e", i))
+			n := i
+			if !rising {
+				n = 53 - i
+			}
+			arts = append(arts, [3]string{fmt.Sprintf("<pg%02d-%v@x>", n, rising), from, "tie"})
+			mins = append(mins, 0)
 		}
-	}
-	for i := 1; i <= 52; i++ {
-		if seen[i] != 1 {
-			t.Errorf("<pg%02d@x> shown %d times over pages 1 and 2, want once", i, seen[i])
+		fromSearchGroup(t, b, arts, mins, "")
+		w0Srv.authorBloom.Store(b)
+		t.Cleanup(func() { w0Srv.authorBloom.Store(nil) })
+		seen := map[int]int{}
+		for _, page := range []string{"1", "2"} {
+			body := strings.ToLower(w0Do(t, w0Req{Path: "/search", Form: url.Values{"from": {from}, "page": {page}}}).Body.String())
+			for i := 1; i <= 52; i++ {
+				seen[i] += strings.Count(body, fmt.Sprintf("/message/%%3cpg%02d-%v@x%%3e", i, rising))
+			}
+		}
+		for i := 1; i <= 52; i++ {
+			if seen[i] != 1 {
+				t.Errorf("rising %v: <pg%02d@x> shown %d times over pages 1 and 2, want once", rising, i, seen[i])
+			}
 		}
 	}
 }
