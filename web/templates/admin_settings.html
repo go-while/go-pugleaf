@@ -414,6 +414,29 @@
                         </td>
                     </tr>
 
+                    <!-- From search access -->
+                    <tr>
+                        <td>
+                            <strong><i class="bi bi-person-lines-fill me-1" aria-hidden="true"></i>From Search</strong>
+                            {{if .FromSearchPublic}}
+                            <span class="pl-badge pl-badge-accent">Public</span>
+                            {{else}}
+                            <span class="pl-badge">Logged-in users only</span>
+                            {{end}}
+                            <div class="adm-help">Who may use /search?from=&lt;address&gt;.
+                                {{if lt .FromSearchGroups 0}}Off on this server: no author bloom file (made by author-convert).{{else}}On: author filters for {{.FromSearchGroups}} groups.{{end}}</div>
+                        </td>
+                        <td>
+                            <form action="/admin/settings" method="post" class="d-inline">
+                                <input type="hidden" name="setting" value="{{.FormFieldFromSearchPublic}}">
+                                <input type="hidden" name="{{.FormFieldFromSearchPublic}}" value="{{if .FromSearchPublic}}false{{else}}true{{end}}">
+                                <button type="submit" class="pl-btn pl-btn-sm">
+                                    {{if .FromSearchPublic}}Logged-in only{{else}}Make public{{end}}
+                                </button>
+                            </form>
+                        </td>
+                    </tr>
+
                 </tbody>
             </table>
         </div>

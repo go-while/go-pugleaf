@@ -93,6 +93,9 @@ type AdminPageData struct {
 	FormFieldBadIPs               string                                // Bad IPs list form field name
 	FormFieldBlockBadIPs          string                                // Block Bad IPs toggle form field name
 	FormFieldAPIEnabled           string                                // API Enabled toggle form field name
+	FromSearchPublic              bool                                  // FromSearchPublic config key (From search for everyone)
+	FromSearchGroups              int                                   // groups with an author filter; -1 = no bloom file (From search off)
+	FormFieldFromSearchPublic     string                                // FromSearchPublic form field name
 	PostQueue                     []*database.PostQueueEntryWithDetails // Added for post queue management
 	QueueStats                    map[string]int                        // Added for post queue statistics
 	StatusFilter                  string                                // Added for post queue status filtering
