@@ -195,18 +195,23 @@ func main() {
 			log.Fatal(err)
 		}
 	}
+	if *validateOnly {
+		if err := checkValidatePaths(*dataDir, historyDir); err != nil {
+			log.Fatal(err)
+		}
+	}
 	database.NO_CACHE_BOOT = true // prevents booting caches
 	dbConfig := database.DefaultDBConfig()
 	dbConfig.DataDir = *dataDir
-	dbConfig.RequireExistingMainDB = *trim
+	dbConfig.RequireExistingMainDB = *trim || *validateOnly
 	db, err := database.OpenDatabase(dbConfig)
 	if err != nil {
 		log.Fatalf("Failed to initialize database: %v", err)
 	}
 
-	if *trim && db.MainDBGetAllNewsgroupsCount() == 0 {
+	if (*trim || *validateOnly) && db.MainDBGetAllNewsgroupsCount() == 0 {
 		shutdownDatabase(db)
-		log.Fatal("[TRIM] refusing to trim without a readable, non-empty group catalog")
+		log.Fatal("[HISTORY-REBUILD] refusing to trim or validate without a readable, non-empty group catalog")
 	}
 	history.ENABLE_HISTORY = true
 	hcfg := history.DefaultConfig()
@@ -721,6 +726,27 @@ func checkTrimPaths(dataDir string) error {
 	defer dir.Close()
 	if _, err := dir.Readdirnames(1); err != nil {
 		return fmt.Errorf("[TRIM] cannot trim with an empty or unreadable group database directory %s: %w", groups, err)
+	}
+	return nil
+}
+
+// checkValidatePaths: -validate-only only reads, so a data directory without the group
+// catalog or without one of the history files is refused instead of getting them created
+// empty (and every article reported missing, or none checked, with exit 0).
+func checkValidatePaths(dataDir, historyDir string) error {
+	catalog := filepath.Join(dataDir, "cfg", "pugleaf.sq3")
+	info, err := os.Stat(catalog)
+	if err != nil {
+		return fmt.Errorf("[VALIDATE] cannot access group catalog: %w", err)
+	}
+	if !info.Mode().IsRegular() || info.Size() == 0 {
+		return fmt.Errorf("[VALIDATE] %s must be a non-empty group catalog", catalog)
+	}
+	numDBs, _, _ := history.GetShardConfig(history.SHARD_16_256)
+	for dbIndex := 0; dbIndex < numDBs; dbIndex++ {
+		if _, err := os.Stat(historyFilePath(historyDir, dbIndex)); err != nil {
+			return fmt.Errorf("[VALIDATE] history file missing: %w", err)
+		}
 	}
 	return nil
 }

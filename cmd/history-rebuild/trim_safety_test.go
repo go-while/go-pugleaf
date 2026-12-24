@@ -99,3 +99,41 @@ func TestTrimGroupDBFileUnreadable(t *testing.T) {
 		t.Fatal("accepted a file that cannot be opened")
 	}
 }
+
+// TestValidatePathsRequireCatalogAndHistory: -validate-only refuses a data directory
+// without the group catalog or with a history file missing, instead of creating them.
+func TestValidatePathsRequireCatalogAndHistory(t *testing.T) {
+	root := t.TempDir()
+	historyDir := filepath.Join(root, "history")
+	if err := os.Mkdir(historyDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := checkValidatePaths(root, historyDir); err == nil {
+		t.Fatal("accepted a missing catalog")
+	}
+	if err := os.Mkdir(filepath.Join(root, "cfg"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "cfg", "pugleaf.sq3"), []byte("fixture"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := checkValidatePaths(root, historyDir); err == nil {
+		t.Fatal("accepted an empty history directory")
+	}
+	h := xrefTestHistory(t, historyDir) // creates the 16 history files
+	if err := h.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := checkValidatePaths(root, historyDir); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(historyFilePath(historyDir, 3)); err != nil {
+		t.Fatal(err)
+	}
+	if err := checkValidatePaths(root, historyDir); err == nil {
+		t.Fatal("accepted a missing history file")
+	}
+	if _, err := os.Stat(historyFilePath(historyDir, 3)); !os.IsNotExist(err) {
+		t.Fatalf("the check created the missing history file (%v)", err)
+	}
+}
