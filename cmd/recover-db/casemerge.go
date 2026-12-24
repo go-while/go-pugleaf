@@ -187,7 +187,12 @@ func pendingHistoryTrims(db *database.Database, dataDir, name string) (int64, er
 	if err != nil {
 		return 0, err
 	}
-	defer gdb.Return()
+	// close it again: the variant's file is removed later, so no cache entry outlives the check
+	defer func() {
+		if cerr := db.ForceCloseGroupDB(gdb); cerr != nil {
+			log.Printf("[RECOVER] '%s': close: %v", name, cerr)
+		}
+	}()
 	var n int64
 	err = database.RetryableQueryRowScan(gdb.DB, `SELECT COUNT(*) FROM sqlite_schema WHERE type = 'table' AND name = 'expire_history_pending'`, nil, &n)
 	if err != nil || n == 0 {
