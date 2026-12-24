@@ -3,6 +3,7 @@ package main
 import (
 	"errors"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -115,5 +116,28 @@ func TestEmptyTransferDryRunDoesNotCheckpoint(t *testing.T) {
 	}
 	if exists, err := progress.NewsgroupExists(group, nil, nil); exists || err != nil {
 		t.Fatalf("dry run checkpoint present = %t, err = %v", exists, err)
+	}
+}
+
+// TestRunTransferFailsOnGroupError: a group whose transfer returns an error (its articles
+// table cannot be read) makes runTransfer, and so the exit status, fail.
+func TestRunTransferFailsOnGroupError(t *testing.T) {
+	const group = "test.checkpoint.groupfail"
+	db := txIHaveOpenDB(t)
+	txIHaveSeed(t, db, group, 0)
+	gdb, err := db.GetGroupDB(group)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := gdb.DB.Exec(`ALTER TABLE articles RENAME TO fixture_articles`); err != nil {
+		gdb.Return()
+		t.Fatal(err)
+	}
+	gdb.Return()
+	var wg sync.WaitGroup
+	wg.Add(1)
+	err = runTransfer(db, []*models.Newsgroup{{Name: group}}, 1, 1, false, nil, nil, false, &wg, nil, nil)
+	if err == nil {
+		t.Fatal("runTransfer returned nil after a group failed")
 	}
 }

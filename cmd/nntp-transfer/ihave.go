@@ -189,9 +189,7 @@ func IHaveWorker(db *database.Database, workerID int, conn *nntp.BackendConn, rs
 			log.Printf("IHaveWorker (%d): got nil job, skipping", workerID)
 			continue
 		}
-		if job.OffsetQ != nil {
-			job.OffsetQ.OffsetBatchDone()
-		}
+		job.ReleaseOffset()
 		if len(job.MessageIDs) == 0 {
 			log.Printf("IHaveWorker (%d): job #%d has no message ids, skipping", workerID, job.JobID)
 			job.Response(true, fmt.Errorf("got job without message ids"))
