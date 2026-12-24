@@ -73,6 +73,19 @@ func txSettleRequeue(t *testing.T, rs *ReturnSignal) {
 	}
 }
 
+// txSettleRequeued counts the requeued copies waiting for group.
+func txSettleRequeued(group string) int {
+	jobRequeueMutex.RLock()
+	defer jobRequeueMutex.RUnlock()
+	n := 0
+	for key, jobs := range jobRequeue {
+		if key != nil && *key == group {
+			n += len(jobs)
+		}
+	}
+	return n
+}
+
 // txSettleForget drops what the transfer keeps globally for group.
 func txSettleForget(group string) {
 	deassignWorker(group)
@@ -243,5 +256,57 @@ func TestCHTTWorkerHandoffEndsOnLostConnection(t *testing.T) {
 		default:
 			t.Fatalf("job #%d was not answered", job.JobID)
 		}
+	}
+}
+
+// TestRequeuedBatchIsRequeuedOnce (finding 4): an IHAVE peer that closes the connection on
+// every IHAVE. The batch's job is requeued and sent again; when that second send loses its
+// connection too, the batch is not requeued again (the requeue loop of transferNewsgroup
+// went on as long as the peer failed): it is answered with an error, so its newsgroup fails
+// and the next run offers it again.
+func TestRequeuedBatchIsRequeuedOnce(t *testing.T) {
+	txIHaveMode(t, "always")
+	txIHaveQueues(t, 1)
+	db := txIHaveOpenDB(t)
+	group := "tx.ihave.requeue.once"
+	t.Cleanup(func() { txSettleForget(group) })
+	ids := txIHaveSeed(t, db, group, 1)
+	s := txIHavePeer(t, &fakeserver.PeerOptions{
+		BeforeReply: func(c *fakeserver.Conn, cmd, line, status string) {
+			if cmd == "IHAVE" {
+				_ = c.Raw().Close()
+			}
+		},
+	})
+	pool := txIHavePool(t, s)
+	ttMode := &nntp.TakeThisMode{Newsgroup: &group, CheckMode: true}
+	progress, offsetQ := txIHaveProgress(&group)
+	job := txIHaveJob(&group, ids, progress, offsetQ)
+	job.TTMode = ttMode
+
+	rs := txIHaveStartWorker(t, db, txSettleConn(t, pool, s), nil)
+	txSettleQueue(t, job)
+	txSettleRequeue(t, rs)
+	if n := txSettleRequeued(group); n != 1 {
+		t.Fatalf("after the first lost connection %d copies wait, want 1", n)
+	}
+
+	rs = txIHaveStartWorker(t, db, txSettleConn(t, pool, s), nil)
+	setups := make(chan *nntp.TTSetup, 2)
+	if n, err := processRequeuedJobs(group, ttMode, setups, nil); n != 1 || err != nil {
+		t.Fatalf("processRequeuedJobs = %d, %v; want the copy sent", n, err)
+	}
+	txSettleRequeue(t, rs)
+	if n := txSettleRequeued(group); n != 0 {
+		t.Fatalf("the batch was requeued again after its second send failed (%d copies wait)", n)
+	}
+	setup := <-setups
+	select {
+	case resp := <-setup.ResponseChan:
+		if resp == nil || resp.Err == nil {
+			t.Fatalf("second send answered with %+v, want an error", resp)
+		}
+	default:
+		t.Fatal("the second send was not answered")
 	}
 }

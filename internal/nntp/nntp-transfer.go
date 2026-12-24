@@ -329,6 +329,9 @@ type CHTTJob struct {
 	NGTProgress *NewsgroupTransferProgress
 
 	offsetDone bool // the job's OffsetQ slot was given back (ReleaseOffset)
+	// Requeued: the job sends a batch again whose first job was requeued when its
+	// connection ended; it is not requeued a second time (nntp-transfer requeueJob).
+	Requeued bool
 }
 
 // GetResponseChan returns the ResponseChan for the job

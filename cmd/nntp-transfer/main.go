@@ -1278,8 +1278,8 @@ func processRequeuedJobs(newsgroup string, ttMode *nntp.TakeThisMode, ttResponse
 		if job.OffsetQ != nil {
 			job.OffsetQ.Add(1)
 		}
-		// pass articles to CHECK or TAKETHIS queue (async!)
-		responseChan, err := processBatch(ttMode, job.MessageIDs, redisCli, job.OffsetStart, job.OffsetQ, job.NGTProgress)
+		// pass articles to CHECK or TAKETHIS queue (async!); a second send is not requeued again
+		responseChan, err := processBatch(ttMode, job.MessageIDs, redisCli, job.OffsetStart, job.OffsetQ, job.NGTProgress, true)
 		if err != nil {
 			jobRequeueMutex.Lock()
 			// insert remaining jobs back to slot 0
@@ -1629,7 +1629,7 @@ func transferNewsgroup(db *database.Database, ng *models.Newsgroup, batchCheck i
 		//}
 		*/
 		// pass articles to CHECK or TAKETHIS queue (async!)
-		responseChan, err := processBatch(ttMode, messageIDs, redisCli, dbOffset, OffsetQueue, ngtprogress)
+		responseChan, err := processBatch(ttMode, messageIDs, redisCli, dbOffset, OffsetQueue, ngtprogress, false)
 		if err != nil && common.WantShutdown() {
 			log.Printf("WantShutdown in newsgroup: '%s' (processed %d): %v", ng.Name, processed, err)
 			return nil
@@ -1718,8 +1718,9 @@ var LowerLevel float64 = 90.0
 var UpperLevel float64 = 95.0
 
 // processBatch processes a batch of articles using NNTP streaming protocol (RFC 4644)
-// Uses TAKETHIS primarily, falls back to CHECK when success rate < 95%
-func processBatch(ttMode *nntp.TakeThisMode, messageIDs []*string, redisCli *redis.Client, dbOffset int64, offsetQ *nntp.OffsetQueue, ngtprogress *nntp.NewsgroupTransferProgress) (chan *nntp.TTResponse, error) {
+// Uses TAKETHIS primarily, falls back to CHECK when success rate < 95%. requeued marks the
+// second send of a requeued batch (processRequeuedJobs).
+func processBatch(ttMode *nntp.TakeThisMode, messageIDs []*string, redisCli *redis.Client, dbOffset int64, offsetQ *nntp.OffsetQueue, ngtprogress *nntp.NewsgroupTransferProgress, requeued bool) (chan *nntp.TTResponse, error) {
 
 	if len(messageIDs) == 0 {
 		log.Printf("Newsgroup: '%s' | processBatch: no articles in this batch", *ttMode.Newsgroup)
@@ -1784,6 +1785,7 @@ func processBatch(ttMode *nntp.TakeThisMode, messageIDs []*string, redisCli *red
 		OffsetStart:  dbOffset,
 		OffsetQ:      offsetQ,
 		NGTProgress:  ngtprogress,
+		Requeued:     requeued,
 	}
 	var redis_cached uint64
 
@@ -2308,8 +2310,14 @@ forever:
 // errJobRequeued answers a job whose worker exited before sending it; a copy is requeued.
 var errJobRequeued = errors.New("job requeued: its connection ended before it was sent")
 
+// errRequeueLimit answers a job that sent a requeued batch again when its connection ended
+// too: the batch is not requeued a second time, the newsgroup fails and the next run
+// offers it again.
+var errRequeueLimit = errors.New("job not requeued again: its batch was requeued once already")
+
 // requeueJob puts a copy of job, which the exited transfer worker workerID did not send,
 // into jobRequeue for its newsgroup (processRequeuedJobs sends it again) and unlinks job.
+// A job that already is such a second send is not requeued again (errRequeueLimit).
 func requeueJob(workerID int, job *nntp.CHTTJob) {
 	if job == nil {
 		return
@@ -2323,24 +2331,34 @@ func requeueJob(workerID int, job *nntp.CHTTJob) {
 		job.Mux.Unlock()
 		return
 	}
-	rqj := &nntp.CHTTJob{
-		JobID:       job.JobID,
-		Newsgroup:   job.Newsgroup,
-		MessageIDs:  job.MessageIDs,
-		OffsetQ:     job.OffsetQ,
-		NGTProgress: job.NGTProgress,
+	var rqj *nntp.CHTTJob
+	if !job.Requeued {
+		rqj = &nntp.CHTTJob{
+			JobID:       job.JobID,
+			Newsgroup:   job.Newsgroup,
+			MessageIDs:  job.MessageIDs,
+			OffsetQ:     job.OffsetQ,
+			NGTProgress: job.NGTProgress,
+		}
 	}
+	newsgroup := *job.Newsgroup
 	job.Mux.Unlock()
 
-	jobRequeueMutex.Lock()
-	jobRequeue[rqj.Newsgroup] = append(jobRequeue[rqj.Newsgroup], rqj)
-	jobRequeueMutex.Unlock()
-	log.Printf("transfer worker (%d) did requeue job #%d with %d articles for newsgroup '%s'", workerID, rqj.JobID, len(rqj.MessageIDs), *rqj.Newsgroup)
+	answer := errRequeueLimit
+	if rqj != nil {
+		answer = errJobRequeued
+		jobRequeueMutex.Lock()
+		jobRequeue[rqj.Newsgroup] = append(jobRequeue[rqj.Newsgroup], rqj)
+		jobRequeueMutex.Unlock()
+		log.Printf("transfer worker (%d) did requeue job #%d with %d articles for newsgroup '%s'", workerID, rqj.JobID, len(rqj.MessageIDs), newsgroup)
+	} else {
+		log.Printf("transfer worker (%d) job #%d sent a requeued batch again and lost its connection too: not requeued again, newsgroup '%s' fails", workerID, job.JobID, newsgroup)
+	}
 	// The copy is sent again; job itself ends here with an error (answered once), so its
 	// newsgroup is not checkpointed. job.TTMode is the newsgroup's shared mode, which its
 	// next batches and processRequeuedJobs still use: only the job's own pointer is dropped.
 	if !job.Responded() {
-		job.Response(true, errJobRequeued)
+		job.Response(true, answer)
 	}
 	// unlink pointers
 	job.Mux.Lock()
