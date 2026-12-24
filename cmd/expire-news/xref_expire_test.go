@@ -179,17 +179,14 @@ func TestExpiryWithoutTrimCancelsPreviousSchedule(t *testing.T) {
 // goes and the crosspost's token of the other group stays (with its number once the writer
 // stores numbers).
 func TestXrefExpireTrimKeepsOtherGroupToken(t *testing.T) {
-	g := toolsTestGroupDB(t)
-
-	history.ENABLE_HISTORY = true
-	cfg := history.DefaultConfig()
-	cfg.HistoryDir = t.TempDir()
-	cfg.BatchTimeout = 50
-	h, err := history.NewHistory(cfg, nil)
-	if err != nil {
-		t.Fatalf("NewHistory: %v", err)
+	for _, m := range toolsTestModes {
+		t.Run(m.name, func(t *testing.T) { xrefExpireTrimKeepsOtherGroupToken(t, m.v3) })
 	}
-	defer h.Close()
+}
+
+func xrefExpireTrimKeepsOtherGroupToken(t *testing.T, v3 bool) {
+	g := toolsTestGroupDB(t)
+	h := toolsTestHistory(t, v3)
 	numbers := xrefHistoryStoresNumbers(t, h)
 	if !numbers {
 		t.Logf("history writer stores no article numbers yet: number checks skipped (needs xref-history writer)")

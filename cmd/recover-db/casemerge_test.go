@@ -99,6 +99,7 @@ func TestCaseMergeVariantsIntoLowercase(t *testing.T) {
 	history.ENABLE_HISTORY = true
 	cfg := history.DefaultConfig()
 	cfg.HistoryDir = filepath.Join(dir, "history")
+	cfg.AllowInit = true // a new v3 index, as with -history-init
 	h, err := history.NewHistory(cfg, nil)
 	if err != nil {
 		t.Fatalf("NewHistory: %v", err)
@@ -296,5 +297,81 @@ func TestCaseMergeRerunAfterFilesRemoved(t *testing.T) {
 	}
 	if nums, _ := cmArticles(t, db, "net.general"); len(nums) != 2 || nums["<b@cm>"] != 2 {
 		t.Fatalf("net.general = %v, want <a@cm> 1 and <b@cm> 2", nums)
+	}
+}
+
+// A history directory that cannot be checked (no search permission) refuses the merge before any
+// change: skipping it would leave history entries pointing at the removed variants.
+func TestCaseMergeRefusesUncheckableHistory(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root ignores directory permissions")
+	}
+	db := adfOptOpenDB(t)
+	dir := db.GetDataDir()
+	cmGroups(t, db, map[string]bool{"net.general": true, "NET.general": false})
+	cmInsert(t, db, "net.general", 1, "<a@cm>", "", "a")
+	cmInsert(t, db, "NET.general", 1, "<b@cm>", "<a@cm>", "b")
+	hd := filepath.Join(dir, "history")
+	if err := os.MkdirAll(hd, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(hd, 0); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(hd, 0755) })
+	files, before := cmTree(t, dir), cmNewsgroups(t, db)
+	if code := runCaseMergeMode(db, dir, "$all", true, false); code != 1 {
+		t.Fatalf("exit code %d, want 1 (refused)", code)
+	}
+	if after := cmTree(t, dir); !reflect.DeepEqual(after, files) {
+		t.Fatalf("the refused merge changed the group database files")
+	}
+	if after := cmNewsgroups(t, db); !reflect.DeepEqual(after, before) {
+		t.Fatalf("the refused merge changed the newsgroups rows:\n%v\nwant\n%v", after, before)
+	}
+}
+
+// A v2 history index without its first file (hashdb_0) is still found: the merge updates the
+// locations in the other files instead of skipping the history.
+func TestCaseMergeFindsV2HistoryWithoutShard0(t *testing.T) {
+	db := adfOptOpenDB(t)
+	dir := db.GetDataDir()
+	ids := cmGroups(t, db, map[string]bool{"net.general": true, "NET.general": true})
+	mid := ""
+	for i := 0; mid == ""; i++ {
+		if c := fmt.Sprintf("<v2-%d@cm>", i); history.ComputeMessageIDHash(c)[0] != '0' {
+			mid = c
+		}
+	}
+	cmInsert(t, db, "NET.general", 1, mid, "", "v")
+	history.ENABLE_HISTORY = true
+	cfg := history.DefaultConfig()
+	cfg.HistoryDir = filepath.Join(dir, "history")
+	cfg.Format = history.HistoryFormatV2
+	h, err := history.NewHistory(cfg, nil)
+	if err != nil {
+		t.Fatalf("NewHistory: %v", err)
+	}
+	h.AddArticleAt(mid, ids["NET.general"], 1)
+	if err := h.Close(); err != nil {
+		t.Fatalf("history close: %v", err)
+	}
+	for _, suffix := range []string{"", "-wal", "-shm"} {
+		if err := os.Remove(filepath.Join(cfg.HistoryDir, history.V2FileName(0)+suffix)); err != nil && !os.IsNotExist(err) {
+			t.Fatal(err)
+		}
+	}
+	if code := runCaseMergeMode(db, dir, "$all", true, false); code != 0 {
+		t.Fatalf("exit code %d", code)
+	}
+	nums, _ := cmArticles(t, db, "net.general")
+	h, err = history.NewHistory(cfg, nil)
+	if err != nil {
+		t.Fatalf("NewHistory: %v", err)
+	}
+	defer h.Close()
+	locs, err := h.LookupLocations(mid)
+	if want := []history.Location{{GroupID: ids["net.general"], ArticleNum: nums[mid]}}; err != nil || !reflect.DeepEqual(locs, want) {
+		t.Fatalf("history of %s = %v (%v), want %v", mid, locs, err, want)
 	}
 }
