@@ -100,6 +100,18 @@ trailing expiry gap can still make `recover-db` report the catalog high mark as 
 "Seen while checking"); `checkGroupDates` still goes on after single scan or update failures inside
 a group.
 
+## Review r2 findings
+
+| Branch | Finding | Status, test (fails on the commit before, passes on it) |
+|---|---|---|
+| misc | The post queue waited for the first group alone; its flush request left the other groups unwritten while that group's write was held, so a held first group was recorded | 4043a91b (`SQ3batch.RequestFlush` of all groups before the wait); TestPostQueueSourceWhileFirstWriteWaits |
+| misc | The `committed ` tag could not tell an old marker naming a group "committed z.test" from a new one | d79d7afb (own file `rebuild.committed`, `rebuild.progress` removed unread); TestRebuildProgressIgnoresLegacyMarker |
+| misc (note) | `-validate-only` help and README promised no writes | 68e58b58 (docs only) |
+| transfer | `failOpenJobs` left the jobs it answered in the slot's TAKETHIS queue: the next worker sent them | f1644aa2; TestCHTTWorkerHandoffEndsOnLostConnection (queue empty) |
+| transfer (older) | A TAKETHIS reply queue that stayed full kept the sender blocked after a lost connection: the worker never exited | fef44cb0; TestTakeThisReplyQueueFullEndsOnLostConnection |
+| transfer (older) | A TAKETHIS answered 400 let the job end as done: exit 0 | 819a1753; TestCHTTWorkerTakeThis400FailsJob |
+| transfer (older) | The final requeue loop of a newsgroup ends before the monitor requeues a batch whose connection ended last | left for issues.md: no loss (the group fails and the next run sends the batch); the fix needs the count of the group's open jobs, not a few lines |
+
 ## Sizes (code lines, tests separate)
 
 | Commit | Code +/- | Tests +/- |
@@ -119,6 +131,9 @@ a group.
 | 925ccc29 marker tag (r1 finding 5) | +18/-3 (README +5/-2) | +42 |
 | 809bbd99 post queue source | +20/-12 | +58 |
 | 3be7e546 post queue stored copy (r1 finding 6) | +38/-5 | +35/-10 |
+| 4043a91b post queue flush together (r2) | +24/-2 | +33 |
+| d79d7afb marker file (r2) | +14/-17 (README +7/-8) | +10/-5 |
+| 68e58b58 validate-only docs (r2 note) | +3/-3 (README +3/-2) | - |
 | **codex-twoday-transfer** | | |
 | d1a9cf55 move | +45/-38 | - |
 | 676c7da7 transfer lost connection | +70/-7 | +119 |
@@ -127,6 +142,9 @@ a group.
 | 45b81be4 offset slots once (r1 finding 2) | +26/-5 | +89 |
 | 3513fc66 waits end on errChan (r1 finding 3) | +15/-2 | +72/-4 |
 | 1c8ce0c2 requeue once (r1 finding 4) | +37/-16 | +66/-1 |
+| f1644aa2 TAKETHIS queue drained (r2) | +12/-3 | +8 |
+| fef44cb0 full reply queue (r2, older) | +9/-1 | +47 |
+| 819a1753 TAKETHIS 400 (r2, older) | +2 | +31 |
 
 ## Verification (CT 100 on feed-us-oh, user matrix, Go 1.27.5, GOMAXPROCS=16, -p 8)
 
@@ -155,6 +173,16 @@ After the split (TMPDIR in the agent's directory):
     [{<b1@hr.test> 2 1}], want both groups again"); the head: passes.
   - misc 809bbd99: TestPostQueueSourceIsAStoredCopy fails ("post queued from "pcw.test.a", want
     "pcw.test.b""); the head: passes.
+
+After review r2: misc 68e58b58 and transfer 819a1753: `go vet ./...` and `go build ./...` exit 0;
+`go test -race` of internal/database/..., cmd/history-rebuild, internal/processor/... (`-timeout 30m`,
+512 s), cmd/nntp-transfer/... and internal/nntp/...: ok; `go vet` of f1644aa2 and fef44cb0: exit 0.
+The new tests with the head's test files: on aa18c98c (its `const postQueueSourceWait` made a var
+for the test) TestPostQueueSourceWhileFirstWriteWaits fails ("post queued from "pcw.test.a"") and
+TestRebuildProgressIgnoresLegacyMarker fails ("legacy marker: adds [{<b1@hr.test> 2 1}]"); on
+1c8ce0c2 the three transfer tests fail ("1 answered jobs are still queued ...", "still blocks on the
+full reply queue ...", "Err:<nil>, want an error"); f1644aa2 and fef44cb0 pass one more each, the
+400 test fails 5 of 5 on fef44cb0; the heads pass all (3 to 5 runs each).
 
 First round (branch b5dd63d1; its commits are patch-identical to the re-applied ones):
 - Head 8802bb0b: `go vet ./...` exit 0, `go build ./...` exit 0.
