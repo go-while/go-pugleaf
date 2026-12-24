@@ -537,6 +537,8 @@ func TestSearchAuthorMixedDateFormats(t *testing.T) {
 // get the configured page size.
 func TestAuthorConvertPageSize(t *testing.T) {
 	db := w0DB(t)
+	savedPS, savedMin := db.dbconfig.PageSize, db.dbconfig.ConvertPageSizeMinMB
+	t.Cleanup(func() { db.dbconfig.PageSize, db.dbconfig.ConvertPageSizeMinMB = savedPS, savedMin })
 	db.dbconfig.PageSize = 65536
 	db.dbconfig.ConvertPageSizeMinMB = 64
 	dir := t.TempDir()
