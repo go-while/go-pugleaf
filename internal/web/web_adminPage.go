@@ -529,6 +529,13 @@ func (s *WebServer) adminPage(c *Context) {
 		fromSearchGroups = b.Len()
 	}
 
+	// Group search cache settings and counters (group_search_cache.go)
+	gsCacheSize, gsCacheTTL := s.groupSearchCacheSettings()
+	var gsCacheStats groupSearchCacheStats
+	if s.groupSearch != nil {
+		gsCacheStats = s.groupSearch.cache.stats()
+	}
+
 	// Get total users count for statistics
 	totalUsersCount := s.DB.GetUsersCount()
 	// Get total admin users count for statistics
@@ -581,6 +588,9 @@ func (s *WebServer) adminPage(c *Context) {
 		PeerDateMaxAgeHours:        int(s.DB.PeerDateMaxAge() / time.Hour),
 		PeerDateMaxFutureHours:     int(s.DB.PeerDateMaxFuture() / time.Hour),
 		PeerDateHoursLimit:         config.PeerDateHoursLimit,
+		GroupSearchCacheSize:       gsCacheSize,
+		GroupSearchCacheTTLMinutes: gsCacheTTL,
+		GroupSearchCacheStats:      gsCacheStats,
 		PathCluster:                s.DB.PathCluster(),
 		AbuseMail:                  abuseMail,
 		WebLocalNNTPServerAddrInfo: webLocalNNTPServerAddrInfo,
@@ -597,6 +607,8 @@ func (s *WebServer) adminPage(c *Context) {
 		FormFieldMaxCrossPosts:        config.FORM_FIELD_MAXCROSSPOSTS,
 		FormFieldPeerDateMaxAge:       config.FORM_FIELD_PEERDATEMAXAGE,
 		FormFieldPeerDateMaxFuture:    config.FORM_FIELD_PEERDATEMAXFUTURE,
+		FormFieldGroupSearchCacheSize: config.FORM_FIELD_GROUPSEARCH_CACHE_SIZE,
+		FormFieldGroupSearchCacheTTL:  config.FORM_FIELD_GROUPSEARCH_CACHE_TTL,
 		FormFieldPathCluster:          config.FORM_FIELD_PATHCLUSTER,
 		FormFieldAbuseMail:            config.FORM_FIELD_ABUSEMAIL,
 		FormFieldWebLocalNNTP:         config.FORM_FIELD_WEBLOCALNNTP,
