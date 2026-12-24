@@ -8,6 +8,7 @@ package main
 
 import (
 	"errors"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -84,6 +85,13 @@ func txSettleForget(group string) {
 	jobRequeueMutex.Unlock()
 }
 
+// txSettleCounts returns the CHECKs sent and the articles wanted so far.
+func txSettleCounts(p *nntp.NewsgroupTransferProgress) (sent, wanted uint64) {
+	p.Mux.RLock()
+	defer p.Mux.RUnlock()
+	return p.CheckSentCount, p.Wanted
+}
+
 // txWaitFor waits until cond holds; txIHaveWait only stops a hung test.
 func txWaitFor(t *testing.T, what string, cond func() bool) {
 	t.Helper()
@@ -127,17 +135,19 @@ func TestCHTTWorkerLostTakeThisReplyFailsJob(t *testing.T) {
 	txSettleExit(t, rs)
 }
 
-// TestWorkerExitGivesBackUnsentSlots (finding 2): the CHECK sender waits for the
+// TestWorkerExitGivesBackUnsentSlots (findings 2 and 3): the CHECK sender waits for the
 // connection (held here as a long TAKETHIS send holds it), so the other jobs stay in
-// rs.jobs with the OffsetQueue slots the producer reserved for them. The connection ends:
-// the worker exits, and requeueing its jobs as BootConnWorkers does gives every slot back,
-// so the producer's Wait returns and it can send the copies.
+// rs.jobs with the OffsetQueue slots the producer reserved for them; with queue-full the
+// last job waits for room in rs.jobs. The connection ends: the worker exits, and
+// requeueing its jobs as BootConnWorkers does gives every slot back, so the producer's
+// Wait returns and it can send the copies.
 func TestWorkerExitGivesBackUnsentSlots(t *testing.T) {
 	for _, tc := range []struct {
 		name string
 		jobs int
 	}{
 		{"unsent", 3},
+		{"queue-full", MaxQueuedJobs + 2},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			txIHaveMode(t, "never")
@@ -175,5 +185,63 @@ func TestWorkerExitGivesBackUnsentSlots(t *testing.T) {
 				t.Fatal("the producer still waits for the slots of the requeued jobs")
 			}
 		})
+	}
+}
+
+// TestCHTTWorkerHandoffEndsOnLostConnection (finding 3): the peer wants every article, the
+// TAKETHIS worker took the first job and waits for the connection (held here as a long
+// TAKETHIS send holds it), the second job fills its queue and the CHECK reader waits to
+// hand over the third. The connection ends: the reader stops waiting, the worker exits and
+// the jobs it could not send are answered with errConnLost instead of hanging their
+// newsgroup.
+func TestCHTTWorkerHandoffEndsOnLostConnection(t *testing.T) {
+	txIHaveMode(t, "never")
+	txIHaveQueues(t, 1)
+	QueuesMutex.Lock()
+	TakeThisQueues[0] = make(chan *nntp.CHTTJob, 1)
+	QueuesMutex.Unlock()
+	db := txIHaveOpenDB(t)
+	group := "tx.chtt.handoff"
+	t.Cleanup(func() { txSettleForget(group) })
+	ids := txIHaveSeed(t, db, group, 3)
+	release := make(chan struct{})
+	var held atomic.Bool
+	s := txIHavePeer(t, &fakeserver.PeerOptions{
+		BeforeReply: func(c *fakeserver.Conn, cmd, line, status string) {
+			if cmd == "CHECK" && held.CompareAndSwap(false, true) {
+				c.Wait(release) // no CHECK reply before all three CHECKs were sent
+			}
+		},
+	})
+	conn := txSettleConn(t, txIHavePool(t, s), s)
+	rs := txSettleRS()
+	go CHTTWorker(db, 0, conn, rs)
+	progress, offsetQ := txIHaveProgress(&group)
+	ttMode := &nntp.TakeThisMode{Newsgroup: &group, CheckMode: true}
+	jobs := make([]*nntp.CHTTJob, len(ids))
+	for i := range ids {
+		jobs[i] = txIHaveJob(&group, ids[i:i+1], progress, offsetQ)
+		jobs[i].JobID = uint64(i + 1)
+		jobs[i].TTMode = ttMode
+		txSettleQueue(t, jobs[i])
+	}
+	txWaitFor(t, "three CHECKs are sent", func() bool { sent, _ := txSettleCounts(progress); return sent == 3 })
+	rs.ConnMux.Lock()
+	close(release)
+	txWaitFor(t, "three articles are wanted", func() bool { _, wanted := txSettleCounts(progress); return wanted == 3 })
+	conn.ForceCloseConn()
+	txWaitFor(t, "the connection is closed", func() bool { return !conn.IsConnected() })
+	rs.ConnMux.Unlock() // the TAKETHIS send fails: that worker exits and signals the end
+	txSettleExit(t, rs)
+
+	for _, job := range jobs[1:] {
+		select {
+		case resp := <-job.ResponseChan:
+			if resp == nil || !errors.Is(resp.Err, errConnLost) {
+				t.Fatalf("job #%d answered with %+v, want errConnLost", job.JobID, resp)
+			}
+		default:
+			t.Fatalf("job #%d was not answered", job.JobID)
+		}
 	}
 }

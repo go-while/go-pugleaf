@@ -2784,10 +2784,15 @@ func CHTTWorker(db *database.Database, workerID int, conn *nntp.BackendConn, rs 
 					if len(job.WantedIDs) > 0 {
 						// Pass job to TAKETHIS worker via channel
 						//log.Printf("Newsgroup: '%s' | CheckWorker (%d): DEBUG5 job #%d got all %d CHECK responses, passing to TAKETHIS worker (wanted: %d articles) takeThisChan=%d", *job.Newsgroup, workerID, job.JobID, queuedCount, len(job.WantedIDs), len(WorkersTTChannel))
-						// local takethis chan sharing the same connection; on shutdown the TAKETHIS worker
-						// may be gone, so answer the job instead of blocking forever
+						// local takethis chan sharing the same connection; on shutdown or a lost
+						// connection the TAKETHIS worker may be gone, so never block forever here
 						select {
 						case WorkersTTChannel <- job:
+						case <-errChan:
+							// failOpenJobs answers the job once the worker's goroutines returned
+							common.SignalErrChan(errChan)
+							log.Printf("CheckWorker (%d): errChan while passing job #%d to the TAKETHIS worker, exiting", workerID, job.JobID)
+							return
 						case <-common.ShutdownChan:
 							job.Response(true, fmt.Errorf("shutdown: job #%d not passed to TAKETHIS worker", job.JobID))
 						}
@@ -3078,6 +3083,14 @@ forever:
 					select {
 					case <-replyJobDone:
 						// pass
+					case <-errChan:
+						// the connection ended while the queues were full: the job joins
+						// rs.jobs, which BootConnWorkers requeues when this worker has exited
+						common.SignalErrChan(errChan)
+						rs.Mux.Lock()
+						rs.jobs = append(rs.jobs, job)
+						rs.Mux.Unlock()
+						break forever
 					case <-time.After(time.Millisecond * 16):
 						rs.Mux.Lock()
 						queueFull = len(rs.jobs) >= MaxQueuedJobs || len(WorkersTTChannel) >= MaxQueuedJobs
