@@ -520,6 +520,22 @@ func (s *WebServer) adminPage(c *Context) {
 	}
 	apiEnabled := apiEnabledStr == "true"
 
+	fromSearchPublic, err := s.DB.GetConfigValue(config.CFG_KEY_FROMSEARCH_PUBLIC)
+	if err != nil {
+		log.Printf("Failed to get FromSearchPublic: %v", err)
+	}
+	fromSearchGroups := -1
+	if b := s.authorBloom.Load(); b != nil {
+		fromSearchGroups = b.Len()
+	}
+
+	// Group search cache settings and counters (group_search_cache.go)
+	gsCacheSize, gsCacheTTL := s.groupSearchCacheSettings()
+	var gsCacheStats groupSearchCacheStats
+	if s.groupSearch != nil {
+		gsCacheStats = s.groupSearch.cache.stats()
+	}
+
 	// Get total users count for statistics
 	totalUsersCount := s.DB.GetUsersCount()
 	// Get total admin users count for statistics
@@ -572,6 +588,9 @@ func (s *WebServer) adminPage(c *Context) {
 		PeerDateMaxAgeHours:        int(s.DB.PeerDateMaxAge() / time.Hour),
 		PeerDateMaxFutureHours:     int(s.DB.PeerDateMaxFuture() / time.Hour),
 		PeerDateHoursLimit:         config.PeerDateHoursLimit,
+		GroupSearchCacheSize:       gsCacheSize,
+		GroupSearchCacheTTLMinutes: gsCacheTTL,
+		GroupSearchCacheStats:      gsCacheStats,
 		PathCluster:                s.DB.PathCluster(),
 		AbuseMail:                  abuseMail,
 		WebLocalNNTPServerAddrInfo: webLocalNNTPServerAddrInfo,
@@ -588,6 +607,8 @@ func (s *WebServer) adminPage(c *Context) {
 		FormFieldMaxCrossPosts:        config.FORM_FIELD_MAXCROSSPOSTS,
 		FormFieldPeerDateMaxAge:       config.FORM_FIELD_PEERDATEMAXAGE,
 		FormFieldPeerDateMaxFuture:    config.FORM_FIELD_PEERDATEMAXFUTURE,
+		FormFieldGroupSearchCacheSize: config.FORM_FIELD_GROUPSEARCH_CACHE_SIZE,
+		FormFieldGroupSearchCacheTTL:  config.FORM_FIELD_GROUPSEARCH_CACHE_TTL,
 		FormFieldPathCluster:          config.FORM_FIELD_PATHCLUSTER,
 		FormFieldAbuseMail:            config.FORM_FIELD_ABUSEMAIL,
 		FormFieldWebLocalNNTP:         config.FORM_FIELD_WEBLOCALNNTP,
@@ -599,6 +620,9 @@ func (s *WebServer) adminPage(c *Context) {
 		FormFieldBadIPs:               config.FORM_FIELD_BADIPS,
 		FormFieldBlockBadIPs:          config.FORM_FIELD_BLOCKBADIPS,
 		FormFieldAPIEnabled:           config.FORM_FIELD_API_ENABLED,
+		FromSearchPublic:              fromSearchPublic == "true",
+		FromSearchGroups:              fromSearchGroups,
+		FormFieldFromSearchPublic:     config.FORM_FIELD_FROMSEARCH_PUBLIC,
 		PostQueue:                     postQueue,
 		QueueStats:                    queueStats,
 		StatusFilter:                  statusFilter,
