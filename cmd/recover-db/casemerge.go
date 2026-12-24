@@ -77,16 +77,17 @@ func runCaseMergeMode(db *database.Database, dataDir, groupArg string, force, ve
 			names = append(names, fmt.Sprintf("%s (%d, active %v)", g.Name, g.MessageCount, g.Active))
 		}
 		if target == "" {
-			target, created = lower+" (created)", created+1
+			target, created = lower+" (would be created)", created+1
 		}
 		log.Printf("[RECOVER] %s <- %s", target, strings.Join(names, ", "))
 	}
 	log.Printf("[RECOVER] -merge-case-variants: %d names with more than one spelling: %d variants with %d articles (newsgroups.message_count) to merge, %d targets to create",
 		len(lowers), variants, articles, created)
-	if !force || len(lowers) == 0 {
-		if !force && len(lowers) > 0 {
-			log.Printf("[RECOVER] -merge-case-variants: dry run, nothing was changed; -force merges (snapshot first, stop every writer)")
-		}
+	if !force {
+		log.Printf("[RECOVER] -merge-case-variants: dry run: no group was merged, created or removed and no group database was opened; -force merges (snapshot first, stop every writer)")
+		return 0
+	}
+	if len(lowers) == 0 {
 		return 0
 	}
 	// the merge removes a variant's file and with it the history trims expire-news scheduled
