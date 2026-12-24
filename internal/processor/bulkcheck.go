@@ -21,9 +21,10 @@ var AcceptControl atomic.Bool
 // bulkChecked is what the article-only checks of the bulk path (bulkArticleChecks) hand back
 // to ProcessArticle for an article that passed them.
 type bulkChecked struct {
-	lines    []string  // the checked header block that will be stored (nil: the article has none)
-	maxCross int       // MaxCrossPosts as read for the Newsgroups check
-	dateSent time.Time // the date the article is filed under
+	lines       []string  // the checked header block that will be stored (nil: the article has none)
+	maxCross    int       // MaxCrossPosts as read for the Newsgroups check
+	dateSent    time.Time // the date the article is filed under
+	crossposted bool      // the article names more than one group
 }
 
 // bulkArticleChecks runs the checks of ProcessArticle's bulk (fetcher, importer, post queue)
@@ -115,6 +116,7 @@ func (proc *Processor) bulkArticleChecks(article *models.Article, legacyNewsgrou
 		}
 		return res, rejected("too many newsgroups")
 	}
+	res.crossposted = len(ngs) > 1
 
 	if article.Subject == "" {
 		logf("[HDR-SPAM] Article '%s' empty subject... headers='%#v'", article.MessageID, article.Headers)

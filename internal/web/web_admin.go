@@ -101,6 +101,8 @@ type AdminPageData struct {
 	FromSearchPublic              bool                                  // FromSearchPublic config key (From search for everyone)
 	FromSearchGroups              int                                   // groups with an author filter; -1 = no bloom file (From search off)
 	FormFieldFromSearchPublic     string                                // FromSearchPublic form field name
+	RecordInpaths                 bool                                  // RecordInpaths config key (inpaths recorder, read at process start)
+	FormFieldInpaths              string                                // RecordInpaths form field name
 	PostQueue                     []*database.PostQueueEntryWithDetails // Added for post queue management
 	QueueStats                    map[string]int                        // Added for post queue statistics
 	StatusFilter                  string                                // Added for post queue status filtering

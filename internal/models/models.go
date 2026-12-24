@@ -185,6 +185,10 @@ type Article struct {
 	IntakeWireSize int  `json:"-" db:"-"`
 	FeedOut        bool `json:"-" db:"-"` // plan nntp-peering: queue this article for the peers once it is committed (set by Processor.ProcessArticle for a non-bulk intake: IHAVE/TAKETHIS/POST, and for web posts (Posted); never for fetched or imported articles)
 	FeedStored     bool `json:"-" db:"-"` // plan nntp-peering: some group's batch really inserted this article's row (db_batch.go); an article every group ignored as a stored duplicate is new to none of them and is not fed
+	// PathFromLocalCopy marks fetcher crossposts copied from another local group.
+	PathFromLocalCopy bool `json:"-" db:"-"`
+	// PathCrossposted marks bulk intake with multiple groups in the source header.
+	PathCrossposted bool `json:"-" db:"-"`
 	// HistoryReservation belongs to the single group batch of an mbox import.
 	HistoryReservation *history.ArticleReservation `json:"-" db:"-"`
 }
@@ -243,6 +247,8 @@ func RecycleArticle(art *Article) {
 	art.IntakeWireSize = 0
 	art.FeedOut = false
 	art.FeedStored = false
+	art.PathFromLocalCopy = false
+	art.PathCrossposted = false
 	art.HistoryReservation = nil
 
 	select {

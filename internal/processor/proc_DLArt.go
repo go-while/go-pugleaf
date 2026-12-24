@@ -928,6 +928,7 @@ func (proc *Processor) DownloadListed(newsgroup string, DLParChan chan struct{},
 			if art != nil {
 				// crosspost already stored in another group: skip the download.
 				// counts as queued, the consumer counts it as gots or errs like a downloaded article.
+				art.PathFromLocalCopy = true
 				reused.Add(1)
 			}
 			// without an article the item goes to Batch.GetQ: fetcher/main.go:~L540: for item := range processor.Batch.GetQ

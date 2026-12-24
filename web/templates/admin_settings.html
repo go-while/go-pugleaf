@@ -476,6 +476,29 @@
                         </td>
                     </tr>
 
+                    <!-- Inpaths recording -->
+                    <tr>
+                        <td>
+                            <strong><i class="bi bi-diagram-3 me-1" aria-hidden="true"></i>Record inpaths (Path statistics)</strong>
+                            {{if .RecordInpaths}}
+                            <span class="pl-badge pl-badge-accent">On</span>
+                            {{else}}
+                            <span class="pl-badge adm-badge-off">Off</span>
+                            {{end}}
+                            <div class="adm-help">nntp-server and nntp-fetcher count the Path of stored articles and write daily dumps to &lt;data&gt;/logs/path (docs/inpaths.md).
+                                Read at process start: restart them to apply a change. The -inpaths flag turns it on too.</div>
+                        </td>
+                        <td>
+                            <form action="/admin/settings" method="post" class="d-inline">
+                                <input type="hidden" name="setting" value="{{.FormFieldInpaths}}">
+                                <input type="hidden" name="{{.FormFieldInpaths}}" value="{{if .RecordInpaths}}false{{else}}true{{end}}">
+                                <button type="submit" class="pl-btn pl-btn-sm">
+                                    {{if .RecordInpaths}}Turn off{{else}}Turn on{{end}}
+                                </button>
+                            </form>
+                        </td>
+                    </tr>
+
                 </tbody>
             </table>
         </div>
