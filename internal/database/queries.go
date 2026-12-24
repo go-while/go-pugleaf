@@ -3809,7 +3809,8 @@ date_sent, date_string, "references", bytes, lines, headers_json, body_text,
 path, imported_at, spam, hide FROM articles`
 const query_getArticlesBatchWithDateFilter_orderby = " ORDER BY date_sent ASC LIMIT ? OFFSET ?"
 
-// GetArticlesByIDs retrieves articles by their message IDs, ordered by date_sent
+// GetArticlesByIDs retrieves articles by their message IDs, ordered by date_sent.
+// An overview-only row (NULL body_text, no article stored yet) comes back with BodyMissing set.
 func (db *Database) GetArticlesByIDs(newsgroup *string, wantedIDs []*string) ([]*models.Article, error) {
 	if len(wantedIDs) == 0 {
 		return nil, nil
@@ -3843,6 +3844,7 @@ func (db *Database) GetArticlesByIDs(newsgroup *string, wantedIDs []*string) ([]
 	var articles []*models.Article
 	for rows.Next() {
 		article := &models.Article{}
+		var headers, body sql.NullString
 		if err := rows.Scan(
 			&article.DBArtNum,
 			&article.MessageID,
@@ -3853,8 +3855,8 @@ func (db *Database) GetArticlesByIDs(newsgroup *string, wantedIDs []*string) ([]
 			&article.References,
 			&article.Bytes,
 			&article.Lines,
-			&article.HeadersJSON,
-			&article.BodyText,
+			&headers,
+			&body,
 			&article.Path,
 			&article.ImportedAt,
 			&article.Spam,
@@ -3862,6 +3864,9 @@ func (db *Database) GetArticlesByIDs(newsgroup *string, wantedIDs []*string) ([]
 		); err != nil {
 			return nil, fmt.Errorf("failed to scan article: %w", err)
 		}
+		article.HeadersJSON = headers.String
+		article.BodyText = body.String
+		article.BodyMissing = !body.Valid
 		articles = append(articles, article)
 	}
 
