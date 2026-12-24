@@ -119,6 +119,15 @@ func runCaseMergeMode(db *database.Database, dataDir, groupArg string, force, ve
 	histDir := filepath.Join(dataDir, "history")
 	_, v2err := os.Stat(filepath.Join(histDir, "hashdb_0.sqlite3"))
 	_, v3err := os.Stat(filepath.Join(histDir, history.V3VersionFile))
+	// only a history that is really absent is skipped: a probe that fails otherwise (no
+	// permission, I/O error) would merge without updating the index and leave its entries
+	// pointing at the removed variants
+	for _, perr := range []error{v2err, v3err} {
+		if perr != nil && !errors.Is(perr, os.ErrNotExist) {
+			log.Printf("[RECOVER] -merge-case-variants: cannot check the history index in %s: %v: refused, nothing was changed", histDir, perr)
+			return 1
+		}
+	}
 	if v2err == nil || v3err == nil {
 		history.ENABLE_HISTORY = true
 		cfg := history.DefaultConfig()

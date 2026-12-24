@@ -299,3 +299,34 @@ func TestCaseMergeRerunAfterFilesRemoved(t *testing.T) {
 		t.Fatalf("net.general = %v, want <a@cm> 1 and <b@cm> 2", nums)
 	}
 }
+
+// A history directory that cannot be checked (no search permission) refuses the merge before any
+// change: skipping it would leave history entries pointing at the removed variants.
+func TestCaseMergeRefusesUncheckableHistory(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root ignores directory permissions")
+	}
+	db := adfOptOpenDB(t)
+	dir := db.GetDataDir()
+	cmGroups(t, db, map[string]bool{"net.general": true, "NET.general": false})
+	cmInsert(t, db, "net.general", 1, "<a@cm>", "", "a")
+	cmInsert(t, db, "NET.general", 1, "<b@cm>", "<a@cm>", "b")
+	hd := filepath.Join(dir, "history")
+	if err := os.MkdirAll(hd, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(hd, 0); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(hd, 0755) })
+	files, before := cmTree(t, dir), cmNewsgroups(t, db)
+	if code := runCaseMergeMode(db, dir, "$all", true, false); code != 1 {
+		t.Fatalf("exit code %d, want 1 (refused)", code)
+	}
+	if after := cmTree(t, dir); !reflect.DeepEqual(after, files) {
+		t.Fatalf("the refused merge changed the group database files")
+	}
+	if after := cmNewsgroups(t, db); !reflect.DeepEqual(after, before) {
+		t.Fatalf("the refused merge changed the newsgroups rows:\n%v\nwant\n%v", after, before)
+	}
+}
