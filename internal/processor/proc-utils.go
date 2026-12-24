@@ -28,6 +28,9 @@ var (
 	// a zone name followed by a numeric offset ("GMT+1", "BST-1", "23:23:00BST-1"): the
 	// offset wins, as in INN's lax parser; group 1 is the character before the name
 	zoneOffsetRe = regexp.MustCompile(`(?i)(^|[^A-Za-z])(?:` + zoneAbbrAlternation() + `)\s*([+-])\s*(\d{1,2})(?::?(\d{2}))?\b`)
+	// several numeric offsets in a row ("CET-1 +0100" -> "-0100 +0100"): the last one wins,
+	// as in INN's lax parser; group 1 is the space before the run, group 2 the last offset
+	offsetRunRe = regexp.MustCompile(`(^|\s)(?:[+-]\d{4}\s+)+([+-]\d{4})\b`)
 	// "91May07 11:07 pm": YYMonDD as written by some BBS gateways
 	yyMonDDRe = regexp.MustCompile(`^(\d{2})([A-Za-z]{3})(\d{2})\b`)
 	// an RFC 5322 §4.3 obs-year (two or three digits) in the year position: after the
@@ -619,7 +622,8 @@ func ParseNNTPDateStrict(dateStr string) (time.Time, bool) {
 
 // stripDateComments replaces each RFC 5322 comment of a Date value, nested ones and
 // quoted-pairs included, with a space, so a zone written in a comment ("(via BST-1)") is
-// never read as the date's own. With unbalanced parentheses s is returned unchanged.
+// never read as the date's own. An unterminated comment runs to the end of s and is
+// dropped too (RFC 5322, INN's skip_cfws); an unmatched ")" is kept.
 func stripDateComments(s string) string {
 	if !strings.Contains(s, "(") {
 		return s
@@ -641,9 +645,6 @@ func stripDateComments(s string) string {
 		case depth == 0:
 			b.WriteByte(c)
 		}
-	}
-	if depth != 0 {
-		return s
 	}
 	return b.String()
 }
@@ -718,6 +719,7 @@ func normalizeDateString(dateStr string) string {
 		}
 		dateStr = dateStr[:m[0]] + pre + sign + h + mm + dateStr[m[1]:]
 	}
+	dateStr = offsetRunRe.ReplaceAllString(dateStr, "${1}${2}")
 	dateStr = zoneAbbrRe.ReplaceAllStringFunc(dateStr, func(abbr string) string {
 		return zoneOffsets[strings.ToUpper(abbr)]
 	})

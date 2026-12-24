@@ -126,6 +126,11 @@ func TestDateParseZoneOffset(t *testing.T) {
 		{"Fri, 5 May 1995 13:23:00 (a (BST-1) b) +0000", "1995-05-05 13:23:00"},
 		{"Fri, 5 May 1995 13:23:00 (x \\) BST-1) +0000", "1995-05-05 13:23:00"},
 		{"Fri, 5 May 1995 13:23:00 BST (was BST-1)", "1995-05-05 12:23:00"},
+		// an unterminated comment runs to the end; the completed one before it stays removed
+		{"Fri, 5 May 1995 (via BST-1) 00:30:00 +0100 (x", "1995-05-04 23:30:00"},
+		// several offsets after the time: the last one wins (INN)
+		{"Fri, 5 May 1995 00:30:00 CET-1 +0100", "1995-05-04 23:30:00"},
+		{"6/29/02 7:30:00 PM Eastern Daylight Time -0500", "2002-06-30 00:30:00"},
 	} {
 		got, ok := ParseNNTPDateStrict(tc.in)
 		if g := got.UTC().Format("2006-01-02 15:04:05"); !ok || g != tc.want {
