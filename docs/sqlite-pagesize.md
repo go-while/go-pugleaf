@@ -16,8 +16,9 @@ pages 129 s / 12.9 GiB.)
 ## What changes on its own
 
 - New group databases get the page size of `-sqlite-page-size` (default
-  `database.DefaultSQLitePageSize`, 65536), new history files that of `-history-page-size`
-  (default `history.DefaultShardPageSize`, 16384); both a power of two from 4096 to 65536, in
+  `database.DefaultSQLitePageSize`, 65536), new v2 history files that of `-history-page-size`
+  (default `history.DefaultShardPageSize`, 16384; a new v3 index always uses 16 KiB pages,
+  `history.V3PageSize`); both a power of two from 4096 to 65536, in
   `mbox-importer`, `nntp-fetcher` (built as `pugleaf-fetcher`) and `history-rebuild` (`recover-db` has
   `-sqlite-page-size`); every other tool uses the defaults. Set 4096 to keep the old size for
   new files. A new main database always gets 4096 (`database.DefaultMainDBPageSize`).

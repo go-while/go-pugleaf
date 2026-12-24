@@ -29,12 +29,20 @@ func histTestConfig(dir string) *HistoryConfig {
 	return cfg
 }
 
-// histTestNew creates an enabled instance in a temp dir; closed via t.Cleanup
+// histTestConfigV2 is histTestConfig for the tests of v2 behaviour: an empty directory gets a
+// v2 index (with Format=Auto it is refused since RequireV3ForFreshInit defaults to true)
+func histTestConfigV2(dir string) *HistoryConfig {
+	cfg := histTestConfig(dir)
+	cfg.Format = HistoryFormatV2
+	return cfg
+}
+
+// histTestNew creates an enabled v2 instance in a temp dir; closed via t.Cleanup
 func histTestNew(t *testing.T, wg *sync.WaitGroup) (*History, string) {
 	t.Helper()
 	histTestEnable(t, true)
 	dir := filepath.Join(t.TempDir(), "history")
-	h, err := NewHistory(histTestConfig(dir), wg)
+	h, err := NewHistory(histTestConfigV2(dir), wg)
 	if err != nil {
 		t.Fatalf("NewHistory: %v", err)
 	}
@@ -259,7 +267,7 @@ func TestHistoryCloseFlushesAndWaitGroup(t *testing.T) {
 	var wg sync.WaitGroup
 	histTestEnable(t, true)
 	dir := filepath.Join(t.TempDir(), "history")
-	cfg := histTestConfig(dir)
+	cfg := histTestConfigV2(dir)
 	cfg.BatchTimeout = 60000 // only Close may trigger the final flush
 	cfg.BatchSize = 100000
 	h, err := NewHistory(cfg, &wg)
@@ -357,7 +365,7 @@ func (c *histTestChecker) CheckNoMoreWorkInMaps() bool {
 func TestHistoryReopenKeepsData(t *testing.T) {
 	histTestEnable(t, true)
 	dir := filepath.Join(t.TempDir(), "history")
-	h, err := NewHistory(histTestConfig(dir), nil)
+	h, err := NewHistory(histTestConfigV2(dir), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -366,7 +374,7 @@ func TestHistoryReopenKeepsData(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	h2, err := NewHistory(histTestConfig(dir), nil)
+	h2, err := NewHistory(histTestConfigV2(dir), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -411,7 +419,7 @@ func TestHistoryDisabled(t *testing.T) {
 	histTestEnable(t, false)
 	dir := filepath.Join(t.TempDir(), "history-disabled")
 	var wg sync.WaitGroup
-	h, err := NewHistory(histTestConfig(dir), &wg)
+	h, err := NewHistory(histTestConfigV2(dir), &wg)
 	if err != nil {
 		t.Fatalf("NewHistory: %v", err)
 	}

@@ -21,6 +21,7 @@ func psOpenHistory(t *testing.T, dir string, pageSize int) *history.History {
 	history.ENABLE_HISTORY = true
 	cfg := history.DefaultConfig()
 	cfg.HistoryDir = dir
+	cfg.Format = history.HistoryFormatV2 // the v2 files and their page size
 	cfg.BatchTimeout = 50
 	cfg.PageSize = pageSize
 	h, err := history.NewHistory(cfg, nil)

@@ -138,6 +138,7 @@ func TestPeerCutoffDisabledStillTrims(t *testing.T) {
 	cfg := history.DefaultConfig()
 	cfg.HistoryDir = filepath.Join(db.GetDataDir(), "history")
 	cfg.BatchTimeout = 50
+	cfg.AllowInit = true // a new v3 index, as with -history-init (RequireV3ForFreshInit)
 	h, err := history.NewHistory(cfg, nil)
 	if err != nil {
 		t.Fatal(err)
