@@ -113,8 +113,9 @@ func (db *Database) ThreadMark(groupDB *GroupDB) (int64, error) {
 // upTo <= 0: no upper bound) that is in no thread yet, chunk articles per transaction
 // (chunk <= 0: LazyThreadDefaultChunk), and returns how many it threaded. The batch writer
 // passes its batch's highest number, so another process that keeps adding pending articles
-// cannot keep it here. It stops between two chunks once the database shuts down; what it
-// committed stays, the next call goes on from there.
+// cannot keep it here. Once the database shuts down it stops after a chunk, never before the first
+// one, and only when a chunk or more may be left: the batches written during the stop get their
+// threads too. What it committed stays, the next call goes on from there.
 func (db *Database) ThreadPendingArticles(groupDB *GroupDB, after, upTo int64, chunk int) (int64, error) {
 	if chunk <= 0 {
 		chunk = LazyThreadDefaultChunk
@@ -125,9 +126,6 @@ func (db *Database) ThreadPendingArticles(groupDB *GroupDB, after, upTo int64, c
 	var threaded int64
 	cursor := after
 	for {
-		if db.IsDBshutdown() {
-			return threaded, fmt.Errorf("lazy threading of '%s' stopped by shutdown after %d articles", groupDB.Newsgroup, threaded)
-		}
 		lo, hi, err := threadPendingRange(groupDB, cursor, upTo, chunk)
 		if err != nil {
 			return threaded, err
@@ -141,6 +139,9 @@ func (db *Database) ThreadPendingArticles(groupDB *GroupDB, after, upTo int64, c
 		}
 		threaded += n
 		cursor = last
+		if upTo-cursor >= int64(chunk) && db.IsDBshutdown() {
+			return threaded, fmt.Errorf("lazy threading of '%s' stopped by shutdown after %d articles", groupDB.Newsgroup, threaded)
+		}
 	}
 }
 
