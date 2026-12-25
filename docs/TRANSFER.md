@@ -85,6 +85,8 @@ the run has to be stopped by hand. It is kept for peers that must never be fed w
   configuration error, logged as `peer has neither streaming nor IHAVE (or refuses it): stopping`.
   It calls `common.ForceShutdown()`, so the job in flight is aborted and requeued and the database
   is shut down; nothing is drained. The usual startup and database failures also exit 1.
+- `1`: also when SIGINT or SIGTERM stops the run before the transfer finished, so a script that loops
+  over date ranges (`scripts/nntp-transfer-loop.sh`) stops instead of going on to the next range.
 
 ## Example
 

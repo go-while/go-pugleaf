@@ -629,6 +629,8 @@ func main() {
 	select {
 	case <-sigChan:
 		log.Printf("Received shutdown signal, initiating graceful shutdown...")
+		// the transfer is not finished: exit 1, so a calling script does not go on to its next range
+		runErr = errors.New("stopped by a signal before the transfer finished")
 		common.ForceShutdown()
 	case err := <-transferDoneChan:
 		runErr = err
