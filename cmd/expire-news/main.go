@@ -554,13 +554,53 @@ func existingGroupDB(db *database.Database, groupName string) (*database.GroupDB
 	return db.GetGroupDB(groupName)
 }
 
+// replySpan is the article number range of the replies whose thread root a run deleted. They
+// lose their threads rows with the root (deleteArticles) and are threaded again when the run
+// of the group ends, as recover-db -thread-pending would thread them.
+type replySpan struct{ lo, hi int64 }
+
+// note widens the span by the replies that stay although their thread root is one of nums.
+func (s *replySpan) note(groupDB *database.GroupDB, nums []int64) error {
+	placeholders := getPlaceholders(len(nums))
+	args := make([]any, 0, 2*len(nums))
+	for range 2 {
+		for _, num := range nums {
+			args = append(args, num)
+		}
+	}
+	var lo, hi sql.NullInt64
+	if err := database.RetryableQueryRowScan(groupDB.DB, fmt.Sprintf(
+		"SELECT MIN(child_article), MAX(child_article) FROM threads WHERE root_article IN (%s) AND child_article NOT IN (%s)",
+		placeholders, placeholders), args, &lo, &hi); err != nil {
+		return fmt.Errorf("find the replies of expired thread roots: %w", err)
+	}
+	if lo.Valid && (s.lo == 0 || lo.Int64 < s.lo) {
+		s.lo = lo.Int64
+	}
+	s.hi = max(s.hi, hi.Int64)
+	return nil
+}
+
+// rethread threads the noted replies again and adds a failure to *errp. It reads only their
+// number range, and nothing at all when no root with replies was deleted.
+func (s *replySpan) rethread(db *database.Database, groupDB *database.GroupDB, errp *error) {
+	if s.lo == 0 {
+		return
+	}
+	if _, err := db.ThreadPendingArticles(groupDB, s.lo-1, s.hi, 0); err != nil {
+		*errp = errors.Join(*errp, fmt.Errorf("thread the replies of expired thread roots again: %w", err))
+	}
+}
+
 // expireArticlesInGroup expires articles older than cutoffDate in the specified group
-func expireArticlesInGroup(db *database.Database, groupName string, cutoffDate time.Time, batchSize int, dryRun, peerCutoff bool, trimGroupID int64) (int, int, error) {
+func expireArticlesInGroup(db *database.Database, groupName string, cutoffDate time.Time, batchSize int, dryRun, peerCutoff bool, trimGroupID int64) (_, _ int, err error) {
 	groupDB, err := existingGroupDB(db, groupName)
 	if err != nil || groupDB == nil {
 		return 0, 0, err
 	}
 	defer groupDB.Return()
+	var orphans replySpan
+	defer orphans.rethread(db, groupDB, &err)
 
 	totalExpired := 0
 	totalScanned := 0
@@ -616,6 +656,9 @@ func expireArticlesInGroup(db *database.Database, groupName string, cutoffDate t
 
 		// Delete articles in this batch if not dry run
 		if !dryRun && len(articlesToDelete) > 0 {
+			if err := orphans.note(groupDB, articlesToDelete); err != nil {
+				return totalExpired, totalScanned, err
+			}
 			deleted, err := expireBatch(db, groupDB, groupName, articlesToDelete, trimGroupID)
 			expiredInBatch = deleted
 			if err != nil {
@@ -786,10 +829,10 @@ func deleteArticles(groupDB *database.GroupDB, articleNums []int64, trimGroupID 
 		// No overview delete: the legacy overview table is gone since the unified schema (migrations/old/).
 
 		// Thread rows: the expired articles' own rows, and every row of a thread whose root
-		// expired (its thread_cache row goes below, so those replies are orphans until the next
-		// rebuild). A surviving reply whose parent expired keeps its row: it is still in a live
-		// thread (intake and the rebuild write reply rows, plan thread-orphan-followups), and
-		// dropping it would make the next reply to it a bogus root.
+		// expired (its thread_cache row goes below; the run threads those replies again when
+		// it ends, see replySpan). A surviving reply whose parent expired keeps its row: it is
+		// still in a live thread (intake and the rebuild write reply rows, plan
+		// thread-orphan-followups), and dropping it would make the next reply to it a bogus root.
 		threadQuery := fmt.Sprintf(
 			"DELETE FROM threads WHERE root_article IN (%s) OR child_article IN (%s)",
 			placeholders, placeholders)
@@ -865,12 +908,14 @@ func getPlaceholders(count int) string {
 }
 
 // pruneArticlesInGroup removes oldest articles to keep the group under maxArticles limit
-func pruneArticlesInGroup(db *database.Database, groupName string, maxArticles int, batchSize int, dryRun bool, ageExpired int, trimGroupID int64) (int, int, error) {
+func pruneArticlesInGroup(db *database.Database, groupName string, maxArticles int, batchSize int, dryRun bool, ageExpired int, trimGroupID int64) (_, _ int, err error) {
 	groupDB, err := existingGroupDB(db, groupName)
 	if err != nil || groupDB == nil {
 		return 0, 0, err
 	}
 	defer groupDB.Return()
+	var orphans replySpan
+	defer orphans.rethread(db, groupDB, &err)
 
 	// First count total articles
 	var totalArticles int
@@ -931,6 +976,9 @@ func pruneArticlesInGroup(db *database.Database, groupName string, maxArticles i
 			}
 
 			batch := articlesToDelete[i:end]
+			if err := orphans.note(groupDB, batch); err != nil {
+				return totalPruned, totalArticles, err
+			}
 			deleted, err := expireBatch(db, groupDB, groupName, batch, trimGroupID)
 			totalPruned += deleted
 			if err != nil {
