@@ -308,6 +308,20 @@ func (c *BackendConn) GetBody(messageID string) ([]byte, error) {
 	return []byte(body), nil
 }
 
+// boundExchange sets the total deadline of one GROUP, LIST, XOVER or XHDR exchange, the one
+// ARTICLE has (BackendConfig.ArticleDeadline): the idle timeout is re-armed on every Read, so
+// a reply that drips a byte now and then would hold the connection, and the fetcher, for as
+// long as the server likes. The caller defers the returned func, which removes the deadline.
+// Exchanges must not nest: the end of the inner one would remove the outer deadline.
+func (c *BackendConn) boundExchange() func() {
+	d, dc := c.Backend.ArticleDeadline(), c.dconn
+	if d <= 0 || dc == nil {
+		return func() {}
+	}
+	dc.setHardDeadline(time.Now().Add(d))
+	return func() { dc.setHardDeadline(time.Time{}) }
+}
+
 // ListGroups retrieves a list of available newsgroups
 func (c *BackendConn) ListGroups() ([]GroupInfo, error) {
 	c.mux.Lock()
@@ -318,6 +332,7 @@ func (c *BackendConn) ListGroups() ([]GroupInfo, error) {
 	}
 
 	c.lastUsed = time.Now()
+	defer c.boundExchange()()
 
 	id, err := c.sendCmd("LIST")
 	if err != nil {
@@ -472,6 +487,7 @@ func (c *BackendConn) selectGroupLocked(groupName string) (gi *GroupInfo, code i
 	}()
 
 	c.lastUsed = time.Now()
+	defer c.boundExchange()()
 
 	id, err := c.sendCmd("GROUP %s", groupName)
 	if err != nil {
@@ -603,6 +619,7 @@ func (c *BackendConn) XOver(groupName string, start, end int64, enforceLimit boo
 	}
 	defer c.settleGroup(&err)
 	c.lastUsed = time.Now()
+	defer c.boundExchange()() // after the GROUP above, which has its own
 
 	// The server may not return more lines than numbers requested (as XHdrStreamed checks): a broken or
 	// hostile server answering "XOVER 5-5" with endless rows would otherwise fill up to the list
@@ -700,6 +717,7 @@ func (c *BackendConn) XHdr(groupName, field string, start, end int64) (_ []Heade
 	_ = groupInfo // groupInfo is not used further, but we keep it for clarity
 	defer c.settleGroup(&err)
 	c.lastUsed = time.Now()
+	defer c.boundExchange()() // after the GROUP above, which has its own
 	log.Printf("XHdr group '%s' field '%s' start=%d end=%d", groupName, field, start, end)
 	// No more rows than numbers asked for, as in XOver.
 	var id uint
@@ -1080,6 +1098,10 @@ func (c *BackendConn) xhdrStreamedBatch(groupName, field string, start, end int6
 		}()
 	}
 	c.lastUsed = time.Now()
+	// One window of at most 1000 lines is one exchange (after the GROUP above, which has its
+	// own). The time its lines wait for the reader of xhdrChan counts; the wait for that
+	// reader between two windows (xhdrStreamed) does not.
+	defer c.boundExchange()()
 	//log.Printf("XHdrStreamed group '%s' field '%s' start=%d end=%d", groupName, field, start, end)
 
 	// The server may not return more lines than articles requested (A-nntp-client-1).
