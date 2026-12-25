@@ -1069,10 +1069,9 @@ func (proc *Processor) AnalyzeMode(testGrp string, forceRefresh bool, maxAnalyze
 		fmt.Printf("Validating cache integrity for group '%s'...\n", testGrp)
 		err := proc.ValidateCacheIntegrity(testGrp)
 		if err != nil {
-			fmt.Printf("⚠ Cache validation failed: %v\n", err)
-		} else {
-			fmt.Println("✓ Cache validation passed")
+			return nil, fmt.Errorf("cache validation failed: %w", err)
 		}
+		fmt.Println("✓ Cache validation passed")
 		return nil, nil
 	}
 

@@ -443,6 +443,9 @@ func analyzeAllGroups(group *string, host *string, port *int, username *string, 
 	}
 
 	fmt.Println("\n✓ Shared NNTP pool will now be closed")
+	if errorCount > 0 {
+		return fmt.Errorf("%d of %d groups failed", errorCount, len(scanGroups))
+	}
 	return nil
 }
 
@@ -589,6 +592,9 @@ func analyzeGroupsFromFile(filePath string, host *string, port *int, username *s
 	}
 
 	fmt.Println("\n✓ Shared NNTP pool will now be closed")
+	if errorCount > 0 {
+		return fmt.Errorf("%d of %d groups failed", errorCount, len(groupNames))
+	}
 	return nil
 }
 
