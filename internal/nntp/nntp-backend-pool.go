@@ -287,8 +287,38 @@ func (pool *Pool) XHdrFetchRange(group string, start, end int64, xhdrChan chan<-
 // (BackendConn.checkAfterEmptyEnd): stray data there is ErrStrayReply, a 211 for another
 // group ErrWrongGroup, and a GROUP failure (411, 480, 5xx, a timeout) is returned as it is.
 // stats may be read once it returned.
+//
+// A dropped line that may stand for a missing article of the range (Malformed, MisplacedMin)
+// makes it list the range once more and stream the numbers the first listing did not have, so
+// a line that was garbled once costs no article. stats then counts the second listing only.
 func (pool *Pool) XHdrFetchRangeStats(group string, start, end int64, xhdrChan chan<- HeaderLine, shutdownChan <-chan struct{}, stats *XHdrRangeStats) error {
-	return pool.readXHdrRange(group, "message-id", start, end, xhdrChan, shutdownChan, true, stats)
+	defer close(xhdrChan)
+	if stats == nil {
+		stats = new(XHdrRangeStats)
+	}
+	listed := make(map[int64]bool)
+	for again := false; ; again = true {
+		*stats = XHdrRangeStats{}
+		lines, errc := make(chan HeaderLine, cap(xhdrChan)), make(chan error, 1)
+		go func() {
+			errc <- pool.readXHdrRange(group, "message-id", start, end, lines, shutdownChan, true, stats)
+		}()
+		for hdr := range lines {
+			if again && listed[hdr.ArticleNum] {
+				continue
+			}
+			listed[hdr.ArticleNum] = true
+			xhdrChan <- hdr
+		}
+		err := <-errc
+		// a misplaced number that was also listed in its own place is not missing (a server that
+		// names one number more than asked)
+		missing := stats.Malformed > 0 || (stats.MisplacedMin > 0 && !listed[stats.MisplacedMin])
+		if err != nil || again || !missing {
+			return err
+		}
+		log.Printf("[NNTP-CLIENT] XHDR '%s' %d-%d: %d reply lines dropped (%d malformed, lowest misplaced %d), listing the range once more", group, start, end, stats.Dropped, stats.Malformed, stats.MisplacedMin)
+	}
 }
 
 // XHdrListRange is XHdrFetchRangeStats for any header field (e.g. "Date", for the fetcher's
