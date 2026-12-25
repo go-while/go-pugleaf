@@ -438,11 +438,17 @@ func analyzeAllGroups(group *string, host *string, port *int, username *string, 
 		for msgID, date := range processor.InvalidDates {
 			fmt.Printf("Message ID: %s, Date: %s\n", msgID, date)
 		}
+		if more := processor.InvalidDateCount - len(processor.InvalidDates); more > 0 {
+			fmt.Printf("… and %d more\n", more)
+		}
 	} else {
 		fmt.Println("No invalid dates found in analyzed groups.")
 	}
 
 	fmt.Println("\n✓ Shared NNTP pool will now be closed")
+	if errorCount > 0 {
+		return fmt.Errorf("%d of %d groups failed", errorCount, len(scanGroups))
+	}
 	return nil
 }
 
@@ -584,11 +590,17 @@ func analyzeGroupsFromFile(filePath string, host *string, port *int, username *s
 		for msgID, date := range processor.InvalidDates {
 			fmt.Printf("Message ID: %s, Date: %s\n", msgID, date)
 		}
+		if more := processor.InvalidDateCount - len(processor.InvalidDates); more > 0 {
+			fmt.Printf("… and %d more\n", more)
+		}
 	} else {
 		fmt.Println("No invalid dates found in analyzed groups.")
 	}
 
 	fmt.Println("\n✓ Shared NNTP pool will now be closed")
+	if errorCount > 0 {
+		return fmt.Errorf("%d of %d groups failed", errorCount, len(groupNames))
+	}
 	return nil
 }
 
@@ -660,6 +672,9 @@ func writeSummaryToFile(filename string, groupNames []string, successCount, erro
 		fmt.Fprintf(file, "\n=== Invalid Dates Found ===\n")
 		for msgID, date := range processor.InvalidDates {
 			fmt.Fprintf(file, "Message ID: %s, Date: %s\n", msgID, date)
+		}
+		if more := processor.InvalidDateCount - len(processor.InvalidDates); more > 0 {
+			fmt.Fprintf(file, "… and %d more\n", more)
 		}
 	} else {
 		fmt.Fprintf(file, "\nNo invalid dates found in analyzed groups.\n")
