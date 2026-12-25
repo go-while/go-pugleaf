@@ -79,3 +79,22 @@ func TestRRAnalyzeExitStatus(t *testing.T) {
 		}
 	}
 }
+
+func TestRRAnalyzeInvalidDates(t *testing.T) {
+	dir := t.TempDir()
+	var rows strings.Builder
+	for n := 1; n <= 150; n++ {
+		fmt.Fprintf(&rows, rr1Row, n, "", n)
+	}
+	active := rr1Cache(t, dir, "rr.undated", rows.String())
+	code, out := rr1Run(t, dir, "-groups-file", active, "-cache-stats")
+	summary, err := os.ReadFile(summaryFileName(dir, active))
+	if code != 0 || err != nil {
+		t.Fatalf("exit status %d, summary file: %v", code, err)
+	}
+	for name, text := range map[string]string{"stdout": out, "summary file": string(summary)} {
+		if n := strings.Count(text, "Message ID: <"); n != 100 || !strings.Contains(text, "… and 50 more\n") {
+			t.Errorf("%s: %d of 150 undated articles listed, want 100 and the number of the others", name, n)
+		}
+	}
+}

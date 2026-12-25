@@ -336,8 +336,27 @@ type AnalyzeOptions struct {
 	IncludeHeaders bool      // Include subject/from in cache for detailed analysis
 }
 
+// maxInvalidDates is how many articles without a usable date are kept as examples: a broken
+// provider can send millions of them.
+const maxInvalidDates = 100
+
+// InvalidDates holds the first maxInvalidDates articles without a usable date (message-id
+// and Date value), InvalidDateCount is the number of all of them.
 var InvalidDates = make(map[string]string)
+var InvalidDateCount int
 var InvalidMutex = &sync.Mutex{}
+
+func addInvalidDate(msgID, date string) {
+	InvalidMutex.Lock()
+	defer InvalidMutex.Unlock()
+	if _, known := InvalidDates[msgID]; known {
+		return
+	}
+	InvalidDateCount++
+	if len(InvalidDates) < maxInvalidDates {
+		InvalidDates[msgID] = date
+	}
+}
 
 // analyzeFromRemote fetches overview data from remote server and analyzes it.
 //
@@ -405,9 +424,7 @@ func (proc *Processor) analyzeFromRemote(groupInfo *nntp.GroupInfo, cacheFile st
 			date := ParseNNTPDate(ov.Date)
 			if date.IsZero() {
 
-				InvalidMutex.Lock()
-				InvalidDates[ov.MessageID] = ov.Date
-				InvalidMutex.Unlock()
+				addInvalidDate(ov.MessageID, ov.Date)
 				log.Printf("[WARN]: Could not parse date:'%s' msgId='%s' ng='%s'", ov.Date, ov.MessageID, analysis.GroupName)
 
 			} else {
@@ -505,9 +522,7 @@ func (proc *Processor) analyzeFromCache(cacheFile string, analysis *GroupAnalysi
 		// Parse date
 		date := ParseNNTPDate(parts[3])
 		if date.IsZero() {
-			InvalidMutex.Lock()
-			InvalidDates[parts[4]] = parts[3]
-			InvalidMutex.Unlock()
+			addInvalidDate(parts[4], parts[3])
 			log.Printf("[WARN]: Could not parse cached date:'%s' msgId='%s' n=%d ng='%s'", parts[3], parts[4], articleNum, analysis.GroupName)
 		} else {
 

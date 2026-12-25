@@ -215,7 +215,8 @@ created the cache.
 ```
 
 Articles whose Date header cannot be parsed are counted without the date filter. They are logged,
-and `$all`, `prefix.*` and `-groups-file` runs list them again at the end.
+and `$all`, `prefix.*` and `-groups-file` runs list the first 100 again at the end, with the
+number of the others.
 
 ## Export Formats
 
