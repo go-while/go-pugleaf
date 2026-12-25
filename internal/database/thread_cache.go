@@ -333,24 +333,14 @@ func (db *Database) GetCachedThreadReplies(groupDB *GroupDB, threadRoot int64, p
 
 // GetOverviewByArticleNum gets a single overview from articles table by article number
 func (db *Database) GetOverviewByArticleNum(groupDB *GroupDB, articleNum int64) (*models.Overview, error) {
-	query := `
-		SELECT article_num, subject, from_header, date_sent, date_string,
-			   message_id, "references", bytes, lines, reply_count, downloaded, spam, hide
-		FROM articles
-		WHERE article_num = ? LIMIT 1
-	`
+	query := `SELECT ` + overviewCols + ` FROM articles AS a WHERE a.article_num = ? LIMIT 1`
 
 	overview := &models.Overview{}
-	err := RetryableQueryRowScan(groupDB.DB, query, []interface{}{articleNum},
-		&overview.ArticleNum, &overview.Subject, &overview.FromHeader,
-		&overview.DateSent, &overview.DateString, &overview.MessageID,
-		&overview.References, &overview.Bytes, &overview.Lines,
-		&overview.ReplyCount, &overview.Downloaded, &overview.Spam, &overview.Hide,
-	)
-
-	if err != nil {
+	dest, finish := overviewDest(overview)
+	if err := RetryableQueryRowScan(groupDB.DB, query, []interface{}{articleNum}, dest...); err != nil {
 		return nil, fmt.Errorf("failed to get overview for article %d: %w", articleNum, err)
 	}
+	finish()
 
 	return overview, nil
 }

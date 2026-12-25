@@ -1174,8 +1174,9 @@ func (db *Database) GetUserPermissions(userID int64) ([]*models.UserPermission, 
 	return out, nil
 }
 
-// GetArticleByNum retrieves an article by its article number
-const query_GetArticleByNum = `SELECT article_num, message_id, subject, from_header, date_sent, date_string, "references", bytes, lines, reply_count, path, headers_json, body_text, imported_at FROM articles WHERE article_num = ?`
+// GetArticleByNum retrieves an article by its article number. NULL columns (old imports) read
+// as empty, like in the lists, so that every listed article can be opened.
+const query_GetArticleByNum = `SELECT article_num, message_id, COALESCE(subject, ''), COALESCE(from_header, ''), date_sent, COALESCE(date_string, ''), COALESCE("references", ''), COALESCE(bytes, 0), COALESCE(lines, 0), COALESCE(reply_count, 0), COALESCE(path, ''), COALESCE(headers_json, ''), COALESCE(body_text, ''), imported_at FROM articles WHERE article_num = ?`
 
 func (db *Database) GetArticleByNum(groupDB *GroupDB, articleNum int64) (*models.Article, error) {
 	// Try cache first
@@ -1187,9 +1188,11 @@ func (db *Database) GetArticleByNum(groupDB *GroupDB, articleNum int64) (*models
 	row := groupDB.DB.QueryRow(query_GetArticleByNum, articleNum)
 	var a models.Article
 	var artnum int64
-	if err := row.Scan(&artnum, &a.MessageID, &a.Subject, &a.FromHeader, &a.DateSent, &a.DateString, &a.References, &a.Bytes, &a.Lines, &a.ReplyCount, &a.Path, &a.HeadersJSON, &a.BodyText, &a.ImportedAt); err != nil {
+	var dateSent, importedAt sql.NullTime
+	if err := row.Scan(&artnum, &a.MessageID, &a.Subject, &a.FromHeader, &dateSent, &a.DateString, &a.References, &a.Bytes, &a.Lines, &a.ReplyCount, &a.Path, &a.HeadersJSON, &a.BodyText, &importedAt); err != nil {
 		return nil, err
 	}
+	a.DateSent, a.ImportedAt = dateSent.Time, importedAt.Time
 	a.ArticleNums = make(map[*string]int64)
 	a.ArticleNums[groupDB.NewsgroupPtr] = artnum
 	a.DBArtNum = artnum
@@ -1202,8 +1205,10 @@ func (db *Database) GetArticleByNum(groupDB *GroupDB, articleNum int64) (*models
 	return &a, nil
 }
 
-// GetArticleByMessageID retrieves an article by its message ID
-const query_GetArticleByMessageID = `SELECT article_num, message_id, subject, from_header, date_sent, date_string, "references", bytes, lines, reply_count, path, headers_json, body_text, imported_at FROM articles WHERE message_id = ?`
+// GetArticleByMessageID retrieves an article by its message ID. NULL columns read as empty, but
+// a row with a NULL body stays an error: callers copy the article to other groups or send it on,
+// and there is no article to copy yet.
+const query_GetArticleByMessageID = `SELECT article_num, message_id, COALESCE(subject, ''), COALESCE(from_header, ''), date_sent, COALESCE(date_string, ''), COALESCE("references", ''), COALESCE(bytes, 0), COALESCE(lines, 0), COALESCE(reply_count, 0), COALESCE(path, ''), COALESCE(headers_json, ''), body_text, imported_at FROM articles WHERE message_id = ?`
 
 func (db *Database) GetArticleByMessageID(groupDB *GroupDB, messageID string) (*models.Article, error) {
 	//log.Printf("GetArticleByMessageID: group '%s' fetching article with message ID '%s'", groupDB.Newsgroup, messageID)
@@ -1211,9 +1216,11 @@ func (db *Database) GetArticleByMessageID(groupDB *GroupDB, messageID string) (*
 	row := groupDB.DB.QueryRow(query_GetArticleByMessageID, messageID)
 	var a models.Article
 	var artnum int64
-	if err := row.Scan(&artnum, &a.MessageID, &a.Subject, &a.FromHeader, &a.DateSent, &a.DateString, &a.References, &a.Bytes, &a.Lines, &a.ReplyCount, &a.Path, &a.HeadersJSON, &a.BodyText, &a.ImportedAt); err != nil {
+	var dateSent, importedAt sql.NullTime
+	if err := row.Scan(&artnum, &a.MessageID, &a.Subject, &a.FromHeader, &dateSent, &a.DateString, &a.References, &a.Bytes, &a.Lines, &a.ReplyCount, &a.Path, &a.HeadersJSON, &a.BodyText, &importedAt); err != nil {
 		return nil, err
 	}
+	a.DateSent, a.ImportedAt = dateSent.Time, importedAt.Time
 	a.ArticleNums = make(map[*string]int64)
 	a.ArticleNums[groupDB.NewsgroupPtr] = artnum
 	a.DBArtNum = artnum
@@ -3873,9 +3880,9 @@ func (db *Database) SearchUserByComputedHash(targetHash string, nonce string) (*
 
 const query_getMessageIDsBatchWithDateFilter_selectPart = `SELECT message_id FROM articles`
 const query_getMessageIDsBatchWithDateFilter_orderby = " ORDER BY date_sent ASC"
-const query_getArticlesBatchWithDateFilter_selectPart = `SELECT article_num, message_id, subject, from_header,
-date_sent, date_string, "references", bytes, lines, headers_json, body_text,
-path, imported_at, spam, hide FROM articles`
+const query_getArticlesBatchWithDateFilter_selectPart = `SELECT article_num, message_id, COALESCE(subject, ''), COALESCE(from_header, ''),
+date_sent, COALESCE(date_string, ''), COALESCE("references", ''), COALESCE(bytes, 0), COALESCE(lines, 0), headers_json, body_text,
+COALESCE(path, ''), imported_at, spam, hide FROM articles`
 const query_getArticlesBatchWithDateFilter_orderby = " ORDER BY date_sent ASC LIMIT ? OFFSET ?"
 
 // getArticlesByIDsChunk is the most message-ids GetArticlesByIDs binds in one query:
@@ -4054,13 +4061,17 @@ func (db *Database) GetMessageIDsWithDateFilter(ctx context.Context, ng *models.
 	return nil
 }
 
-// GetArticlesBatchWithDateFilter retrieves articles from a group database with optional date filtering
+// GetArticlesBatchWithDateFilter retrieves articles from a group database with optional date filtering.
+// NULL columns read as empty and a NULL body_text sets BodyMissing. A NULL date_sent stays an
+// error: recover-db -reorder-by-datesent counts the dated rows only, so reading undated ones
+// here could leave the newest articles out of the copy.
 func (db *Database) GetArticlesBatchWithDateFilter(ng *models.Newsgroup, offset int64, startTime, endTime *time.Time, dbBatchSize int64) ([]*models.Article, error) {
 	// Get group database
 	groupDB, err := db.GetGroupDB(ng.Name)
 	if err != nil {
 		return nil, fmt.Errorf("failed to get group DBs for newsgroup '%s': %v", ng.Name, err)
 	}
+	defer groupDB.Return()
 
 	var query string
 	var args []interface{}
@@ -4098,7 +4109,6 @@ func (db *Database) GetArticlesBatchWithDateFilter(ng *models.Newsgroup, offset 
 
 	rows, err := groupDB.DB.Query(query, args...)
 	if err != nil {
-		db.ForceCloseGroupDB(groupDB)
 		return nil, err
 	}
 	defer rows.Close()
@@ -4106,16 +4116,18 @@ func (db *Database) GetArticlesBatchWithDateFilter(ng *models.Newsgroup, offset 
 	var out []*models.Article
 	for rows.Next() {
 		a := models.NewArticle()
-		if err := rows.Scan(&a.DBArtNum, &a.MessageID, &a.Subject, &a.FromHeader, &a.DateSent, &a.DateString, &a.References, &a.Bytes, &a.Lines, &a.HeadersJSON, &a.BodyText, &a.Path, &a.ImportedAt, &a.Spam, &a.Hide); err != nil {
+		var headers, body sql.NullString
+		var importedAt sql.NullTime
+		if err := rows.Scan(&a.DBArtNum, &a.MessageID, &a.Subject, &a.FromHeader, &a.DateSent, &a.DateString, &a.References, &a.Bytes, &a.Lines, &headers, &body, &a.Path, &importedAt, &a.Spam, &a.Hide); err != nil {
 			return nil, err
 		}
+		a.HeadersJSON, a.BodyText, a.BodyMissing = headers.String, body.String, !body.Valid
+		a.ImportedAt = importedAt.Time
 		out = append(out, a)
 	}
-
-	if int64(len(out)) < dbBatchSize {
-		db.ForceCloseGroupDB(groupDB)
-	} else {
-		groupDB.Return()
+	// a read error must not pass for the end of the data
+	if err := rows.Err(); err != nil {
+		return nil, err
 	}
 	return out, nil
 }
