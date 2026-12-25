@@ -350,8 +350,11 @@ func (s *WebServer) adminDeleteNewsgroup(c *Context) {
 	// Delete newsgroup. DeleteNewsgroup only deletes an inactive group, so a nil error does
 	// not mean a row went away - report success only when one did (B3).
 	deleted, err := s.DB.DeleteNewsgroup(name)
+	if deleted {
+		s.groupSearch.invalidate() // /groups?q= shows the change at once, not after the snapshot TTL
+	}
 	if err != nil {
-		session.SetError("Failed to delete newsgroup")
+		session.SetError("Failed to delete newsgroup: " + err.Error())
 		c.Redirect(http.StatusSeeOther, "/admin?tab=newsgroups")
 		return
 	}
@@ -373,7 +376,6 @@ func (s *WebServer) adminDeleteNewsgroup(c *Context) {
 		return
 	}
 
-	s.groupSearch.invalidate() // /groups?q= shows the change at once, not after the snapshot TTL
 	session.SetSuccess("Newsgroup deleted successfully")
 	c.Redirect(http.StatusSeeOther, buildNewsgroupAdminRedirectURL(c))
 }
@@ -426,6 +428,15 @@ func (s *WebServer) adminAssignNewsgroupSection(c *Context) {
 	c.Redirect(http.StatusSeeOther, buildNewsgroupAdminRedirectURL(c))
 }
 
+// wantedState returns the state a switch form asks for in its field "active": an old page cannot
+// undo a change made meanwhile. Without the field the stored state is flipped.
+func wantedState(c *Context, stored bool) bool {
+	if want := c.PostForm("active"); want != "" {
+		return want == "true"
+	}
+	return !stored
+}
+
 // adminToggleNewsgroup handles toggling the active status of a newsgroup
 func (s *WebServer) adminToggleNewsgroup(c *Context) {
 	if !s.requireAdminAuth(c) {
@@ -450,12 +461,7 @@ func (s *WebServer) adminToggleNewsgroup(c *Context) {
 		return
 	}
 
-	// The page sends the wanted state, so an old page cannot undo a change made meanwhile;
-	// without it the stored state is flipped.
-	newActiveStatus := !newsgroup.Active
-	if want := c.PostForm("active"); want != "" {
-		newActiveStatus = want == "true"
-	}
+	newActiveStatus := wantedState(c, newsgroup.Active)
 
 	// Update the newsgroup active status
 	err = s.DB.UpdateNewsgroupActive(name, newActiveStatus)
@@ -503,6 +509,9 @@ func (s *WebServer) adminBulkDeleteNewsgroups(c *Context) {
 
 	// Bulk delete newsgroups (only inactive ones will be deleted)
 	rowsAffected, err := s.DB.BulkDeleteNewsgroups(newsgroups)
+	if rowsAffected > 0 {
+		s.groupSearch.invalidate()
+	}
 	if err != nil {
 		session.SetError("Failed to delete newsgroups: " + err.Error())
 		c.Redirect(http.StatusSeeOther, buildNewsgroupAdminRedirectURL(c))
@@ -513,7 +522,6 @@ func (s *WebServer) adminBulkDeleteNewsgroups(c *Context) {
 	if rowsAffected == 0 {
 		session.SetError("No newsgroups were deleted. Only inactive newsgroups can be deleted.")
 	} else {
-		s.groupSearch.invalidate()
 		session.SetSuccess(fmt.Sprintf("Successfully deleted %d newsgroups", rowsAffected))
 	}
 	c.Redirect(http.StatusSeeOther, buildNewsgroupAdminRedirectURL(c))

@@ -190,7 +190,8 @@ func (s *WebServer) adminToggleCronJob(c *Context) {
 		c.Redirect(http.StatusSeeOther, "/admin?tab=crons")
 		return
 	}
-	if !cronJob.Enabled && !s.CronEdit {
+	enable := wantedState(c, cronJob.Enabled)
+	if enable && !cronJob.Enabled && !s.CronEdit {
 		session.SetError(cronEditRefused)
 		c.Redirect(http.StatusSeeOther, "/admin?tab=crons")
 		return
@@ -199,7 +200,7 @@ func (s *WebServer) adminToggleCronJob(c *Context) {
 	// Conditional write: flips only from the state checked above, so a concurrent toggle (or an
 	// edit) between the read and this write cannot be undone, and enabling stays tied to the
 	// -edit-cronjobs check of the state it was made for.
-	changed, err := s.DB.SetCronJobEnabled(cronID, !cronJob.Enabled, cronJob.Enabled)
+	changed, err := s.DB.SetCronJobEnabled(cronID, enable, cronJob.Enabled)
 	if err != nil {
 		session.SetError("Failed to toggle cron job: " + err.Error())
 		c.Redirect(http.StatusSeeOther, "/admin?tab=crons")

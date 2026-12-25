@@ -72,6 +72,7 @@
                 <td class="nowrap">
                     <!-- Toggle Enable/Disable -->
                     <form method="POST" action="/admin/crons/toggle" style="display: inline;">
+                    <input type="hidden" name="active" value="{{if .Enabled}}false{{else}}true{{end}}">
                     <input type="hidden" name="cron_id" value="{{.ID}}">
                     {{if .Enabled}}
                     <button type="submit" class="pl-btn pl-btn-sm" title="Disable">

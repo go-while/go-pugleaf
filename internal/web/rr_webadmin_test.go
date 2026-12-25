@@ -214,6 +214,37 @@ func TestRRStaleToggles(t *testing.T) {
 			t.Errorf("group active after Disable %d", i+1)
 		}
 	}
+
+	// the same for a peer, an NNTP user and a cron job
+	adfCronSetEdit(t, true)
+	peer := adfPeersCreate(t, admin, adfPeersForm(w0Name("rr9toggle")))
+	t.Cleanup(func() { _ = db.DeletePeer(peer.ID) })
+	u, _ := w0NewUser(t, false)
+	if err := db.CreateNNTPUserForWebUser(u.ID); err != nil {
+		t.Fatal(err)
+	}
+	nu, err := db.GetNNTPUserByWebUserID(u.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	job := adfCronInsert(t, true, 1440)
+	if page := rr9Page(t, admin, url.Values{"tab": {"crons"}}); !strings.Contains(page, `name="active" value="false"`) {
+		t.Error("the cron toggle form does not send the wanted state")
+	}
+	for i := range 2 {
+		adfPeersPost(t, admin, "/admin/peers/toggle", url.Values{"id": {strconv.FormatInt(peer.ID, 10)}, "active": {"false"}})
+		if adfPeersGet(t, peer.ID).Enabled {
+			t.Errorf("peer enabled after Disable %d", i+1)
+		}
+		adfOptPost(t, admin, "/admin/nntpusers/toggle?tab=nntpusers", url.Values{"id": {strconv.Itoa(nu.ID)}, "active": {"false"}})
+		if got, err := db.GetNNTPUserByID(nu.ID); err != nil || got.IsActive {
+			t.Errorf("NNTP user active after Deactivate %d (%v)", i+1, err)
+		}
+		adfOptPost(t, admin, "/admin/crons/toggle", url.Values{"cron_id": {strconv.FormatInt(job.ID, 10)}, "active": {"false"}})
+		if adfCronEnabled(t, job.ID) {
+			t.Errorf("cron job enabled after Disable %d", i+1)
+		}
+	}
 }
 
 // TestRRStaleGroupEdit: the edit form writes the fields the admin changed and leaves a value

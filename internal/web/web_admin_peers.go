@@ -386,7 +386,7 @@ func (s *WebServer) adminTogglePeer(c *Context) {
 	if !ok {
 		return
 	}
-	peer.Enabled = !peer.Enabled
+	peer.Enabled = wantedState(c, peer.Enabled)
 	if err := s.DB.UpdatePeer(peer); err != nil {
 		log.Printf("[WEB]: Failed to toggle peer %d: %v", peer.ID, err)
 		session.SetError("Failed to change the peer")
