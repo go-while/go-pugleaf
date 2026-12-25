@@ -188,6 +188,13 @@ func main() {
 
 	// Get newsgroups to process
 	newsgroups, err := getNewsgroupsToExpire(db, *targetGroup)
+	if err == nil && hist != nil {
+		// A group that was deactivated after an expiry still has history trims waiting in its
+		// file: with -trim-history the inactive groups come too, for those trims only.
+		var inactive []*models.Newsgroup
+		inactive, err = inactiveNewsgroups(db, *targetGroup)
+		newsgroups = append(newsgroups, inactive...)
+	}
 	if err != nil {
 		log.Printf("Failed to get newsgroups: %v", err)
 		shutdown(db, hist)
@@ -263,6 +270,9 @@ groupLoop:
 				log.Printf("Error trimming history for %s: %v", ng.Name, err)
 				errorCount++
 			}
+		}
+		if !ng.Active {
+			continue // an inactive group is here for its history trims only
 		}
 
 		// Determine what operations to perform
@@ -419,6 +429,25 @@ func pruneExpiredRejects(p rejectPruner, days int, stop <-chan struct{}) (ok boo
 	}
 	log.Printf("TRIM HISTORY: pruned %d remembered rejects older than %d days", n, days)
 	return true
+}
+
+// inactiveNewsgroups returns the inactive groups that targetGroup ($all or prefix*) selects.
+func inactiveNewsgroups(db *database.Database, targetGroup string) ([]*models.Newsgroup, error) {
+	prefix, wildcard := strings.CutSuffix(targetGroup, "*")
+	if targetGroup != "$all" && !wildcard {
+		return nil, nil
+	}
+	all, err := db.MainDBGetAllNewsgroups()
+	if err != nil {
+		return nil, fmt.Errorf("failed to get the inactive newsgroups: %v", err)
+	}
+	var inactive []*models.Newsgroup
+	for _, ng := range all {
+		if !ng.Active && (!wildcard || strings.HasPrefix(ng.Name, prefix)) {
+			inactive = append(inactive, ng)
+		}
+	}
+	return inactive, nil
 }
 
 // getNewsgroupsToExpire returns newsgroups matching the target pattern
