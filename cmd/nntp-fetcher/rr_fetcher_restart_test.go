@@ -1,16 +1,19 @@
 package main
 
 // End-to-end tests with the real nntp-fetcher binary against the kit's fake provider, on the
-// harness of e2e_emptygap_test.go: a provider that numbers a group below our position. Hang
-// guards only (routeE2EWait).
+// harness of e2e_emptygap_test.go: a provider that numbers a group below our position, and a
+// first range that stops after it stored some articles. Hang guards only (routeE2EWait).
 
 import (
 	"fmt"
 	"os"
 	"os/exec"
+	"slices"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/go-while/go-pugleaf/internal/database"
 	"github.com/go-while/nntp-testkit/fakeserver"
 	"github.com/go-while/nntp-testkit/proc"
 )
@@ -66,4 +69,48 @@ func TestRRFetcherGroupRestart(t *testing.T) {
 			}
 		})
 	}
+
+	// The first range of a group stops (the login expires at article 5) after articles 1, 3
+	// and 4 were stored; article 2 had failed before. The next run starts the group at its
+	// first article again and fetches the rest. Before, it started at the date of the newest
+	// stored article (4) and never asked for article 2.
+	t.Run("first-range-interrupted", func(t *testing.T) {
+		id := func(n int) string { return routeE2EArticle("g", gapE2EGroup, n).MessageID }
+		day0 := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
+		date := func(n int) time.Time { return day0.AddDate(0, 0, 10*n) }
+		nums := []int{1, 2, 3, 4, 5, 6, 7, 8}
+		e := gapE2EStart(t, bin, host, nums, date, fakeserver.StoreOptions{}, fakeserver.Faults{})
+		bad := gapE2EStart(t, bin, host, nums, date, fakeserver.StoreOptions{}, fakeserver.Faults{
+			OverrideLine: map[string][]string{
+				"ARTICLE " + id(2): {"503 try again later"},
+				"ARTICLE " + id(5): {"480 Authentication required"},
+			},
+		})
+		usePort := func(port int) {
+			routeE2EWithDB(t, e.data, func(db *database.Database) {
+				ps, err := db.GetProviders()
+				if err != nil {
+					t.Fatalf("GetProviders: %v", err)
+				}
+				for _, p := range ps {
+					if p.Name == gapE2EProvider {
+						p.Port, p.MaxConns = port, 1 // one connection: the articles are asked in order
+						if err := db.SetProvider(p); err != nil {
+							t.Fatalf("SetProvider: %v", err)
+						}
+					}
+				}
+			})
+		}
+		usePort(bad.srv.Port())
+		e.fetch(t, "-max-batch", "100")
+		usePort(e.srv.Port())
+		out := e.fetch(t, "-max-batch", "100")
+		if asked := routeE2EArticleIDs(e.srv.Lines()); !slices.Contains(asked, id(2)) {
+			t.Errorf("the second run never asked for article 2 (asked %v)\noutput tail:\n%s", asked, routeE2ETail(out, 40))
+		}
+		if got := e.progress(t); got != 8 {
+			t.Errorf("progress after the second run %d, want 8", got)
+		}
+	})
 }
