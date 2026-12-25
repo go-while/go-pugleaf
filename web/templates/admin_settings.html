@@ -34,7 +34,7 @@
                         <td>
                             <form action="/admin/settings" method="post" class="d-inline">
                                 <input type="hidden" name="setting" value="{{.FormFieldRegistration}}">
-                                <input type="hidden" name="{{.FormFieldRegistration}}" value="toggle">
+                                <input type="hidden" name="{{.FormFieldRegistration}}" value="{{if .RegistrationEnabled}}false{{else}}true{{end}}">
                                 <button type="submit" class="pl-btn pl-btn-sm">
                                     {{if .RegistrationEnabled}}
                                     <i class="bi bi-person-slash" aria-hidden="true"></i>Disable
@@ -341,7 +341,7 @@
                         <td>
                             <form action="/admin/settings" method="post" class="d-inline">
                                 <input type="hidden" name="setting" value="{{.FormFieldBlockBadBots}}">
-                                <input type="hidden" name="{{.FormFieldBlockBadBots}}" value="toggle">
+                                <input type="hidden" name="{{.FormFieldBlockBadBots}}" value="{{if .BlockBadBots}}false{{else}}true{{end}}">
                                 <button type="submit" class="pl-btn pl-btn-sm">
                                     {{if .BlockBadBots}}
                                     <i class="bi bi-shield-slash" aria-hidden="true"></i>Disable
@@ -391,7 +391,7 @@
                         <td>
                             <form action="/admin/settings" method="post" class="d-inline">
                                 <input type="hidden" name="setting" value="{{.FormFieldBlockBadIPs}}">
-                                <input type="hidden" name="{{.FormFieldBlockBadIPs}}" value="toggle">
+                                <input type="hidden" name="{{.FormFieldBlockBadIPs}}" value="{{if .BlockBadIPs}}false{{else}}true{{end}}">
                                 <button type="submit" class="pl-btn pl-btn-sm">
                                     {{if .BlockBadIPs}}
                                     <i class="bi bi-shield-slash" aria-hidden="true"></i>Disable
@@ -441,7 +441,7 @@
                         <td>
                             <form action="/admin/settings" method="post" class="d-inline">
                                 <input type="hidden" name="setting" value="{{.FormFieldAPIEnabled}}">
-                                <input type="hidden" name="{{.FormFieldAPIEnabled}}" value="toggle">
+                                <input type="hidden" name="{{.FormFieldAPIEnabled}}" value="{{if .APIEnabled}}false{{else}}true{{end}}">
                                 <button type="submit" class="pl-btn pl-btn-sm">
                                     {{if .APIEnabled}}
                                     <i class="bi bi-plug" aria-hidden="true"></i>Disable
@@ -486,8 +486,8 @@
                             <span class="pl-badge adm-badge-off">Off</span>
                             {{end}}
                             <div class="adm-help">On: new articles are stored first and threaded later in chunks, when a group's backlog reaches a chunk or its queue is empty.
-                                Each process that writes articles (web, nntp-server, fetcher, importers) reads this at start: restart all of them together to apply a change.
-                                Switching off: articles a stop left unthreaded stay so; run recover-db -data DIR -force -thread-pending once while the writers are stopped.</div>
+                                Every program that writes articles reads this at start. Stop all of them (nntp-server, fetchers, importers, cron jobs) before the switch, then restart this web server and start them again: while some thread at once and others later, articles can stay unthreaded.
+                                Articles that were left out, also by switching off, are threaded by recover-db -data DIR -force -thread-pending; run it once while the writers are stopped.</div>
                         </td>
                         <td>
                             <form action="/admin/settings" method="post" class="d-inline">

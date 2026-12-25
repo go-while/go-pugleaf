@@ -164,6 +164,7 @@
                         <!-- button to toggle enable disable -->
                         <form action="/admin/newsgroups/toggle" method="post" style="display: inline;">
                             <input type="hidden" name="name" value="{{.Name}}">
+                            <input type="hidden" name="active" value="{{if .Active}}false{{else}}true{{end}}">
                             {{if $.NewsgroupSearch}}
                             <input type="hidden" name="search" value="{{$.NewsgroupSearch}}">
                             {{end}}
@@ -375,11 +376,11 @@
       <div class="pl-panel-body adm-pager-wrap">
       <nav class="pl-pager" aria-label="Search results pagination">
           {{if .NewsgroupPagination.HasPrev}}
-          <a href="/admin?ng_page={{.NewsgroupPagination.PrevPage}}&search={{.NewsgroupSearch}}&tab=newsgroups"><i class="bi bi-chevron-left" aria-hidden="true"></i>Previous</a>
+          <a href="/admin?ng_page={{.NewsgroupPagination.PrevPage}}&search={{.NewsgroupSearch}}{{if .SearchDescription}}&search_description=on{{end}}&tab=newsgroups"><i class="bi bi-chevron-left" aria-hidden="true"></i>Previous</a>
           {{end}}
           <span aria-current="page">{{.NewsgroupPagination.CurrentPage}}</span>
           {{if .NewsgroupPagination.HasNext}}
-          <a href="/admin?ng_page={{.NewsgroupPagination.NextPage}}&search={{.NewsgroupSearch}}&tab=newsgroups">Next<i class="bi bi-chevron-right" aria-hidden="true"></i></a>
+          <a href="/admin?ng_page={{.NewsgroupPagination.NextPage}}&search={{.NewsgroupSearch}}{{if .SearchDescription}}&search_description=on{{end}}&tab=newsgroups">Next<i class="bi bi-chevron-right" aria-hidden="true"></i></a>
           {{end}}
           <small class="pl-muted ms-2">
               Search results: Page {{.NewsgroupPagination.CurrentPage}} of {{.NewsgroupPagination.TotalPages}}
@@ -462,6 +463,13 @@
             <form method="POST" action="/admin/newsgroups/edit?tab=newsgroups">
                 <div class="modal-body pl-form adm-form-wide">
                     <input type="hidden" id="edit_newsgroup_original_name" name="original_name">
+                    <!-- The values the page shows, filled in by the script below: only fields that differ are saved -->
+                    <input type="hidden" name="orig_description">
+                    <input type="hidden" name="orig_expiry_days">
+                    <input type="hidden" name="orig_max_articles">
+                    <input type="hidden" name="orig_max_art_size">
+                    <input type="hidden" name="orig_active">
+                    <input type="hidden" name="orig_status">
                     <input type="hidden" id="edit_search_term" name="search" value="{{.NewsgroupSearch}}">
                     <input type="hidden" id="edit_search_description" name="search_description" value="{{if .SearchDescription}}on{{end}}">
                     <input type="hidden" id="edit_ng_page" name="ng_page" value="{{.NewsgroupPagination.CurrentPage}}">
@@ -553,6 +561,9 @@ document.addEventListener('DOMContentLoaded', function() {
             document.getElementById('edit_max_articles').value = maxArticles;
             document.getElementById('edit_max_art_size').value = maxArtSize;
             document.getElementById('edit_newsgroup_active').checked = active;
+            document.querySelectorAll('#editNewsgroupModal input[name^="orig_"]').forEach(orig => {
+                orig.value = this.getAttribute('data-' + orig.name.slice(5).replace(/_/g, '-')) || '';
+            });
 
             // Handle status - if it starts with '=', it's a redirect
             const statusSelect = document.getElementById('edit_newsgroup_status');

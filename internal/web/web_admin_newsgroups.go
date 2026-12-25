@@ -264,36 +264,53 @@ func (s *WebServer) adminUpdateNewsgroup(c *Context) {
 	// later write fails.
 	defer s.groupSearch.invalidate()
 
+	// The form sends the values the page showed as orig_*: only a field the admin changed is
+	// written, so an old page does not restore values changed meanwhile.
+	changed := func(field, value string) bool {
+		orig, sent := c.GetPostForm("orig_" + field)
+		return !sent || strings.TrimSpace(orig) != value
+	}
+
 	// Update newsgroup fields
-	err = s.DB.UpdateNewsgroupDescription(name, description)
+	if changed("description", description) {
+		err = s.DB.UpdateNewsgroupDescription(name, description)
+	}
 	if err != nil {
 		session.SetError("Failed to update newsgroup description")
 		c.Redirect(http.StatusSeeOther, "/admin?tab=newsgroups")
 		return
 	}
 
-	err = s.DB.UpdateNewsgroupExpiry(name, expiryDays)
+	if changed("expiry_days", expiryDaysStr) {
+		err = s.DB.UpdateNewsgroupExpiry(name, expiryDays)
+	}
 	if err != nil {
 		session.SetError("Failed to update newsgroup expiry")
 		c.Redirect(http.StatusSeeOther, "/admin?tab=newsgroups")
 		return
 	}
 
-	err = s.DB.UpdateNewsgroupMaxArticles(name, maxArticles)
+	if changed("max_articles", maxArticlesStr) {
+		err = s.DB.UpdateNewsgroupMaxArticles(name, maxArticles)
+	}
 	if err != nil {
 		session.SetError("Failed to update newsgroup max articles")
 		c.Redirect(http.StatusSeeOther, "/admin?tab=newsgroups")
 		return
 	}
 
-	err = s.DB.UpdateNewsgroupMaxArtSize(name, maxArtSize)
+	if changed("max_art_size", maxArtSizeStr) {
+		err = s.DB.UpdateNewsgroupMaxArtSize(name, maxArtSize)
+	}
 	if err != nil {
 		session.SetError("Failed to update newsgroup max article size")
 		c.Redirect(http.StatusSeeOther, "/admin?tab=newsgroups")
 		return
 	}
 
-	err = s.DB.UpdateNewsgroupActive(name, active)
+	if changed("active", strconv.FormatBool(active)) {
+		err = s.DB.UpdateNewsgroupActive(name, active)
+	}
 	if err != nil {
 		session.SetError("Failed to update newsgroup status")
 		c.Redirect(http.StatusSeeOther, "/admin?tab=newsgroups")
@@ -301,7 +318,7 @@ func (s *WebServer) adminUpdateNewsgroup(c *Context) {
 	}
 
 	// Update status if provided
-	if status != "" {
+	if status != "" && changed("status", status) {
 		err = s.DB.UpdateNewsgroupStatus(name, status)
 		if err != nil {
 			session.SetError("Failed to update newsgroup NNTP status")
@@ -433,8 +450,12 @@ func (s *WebServer) adminToggleNewsgroup(c *Context) {
 		return
 	}
 
-	// Toggle the active status
+	// The page sends the wanted state, so an old page cannot undo a change made meanwhile;
+	// without it the stored state is flipped.
 	newActiveStatus := !newsgroup.Active
+	if want := c.PostForm("active"); want != "" {
+		newActiveStatus = want == "true"
+	}
 
 	// Update the newsgroup active status
 	err = s.DB.UpdateNewsgroupActive(name, newActiveStatus)
