@@ -670,13 +670,17 @@ var zoneOffsets = map[string]string{
 	"AEST": "+1000", "AEDT": "+1100", "NZST": "+1200", "NZDT": "+1300",
 }
 
-// zoneLongNames are the spelled-out zone names some Windows mailers wrote.
-var zoneLongNames = []struct{ name, offset string }{
-	{"Eastern Daylight Time", "-0400"}, {"Eastern Standard Time", "-0500"},
-	{"Central Daylight Time", "-0500"}, {"Central Standard Time", "-0600"},
-	{"Mountain Daylight Time", "-0600"}, {"Mountain Standard Time", "-0700"},
-	{"Pacific Daylight Time", "-0700"}, {"Pacific Standard Time", "-0800"},
+// zoneLongOffsets maps the spelled-out zone names some Windows mailers wrote, in lower case.
+var zoneLongOffsets = map[string]string{
+	"eastern daylight time": "-0400", "eastern standard time": "-0500",
+	"central daylight time": "-0500", "central standard time": "-0600",
+	"mountain daylight time": "-0600", "mountain standard time": "-0700",
+	"pacific daylight time": "-0700", "pacific standard time": "-0800",
 }
+
+// zoneLongRe finds such a name in the value itself. The position found in a lower-case copy is
+// wrong behind a byte that is not UTF-8: strings.ToLower writes three bytes for it.
+var zoneLongRe = regexp.MustCompile(`(?i)(?:eastern|central|mountain|pacific) (?:daylight|standard) time`)
 
 func zoneAbbrAlternation() string {
 	names := make([]string, 0, len(zoneOffsets))
@@ -698,11 +702,8 @@ func normalizeDateString(dateStr string) string {
 		dateStr = m[3] + " " + m[2] + " " + m[1] + dateStr[len(m[0]):]
 	}
 	dateStr = rewriteObsYear(dateStr)
-	for _, z := range zoneLongNames {
-		if i := strings.Index(strings.ToLower(dateStr), strings.ToLower(z.name)); i >= 0 {
-			dateStr = dateStr[:i] + z.offset + dateStr[i+len(z.name):]
-			break
-		}
+	if m := zoneLongRe.FindStringIndex(dateStr); m != nil {
+		dateStr = dateStr[:m[0]] + zoneLongOffsets[strings.ToLower(dateStr[m[0]:m[1]])] + dateStr[m[1]:]
 	}
 	// One pass over the string: a Date value can hold thousands of zones, and a new search
 	// from the beginning for each of them would take hours.
