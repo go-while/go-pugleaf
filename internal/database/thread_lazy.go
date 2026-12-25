@@ -94,6 +94,12 @@ const query_threadPendingRootCache = `INSERT INTO thread_cache (thread_root, roo
 // on top of that would count its replies twice.
 const query_threadPendingReplyCount = `UPDATE articles SET reply_count = (SELECT COUNT(*) FROM threads WHERE parent_article = ?) WHERE article_num = ? AND reply_count != (SELECT COUNT(*) FROM threads WHERE parent_article = ?)`
 
+// query_threadPendingLock is the first statement of the chunk's transaction. No row has id 0, so it
+// changes nothing, but as a write statement it takes the write lock, and it waits for it
+// (busy_timeout). A transaction that reads first and writes later is refused at once when another
+// writer committed in between, and the whole chunk would be read again.
+const query_threadPendingLock = `UPDATE threads SET depth = depth WHERE id = 0`
+
 // ThreadMark returns the highest article number of the group that is in a thread (0: none).
 func (db *Database) ThreadMark(groupDB *GroupDB) (int64, error) {
 	var mark int64
@@ -186,6 +192,9 @@ func (db *Database) threadPendingChunk(groupDB *GroupDB, lo, hi int64, chunk int
 	err = RetryableTransactionExec(groupDB.DB, func(tx *sql.Tx) error {
 		// Re-run from the top on a retryable failure: nothing of an earlier attempt counts.
 		placed, last, memUpdates = 0, hi, nil
+		if _, err := tx.Exec(query_threadPendingLock); err != nil {
+			return fmt.Errorf("take the write lock: %w", err)
+		}
 		candidates, err := db.threadPendingCandidates(tx, lo, hi, chunk)
 		if err != nil || len(candidates) == 0 {
 			return err
