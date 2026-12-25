@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"os"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -586,7 +587,7 @@ const (
 	query_BulkDeleteUserSpamFlags  = `DELETE FROM user_spam_flags WHERE newsgroup_id IN (SELECT id FROM newsgroups WHERE name IN (%s) AND active = 0)`
 	query_BulkDeleteSectionGroups  = `DELETE FROM section_groups WHERE newsgroup_name IN (SELECT name FROM newsgroups WHERE name IN (%s) AND active = 0)`
 	query_BulkDeleteSpamRows       = `DELETE FROM spam WHERE newsgroup_id IN (SELECT id FROM newsgroups WHERE name IN (%s) AND active = 0)`
-	query_BulkDeleteNewsgroupsRows = `DELETE FROM newsgroups WHERE name IN (%s) AND active = 0`
+	query_BulkDeleteNewsgroupsRows = `DELETE FROM newsgroups WHERE name IN (%s) AND active = 0 RETURNING name`
 )
 
 // BulkDeleteNewsgroups deletes multiple inactive newsgroups and the rows keyed on them.
@@ -595,6 +596,8 @@ const (
 // where it 404s, plus user_spam_flags rows that nothing would ever clean up (E9), and the
 // spam rows of the group (FU:E15). The statements run in one RetryableTransactionExec, so
 // an admin bulk delete waits out SQLITE_BUSY instead of failing outright (FU:E13).
+// The database files of the deleted groups go last. An error next to a count above 0 means
+// that those groups are deleted, but files of some of them could not be removed.
 func (db *Database) BulkDeleteNewsgroups(names []string) (int, error) {
 	if len(names) == 0 {
 		return 0, nil
@@ -610,11 +613,11 @@ func (db *Database) BulkDeleteNewsgroups(names []string) (int, error) {
 	}
 	in := strings.Join(placeholders, ",")
 
-	var rowsAffected int64
+	var gone []string // the groups really deleted
 	err := RetryableTransactionExec(db.mainDB, func(tx *sql.Tx) error {
 		// RetryableTransactionExec re-runs this body after a retryable error, including one
-		// from the commit, so the count of an earlier attempt must not leak out.
-		rowsAffected = 0
+		// from the commit, so the names of an earlier attempt must not leak out.
+		gone = nil
 		// Dependent rows first, while the newsgroups rows they are resolved from still exist.
 		if _, err := tx.Exec(fmt.Sprintf(query_BulkDeleteUserSpamFlags, in), args...); err != nil {
 			return fmt.Errorf("failed to delete user spam flags of %d newsgroups: %w", len(names), err)
@@ -625,15 +628,21 @@ func (db *Database) BulkDeleteNewsgroups(names []string) (int, error) {
 		if _, err := tx.Exec(fmt.Sprintf(query_BulkDeleteSpamRows, in), args...); err != nil {
 			return fmt.Errorf("failed to delete spam rows of %d newsgroups: %w", len(names), err)
 		}
-		result, err := tx.Exec(fmt.Sprintf(query_BulkDeleteNewsgroupsRows, in), args...)
+		rows, err := tx.Query(fmt.Sprintf(query_BulkDeleteNewsgroupsRows, in), args...)
 		if err != nil {
 			return fmt.Errorf("failed to delete %d newsgroups: %w", len(names), err)
 		}
-		n, err := result.RowsAffected()
-		if err != nil {
-			return fmt.Errorf("failed to get rows affected for %d newsgroups: %w", len(names), err)
+		defer rows.Close()
+		for rows.Next() {
+			var name string
+			if err := rows.Scan(&name); err != nil {
+				return fmt.Errorf("failed to read the names of %d deleted newsgroups: %w", len(names), err)
+			}
+			gone = append(gone, name)
 		}
-		rowsAffected = n
+		if err := rows.Err(); err != nil {
+			return fmt.Errorf("failed to delete %d newsgroups: %w", len(names), err)
+		}
 		return nil
 	})
 	if err != nil {
@@ -648,7 +657,55 @@ func (db *Database) BulkDeleteNewsgroups(names []string) (int, error) {
 		}
 	}
 
-	return int(rowsAffected), nil
+	var errs []error
+	for _, name := range gone {
+		errs = append(errs, db.removeDeletedGroupDB(name))
+	}
+	return len(gone), errors.Join(errs...)
+}
+
+// removeDeletedGroupDB closes the database of a group whose newsgroups row is gone and removes
+// its files, so that a group created later with the same name starts empty. The handle is
+// closed even while somebody still works with it: kept open, it would serve the old articles
+// under the new group. Missing files are no error; any other error is logged and returned.
+func (db *Database) removeDeletedGroupDB(name string) error {
+	var open *sql.DB
+	db.MainMutex.Lock()
+	if g := db.groupDB[name]; g != nil {
+		g.mux.Lock()
+		if g.state == stateCREATED {
+			open = g.DB
+			db.openDBsNum--
+		}
+		g.state = stateCLOSED // still opening: whoever opens it sees this and closes it
+		g.mux.Unlock()
+		delete(db.groupDB, name)
+	}
+	db.MainMutex.Unlock()
+
+	var err error
+	if open != nil {
+		err = open.Close()
+	}
+	if db.ArticleCache != nil {
+		db.ArticleCache.ClearGroup(name)
+	}
+	if db.MemThreadCache != nil {
+		db.MemThreadCache.InvalidateGroup(name)
+	}
+	file := GroupDBFile(db.dbconfig.DataDir, name)
+	for _, suffix := range []string{"", "-wal", "-shm"} {
+		if rmErr := os.Remove(file + suffix); rmErr != nil && !os.IsNotExist(rmErr) {
+			err = errors.Join(err, rmErr)
+		}
+	}
+	_ = os.Remove(filepath.Dir(file)) // the group's own directory, when it is empty now
+
+	if err != nil {
+		err = fmt.Errorf("newsgroup '%s' is deleted, but its database files are not all removed: %w", name, err)
+		log.Printf("[DATABASE] %v", err)
+	}
+	return err
 }
 
 // UpdateNewsgroupDescription updates the description for a newsgroup
@@ -684,6 +741,8 @@ const query_DeleteSpamRowsByNewsgroup = `DELETE FROM spam WHERE newsgroup_id IN 
 // DeleteNewsgroup removes an inactive newsgroup and the rows keyed on it. It reports
 // whether a row was really deleted: query_DeleteNewsgroup only matches `active = 0`, so
 // deleting an active group is a no-op and the caller must not claim it happened (B3).
+// The database files of the group go last: true with an error means that the group is
+// deleted, but not all of its files could be removed.
 func (db *Database) DeleteNewsgroup(name string) (bool, error) {
 	// Get hierarchy before deletion for cache invalidation
 	newsgroup, err := db.MainDBGetNewsgroup(name)
@@ -742,7 +801,10 @@ func (db *Database) DeleteNewsgroup(name string) (bool, error) {
 	// section_groups rows cannot change. Invalidating it would be dead work and would
 	// make every concurrent in-flight load discard its result.
 
-	return deleted, nil
+	if deleted {
+		return true, db.removeDeletedGroupDB(name)
+	}
+	return false, nil
 }
 
 // query_GetThreadsCount counts the group's threads, that is its thread ROOTS: the threads
