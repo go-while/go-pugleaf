@@ -72,7 +72,7 @@ Only one mode flag per run. Without a mode flag the tool rebuilds (v2) or tops u
 |---------|--------------|--------------|--------|
 | `history-rebuild [-restart]` | Rebuild: scan all groups (sorted by name) and add every article with its article number | **Top-up** (live): scan all groups the same way, look each range up in one batch and add only the locations the index lacks (group missing, number 0 or another number) with key-level adds | yes |
 | `-validate-only [-verbose]` | Check every article of every group (missing, group not in the entry, without number, wrong number) | **By key sets** (spill in `-tmp`): missing, not in the entry, without number, wrong number, plus stale locations (article gone from the group DB) and locations of groups gone from the main DB | no |
-| `-trim` | Sweep all rows, remove group IDs whose group is gone, has no group DB file or no longer has the article | **By key sets** (spill in `-tmp`), see below | yes |
+| `-trim` | Sweep all rows, remove group IDs whose group is gone or no longer has the article | **By key sets** (spill in `-tmp`), see below | yes |
 | `-analyze-only [-verbose]` | Rows per file/table, groups-per-message-id histogram | loc and rej rows, locations (and how many without number), size and -wal per file, load per file (share of the rows, 6.25% each when even), page counts with `-verbose`, locations-per-message-id histogram | no |
 | `-convert-pagesize [-history-page-size N]` | Rewrite the 16 files with another page size | Rewrite the hist3 files back to 16384 (the v3 page size; `-history-page-size` does not apply) | yes |
 | `-v3-migrate -tmp DIR` | Migrate to v3 (offline, below) | Only finishes a migration's cleanup | yes |
@@ -182,9 +182,12 @@ message-ids, so both modes work on key sets and never decide by article number a
    limit, in several passes when there are more); per group its group DB is read in full
    (article_num ranges, message-id -> salted key) and sorted the same way; both lists are merged.
 
-Group handling (as v2): a group of the main DB whose group DB file is missing or unreadable is
-skipped and its locations are kept (reported); a group DB scan that fails midway aborts that
-group, its locations are kept and the run exits 1; the locations of a group ID that is not in the
+Group handling (as v2): a group of the main DB whose group DB file is missing or unreadable, or
+holds no article although the main DB counts some (a service creates an empty file while the
+dataset is not mounted), is skipped and its locations are kept (reported). When such a group is
+really empty, stop everything and run the web server once with `-repair-watermarks`, which
+corrects the count; the next `-trim` then removes the locations. A group DB scan that fails
+midway aborts that group, its locations are kept and the run exits 1; the locations of a group ID that is not in the
 main DB are removed. Because a wrong or older main DB (`-data` of another instance, a restored
 backup) looks the same as deleted groups, v3 `-trim` refuses after the index pass, before any
 removal, when **any** group ID of the index is missing from the main DB, and prints how many and
