@@ -26,8 +26,9 @@ var (
 	ampmRe           = regexp.MustCompile(`(?i)\d\s*([ap])\.?m\b`)
 	numOffsetRe      = regexp.MustCompile(`(?:^|\s)([+-])(\d{2}):?(\d{2})\b`)
 	// a zone name followed by a numeric offset ("GMT+1", "BST-1", "23:23:00BST-1"): the
-	// offset wins, as in INN's lax parser; group 1 is the character before the name
-	zoneOffsetRe = regexp.MustCompile(`(?i)(^|[^A-Za-z])(?:` + zoneAbbrAlternation() + `)\s*([+-])\s*(\d{1,2})(?::?(\d{2}))?\b`)
+	// offset wins, as in INN's lax parser; group 1 is the character before the name. More
+	// zone names before that one ("GMT BST+1") are dropped with it.
+	zoneOffsetRe = regexp.MustCompile(`(?i)(^|[^A-Za-z])(?:(?:` + zoneAbbrAlternation() + `) )*(?:` + zoneAbbrAlternation() + `)\s*([+-])\s*(\d{1,2})(?::?(\d{2}))?\b`)
 	// several numeric offsets in a row ("CET-1 +01:00" -> "-0100 +01:00"), each "+hhmm",
 	// "+hh:mm" or "+hmm": the last valid one wins, as in INN's lax parser
 	offsetRunRe = regexp.MustCompile(`(^|\s)(?:[+-](?:\d{2}:?\d{2}|\d{3})\s+)+[+-](?:\d{2}:?\d{2}|\d{3})\b`)
@@ -703,7 +704,11 @@ func normalizeDateString(dateStr string) string {
 			break
 		}
 	}
-	for m := zoneOffsetRe.FindStringSubmatchIndex(dateStr); m != nil; m = zoneOffsetRe.FindStringSubmatchIndex(dateStr) {
+	// One pass over the string: a Date value can hold thousands of zones, and a new search
+	// from the beginning for each of them would take hours.
+	var b strings.Builder
+	last := 0
+	for _, m := range zoneOffsetRe.FindAllStringSubmatchIndex(dateStr, -1) {
 		pre := dateStr[m[2]:m[3]]
 		if pre != "" && pre != " " {
 			pre += " " // "23:23:00BST-1" -> "23:23:00 -0100"
@@ -717,8 +722,10 @@ func normalizeDateString(dateStr string) string {
 		if m[8] >= 0 {
 			mm = dateStr[m[8]:m[9]]
 		}
-		dateStr = dateStr[:m[0]] + pre + sign + h + mm + dateStr[m[1]:]
+		b.WriteString(dateStr[last:m[0]] + pre + sign + h + mm)
+		last = m[1]
 	}
+	dateStr = b.String() + dateStr[last:]
 	dateStr = offsetRunRe.ReplaceAllStringFunc(dateStr, func(run string) string {
 		f := strings.Fields(run)
 		for i := len(f) - 1; i >= 0; i-- {
@@ -985,8 +992,13 @@ func bruteForceDateParseOK(dateStr string) (time.Time, bool) {
 
 		// Third pass: handle ambiguous cases (00-31) - be more selective about skipping
 		if year == 0 && len(allMatches) > 0 {
+			var tried [100]bool // the checks below depend only on the number: run them once for each
 			for _, match := range allMatches {
 				if y, err := strconv.Atoi(match); err == nil {
+					if tried[y] {
+						continue
+					}
+					tried[y] = true
 					// Skip numbers that are definitely day/month if we already have them
 					if (y == day && day > 0) || (y == month && month > 0) {
 						continue
