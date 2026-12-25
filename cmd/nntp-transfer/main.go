@@ -2551,8 +2551,6 @@ func CHTTWorker(db *database.Database, workerID int, conn *nntp.BackendConn, rs 
 							TTworkerRequestChan <- struct{}{}
 							requestedRelease = true
 						}
-					default:
-						// continues waiting loop
 					}
 				}
 				currentJob.ReleaseOffset()
@@ -2613,6 +2611,13 @@ func CHTTWorker(db *database.Database, workerID int, conn *nntp.BackendConn, rs 
 				} else {
 					//log.Printf("Newsgroup: '%s' | CheckWorker (%d): job #%d skipping CHECK for %d message IDs (TAKETHIS mode)", *currentJob.Newsgroup, workerID, currentJob.JobID, len(currentJob.MessageIDs))
 					currentJob.WantedIDs = currentJob.MessageIDs
+					// no CHECK reply will take this job out of the maps: it leaves them here
+					rs.Mux.Lock()
+					for _, msgId := range currentJob.MessageIDs {
+						delete(rs.jobMap, msgId)
+					}
+					delete(rs.jobsQueued, currentJob)
+					rs.Mux.Unlock()
 					// Use blocking send with select for graceful shutdown support
 					select {
 					case WorkersTTChannel <- currentJob: // local takethis chan sharing the same connection
@@ -2802,6 +2807,11 @@ func CHTTWorker(db *database.Database, workerID int, conn *nntp.BackendConn, rs 
 
 				default:
 					log.Printf("Newsgroup: '%s' | Unknown CHECK response: line='%s' code=%d expected msgID %s", *job.Newsgroup, respData.Line, respData.Code, *rr.MsgID)
+					job.NGTProgress.Increment(nntp.IncrFLAG_TX_ERRORS, 1)
+					// the article was not offered: the job and its newsgroup fail (exit 1)
+					if !job.Responded() {
+						job.Response(true, fmt.Errorf("CHECK '%s': the peer answered %d", *rr.MsgID, respData.Code))
+					}
 				}
 				// check if all jobs are done
 				//log.Printf("Newsgroup: '%s' | CheckWorker (%d): DEBUG3 Processing CHECK response for msgID: %s (cmdID=%d MID=%d/%d) code=%d", *job.Newsgroup, workerID, *rr.MsgID, rr.CmdID, rr.N, rr.Reqs, code)

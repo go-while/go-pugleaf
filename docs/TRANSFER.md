@@ -28,6 +28,7 @@ wanted ones; the responses are routed back by the demuxer.
 | 238 | CHECK | wanted: the article is sent with TAKETHIS |
 | 431 | CHECK | try again later: counted as `retry`, not sent in this run |
 | 438 | CHECK | not wanted: counted as `unwanted`, cached in Redis |
+| any other code | CHECK | not offered: counted as `TX_Errors`, the group fails (exit code 1) and the next run offers it again |
 | 239 | TAKETHIS | transferred: counted as `transferred`, cached in Redis |
 | 439 | TAKETHIS | rejected: counted as `rejected`, cached in Redis (never offered again) |
 
