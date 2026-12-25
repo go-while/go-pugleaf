@@ -1622,10 +1622,10 @@ func transferNewsgroup(db *database.Database, ng *models.Newsgroup, batchCheck i
 
 		if dryRun && debugCapture {
 			log.Printf("Newsgroup: '%s' | DRY RUN with debug capture: Capturing %d articles (processed %d) BROKEN TODO NEED FIX!", ng.Name, len(messageIDs), processed)
-			//debugMutex.Lock()
+			debugMutex.Lock()
 			// TODO: broken debug catpure code fetch articles here
 			debugArticles[ng.Name] = append(debugArticles[ng.Name], messageIDs...)
-			//debugMutex.Unlock()
+			debugMutex.Unlock()
 			return nil
 		}
 
