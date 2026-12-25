@@ -1,10 +1,12 @@
 package database
 
 import (
+	"database/sql"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 // rr11Article stores a complete article: number, message-id, date, body.
@@ -62,6 +64,41 @@ func TestRRRecreatedGroupKeepsFiles(t *testing.T) {
 	}
 	if _, err := os.Stat(GroupDBFile(db.GetDataDir(), name)); err != nil {
 		t.Errorf("the database file of the new group is gone: %v", err)
+	}
+}
+
+// TestRRGroupFilesRemovedUnderLock: nobody can write to the main database, and so create the
+// group again, while the files of a deleted group are being removed.
+func TestRRGroupFilesRemovedUnderLock(t *testing.T) {
+	db := w0DB(t)
+	var file string
+	if err := db.mainDB.QueryRow(`SELECT file FROM pragma_database_list WHERE name = 'main'`).Scan(&file); err != nil {
+		t.Fatal(err)
+	}
+	other, err := sql.Open("sqlite3", "file:"+file+"?_busy_timeout=0&_txlock=immediate")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer other.Close()
+
+	db.MainMutex.Lock() // the removal stops here, after its check
+	done := make(chan error, 1)
+	go func() { done <- db.removeDeletedGroupDB(w0Name("rr11.lock")) }()
+	locked := false
+	for end := time.Now().Add(testWait); !locked && time.Now().Before(end); time.Sleep(time.Millisecond) {
+		tx, err := other.Begin()
+		if err != nil {
+			locked = true
+		} else if err := tx.Rollback(); err != nil {
+			t.Error(err)
+		}
+	}
+	db.MainMutex.Unlock()
+	if err := <-done; err != nil {
+		t.Errorf("removeDeletedGroupDB: %v", err)
+	}
+	if !locked {
+		t.Error("the main database took a write lock of another connection during the removal")
 	}
 }
 

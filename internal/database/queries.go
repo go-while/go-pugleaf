@@ -675,13 +675,33 @@ func (db *Database) BulkDeleteNewsgroups(names []string) (int, error) {
 // under the new group. Missing files are no error; any other error is logged and returned.
 func (db *Database) removeDeletedGroupDB(name string) error {
 	// A bulk delete gets here some time after the rows went: a group that an importer or a
-	// fetcher created again meanwhile may hold new articles.
-	var again int
-	if err := RetryableQueryRowScan(db.mainDB, `SELECT COUNT(*) FROM newsgroups WHERE name = ?`, []any{name}, &again); err != nil {
-		return fmt.Errorf("newsgroup '%s' is deleted, but its database files stay: %w", name, err)
-	} else if again > 0 {
+	// fetcher created again meanwhile may hold new articles. The UPDATE that looks for its row
+	// changes nothing, but holds the write lock of the main database, in every process, until
+	// the files are gone: nobody creates the group between the check and the removal.
+	var again int64
+	var rmErr error
+	err := RetryableTransactionExec(db.mainDB, func(tx *sql.Tx) error {
+		res, err := tx.Exec(`UPDATE newsgroups SET name = name WHERE name = ?`, name)
+		if err != nil {
+			return err
+		}
+		if again, err = res.RowsAffected(); err == nil && again == 0 {
+			rmErr = db.removeGroupDBFiles(name)
+		}
+		return err
+	})
+	if err == nil && again > 0 {
 		return fmt.Errorf("newsgroup '%s' was created again meanwhile: its database files stay, with the old articles", name)
 	}
+	if err = errors.Join(err, rmErr); err != nil {
+		err = fmt.Errorf("newsgroup '%s' is deleted, but its database files are not all removed: %w", name, err)
+		log.Printf("[DATABASE] %v", err)
+	}
+	return err
+}
+
+// removeGroupDBFiles is removeDeletedGroupDB after its check.
+func (db *Database) removeGroupDBFiles(name string) error {
 	var open *sql.DB
 	db.MainMutex.Lock()
 	if g := db.groupDB[name]; g != nil {
@@ -713,11 +733,6 @@ func (db *Database) removeDeletedGroupDB(name string) error {
 		}
 	}
 	_ = os.Remove(filepath.Dir(file)) // the group's own directory, when it is empty now
-
-	if err != nil {
-		err = fmt.Errorf("newsgroup '%s' is deleted, but its database files are not all removed: %w", name, err)
-		log.Printf("[DATABASE] %v", err)
-	}
 	return err
 }
 

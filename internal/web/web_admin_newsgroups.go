@@ -384,9 +384,12 @@ func (s *WebServer) adminDeleteNewsgroup(c *Context) {
 		return
 	}
 
-	session.SetSuccess("Newsgroup deleted successfully. Wait 10 minutes before you create it again: a running NNTP server or fetcher may still have its old files open.")
+	session.SetSuccess("Newsgroup deleted successfully. " + recreateHint)
 	c.Redirect(http.StatusSeeOther, buildNewsgroupAdminRedirectURL(c))
 }
+
+// recreateHint follows every message about deleted groups.
+const recreateHint = "Wait 10 minutes before you create a deleted group again: a running NNTP server or fetcher may still have its old files open."
 
 // adminAssignNewsgroupSection handles section assignment for newsgroups
 func (s *WebServer) adminAssignNewsgroupSection(c *Context) {
@@ -530,7 +533,7 @@ func (s *WebServer) adminBulkDeleteNewsgroups(c *Context) {
 	if rowsAffected == 0 {
 		session.SetError("No newsgroups were deleted. Only inactive newsgroups can be deleted.")
 	} else {
-		session.SetSuccess(fmt.Sprintf("Successfully deleted %d newsgroups", rowsAffected))
+		session.SetSuccess(fmt.Sprintf("Successfully deleted %d newsgroups. %s", rowsAffected, recreateHint))
 	}
 	c.Redirect(http.StatusSeeOther, buildNewsgroupAdminRedirectURL(c))
 }
