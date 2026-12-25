@@ -69,10 +69,13 @@ func (db *Database) NNTPArticleMessageID(groupDB *GroupDB, num int64) (string, e
 }
 
 // NNTPGroupWatermarks returns the lowest and highest number of the visible (hide = 0)
-// articles in groupDB; both are 0 for a group without visible articles.
+// articles in groupDB; both are 0 for a group without visible articles. MIN and MAX stand in
+// a subselect each: SQLite takes one end of the index only when a query has a single
+// aggregate, and reads every visible row when both are in one query.
 func (db *Database) NNTPGroupWatermarks(groupDB *GroupDB) (low, high int64, err error) {
 	err = RetryableQueryRowScan(groupDB.DB,
-		`SELECT COALESCE(MIN(article_num), 0), COALESCE(MAX(article_num), 0) FROM articles WHERE hide = 0`,
+		`SELECT COALESCE((SELECT MIN(article_num) FROM articles WHERE hide = 0), 0),
+		        COALESCE((SELECT MAX(article_num) FROM articles WHERE hide = 0), 0)`,
 		nil, &low, &high)
 	if err != nil {
 		return 0, 0, err
