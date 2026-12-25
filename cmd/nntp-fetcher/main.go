@@ -908,6 +908,17 @@ func runPass(proc *processor.Processor, pool *nntp.Pool, bq *processor.BatchQueu
 				default:
 					// pass
 				}
+				if lastArticle > groupInfo.Last {
+					// The provider numbers the group below our position: it renumbered the
+					// group, or this front end is a few articles behind. Nothing is fetched
+					// now, and after a renumbering nothing below the position ever is.
+					restart := fmt.Sprintf("-reset-progress %d", groupInfo.First-1)
+					if groupInfo.First <= 1 {
+						restart = "-download-start-date 1970-01-01" // -reset-progress takes no 0
+					}
+					log.Printf("[FETCHER]: WARNING ng '%s': position %d on provider '%s' is above its last article (range %d-%d), nothing to fetch. If the provider renumbered the group (and this is not a front end a few articles behind), start it again with: ./pugleaf-fetcher -group '%s' -provider '%s' %s",
+						*ng, lastArticle, providerName, groupInfo.First, groupInfo.Last, *ng, providerName, restart)
+				}
 				if groupInfo.First > lastArticle {
 					lastArticle = groupInfo.First - 1
 				}
