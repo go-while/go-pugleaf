@@ -4,6 +4,9 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/go-while/go-pugleaf/internal/models"
 )
 
 // thr_lazy_test.go covers the lazy threader (thread_lazy.go, plan lazy-threader): articles a
@@ -572,5 +575,66 @@ func TestThrLazyOversizedMessageIDNotKept(t *testing.T) {
 	}
 	if threaded, _, err := db.ThreadPendingGroup(group, 0); err != nil || threaded != 10 {
 		t.Fatalf("ThreadPendingGroup: threaded %d, err %v; want 10", threaded, err)
+	}
+}
+
+// TestThrLazySubsecondDatesMatchInline (issues.md 14): Dates with a fraction of a second (the
+// processor accepts them; articles.date_sent keeps whole seconds) leave the same threads and
+// thread_cache rows inline and with -thread-pending. Two replies in one second are listed in
+// article order, and a reference cycle in one second breaks at its lower-numbered article,
+// although the later-numbered one carries the earlier fraction.
+func TestThrLazySubsecondDatesMatchInline(t *testing.T) {
+	root, c1, c2 := thrIntakeMsgID("sub-root"), thrIntakeMsgID("sub-c1"), thrIntakeMsgID("sub-c2")
+	a, b := thrIntakeMsgID("sub-a"), thrIntakeMsgID("sub-b")
+	intake := func(db *Database, group string) {
+		task := db.Batch.GetOrCreateTasksMapKey(group)
+		arts := []*models.Article{
+			thrIntakeArticle(root, 1, nil, task),
+			thrIntakeArticle(c1, 2, []string{root}, task),
+			thrIntakeArticle(c2, 2, []string{root}, task),
+			thrIntakeArticle(a, 3, []string{b}, task),
+			thrIntakeArticle(b, 3, []string{a}, task),
+		}
+		// c1 and a at .900, c2 and b at .100 of their second.
+		for i, ms := range []int{0, 900, 100, 900, 100} {
+			arts[i].DateSent = arts[i].DateSent.Add(time.Duration(ms) * time.Millisecond)
+		}
+		thrIntakeRun(t, db, task, arts...) // numbered 1-5 in this order
+	}
+
+	inline := fuBatchIsolatedDB(t)
+	inlineGroup := w0Name("thrsub.inline")
+	intake(inline, inlineGroup)
+
+	pending := fuBatchIsolatedDB(t)
+	pendingGroup := w0Name("thrsub.pending")
+	pending.dbconfig.DisableThreading = true
+	intake(pending, pendingGroup)
+	pending.dbconfig.DisableThreading = false
+	if threaded, missing, err := pending.ThreadPendingGroup(pendingGroup, 0); err != nil || missing || threaded != 5 {
+		t.Fatalf("ThreadPendingGroup: threaded %d, missing %v, err %v; want 5, false, nil", threaded, missing, err)
+	}
+
+	wantRows := []thrRow{
+		{root: 1, parent: -1, child: 1, depth: 0},
+		{root: 1, parent: 1, child: 2, depth: 1},
+		{root: 1, parent: 1, child: 3, depth: 1},
+		{root: 4, parent: -1, child: 4, depth: 0},
+		{root: 4, parent: 4, child: 5, depth: 1},
+	}
+	for _, side := range []struct {
+		what  string
+		db    *Database
+		group string
+	}{{"inline", inline, inlineGroup}, {"-thread-pending", pending, pendingGroup}} {
+		if got := thrIntakeThreads(t, side.db, side.group); !reflect.DeepEqual(got, wantRows) {
+			t.Errorf("%s: threads rows %v, want %v", side.what, got, wantRows)
+		}
+		if got := thrIntakeCache(t, side.db, side.group)[1].childrenOrder; !reflect.DeepEqual(got, []int64{2, 3}) {
+			t.Errorf("%s: thread_cache children of root 1 in order %v, want [2 3]", side.what, got)
+		}
+	}
+	if want, got := thrIntakeCache(t, inline, inlineGroup), thrIntakeCache(t, pending, pendingGroup); !reflect.DeepEqual(want, got) {
+		t.Errorf("thread_cache differs:\ninline: %+v\n-thread-pending: %+v", want, got)
 	}
 }

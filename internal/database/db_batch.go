@@ -1653,12 +1653,17 @@ func (sq *SQ3batch) batchProcessThreading(taskNewsgroup *string, batches []*mode
 // thread's children in; placement itself does NOT depend on it (threadPlacements sees the whole
 // batch at once), because a poster's clock or an importer's missing Date can put a parent
 // behind its own reply. The lazy threader (thread_lazy.go) sorts its chunks the same way.
+//
+// Dates compare in whole seconds, the precision articles.date_sent stores: the lazy threader
+// reads the stored date, the batch writer has the parsed Date with any fraction, and both must
+// visit a reference cycle in the same order, or they break it at different articles.
 func sortThreadIntakeCandidates(candidates []threadIntakeCandidate) {
 	slices.SortStableFunc(candidates, func(a, b threadIntakeCandidate) int {
-		if a.dateSent.Before(b.dateSent) {
+		as, bs := a.dateSent.Unix(), b.dateSent.Unix()
+		if as < bs {
 			return -1
 		}
-		if b.dateSent.Before(a.dateSent) {
+		if as > bs {
 			return 1
 		}
 		if a.articleNum < b.articleNum {
