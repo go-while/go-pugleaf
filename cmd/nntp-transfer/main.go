@@ -1549,6 +1549,10 @@ func transferNewsgroup(db *database.Database, ng *models.Newsgroup, batchCheck i
 			log.Printf("END Newsgroup: '%s' | REJECTED '%s'", ng.Name, msgId)
 		}
 		delete(rejectedArticles, ng.Name) // free memory
+		if n := controlSkipped[ng.Name]; n > 0 {
+			log.Printf("END Newsgroup: '%s' | %d stored control message(s) not sent", ng.Name, n)
+			delete(controlSkipped, ng.Name)
+		}
 		nntp.ResultsMutex.Unlock()
 
 		// Insert result into progress database. Not after a shutdown: jobs may have been answered
@@ -1716,6 +1720,10 @@ func transferNewsgroup(db *database.Database, ng *models.Newsgroup, batchCheck i
 
 var results []string
 var rejectedArticles = make(map[string][]string)
+
+// controlSkipped counts per newsgroup the stored control messages that were not sent
+// (dropOverviewOnly); protected by nntp.ResultsMutex.
+var controlSkipped = make(map[string]uint64)
 var LowerLevel float64 = 90.0
 var UpperLevel float64 = 95.0
 
@@ -2005,15 +2013,30 @@ func sendArticlesBatchViaTakeThis(conn *nntp.BackendConn, articles []*models.Art
 
 // dropOverviewOnly removes the overview-only rows (no body stored yet) from articles: they are
 // not sent, and each is booked as retry, so the progress DB keeps the group open for the next run.
+// Stored control messages (cancel, rmgroup, ...: nntp-fetcher -accept-control keeps them) are
+// removed too, because the peer would carry them out. They are booked as skipped and counted
+// in controlSkipped; the group still counts as done.
 func dropOverviewOnly(articles []*models.Article, job *nntp.CHTTJob) []*models.Article {
 	kept := articles[:0]
-	var missing uint64
+	var missing, control uint64
 	for _, a := range articles {
 		if a != nil && a.BodyMissing {
 			missing++
 			continue
 		}
+		if a != nil && common.HeaderValue(strings.Split(a.HeadersJSON, "\n"), "Control") != "" {
+			control++
+			continue
+		}
 		kept = append(kept, a)
+	}
+	if control > 0 {
+		nntp.ResultsMutex.Lock()
+		controlSkipped[*job.Newsgroup] += control
+		nntp.ResultsMutex.Unlock()
+		if job.NGTProgress != nil {
+			job.NGTProgress.Increment(nntp.IncrFLAG_SKIPPED, control)
+		}
 	}
 	if missing > 0 {
 		log.Printf("Newsgroup: '%s' | job #%d: %d overview-only article(s) without a body not sent, retry later", *job.Newsgroup, job.JobID, missing)

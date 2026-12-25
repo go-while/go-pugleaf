@@ -5,6 +5,10 @@ modes: **streaming** (CHECK/TAKETHIS, RFC 4644) and **IHAVE** (RFC 3977 §6.3.2)
 for peers without streaming. The mode is decided once per run, logged once, and named in the
 end-of-run summary (`Summary: mode=streaming|ihave | total: ... `).
 
+Stored control messages (articles with a `Control:` header field, kept by `nntp-fetcher -accept-control`)
+are never sent, in either mode: the peer would carry them out. They are counted as `skipped`, the group
+logs `END Newsgroup: '<group>' | <n> stored control message(s) not sent` and still counts as done.
+
 ## The target has to know us as a peer
 
 The receiving server decides whether we may feed at all. Since plan `nntp-peering` a go-pugleaf
