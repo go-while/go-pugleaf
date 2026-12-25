@@ -9,8 +9,9 @@ package nntp
 // peer has hosts, only from one of them). nntp_users.posting means POST and nothing else.
 //
 // The peer list is cached in a PeerRegistry for peerListTTL and reloaded lazily on the next
-// match, so an admin edit applies without a restart; resolved host names are cached for
-// peerDNSTTL. The registry starts no goroutine, so there is nothing to stop on shutdown.
+// match or feed command, so an admin edit applies without a restart, also to connections
+// that are open already; resolved host names are cached for peerDNSTTL. The registry starts
+// no goroutine, so there is nothing to stop on shutdown.
 
 import (
 	"context"
@@ -499,6 +500,24 @@ func (c *ClientConnection) resolvePeer() bool {
 		log.Printf("[NNTP-PEER] %s may feed as peer %q (matched by address)", c.conn.RemoteAddr(), p.Name)
 	}
 	return true
+}
+
+// refreshPeer replaces the connection's peer with its current row from the cached list of
+// enabled peers, found by its id. A peer that was disabled or deleted is no longer in the
+// list: the connection is then no peer connection any more, and stays none until it logs in
+// or connects again.
+func (c *ClientConnection) refreshPeer() {
+	if c.peer == nil || c.server.Peers == nil {
+		return
+	}
+	for _, p := range c.server.Peers.enabledPeers() {
+		if p.ID == c.peer.ID {
+			c.peer = p
+			return
+		}
+	}
+	log.Printf("[NNTP-PEER] %s may no longer feed: peer %q is disabled or deleted", c.conn.RemoteAddr(), c.peer.Name)
+	c.peer = nil
 }
 
 // takePeerSlot counts this connection as an inbound connection of peer p and reports false
