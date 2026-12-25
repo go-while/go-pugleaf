@@ -25,12 +25,19 @@ type sbDialer struct {
 	dials     atomic.Int32 // the primary's connects
 	mu        sync.Mutex
 	conns     map[int64][]*sndTransport
+
+	// refuseWait, if set, runs before a refused connect of the primary returns (it must not
+	// fail the test: it runs on a worker goroutine).
+	refuseWait func()
 }
 
 func (d *sbDialer) dial(p *models.Peer) (Transport, error) {
 	if p.ID == 1 {
 		n := d.dials.Add(1)
 		if d.down.Load() || (d.onlyFirst && n > 1) {
+			if d.refuseWait != nil {
+				d.refuseWait()
+			}
 			return nil, errors.New("connection refused")
 		}
 	}
@@ -214,6 +221,16 @@ func TestSenderStandbyStopsWhileOneConnectionWorks(t *testing.T) {
 			}
 			return sndAcceptAll(arts), len(arts), nil
 		}}
+	}
+	// A connect that works clears "down" as well. The refused connect returns only after the
+	// working connection's first send began, so its "down" comes after that clear and only the
+	// send can clear it (a refusal between the working connect and its clear left the gated
+	// send waiting for a "down" that never came).
+	sb.refuseWait = func() {
+		limit := time.Now().Add(sndWait)
+		for !gated.Load() && time.Now().Before(limit) {
+			time.Sleep(time.Millisecond)
+		}
 	}
 	const group = "feed.test"
 	add := func(ids ...string) {

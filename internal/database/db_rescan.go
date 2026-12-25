@@ -164,10 +164,12 @@ func (db *Database) CheckDatabaseConsistency(newsgroup string) (*ConsistencyRepo
 	// Since overview is unified with articles, no message ID mismatches are possible
 	report.MessageIDMismatches = []string{} // No longer needed
 
-	// 10. Determine if there are inconsistencies (simplified for unified schema)
+	// 10. Determine if there are inconsistencies (simplified for unified schema). Only a
+	// high mark below the highest article is one: expiry keeps last_article when it deletes
+	// the newest articles (a trailing gap).
 	report.HasInconsistencies = len(report.OrphanedThreads) > 0 ||
 		len(report.Errors) > 0 ||
-		report.MainDBLastArticle != report.ArticlesMaxNum
+		report.MainDBLastArticle < report.ArticlesMaxNum
 		// Removed overview-related checks since overview is unified with articles
 
 	return report, nil

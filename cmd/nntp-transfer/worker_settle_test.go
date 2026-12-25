@@ -396,3 +396,37 @@ func TestCHTTWorkerTakeThis400FailsJob(t *testing.T) {
 	}
 	txSettleExit(t, rs)
 }
+
+// TestCHTTWorkerTakeThisUnknownReplyFailsJob (issues.md 14): the peer answers the job's only
+// TAKETHIS with a code TAKETHIS does not define. The article was not taken: the job is
+// answered with an error, like a 400 (it was answered as done).
+func TestCHTTWorkerTakeThisUnknownReplyFailsJob(t *testing.T) {
+	txIHaveMode(t, "never")
+	txIHaveQueues(t, 1)
+	db := txIHaveOpenDB(t)
+	group := "tx.chtt.ttunknown"
+	t.Cleanup(func() { txSettleForget(group) })
+	ids := txIHaveSeed(t, db, group, 2)
+	s := fakeserver.New(t, fakeserver.Options{
+		// the first CHECK is answered, the second ends the connection (and the worker)
+		Handler:  fakeserver.PeerHandler(&fakeserver.PeerOptions{DropAfterChecks: 1}),
+		Deadline: txIHaveWait,
+		Faults:   fakeserver.Faults{Override: map[string][]string{"TAKETHIS": {"299 unexpected"}}},
+	})
+	rs := txSettleRS()
+	go CHTTWorker(db, 0, txSettleConn(t, txIHavePool(t, s), s), rs)
+	progress, offsetQ := txIHaveProgress(&group)
+	job := txIHaveJob(&group, ids[:1], progress, offsetQ)
+	job.TTMode = &nntp.TakeThisMode{Newsgroup: &group, CheckMode: true}
+
+	resp := txIHaveSendJob(t, job)
+	if resp == nil || resp.Err == nil || errors.Is(resp.Err, errConnLost) {
+		t.Fatalf("job answered with %+v, want the unexpected reply as error", resp)
+	}
+
+	job2 := txIHaveJob(&group, ids[1:], progress, offsetQ)
+	job2.JobID = 2
+	job2.TTMode = job.TTMode
+	txIHaveSendJob(t, job2)
+	txSettleExit(t, rs)
+}

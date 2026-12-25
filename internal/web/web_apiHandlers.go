@@ -200,14 +200,24 @@ func (s *WebServer) getGroupOverview(c *Context) {
 		}
 	}
 
-	overviews, totalCount, hasMore, err := s.DB.GetOverviewsPaginated(groupDB, lastArticleNum, LIMIT_listGroups)
-	if err != nil {
-		log.Printf("[API]: getGroupOverview group='%s': %v", groupName, err)
-		c.JSON(http.StatusInternalServerError, H{"error": "Internal server error"})
-		return
-	}
+	var overviews []*models.Overview
+	var totalCount int
+	var hasMore bool
 	if pastEnd {
-		overviews = nil
+		totalCount = -1 // as GetOverviewsPaginated: only the count, no page is loaded
+		if g, gerr := s.DB.MainDBGetNewsgroup(groupDB.Newsgroup); gerr == nil && g != nil {
+			totalCount = int(g.MessageCount)
+		}
+	} else {
+		overviews, totalCount, hasMore, err = s.DB.GetOverviewsPaginated(groupDB, lastArticleNum, LIMIT_listGroups)
+		if err != nil {
+			log.Printf("[API]: getGroupOverview group='%s': %v", groupName, err)
+			c.JSON(http.StatusInternalServerError, H{"error": "Internal server error"})
+			return
+		}
+	}
+	if overviews == nil {
+		overviews = []*models.Overview{} // an empty page is an empty list, not null
 	}
 
 	var totalPages int
