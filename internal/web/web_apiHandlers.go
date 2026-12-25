@@ -229,7 +229,8 @@ func (s *WebServer) getGroupOverview(c *Context) {
 		if totalPages == 0 {
 			totalPages = 1
 		}
-		hasNext = page < totalPages
+		// a page above the clamp is answered with this one again: no next page after it
+		hasNext = page < min(totalPages, maxOffsetArticles/LIMIT_listGroups+1)
 		hasPrev = page > 1
 	} else {
 		// Cursor-based response
