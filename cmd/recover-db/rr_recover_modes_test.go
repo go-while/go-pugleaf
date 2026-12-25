@@ -99,7 +99,7 @@ func TestRRReorderCopyKeepsSequence(t *testing.T) {
 	ids := cmGroups(t, db, map[string]bool{"rr4.seq": true, "rr4.key": true, "rr4.trim": true})
 	setup := map[string]func(gdb *database.GroupDB) error{
 		"rr4.seq": func(gdb *database.GroupDB) error {
-			_, err := gdb.DB.Exec(`UPDATE article_num_seq SET last_num = 50 WHERE id = 1`)
+			_, err := gdb.DB.Exec(`UPDATE article_num_seq SET last_num = 50 WHERE id = 1; UPDATE articles SET body_text = NULL WHERE article_num = 41`)
 			return err
 		},
 		"rr4.key": func(gdb *database.GroupDB) error {
@@ -151,6 +151,35 @@ func TestRRReorderCopyKeepsSequence(t *testing.T) {
 	if err := dest.QueryRow(`SELECT last_num FROM article_num_seq WHERE id = 1`).Scan(&last); err != nil || last != 50 {
 		t.Fatalf("article_num_seq of the copy = %d (%v), want 50 as in the group", last, err)
 	}
+	var noBody string
+	if err := dest.QueryRow(`SELECT group_concat(message_id) FROM articles WHERE body_text IS NULL`).Scan(&noBody); err != nil || noBody != "<rr4-41@rr4.seq>" {
+		t.Errorf("articles without a body in the copy: %q (%v), want <rr4-41@rr4.seq> as in the group", noBody, err)
+	}
+}
+
+// -parsedates -rewritedates leaves a stored date alone when the Date header names a year the
+// import does not take: it stored another date on purpose. A plain mismatch is still fixed.
+func TestRRDateRewriteKeepsReplacedDates(t *testing.T) {
+	db := adfOptOpenDB(t)
+	const group = "date.era.group"
+	gdb := flOpsGroupDB(t, db, group)
+	flOpsInsertArticle(t, gdb, 1, "2024-01-01 12:00:00", "Thu, 01 Jan 2099 12:00:00 +0000")
+	flOpsInsertArticle(t, gdb, 2, "2024-01-01 12:00:00", "Wed, 31 Dec 1969 23:59:59 +0000")
+	flOpsInsertArticle(t, gdb, 3, "2024-01-01 12:00:00", "Tue, 02 Jan 2024 12:00:00 +0000")
+	ng, err := db.MainDBGetNewsgroup(group)
+	if err != nil {
+		t.Fatalf("MainDBGetNewsgroup: %v", err)
+	}
+	totals, err := checkAndFixDates(db, []*models.Newsgroup{ng}, true, false)
+	if err != nil || totals.Mismatches != 1 || totals.Fixed != 1 {
+		t.Errorf("mismatches=%d fixed=%d (%v), want 1 and 1", totals.Mismatches, totals.Fixed, err)
+	}
+	for num, want := range map[int64]string{1: "2024-01-01", 2: "2024-01-01", 3: "2024-01-02"} {
+		var stored string
+		if err := gdb.DB.QueryRow(`SELECT date(date_sent) FROM articles WHERE article_num = ?`, num).Scan(&stored); err != nil || stored != want {
+			t.Errorf("article %d: stored date %q (%v), want %s", num, stored, err, want)
+		}
+	}
 }
 
 // Two modes in one call are refused before anything is opened; -rewritedates is no mode of
@@ -158,6 +187,7 @@ func TestRRReorderCopyKeepsSequence(t *testing.T) {
 func TestRRSeveralModesAreRefused(t *testing.T) {
 	const childArgs = "RR4_RECOVER_DB_TEST_ARGS"
 	if args := os.Getenv(childArgs); args != "" {
+		appVersion = "0.0.0-test" // main does not open a database without a version
 		flag.CommandLine = flag.NewFlagSet("recover-db", flag.ExitOnError)
 		os.Args = append([]string{"recover-db"}, strings.Fields(args)...)
 		main()

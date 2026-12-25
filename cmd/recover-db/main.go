@@ -1182,7 +1182,9 @@ func checkGroupDates(groupDB *database.GroupDB, newsgroupName string, rewriteDat
 
 		// Compare the re-parsed date with the stored date (both in UTC)
 		// Allow for small differences (within 1 second) due to precision issues
-		if shouldRewrite(ok, reparsedDate, dateSent) {
+		// A Date header outside the Usenet era (2099, 1969) is no mismatch: the import stored
+		// another date instead of it on purpose.
+		if shouldRewrite(ok, reparsedDate, dateSent) && processor.ArchiveDateUsable(reparsedDate) {
 			diff := reparsedDate.UTC().Sub(dateSent.UTC())
 			if diff < 0 {
 				diff = -diff
@@ -1698,6 +1700,11 @@ func reorderSingleNewsgroup(db *database.Database, newsgroupName string, verbose
 				continue
 			}
 
+			var body any = article.BodyText
+			if article.BodyMissing {
+				body = nil // a row without a body yet stays one
+			}
+
 			// Insert with new sequential article_num
 			_, err = stmt.Exec(
 				article.MessageID,
@@ -1711,7 +1718,7 @@ func reorderSingleNewsgroup(db *database.Database, newsgroupName string, verbose
 				article.ReplyCount,
 				article.Path,
 				article.HeadersJSON,
-				article.BodyText,
+				body,
 				article.ImportedAt,
 				article.Spam,
 				article.Hide,
