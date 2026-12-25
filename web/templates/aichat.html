@@ -227,6 +227,7 @@ function loadInitialChatHistory() {
   .then(data => {
     if (data.history && data.history.length > 0) {
       console.log(`Loading ${data.history.length} messages for initial model: ${currentModel}`);
+      clearChatMessages(); // the server put the same messages into the page
       data.history.forEach(msg => {
         console.log('Loading message:', msg);
 

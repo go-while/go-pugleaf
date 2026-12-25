@@ -308,12 +308,12 @@ func TestReaderListLegacyRedirects(t *testing.T) {
 	lo2PagesAssign(t, section.ID, group)
 	g := "/groups/" + group
 	for _, tc := range []struct{ path, want string }{
-		{g + "/threads", g + "?view=threads"},
-		{g + "/threads?page=1", g + "?view=threads"},
-		{g + "/threads?page=3", g + "?view=threads&page=3"},
-		{g + "/threads?page=abc", g + "?view=threads"},
-		{g + "/threads?page=-4", g + "?view=threads"},
-		{g + fmt.Sprintf("/threads?page=%d", listMaxPage()+50), g + fmt.Sprintf("?view=threads&page=%d", listMaxPage())},
+		{g + "/threads", g},
+		{g + "/threads?page=1", g},
+		{g + "/threads?page=3", g + "?page=3"},
+		{g + "/threads?page=abc", g},
+		{g + "/threads?page=-4", g},
+		{g + fmt.Sprintf("/threads?page=%d", listMaxPage()+50), g + fmt.Sprintf("?page=%d", listMaxPage())},
 		{g + "/tree/1", g + "/threads/1"},
 		{g + "/tree/999999", g + "/threads/999999"},
 		{"/" + section.Name + "/" + group + "/tree/2", g + "/threads/2"},

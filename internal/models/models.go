@@ -445,6 +445,7 @@ type PaginationInfo struct {
 	HasPrev       bool
 	NextPage      int
 	PrevPage      int
+	Sort          string // ?sort= of the page links; empty for the listing's default order
 }
 
 // LastLinkablePage returns the highest page number a template may link to.
