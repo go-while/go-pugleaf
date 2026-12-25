@@ -28,7 +28,7 @@ func rr3Hostname() string {
 	if h, err := os.Hostname(); err == nil {
 		cands = append(cands, h)
 	}
-	for _, h := range append(cands, "localhost4.localdomain4", "rr3.localhost") {
+	for _, h := range append(cands, "localhost4.localdomain4", "rr3.localhost", "example.org") {
 		if l := strings.ToLower(h); !strings.Contains(h, ".") || l == "localhost.localdomain" || net.ParseIP(h) != nil {
 			continue
 		}

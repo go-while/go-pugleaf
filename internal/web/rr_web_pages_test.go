@@ -62,16 +62,17 @@ func TestRRThreadsLinkWithoutIndex(t *testing.T) {
 // list in its default order do not.
 func TestRRPagerKeepsSort(t *testing.T) {
 	oldHierarchy, oldSection := LIMIT_hierarchyGroupsPage, LIMIT_sectionPage
-	LIMIT_hierarchyGroupsPage, LIMIT_sectionPage = 2, 2
+	LIMIT_hierarchyGroupsPage, LIMIT_sectionPage = 25, 25 // the hierarchy page has a pager from 26 groups on
 	t.Cleanup(func() { LIMIT_hierarchyGroupsPage, LIMIT_sectionPage = oldHierarchy, oldSection })
 	top := fmt.Sprintf("rrpager%d", w0Seq.Add(1))
 	section := lo2PagesSection(t)
-	for _, name := range []string{"a", "b", "c"} {
+	for i := range 26 {
+		name := fmt.Sprintf("%s.g%02d", top, i)
 		if _, err := database.RetryableExec(w0DB(t).GetMainDB(),
-			"INSERT INTO newsgroups(name, description, last_article, message_count, active, hierarchy) VALUES (?, '', 1, 1, 1, ?)", top+"."+name, top); err != nil {
+			"INSERT INTO newsgroups(name, description, last_article, message_count, active, hierarchy) VALUES (?, '', 1, 1, 1, ?)", name, top); err != nil {
 			t.Fatal(err)
 		}
-		lo2PagesAssign(t, section.ID, top+"."+name)
+		lo2PagesAssign(t, section.ID, name)
 	}
 	for _, path := range []string{"/hierarchy-groups/" + top, "/" + section.Name + "/"} {
 		for query, want := range map[string]string{
