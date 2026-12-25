@@ -552,7 +552,7 @@ type claimState int
 
 const (
 	claimTake claimState = iota // the input is ours to import
-	claimDone                   // the same file was imported before (-reimport ignores this)
+	claimDone                   // the same file was imported before (-reimport ignores this), or read by this run
 	claimHeld                   // another live run is importing it
 )
 
@@ -578,7 +578,9 @@ func (t *tracker) claimInput(in plannedInput) (int64, claimState, error) {
 // claimInputRow takes the input for this run: it inserts or updates its row to "importing"
 // in one BEGIN IMMEDIATE transaction, so two runs on the same tracking DB never import the
 // same input. It returns claimDone when the row says done and the file on disk is the same
-// one (size, mtime, and the md5 when both are known), claimHeld when a live run holds it,
+// one (size, mtime, and the md5 when both are known), or when this very run has read the same
+// file already, done (-reimport) or failed: every scan of -follow would read it again.
+// The next process takes a failed one again. It returns claimHeld when another run holds it,
 // and with claimTake the state the row had before (prev), read in the same transaction.
 // With a nil tracker every input is claimTake with id 0 and an empty prev.
 func (t *tracker) claimInputRow(in plannedInput) (int64, claimState, claimPrev, error) {
@@ -630,7 +632,8 @@ func (t *tracker) claimInputRow(in plannedInput) (int64, claimState, claimPrev, 
 				id, state = rowID, claimHeld
 				return nil
 			}
-		case status == trackDone && !t.reimport && trackSameFile(in, size, mtime, md5):
+		case (status == trackDone && !t.reimport || (status == trackDone || status == trackFailed) && lastRun.Int64 == t.runID) &&
+			trackSameFile(in, size, mtime, md5):
 			id, state = rowID, claimDone
 			return nil
 		}
@@ -677,18 +680,15 @@ func (t *tracker) releaseInput(id int64, reason, md5Seen string) {
 }
 
 // takeHeld reports whether this run takes an input row that still says "importing" away
-// from the run that holds it. Only -reimport does that, and only when the holder is not a
-// live run of this host: that leaves a row of an unfinished run of another host (which this
-// host cannot check) and a row whose run is gone from the table, the two cases the sweep at
-// start cannot clear. The holder's run row is read in the claim transaction tx, not taken
-// from the snapshot of open, so a run of this host that started after this one is seen as
-// live too. It logs one line per row it takes.
+// from the run that holds it. The rule is the one of the sweep at start, for a holder that
+// ended after it: a run that is finished, gone from the table or a dead process of this host
+// holds nothing. An unfinished run of another host cannot be checked from here, so its row
+// is only taken with -reimport. The holder's run row is read in the claim transaction tx,
+// not taken from the snapshot of open, so a run of this host that started after this one is
+// seen as live too. It logs one line per row it takes.
 func (t *tracker) takeHeld(tx *sql.Tx, path string, lastRun sql.NullInt64) (bool, error) {
-	if !t.reimport {
-		return false, nil
-	}
 	if !lastRun.Valid {
-		log.Printf("[MBOX-IMPORT] tracking: -reimport takes input %q: it is marked %s without a run", path, trackImporting)
+		log.Printf("[MBOX-IMPORT] tracking: takes input %q: it is marked %s without a run", path, trackImporting)
 		return true, nil
 	}
 	if lastRun.Int64 == t.runID {
@@ -696,6 +696,7 @@ func (t *tracker) takeHeld(tx *sql.Tx, path string, lastRun sql.NullInt64) (bool
 	}
 	var holder trackProc
 	var finished bool
+	self, by := trackSelf(), ""
 	err := tx.QueryRow(`SELECT COALESCE(host, ''), COALESCE(pid, 0), COALESCE(boot_id, ''), COALESCE(pstart, 0),
 			finished IS NOT NULL FROM runs WHERE id = ?`, lastRun.Int64).
 		Scan(&holder.host, &holder.pid, &holder.bootID, &holder.pstart, &finished)
@@ -703,14 +704,19 @@ func (t *tracker) takeHeld(tx *sql.Tx, path string, lastRun sql.NullInt64) (bool
 	case errors.Is(err, sql.ErrNoRows): // the run is gone from the table
 	case err != nil:
 		return false, fmt.Errorf("read run %d: %w", lastRun.Int64, err)
-	case !finished && trackProcAlive(holder, trackSelf()):
+	case !finished && trackProcAlive(holder, self):
 		return false, nil // that importer is running right now: leave its input alone
+	case !finished && holder.host != self.host:
+		if !t.reimport {
+			return false, nil
+		}
+		by = "-reimport "
 	}
 	if holder.host == "" {
 		holder.host = "(unknown)"
 	}
-	log.Printf("[MBOX-IMPORT] tracking: -reimport takes input %q from run %d on host %q",
-		path, lastRun.Int64, holder.host)
+	log.Printf("[MBOX-IMPORT] tracking: %stakes input %q from run %d on host %q",
+		by, path, lastRun.Int64, holder.host)
 	return true, nil
 }
 

@@ -274,7 +274,9 @@ func dropEmptyGroups(names []string, dataDir, mainDB string, dryRun bool) (*drop
 // the row's active value) and its group database has none, dropFileOnly when it has no row
 // but a group database without articles (a group whose row an earlier cleanup deleted before
 // it could remove the files), else dropSkipIt with the reason. A group database with an
-// article is never touched. An error is a check that could not be made.
+// article is never touched, and a group with a row is skipped while history trims of its
+// expired articles wait in its database: removed with it, they would never run and the
+// Message-IDs would stay blocked. An error is a check that could not be made.
 func dropCheck(ro *sql.DB, dataDir, group string) (verdict dropVerdict, reason string, active bool, err error) {
 	var count int64
 	err = database.RetryableQueryRowScan(ro, `SELECT COALESCE(message_count, 0), active FROM newsgroups WHERE name = ?`,
@@ -295,7 +297,7 @@ func dropCheck(ro *sql.DB, dataDir, group string) (verdict dropVerdict, reason s
 	} else if err != nil {
 		return dropSkipIt, "", false, fmt.Errorf("group database %s: %w", file, err)
 	}
-	has, err := groupDBHasArticles(file)
+	has, trims, err := groupDBHasArticles(file)
 	if err != nil {
 		return dropSkipIt, "", false, fmt.Errorf("group database %s: %w", file, err)
 	}
@@ -306,23 +308,31 @@ func dropCheck(ro *sql.DB, dataDir, group string) (verdict dropVerdict, reason s
 		return dropSkipIt, fmt.Sprintf("group database has articles (message_count=0, active=%t)", active), active, nil
 	case noRow:
 		return dropFileOnly, "", false, nil
+	case trims > 0:
+		return dropSkipIt, fmt.Sprintf("%d pending history trims (active=%t): run expire-news -trim-history after their 24-hour hold, then drop it again", trims, active), active, nil
 	}
 	return dropDelete, "", active, nil
 }
 
 // groupDBHasArticles opens a group database read-only and reports whether its articles
-// table has a row.
-func groupDBHasArticles(file string) (bool, error) {
+// table has a row, and how many history trims expire-news scheduled in it still wait (0
+// without their table).
+func groupDBHasArticles(file string) (has bool, trims int64, err error) {
 	gdb, err := sql.Open("sqlite3", roDSN(file))
 	if err != nil {
-		return false, err
+		return false, 0, err
 	}
-	var has bool
 	err = database.RetryableQueryRowScan(gdb, `SELECT EXISTS (SELECT 1 FROM articles LIMIT 1)`, nil, &has)
+	if err == nil {
+		err = database.RetryableQueryRowScan(gdb, `SELECT COUNT(*) FROM sqlite_schema WHERE type = 'table' AND name = 'expire_history_pending'`, nil, &trims)
+	}
+	if err == nil && trims > 0 {
+		err = database.RetryableQueryRowScan(gdb, `SELECT COUNT(*) FROM expire_history_pending`, nil, &trims)
+	}
 	if cerr := gdb.Close(); cerr != nil && err == nil {
 		err = cerr
 	}
-	return has, err
+	return has, trims, err
 }
 
 // dropRows deletes the deletable groups in chunks of dropChunk: set inactive

@@ -179,8 +179,9 @@ rule 4, as the versions up to 0.6.24 did.
   `WARNING ... all N importable articles skipped as foreign` line and the input **fails**: it counts as
   an input error (exit code 1, also in a dry run), it is not renamed `.done`, and its row in the
   tracking database is `failed` with the reason `all articles foreign: the file name gives group
-  "..."; check it or use -foreign file`. Import it again with `-foreign file` (a failed row is taken
-  again without `-reimport`; `-reimport` is only needed for a copy an earlier version marked done).
+  "..."; check it or use -foreign file`. Import it again with `-foreign file` (the next run takes a
+  failed row again without `-reimport`; `-reimport` is only needed for a copy an earlier version
+  marked done).
   The same holds for a UAT archive, and for an mbox file inside a disc image, zip, `.tar.gz` or
   `-spool` directory: the warning names the spool and the mbox file, and the spool input as a whole
   fails (it is not marked done; its other articles are stored, and are `present` when it is imported
@@ -462,7 +463,7 @@ An input row has one of these states:
 | `pending` | known, not imported yet. With `-from-iafetch` also a file the importer could read but will not read now: `reason` is `missing` (recorded, not on disk), `size-changed`, `stat-error` or `md5-mismatch`/`md5-error` (`-verify-md5`). Every scan looks at these again |
 | `importing` | a run holds it right now |
 | `done` | imported |
-| `failed` | an input error, article errors or a failed commit wait; `reason` says which |
+| `failed` | an input error, article errors or a failed commit wait; `reason` says which. The next run (the next start of the importer) reads it again |
 | `stopped` | SIGINT/SIGTERM ended the import of this input |
 | `unsupported` | the importer cannot read this file at all; `reason` says why (`tar`, `txt`, `ufs`, `xml`, `torrent`, `csv`, `unsupported-suffix`). These are final: no scan tries them again. Disc images (`iso`, `sqsh`, `img`, `cdr`) were in this list until the importer learned to read them |
 
@@ -476,6 +477,11 @@ know one) means the file was imported before. It is not read again and counted i
 
 A file that changed (another size or mtime) is imported again; its articles that are already in the
 group are counted as `present`. `-reimport` ignores the done state and reads every input again.
+
+**One run reads the same file once.** With `-follow` a later scan of the same process leaves an
+input alone that an earlier scan has read: a `failed` one too, and with `-reimport` a `done` one.
+It is counted as `already-imported` as well, whatever its status; `-status` shows which failed. Only
+a changed file is read again; a failed input is tried again by the next run.
 
 **The rename is no longer the only memory.** `-mark-done` keeps its default and its meaning, but
 with the tracking database on, a rename the file system refuses (`permission denied`) is logged once
@@ -497,11 +503,13 @@ never counts) and the same process start time (field 22 of `/proc/<pid>/stat`, s
 handed out again does not count either). Only where `/proc` gives neither value does it fall back to
 asking whether the pid exists. An input a live run holds is left to that run and counted as
 `held-by-another-run`, so two importers on one tracking database never import the same input. There
-is no lock file.
+is no lock file. A run that is already going (`-follow`) makes the same test when it reaches a held
+input: when the other importer has ended or was killed meanwhile, it takes the input and logs
+`tracking: takes input "…" from run 7 on host "…"`.
 
 An unfinished run of **another host** cannot be checked from here (the tracking database may sit on
 a shared file system), so its inputs stay `importing` and are skipped. `-reimport` takes such a row
-away from it — and any row whose run is no longer in the table — and logs one line per row:
+away from it and logs one line per row:
 
 ```
 [MBOX-IMPORT] tracking: -reimport takes input "…" from run 7 on host "arc1-ca"
@@ -660,7 +668,8 @@ exit code 0, because nothing of that input was read.
 
 **`-follow D`** keeps the importer going: after the inputs of a scan are done it waits `D`, scans
 iafetch's database again and imports what is new (a file that was `pending` and is now readable
-included). The process is **one run** of the tracking database, whatever the number of scans: the
+included; an input that failed is not tried again before the next start, unless its file changed).
+The process is **one run** of the tracking database, whatever the number of scans: the
 `runs` row holds the totals of all of them, and the summary lines above tell the scans apart. A scan
 that fails (the database is unreadable for a moment) is logged, is **not** a scan of its own — it
 gets no number and no summary line — and is tried again after the next wait; only the first scan can
@@ -762,8 +771,12 @@ mbox-importer -data /path/to/data -drop-empty-groups empty-groups.txt
 - A listed group is deleted only when its `newsgroups` row exists with `message_count` 0 (or NULL)
   **and** its group database has no article (it is opened read-only; a missing file counts as
   empty). Every other listed group is skipped and logged with the reason (`no newsgroups row`,
-  `message_count=…`, `group database has articles`); groups not in the list are never looked at.
-  A group database with an article is never removed.
+  `message_count=…`, `group database has articles`, `… pending history trims`); groups not in the
+  list are never looked at. A group database with an article is never removed.
+- **Pending history trims:** `expire-news -trim-history` keeps the Message-IDs of expired articles
+  in the group database for 24 hours before it takes them out of the history. A group where such
+  IDs still wait is skipped, because without that file they would stay blocked for good. Run
+  `expire-news -trim-history` after the 24 hours, then drop the group again.
 - The deletable groups are deleted in chunks of 500 like the web admin's bulk delete: set
   inactive, then `BulkDeleteNewsgroups` (the row, its section memberships, spam flags and spam
   rows), then each row is checked gone. If the delete of a chunk fails, its groups get their
@@ -1019,7 +1032,7 @@ per-input summary line gains five counters:
   article (`alt/cad/autocad/1005`), counted and not read — the article itself is in the group the
   pointer names, and crossposts are not processed by this importer anyway;
 - `anews-batches`: files in the old A-news batch format (several articles in one file), as in the
-  earliest utzoo tapes;
+  earliest utzoo tapes, with or without `#! rnews N` lines before the articles;
 - `file-errors`: files or directories that could not be opened or read to their end (each one is
   logged with its name). A one-article file is read whole before it is handed on, so a read error
   never stores a truncated article. Unreadable files do **not** keep the input from being marked

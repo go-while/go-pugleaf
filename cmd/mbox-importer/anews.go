@@ -8,10 +8,12 @@ package main
 
 import (
 	"bufio"
+	"errors"
 	"fmt"
 	"io"
 	"log"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 )
@@ -58,9 +60,12 @@ func parseCtime(line string) (time.Time, bool) {
 
 // anewsReader reads the lines of a batch with a look-ahead window, so a line can be looked
 // at before it is known whether it starts an article or belongs to the previous body. A CR
-// before the LF is dropped; err holds the first read error that was not io.EOF.
+// before the LF is dropped; err holds the first read error that was not io.EOF. Of a line
+// over maxANewsArticle bytes only the start is kept, still long enough to make its article
+// too big (a damaged file can hold gigabytes without a newline).
 type anewsReader struct {
 	br  *bufio.Reader
+	buf []byte   // the line being read
 	win []string // lines read but not consumed
 	eof bool
 	err error
@@ -69,7 +74,13 @@ type anewsReader struct {
 // fill reads until the window holds n lines or the input ends.
 func (a *anewsReader) fill(n int) {
 	for len(a.win) < n && !a.eof && a.err == nil {
-		line, err := a.br.ReadString('\n')
+		a.buf = a.buf[:0]
+		part, err := a.br.ReadSlice('\n')
+		for ; errors.Is(err, bufio.ErrBufferFull); part, err = a.br.ReadSlice('\n') {
+			a.keep(part)
+		}
+		a.keep(part)
+		line := string(a.buf)
 		if err != nil {
 			a.eof = true
 			if err != io.EOF {
@@ -80,6 +91,13 @@ func (a *anewsReader) fill(n int) {
 			}
 		}
 		a.win = append(a.win, strings.TrimSuffix(strings.TrimSuffix(line, "\n"), "\r"))
+	}
+}
+
+// keep adds a piece to the line being read, until the line is over maxANewsArticle bytes.
+func (a *anewsReader) keep(part []byte) {
+	if len(a.buf) <= maxANewsArticle {
+		a.buf = append(a.buf, part...)
 	}
 }
 
@@ -172,16 +190,17 @@ var maxANewsArticle = 4 * defaultMaxArticleSize
 // date) stay with the previous article; text before the first block, and every "#! rnews"
 // framing line, is dropped. A block with a pre-Usenet date gets no Date line and an article
 // without a title no Subject value, so handleLines skips those as no-date and no-subject;
-// an article whose body passes maxANewsArticle is logged and not emitted. An error is
-// returned for a read error, and for a batch that holds no article at all (with the dropped,
-// oversized and article counts in its message); emit may have been called before either.
+// an article whose body or one of whose header lines passes maxANewsArticle is logged and
+// not emitted. An error is returned for a read error, and for a batch that holds no article
+// at all (with the dropped, oversized and article counts in its message); emit may have been
+// called before either.
 // After a read error the article being read is cut short and is not emitted.
 func parseANews(r io.Reader, emit func(head []string, body io.Reader)) error {
 	a := &anewsReader{br: bufio.NewReader(r)}
 	var (
 		head     []string        // header block of the article being read, nil before the first
 		body     strings.Builder // its body, as it will be handed to emit
-		tooBig   bool            // the body of the current article passed maxANewsArticle
+		tooBig   bool            // the body (or a header line) of the current article passed maxANewsArticle
 		emitted  int
 		oversize int
 		dropped  int // non-blank lines before the first article
@@ -217,6 +236,8 @@ func parseANews(r io.Reader, emit func(head []string, body io.Reader)) error {
 		if next, ok := anewsHeader(a); ok {
 			flush()
 			head = next
+			// a header line that long was cut by the reader: the article must not be stored
+			tooBig = slices.ContainsFunc(a.win[:anewsHeaderLines], func(l string) bool { return len(l) >= maxANewsArticle })
 			a.advance(anewsHeaderLines)
 			continue
 		}
