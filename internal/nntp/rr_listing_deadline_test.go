@@ -1,6 +1,8 @@
 package nntp
 
 import (
+	"errors"
+	"net/textproto"
 	"testing"
 	"time"
 )
@@ -30,8 +32,9 @@ func TestRRListingTotalDeadline(t *testing.T) {
 				cfg.ArticleTimeout = 500 * time.Millisecond
 			})
 			_, err := cliCmdRun(t, func() error { return call.run(c) })
-			if !cliConnIsTimeout(err) {
-				t.Fatalf("%s on a reply that never ends: err = %v, want a timeout", call.cmd, err)
+			var cut textproto.ProtocolError // the one byte read until then: a "short response"
+			if !cliConnIsTimeout(err) && !errors.As(err, &cut) {
+				t.Fatalf("%s on a reply that never ends: err = %v, want a timeout or a cut reply", call.cmd, err)
 			}
 		})
 	}

@@ -35,7 +35,7 @@ migrations share the numbering, and some numbers carry two main files (0002, 000
 - `0002_main_newsgroups_expiry_fields.sql` - Add expiry fields to newsgroups
 - `0001_single_db_schema.sql` - Initial per-group database schema
 - `0010_single_article_num_seq.sql` - Monotonic article numbers per group (`article_num_seq`)
-- `0031_main_nntp_users_unique_web.sql` - Latest main migration: one active NNTP account per web user
+- `0031_main_nntp_users_unique_web.sql` - One active NNTP account per web user (the highest number in the directory is the latest migration)
 
 ## Migration Tracking
 
