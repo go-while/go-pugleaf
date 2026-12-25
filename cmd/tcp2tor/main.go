@@ -345,16 +345,23 @@ func runConfigFileMode(configFile, socksProxy, socksHost string, socksPort int, 
 	proxyConfig := configs[0].Config // Use the first config for testing (they should all be the same)
 	log.Printf("Testing SOCKS5 proxy: %s:%d", proxyConfig.SocksHost, proxyConfig.SocksPort)
 
+	failed := 0
 	for i, config := range configs {
 		if err := testSOCKS5Connection(config.Config, config.Target.TargetHost, config.Target.TargetPort, timeout, verbose); err != nil {
-			log.Fatalf("Error: Failed to connect to target %d (%s:%s) through SOCKS5 proxy: %v",
+			// One service that is down must not stop the others; it may come up later
+			log.Printf("Warning: Failed to connect to target %d (%s:%s) through SOCKS5 proxy: %v",
 				i+1, config.Target.TargetHost, config.Target.TargetPort, err)
+			failed++
+			continue
 		}
 		if verbose {
 			log.Printf("✓ Target %d SOCKS5 connection test successful", i+1)
 		}
 	}
-	log.Printf("✓ All SOCKS5 proxy connection tests successful")
+	if failed == len(configs) {
+		log.Fatalf("Error: Failed to connect to any target through SOCKS5 proxy")
+	}
+	log.Printf("✓ SOCKS5 proxy connection tests: %d of %d successful", len(configs)-failed, len(configs))
 
 	// Start all proxy servers
 	var servers []*ProxyServer
