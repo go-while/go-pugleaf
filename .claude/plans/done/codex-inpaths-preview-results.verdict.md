@@ -104,3 +104,6 @@ reports/codex-inpaths/ in this worktree (git-ignored).
 | port | each Codex fix reverted (mutations.sh) | each regression test FAILS, unmodified PASSES |
 | testing-001 310a90be + the new test files | go test | all FAIL (undefined symbols, no package) |
 | head 6a8d2d67 | gofmt, `go vet ./...`, `go build ./...`, the full race list of tests.yml (34 patterns, golden test included), `GOARCH=386 go build` of the new packages | all PASS |
+
+## Outcome (2026-12-24)
+See codex-inpaths-preview-results.md: merged as 889b7d4a.

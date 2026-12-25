@@ -66,3 +66,8 @@ be looked at once.
 2. Outliers: should Dates far in the future (forged) or unreadable Dates pull the start down
    (now: yes, never skip), or be ignored (skips those articles, fetches less)?
 3. Date mode (option 3) later, so old articles above the start are not fetched either?
+
+## Outcome (2026-12-24)
+Merged into testing-001 as 5cc18797 (large-datestart; the user: "Merge"): the date start lists the Dates upward with
+XHDR Date and starts at the first article on or after the date, also in archives that are not in date order.
+Reviews: /claude/projects/go-pugleaf/reviews/large-datestart-2026-12-24/, large-datestart-merged-2026-12-24/, large-datestart-merged2-2026-12-24/.
