@@ -6,9 +6,20 @@ and merges case-variant newsgroups (`-merge-case-variants`). Run `recover-db -h`
 flag. The write modes need `-force` and an explicit `-data`: always pass a scratch root such as
 `-data ./data-test-<name>` when testing, the default `-data ./data` is the live data directory.
 
+One mode per run: two modes in one call are refused (exit 2) and nothing is opened;
+`-rewritedates` belongs to `-parsedates`. The modes skip newsgroups that have no database file
+(a group that never got an article) and say at the end how many they skipped.
+
 `-reorder-by-datesent` writes a renumbered copy (`DIR/db.new/...`) for swapping in by hand with
 the services stopped. It refuses a group that has `spam` or `user_spam_flags` rows: they are keyed
-by article number and would mark other articles after the swap.
+by article number and would mark other articles after the swap. It also refuses a group with
+pending history trims of `expire-news -trim-history` (run that again after their 24-hour hold)
+and a group that has the `author_key` column of the From search: the copy would have neither.
+`author-convert` is the tool that renumbers a group by date and gives it that column. The copy's
+article number sequence goes on where the group's stands, so no number is handed out twice after
+the swap. The history index still has the old numbers: after swapping a copy in, run
+`history-rebuild -restart` and then `history-rebuild -trim` before the NNTP server serves the
+group again.
 
 ## Threading what a -no-threading run stored (`-thread-pending`)
 
