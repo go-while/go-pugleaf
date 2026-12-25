@@ -882,7 +882,8 @@ func resolveUseShortHashLen(db *database.Database, cliValue int) (int, error) {
 }
 
 // startHierarchyUpdater runs a background job every 10 minutes to update
-// hierarchy last_updated fields based on their child newsgroups, until stop is closed.
+// hierarchy last_updated fields based on their child newsgroups and to reload the
+// hierarchy cache (refreshHierarchies), until stop is closed.
 func startHierarchyUpdater(db *database.Database, stop <-chan struct{}) {
 	// Run immediately on startup
 	if err := db.UpdateHierarchiesLastUpdated(); err != nil {
@@ -908,18 +909,23 @@ func startHierarchyUpdater(db *database.Database, stop <-chan struct{}) {
 			return
 		case <-ticker.C:
 		}
-		if err := db.UpdateHierarchiesLastUpdated(); err != nil {
-			log.Printf("[WEB]: Hierarchy update failed: %v", err)
-		} else {
-			// Update the hierarchy cache with new last_updated values
-			if db.HierarchyCache != nil {
-				if err := db.HierarchyCache.UpdateHierarchyLastUpdated(db); err != nil {
-					log.Printf("[WEB]: Hierarchy cache update failed: %v", err)
-				} else {
-					log.Printf("[WEB]: Hierarchy cache updated successfully")
-				}
-			}
-		}
+		refreshHierarchies(db)
+	}
+}
+
+// refreshHierarchies updates the last_updated fields in the database and reloads the hierarchy
+// cache from it: the fetcher, the nntp-server and the importers write new groups and article
+// counts to the same database, and nothing else tells this process. The old entries are served
+// until the new ones are complete.
+func refreshHierarchies(db *database.Database) {
+	if err := db.UpdateHierarchiesLastUpdated(); err != nil {
+		log.Printf("[WEB]: Hierarchy update failed: %v", err)
+	}
+	if db.HierarchyCache != nil {
+		db.HierarchyCache.WarmCache(db)
+		// WarmCache works in the background and logs its errors. Wait for it here: the shutdown
+		// waits for this loop before it closes the database.
+		_ = db.HierarchyCache.WaitForWarmup(10 * time.Minute)
 	}
 }
 
