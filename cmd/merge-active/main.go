@@ -119,6 +119,7 @@ func main() {
 
 	addedCount := 0
 	processedFiles := 0
+	failedFiles := 0
 
 	// Process each additional active file
 	for _, filePath := range activeFiles {
@@ -134,6 +135,7 @@ func main() {
 		fileMap, err := loadActiveFile(filePath)
 		if err != nil {
 			log.Printf("Warning: Failed to load %s: %v", fileName, err)
+			failedFiles++
 			continue
 		}
 
@@ -160,6 +162,10 @@ func main() {
 
 	if err := writeMergedActiveFile(outputPath, primaryMap); err != nil {
 		log.Fatalf("Failed to write merged file: %v", err)
+	}
+
+	if failedFiles > 0 {
+		log.Fatalf("Merge incomplete: %d file(s) could not be read (see the warnings above), their groups are missing in %s", failedFiles, outputPath)
 	}
 
 	fmt.Printf("=== MERGE COMPLETE ===\n")
