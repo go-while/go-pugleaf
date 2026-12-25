@@ -196,7 +196,7 @@ func TestDateFormsRejected(t *testing.T) {
 
 // TestDateFormsArchiveFutureFallback: a Date a bulk (archive) article cannot be filed with
 // must yield to its B-news fallback headers, for a far-future year exactly as for a
-// pre-Usenet one. Without the upper bound of archiveDateUsable the article would be filed
+// pre-Usenet one. Without the upper bound of ArchiveDateUsable the article would be filed
 // with the future date, and threading.go would then refuse it as "date in the future" and
 // remember the reject (setCaseDupes), so an import that worked before would drop it.
 //
@@ -239,10 +239,10 @@ func TestDateFormsArchiveFutureFallback(t *testing.T) {
 	if MaxFutureDate != 24*time.Hour {
 		t.Errorf("MaxFutureDate = %v, want 24h (RFC 5537 §3.7)", MaxFutureDate)
 	}
-	if archiveDateUsable(time.Now().UTC().Add(MaxFutureDate + time.Hour)) {
-		t.Error("archiveDateUsable accepted a date beyond MaxFutureDate")
+	if ArchiveDateUsable(time.Now().UTC().Add(MaxFutureDate + time.Hour)) {
+		t.Error("ArchiveDateUsable accepted a date beyond MaxFutureDate")
 	}
-	if !archiveDateUsable(time.Now().UTC()) {
-		t.Error("archiveDateUsable refused the present")
+	if !ArchiveDateUsable(time.Now().UTC()) {
+		t.Error("ArchiveDateUsable refused the present")
 	}
 }

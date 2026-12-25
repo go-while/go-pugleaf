@@ -94,6 +94,12 @@ const query_threadPendingRootCache = `INSERT INTO thread_cache (thread_root, roo
 // on top of that would count its replies twice.
 const query_threadPendingReplyCount = `UPDATE articles SET reply_count = (SELECT COUNT(*) FROM threads WHERE parent_article = ?) WHERE article_num = ? AND reply_count != (SELECT COUNT(*) FROM threads WHERE parent_article = ?)`
 
+// query_threadPendingLock is the first statement of the chunk's transaction. No row has id 0, so it
+// changes nothing, but as a write statement it takes the write lock, and it waits for it
+// (busy_timeout). A transaction that reads first and writes later is refused at once when another
+// writer committed in between, and the whole chunk would be read again.
+const query_threadPendingLock = `UPDATE threads SET depth = depth WHERE id = 0`
+
 // ThreadMark returns the highest article number of the group that is in a thread (0: none).
 func (db *Database) ThreadMark(groupDB *GroupDB) (int64, error) {
 	var mark int64
@@ -107,8 +113,9 @@ func (db *Database) ThreadMark(groupDB *GroupDB) (int64, error) {
 // upTo <= 0: no upper bound) that is in no thread yet, chunk articles per transaction
 // (chunk <= 0: LazyThreadDefaultChunk), and returns how many it threaded. The batch writer
 // passes its batch's highest number, so another process that keeps adding pending articles
-// cannot keep it here. It stops between two chunks once the database shuts down; what it
-// committed stays, the next call goes on from there.
+// cannot keep it here. Once the database shuts down it stops after a chunk, never before the first
+// one, and only when a chunk or more may be left: the batches written during the stop get their
+// threads too. What it committed stays, the next call goes on from there.
 func (db *Database) ThreadPendingArticles(groupDB *GroupDB, after, upTo int64, chunk int) (int64, error) {
 	if chunk <= 0 {
 		chunk = LazyThreadDefaultChunk
@@ -119,9 +126,6 @@ func (db *Database) ThreadPendingArticles(groupDB *GroupDB, after, upTo int64, c
 	var threaded int64
 	cursor := after
 	for {
-		if db.IsDBshutdown() {
-			return threaded, fmt.Errorf("lazy threading of '%s' stopped by shutdown after %d articles", groupDB.Newsgroup, threaded)
-		}
 		lo, hi, err := threadPendingRange(groupDB, cursor, upTo, chunk)
 		if err != nil {
 			return threaded, err
@@ -135,6 +139,9 @@ func (db *Database) ThreadPendingArticles(groupDB *GroupDB, after, upTo int64, c
 		}
 		threaded += n
 		cursor = last
+		if upTo-cursor >= int64(chunk) && db.IsDBshutdown() {
+			return threaded, fmt.Errorf("lazy threading of '%s' stopped by shutdown after %d articles", groupDB.Newsgroup, threaded)
+		}
 	}
 }
 
@@ -186,6 +193,9 @@ func (db *Database) threadPendingChunk(groupDB *GroupDB, lo, hi int64, chunk int
 	err = RetryableTransactionExec(groupDB.DB, func(tx *sql.Tx) error {
 		// Re-run from the top on a retryable failure: nothing of an earlier attempt counts.
 		placed, last, memUpdates = 0, hi, nil
+		if _, err := tx.Exec(query_threadPendingLock); err != nil {
+			return fmt.Errorf("take the write lock: %w", err)
+		}
 		candidates, err := db.threadPendingCandidates(tx, lo, hi, chunk)
 		if err != nil || len(candidates) == 0 {
 			return err
@@ -321,6 +331,13 @@ func (sq *SQ3batch) lazyThreadBatch(groupDB *GroupDB, maxArticleNum int64, drain
 	if err != nil {
 		log.Printf("[THR-LAZY] %v", err)
 		return
+	}
+	if maxArticleNum == 0 && drained {
+		// only stored duplicates in the last batch: the articles of the batches before it wait
+		if err := RetryableQueryRowScan(groupDB.DB, "SELECT COALESCE(MAX(article_num), 0) FROM articles", nil, &maxArticleNum); err != nil {
+			log.Printf("[THR-LAZY] group '%s': highest article number: %v", groupDB.Newsgroup, err)
+			return
+		}
 	}
 	if maxArticleNum <= mark || (!drained && maxArticleNum-mark < int64(chunk)) {
 		return

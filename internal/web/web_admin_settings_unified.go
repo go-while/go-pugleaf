@@ -522,6 +522,12 @@ func (s *WebServer) processHostname(server *WebServer, hostname string) error {
 	return processor.SetHostname(hostname, server.DB)
 }
 
+// switchOff reports whether a settings switch goes off. The page sends the wanted state, so an old
+// page cannot undo what another admin changed meanwhile; any other value flips the stored state.
+func switchOff(wanted, stored string) bool {
+	return wanted == "false" || (wanted != "true" && stored == "true")
+}
+
 func (s *WebServer) processRegistrationToggle(server *WebServer, value string) error {
 	// Get current registration status
 	currentStatus, err := server.DB.GetConfigValue(config.CFG_KEY_REGISTRATION)
@@ -532,7 +538,7 @@ func (s *WebServer) processRegistrationToggle(server *WebServer, value string) e
 
 	// Toggle the status
 	var newStatus string
-	if currentStatus == "true" {
+	if switchOff(value, currentStatus) {
 		newStatus = "false"
 	} else {
 		newStatus = "true"
@@ -557,7 +563,7 @@ func (s *WebServer) processBlockBadBotsToggle(server *WebServer, value string) e
 	// Toggle the status
 	var newStatus string
 	blockEnabled := false
-	if currentStatus == "true" {
+	if switchOff(value, currentStatus) {
 		newStatus = "false"
 		blockEnabled = false
 	} else {
@@ -589,7 +595,7 @@ func (s *WebServer) processBlockBadIPsToggle(server *WebServer, value string) er
 	// Toggle the status
 	var newStatus string
 	blockEnabled := false
-	if currentStatus == "true" {
+	if switchOff(value, currentStatus) {
 		newStatus = "false"
 		blockEnabled = false
 	} else {
@@ -620,7 +626,7 @@ func (s *WebServer) processAPIEnabledToggle(server *WebServer, value string) err
 
 	// Toggle the status
 	var newStatus string
-	if currentStatus == "true" {
+	if switchOff(value, currentStatus) {
 		newStatus = "false"
 	} else {
 		newStatus = "true"

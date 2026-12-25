@@ -34,6 +34,7 @@ const query_updateNewsgroupLastActivity = "SELECT id, name FROM newsgroups WHERE
 func updateNewsgroupLastActivity(db *database.Database, updateNGAConcurrent int) error {
 	updatedCount := 0
 	totalProcessed := 0
+	failedCount := 0
 	var mux sync.Mutex
 	parChan := make(chan struct{}, updateNGAConcurrent)
 	var wg sync.WaitGroup
@@ -65,13 +66,22 @@ func updateNewsgroupLastActivity(db *database.Database, updateNGAConcurrent int)
 			groupDB, err := db.GetGroupDB(name)
 			if err != nil {
 				log.Printf("[WEB]: ERROR updateNewsgroupLastActivity GetGroupDB %s: %v", name, err)
+				mux.Lock()
+				failedCount++
+				mux.Unlock()
 				return
 			}
-			if err := updateNewsGroupActivityValue(db, id, groupDB); err == nil {
-				mux.Lock()
+			err = updateNewsGroupActivityValue(db, id, groupDB)
+			if errors.Is(err, errNoVisibleArticle) {
+				log.Printf("[WEB]: updateNewsgroupLastActivity: skipped %s: %v", name, err)
+				return
+			}
+			mux.Lock()
+			defer mux.Unlock()
+			if err == nil {
 				updatedCount++
-				mux.Unlock()
 			} else {
+				failedCount++
 				log.Printf("[WEB]: ERROR updateNewsGroupActivityValue %s: %v", name, err)
 			}
 		}(id, name, &mux, &wg)
@@ -82,10 +92,17 @@ func updateNewsgroupLastActivity(db *database.Database, updateNGAConcurrent int)
 	}
 	wg.Wait()
 	mux.Lock()
-	log.Printf("[WEB]: updateNewsgroupLastActivity completed: processed %d total newsgroups, updated %d", totalProcessed, updatedCount)
+	log.Printf("[WEB]: updateNewsgroupLastActivity completed: processed %d total newsgroups, updated %d, failed %d", totalProcessed, updatedCount, failedCount)
 	mux.Unlock()
+	if failedCount > 0 {
+		return fmt.Errorf("%d newsgroups failed, see the log lines above", failedCount)
+	}
 	return nil
 }
+
+// errNoVisibleArticle: the group has no article that is not hidden, so there is no activity
+// date to set. That is no failure.
+var errNoVisibleArticle = errors.New("no visible article")
 
 const query_updateNewsGroupActivityValue1 = "SELECT MAX(date_sent) FROM articles WHERE hide = 0"
 const query_updateNewsGroupActivityValue2 = "UPDATE newsgroups SET updated_at = ? WHERE id = ? AND updated_at != ?"
@@ -115,10 +132,12 @@ func updateNewsGroupActivityValue(db *database.Database, id int, groupDB *databa
 	}
 	defer rows.Close()
 	for rows.Next() {
-		rows.Scan(&latestDate)
+		if err := rows.Scan(&latestDate); err != nil {
+			return err
+		}
 		// Only update if we found a latest date
 		if !latestDate.Valid {
-			return fmt.Errorf("error updateNewsgroupLastActivity no valid latestDate in ng: '%s'", groupDB.Newsgroup)
+			return errNoVisibleArticle
 		}
 
 		// Parse the date and format it consistently as UTC
@@ -149,7 +168,7 @@ func updateNewsGroupActivityValue(db *database.Database, id int, groupDB *databa
 			log.Printf("[WEB]: updateNewsgroupLastActivity: '%s' dateStr=%s formattedDate=%s", groupDB.Newsgroup, latestDate.String, formattedDate)
 		}
 	}
-	return nil
+	return rows.Err()
 }
 
 const query_hideFuturePosts = "SELECT id, name FROM newsgroups WHERE message_count > 0 AND active = 1"
@@ -169,12 +188,14 @@ func hideFuturePosts(db *database.Database) error {
 	updatedArticles := 0
 	processedGroups := 0
 	skippedGroups := 0
+	failures := 0 // logged errors: the run goes on with the next article or group and fails at its end
 
 	for rows.Next() {
 		var id int
 		var name string
 		if err := rows.Scan(&id, &name); err != nil {
 			log.Printf("[WEB]: Future posts migration error scanning newsgroup: %v", err)
+			failures++
 			continue
 		}
 
@@ -183,6 +204,7 @@ func hideFuturePosts(db *database.Database) error {
 		if err != nil {
 			log.Printf("[WEB]: Future posts migration error getting group DB for %s: %v", name, err)
 			skippedGroups++
+			failures++
 			continue
 		}
 
@@ -193,6 +215,7 @@ func hideFuturePosts(db *database.Database) error {
 			log.Printf("[WEB]: Future posts migration error querying articles for %s: %v", name, err)
 			db.ForceCloseGroupDB(groupDB)
 			skippedGroups++
+			failures++
 			continue
 		}
 
@@ -201,9 +224,14 @@ func hideFuturePosts(db *database.Database) error {
 			var articleNum int64
 			if err := articleRows.Scan(&articleNum); err != nil {
 				log.Printf("[WEB]: Future posts migration error scanning article for %s: %v", name, err)
+				failures++
 				continue
 			}
 			futureArticles = append(futureArticles, articleNum)
+		}
+		if err := articleRows.Err(); err != nil {
+			log.Printf("[WEB]: Future posts migration error reading articles of %s: %v", name, err)
+			failures++
 		}
 		articleRows.Close()
 		db.ForceCloseGroupDB(groupDB)
@@ -217,6 +245,7 @@ func hideFuturePosts(db *database.Database) error {
 			// 3. Handles proper error logging
 			if err := db.IncrementArticleSpam(name, articleNum); err != nil {
 				log.Printf("[WEB]: Future posts migration error incrementing spam for %s article %d: %v", name, articleNum, err)
+				failures++
 				continue
 			}
 
@@ -224,6 +253,7 @@ func hideFuturePosts(db *database.Database) error {
 			groupDB, err := db.GetGroupDB(name)
 			if err != nil {
 				log.Printf("[WEB]: Future posts migration error getting group DB for hide update %s: %v", name, err)
+				failures++
 				continue
 			}
 			_, err = database.RetryableExec(groupDB.DB, "UPDATE articles SET hide = 1 WHERE article_num = ?", articleNum)
@@ -231,6 +261,7 @@ func hideFuturePosts(db *database.Database) error {
 
 			if err != nil {
 				log.Printf("[WEB]: Future posts migration error setting hide flag for %s article %d: %v", name, articleNum, err)
+				failures++
 				continue
 			}
 
@@ -250,6 +281,9 @@ func hideFuturePosts(db *database.Database) error {
 
 	log.Printf("[WEB]: Future posts migration completed: processed %d groups, marked %d articles as spam, skipped %d groups", processedGroups, updatedArticles, skippedGroups)
 	log.Printf("[WEB]: Future posts are now properly tracked in spam system and will appear in admin spam management")
+	if failures > 0 {
+		return fmt.Errorf("%d errors, see the log lines above", failures)
+	}
 	return nil
 }
 
@@ -730,18 +764,21 @@ func maintenanceRequested() bool {
 // runMaintenance runs the one-shot maintenance modes in their historic order and
 // returns the exit code; main ends in exitAfterDB with it. The first mode that runs
 // decides the result, except -update-newsgroups-hide-futureposts, which continues with
-// -update-newsgroups-activity when both are set. Only reached when maintenanceRequested.
+// -update-newsgroups-activity when both are set: a failure of either one is the result.
+// Only reached when maintenanceRequested.
 func runMaintenance(db *database.Database) int {
+	code := 0
 	// Run future posts hiding migration first if requested
 	if updateNewsgroupsHideFuture {
 		log.Printf("[WEB]: Starting future posts hiding migration...")
 		if err := hideFuturePosts(db); err != nil {
 			log.Printf("[WEB]: Warning: Future posts hiding migration failed: %v", err)
-			return 1
+			code = 1
+		} else {
+			log.Printf("[WEB]: Future posts hiding migration completed successfully")
 		}
-		log.Printf("[WEB]: Future posts hiding migration completed successfully")
 		if updateNGAConcurrent == 0 {
-			return 0
+			return code
 		}
 	}
 
@@ -753,7 +790,7 @@ func runMaintenance(db *database.Database) int {
 			return 1
 		}
 		log.Printf("[WEB]: Newsgroup activity migration completed successfully")
-		return 0
+		return code
 	}
 
 	// Write active file if requested
@@ -882,7 +919,8 @@ func resolveUseShortHashLen(db *database.Database, cliValue int) (int, error) {
 }
 
 // startHierarchyUpdater runs a background job every 10 minutes to update
-// hierarchy last_updated fields based on their child newsgroups, until stop is closed.
+// hierarchy last_updated fields based on their child newsgroups and to reload the
+// hierarchy cache (refreshHierarchies), until stop is closed.
 func startHierarchyUpdater(db *database.Database, stop <-chan struct{}) {
 	// Run immediately on startup
 	if err := db.UpdateHierarchiesLastUpdated(); err != nil {
@@ -908,18 +946,23 @@ func startHierarchyUpdater(db *database.Database, stop <-chan struct{}) {
 			return
 		case <-ticker.C:
 		}
-		if err := db.UpdateHierarchiesLastUpdated(); err != nil {
-			log.Printf("[WEB]: Hierarchy update failed: %v", err)
-		} else {
-			// Update the hierarchy cache with new last_updated values
-			if db.HierarchyCache != nil {
-				if err := db.HierarchyCache.UpdateHierarchyLastUpdated(db); err != nil {
-					log.Printf("[WEB]: Hierarchy cache update failed: %v", err)
-				} else {
-					log.Printf("[WEB]: Hierarchy cache updated successfully")
-				}
-			}
-		}
+		refreshHierarchies(db)
+	}
+}
+
+// refreshHierarchies updates the last_updated fields in the database and reloads the hierarchy
+// cache from it: the fetcher, the nntp-server and the importers write new groups and article
+// counts to the same database, and nothing else tells this process. The old entries are served
+// until the new ones are complete.
+func refreshHierarchies(db *database.Database) {
+	if err := db.UpdateHierarchiesLastUpdated(); err != nil {
+		log.Printf("[WEB]: Hierarchy update failed: %v", err)
+	}
+	if db.HierarchyCache != nil {
+		db.HierarchyCache.WarmCache(db)
+		// WarmCache works in the background and logs its errors. Wait for it here: the shutdown
+		// waits for this loop before it closes the database.
+		_ = db.HierarchyCache.WaitForWarmup(10 * time.Minute)
 	}
 }
 

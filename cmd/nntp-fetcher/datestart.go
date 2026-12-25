@@ -168,7 +168,9 @@ func downloadFromDate(proc *processor.Processor, progressDB *database.ProgressDB
 	}
 	if err != nil && err != processor.ErrUpToDate {
 		after, perr := progressDB.GetLastArticle(providerName, gi.Name)
-		if perr == nil && after <= temp && current > temp {
+		// without an earlier progress (0) the start stays: articles of the range may be stored
+		// already, and the next run would then start at their date, past the ones that failed
+		if perr == nil && after <= temp && current > temp && current != 0 {
 			if rerr := progressDB.UpdateProgress(providerName, gi.Name, current); rerr != nil {
 				log.Printf("[FETCHER]: '%s': failed to restore the progress %d: %v", gi.Name, current, rerr)
 			} else {

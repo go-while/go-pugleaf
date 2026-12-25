@@ -28,6 +28,9 @@
 </div>
 
 <section class="pl-panel" aria-label="From search results">
+    {{- if .MoreGroups}}
+    <p class="pl-muted small px-3 pt-2 mb-0">This address may appear in more groups than one search reads; only the first ones (by name) were searched.</p>
+    {{- end}}
     {{- if not .Allowed}}
     <div class="pl-empty">
         <i class="bi bi-lock d-block fs-3 mb-2" aria-hidden="true"></i>
@@ -39,9 +42,6 @@
         Enter a mail address to list the posts sent with it, newest first.
     </div>
     {{- else if .Results}}
-    {{- if .MoreGroups}}
-    <p class="pl-muted small px-3 pt-2 mb-0">This address may appear in more groups than one search reads; only the first ones (by name) were searched.</p>
-    {{- end}}
     <div class="pl-table-wrap">
         <table class="pl-table">
             <thead>
@@ -56,7 +56,7 @@
                 <tr>
                     <td class="text-nowrap">{{if not .Date.IsZero}}{{.Date.Format "2006-01-02 15:04"}}{{end}}</td>
                     <td><a href="/groups/{{.Group}}/threads">{{.Group}}</a></td>
-                    <td><a href="/groups/{{.Group}}/message/{{.MessageID}}">{{if .Subject}}{{.Subject}}{{else}}(no subject){{end}}</a></td>
+                    <td><a href="/groups/{{.Group}}/message/{{$.MessagePath .MessageID}}">{{if .Subject}}{{.Subject}}{{else}}(no subject){{end}}</a></td>
                 </tr>
                 {{- end}}
             </tbody>

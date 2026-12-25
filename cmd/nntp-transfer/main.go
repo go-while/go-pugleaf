@@ -204,7 +204,7 @@ func main() {
 
 		// Date filtering options
 		startDate = flag.String("date-beg", "", "Start date for article transfer (format: 2006-01-02 [YYYY-MM-DD] or 2006-01-02T15:04:05)")
-		endDate   = flag.String("date-end", "", "End date for article transfer (format: 2006-01-02 [YYYY-MM-DD] or 2006-01-02T15:04:05)")
+		endDate   = flag.String("date-end", "", "End date for article transfer (format: 2006-01-02 [YYYY-MM-DD], the whole day, or 2006-01-02T15:04:05)")
 
 		// header filtering
 		ignoreGoogleHeaders = flag.Bool("ignore-google-headers", true, "Ignores specific header: 'X-Google-*'")
@@ -300,6 +300,7 @@ func main() {
 		if err != nil {
 			log.Fatalf("Invalid end-date format: %v. Use format: 2006-01-02 or 2006-01-02T15:04:05", err)
 		}
+		parsed = endOfDay(parsed, *endDate)
 		endTime = &parsed
 		log.Printf("Filtering articles to: %s", endTime.Format("2006-01-02 15:04:05"))
 	}
@@ -629,6 +630,8 @@ func main() {
 	select {
 	case <-sigChan:
 		log.Printf("Received shutdown signal, initiating graceful shutdown...")
+		// the transfer is not finished: exit 1, so a calling script does not go on to its next range
+		runErr = errors.New("stopped by a signal before the transfer finished")
 		common.ForceShutdown()
 	case err := <-transferDoneChan:
 		runErr = err
@@ -697,6 +700,19 @@ func parseDateTime(dateStr string) (time.Time, error) {
 	}
 
 	return time.Time{}, fmt.Errorf("unsupported date format: %s", dateStr)
+}
+
+// endOfDay returns the end of the day for a -date-end given without a time ("2024-12-31"
+// covers all of December 31; the end is inclusive); a value with a time is returned as it is.
+// The queries compare dates as text up to the next second, which must not be in year 10000.
+func endOfDay(parsed time.Time, dateStr string) time.Time {
+	if _, err := time.Parse("2006-01-02", dateStr); err == nil {
+		parsed = parsed.Add(24*time.Hour - time.Second)
+	}
+	if last := time.Date(9999, 12, 31, 23, 59, 58, 0, time.UTC); parsed.After(last) {
+		return last
+	}
+	return parsed
 }
 
 // ProxyConfig holds proxy configuration parsed from command line flags
@@ -1547,6 +1563,10 @@ func transferNewsgroup(db *database.Database, ng *models.Newsgroup, batchCheck i
 			log.Printf("END Newsgroup: '%s' | REJECTED '%s'", ng.Name, msgId)
 		}
 		delete(rejectedArticles, ng.Name) // free memory
+		if n := controlSkipped[ng.Name]; n > 0 {
+			log.Printf("END Newsgroup: '%s' | %d stored control message(s) not sent", ng.Name, n)
+			delete(controlSkipped, ng.Name)
+		}
 		nntp.ResultsMutex.Unlock()
 
 		// Insert result into progress database. Not after a shutdown: jobs may have been answered
@@ -1606,10 +1626,10 @@ func transferNewsgroup(db *database.Database, ng *models.Newsgroup, batchCheck i
 
 		if dryRun && debugCapture {
 			log.Printf("Newsgroup: '%s' | DRY RUN with debug capture: Capturing %d articles (processed %d) BROKEN TODO NEED FIX!", ng.Name, len(messageIDs), processed)
-			//debugMutex.Lock()
+			debugMutex.Lock()
 			// TODO: broken debug catpure code fetch articles here
 			debugArticles[ng.Name] = append(debugArticles[ng.Name], messageIDs...)
-			//debugMutex.Unlock()
+			debugMutex.Unlock()
 			return nil
 		}
 
@@ -1714,6 +1734,10 @@ func transferNewsgroup(db *database.Database, ng *models.Newsgroup, batchCheck i
 
 var results []string
 var rejectedArticles = make(map[string][]string)
+
+// controlSkipped counts per newsgroup the stored control messages that were not sent
+// (dropOverviewOnly); protected by nntp.ResultsMutex.
+var controlSkipped = make(map[string]uint64)
 var LowerLevel float64 = 90.0
 var UpperLevel float64 = 95.0
 
@@ -2003,15 +2027,30 @@ func sendArticlesBatchViaTakeThis(conn *nntp.BackendConn, articles []*models.Art
 
 // dropOverviewOnly removes the overview-only rows (no body stored yet) from articles: they are
 // not sent, and each is booked as retry, so the progress DB keeps the group open for the next run.
+// Stored control messages (cancel, rmgroup, ...: nntp-fetcher -accept-control keeps them) are
+// removed too, because the peer would carry them out. They are booked as skipped and counted
+// in controlSkipped; the group still counts as done.
 func dropOverviewOnly(articles []*models.Article, job *nntp.CHTTJob) []*models.Article {
 	kept := articles[:0]
-	var missing uint64
+	var missing, control uint64
 	for _, a := range articles {
 		if a != nil && a.BodyMissing {
 			missing++
 			continue
 		}
+		if a != nil && len(common.HeaderValues(strings.Split(a.HeadersJSON, "\n"), "Control")) > 0 {
+			control++
+			continue
+		}
 		kept = append(kept, a)
+	}
+	if control > 0 {
+		nntp.ResultsMutex.Lock()
+		controlSkipped[*job.Newsgroup] += control
+		nntp.ResultsMutex.Unlock()
+		if job.NGTProgress != nil {
+			job.NGTProgress.Increment(nntp.IncrFLAG_SKIPPED, control)
+		}
 	}
 	if missing > 0 {
 		log.Printf("Newsgroup: '%s' | job #%d: %d overview-only article(s) without a body not sent, retry later", *job.Newsgroup, job.JobID, missing)
@@ -2549,8 +2588,6 @@ func CHTTWorker(db *database.Database, workerID int, conn *nntp.BackendConn, rs 
 							TTworkerRequestChan <- struct{}{}
 							requestedRelease = true
 						}
-					default:
-						// continues waiting loop
 					}
 				}
 				currentJob.ReleaseOffset()
@@ -2611,6 +2648,13 @@ func CHTTWorker(db *database.Database, workerID int, conn *nntp.BackendConn, rs 
 				} else {
 					//log.Printf("Newsgroup: '%s' | CheckWorker (%d): job #%d skipping CHECK for %d message IDs (TAKETHIS mode)", *currentJob.Newsgroup, workerID, currentJob.JobID, len(currentJob.MessageIDs))
 					currentJob.WantedIDs = currentJob.MessageIDs
+					// no CHECK reply will take this job out of the maps: it leaves them here
+					rs.Mux.Lock()
+					for _, msgId := range currentJob.MessageIDs {
+						delete(rs.jobMap, msgId)
+					}
+					delete(rs.jobsQueued, currentJob)
+					rs.Mux.Unlock()
 					// Use blocking send with select for graceful shutdown support
 					select {
 					case WorkersTTChannel <- currentJob: // local takethis chan sharing the same connection
@@ -2800,6 +2844,11 @@ func CHTTWorker(db *database.Database, workerID int, conn *nntp.BackendConn, rs 
 
 				default:
 					log.Printf("Newsgroup: '%s' | Unknown CHECK response: line='%s' code=%d expected msgID %s", *job.Newsgroup, respData.Line, respData.Code, *rr.MsgID)
+					job.NGTProgress.Increment(nntp.IncrFLAG_TX_ERRORS, 1)
+					// the article was not offered: the job and its newsgroup fail (exit 1)
+					if !job.Responded() {
+						job.Response(true, fmt.Errorf("CHECK '%s': the peer answered %d", *rr.MsgID, respData.Code))
+					}
 				}
 				// check if all jobs are done
 				//log.Printf("Newsgroup: '%s' | CheckWorker (%d): DEBUG3 Processing CHECK response for msgID: %s (cmdID=%d MID=%d/%d) code=%d", *job.Newsgroup, workerID, *rr.MsgID, rr.CmdID, rr.N, rr.Reqs, code)

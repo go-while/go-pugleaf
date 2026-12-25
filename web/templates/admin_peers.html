@@ -107,6 +107,7 @@
           <tr{{if not .Enabled}} class="adm-row-off"{{end}}>
             <td>
               <form method="POST" action="/admin/peers/toggle" style="display: inline;">
+                <input type="hidden" name="active" value="{{if .Enabled}}false{{else}}true{{end}}">
                 <input type="hidden" name="id" value="{{.ID}}">
                 {{if .Enabled}}
                 <button type="submit" class="pl-btn pl-btn-sm" title="{{.Name}}: enabled, click to disable"><i class="bi bi-toggle-on" aria-hidden="true"></i><span class="visually-hidden">{{.Name}}: enabled, click to disable</span></button>

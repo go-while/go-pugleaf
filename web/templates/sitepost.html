@@ -182,6 +182,12 @@ document.addEventListener('DOMContentLoaded', function() {
 
     // Initial count
     updateCharCount();
+
+    // A double click must send the post once: the answer to a second one says "Posting failed".
+    // pageshow: a browser that goes back to this page may keep the button disabled.
+    const submitButton = document.querySelector('form[action="/SitePostSubmit"] button[type="submit"]');
+    submitButton.form.addEventListener('submit', () => { submitButton.disabled = true; });
+    window.addEventListener('pageshow', () => { submitButton.disabled = false; });
 });
 </script>
 {{end}}

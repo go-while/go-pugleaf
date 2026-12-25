@@ -183,7 +183,7 @@ article or thread exists, or is hidden, is decided at the target, so a redirect 
 
 | Old URL | Redirects to |
 |---|---|
-| `/groups/{g}/threads[?page=N]` | `/groups/{g}?view=threads[&page=N]` (only the page is kept) |
+| `/groups/{g}/threads[?page=N]` | `/groups/{g}[?page=N]` (only the page is kept; the group opens in its default view) |
 | `/groups/{g}/tree/{root}` | `/groups/{g}/threads/{root}` |
 | `/{section}/{g}/` | `/groups/{g}` |
 | `/{section}/{g}/articles/{n}` | `/groups/{g}/articles/{n}` |

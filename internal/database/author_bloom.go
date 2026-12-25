@@ -36,6 +36,11 @@ const DefaultAuthorBloomBitsPerKey = 20
 // is not in the file yet) is sized for at least.
 const authorBloomNewGroupKeys = 1024
 
+// authorBloomMinKeys is the number of keys SetGroup sizes a filter for at least. A filter never
+// grows, and one made for a handful of authors says "maybe" to every address after a few dozen
+// new ones. At 20 bits per key the minimum is 160 bytes, about 23 MB for 145,000 groups.
+const authorBloomMinKeys = 64
+
 // authorBloomMagic starts the file; the last byte is the format version.
 const authorBloomMagic = "PLAUTHB1"
 
@@ -129,9 +134,9 @@ func (b *AuthorBloom) setNoAuthorKey(group string) {
 }
 
 // SetGroup replaces the filter of group with one built from keys (the distinct author keys of
-// every article numbered up to hw).
+// every article numbered up to hw), sized for at least authorBloomMinKeys keys.
 func (b *AuthorBloom) SetGroup(group string, hw int64, keys []string, bitsPerKey int) {
-	f := newAuthorFilter(len(keys), bitsPerKey)
+	f := newAuthorFilter(max(len(keys), authorBloomMinKeys), bitsPerKey)
 	f.hw = hw
 	for _, key := range keys {
 		f.add(authorHash(key))
@@ -157,6 +162,18 @@ func (b *AuthorBloom) AddKeys(group string, keys []string, hw int64) {
 	}
 	if hw > f.hw {
 		f.hw = hw
+	}
+	b.dirty.Store(true)
+}
+
+// Remove drops the filters of deleted groups: a group created later with the same name starts at
+// article 1 again, below the old high-water mark.
+func (b *AuthorBloom) Remove(groups ...string) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	for _, group := range groups {
+		delete(b.groups, group)
+		delete(b.noKey, group)
 	}
 	b.dirty.Store(true)
 }

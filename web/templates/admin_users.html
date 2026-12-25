@@ -125,7 +125,7 @@
                                     </div>
                                     <div>
                                         <label class="form-label" for="u{{.ID}}-password">New Password</label>
-                                        <input type="password" class="form-control form-control-sm" id="u{{.ID}}-password" name="password" minlength="6">
+                                        <input type="password" class="form-control form-control-sm" id="u{{.ID}}-password" name="password" minlength="12" maxlength="72" autocomplete="new-password">
                                         <div class="form-text">Leave blank to keep the current password.</div>
                                     </div>
                                     <div>
@@ -164,7 +164,7 @@
                                     </div>
                                     <div>
                                         <label class="form-label" for="u{{.ID}}-nntppass">New NNTP Password</label>
-                                        <input type="password" class="form-control form-control-sm" id="u{{.ID}}-nntppass" name="nntp_password" maxlength="16">
+                                        <input type="password" class="form-control form-control-sm" id="u{{.ID}}-nntppass" name="nntp_password" minlength="10" maxlength="72" autocomplete="new-password">
                                         <div class="form-text">Leave blank to keep the current password.</div>
                                     </div>
                                     <div>
@@ -245,8 +245,8 @@
                   </div>
                   <div>
                       <label for="password" class="form-label">Password</label>
-                      <input autocomplete="new-password" type="password" class="form-control form-control-sm" id="password" name="password" required minlength="6">
-                      <div class="form-text">At least 6 characters.</div>
+                      <input autocomplete="new-password" type="password" class="form-control form-control-sm" id="password" name="password" required minlength="12" maxlength="72">
+                      <div class="form-text">At least 12 characters.</div>
                   </div>
                   <div class="form-check adm-check-cell">
                       <input class="form-check-input" type="checkbox" id="verified" name="verified" value="1">

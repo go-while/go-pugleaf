@@ -323,11 +323,8 @@ func TestMboxCmdDropEmptyGroupsChunkFailure(t *testing.T) {
 		deMakeGroupActive(t, db, c2b, true, false)
 		// the crash between row delete and file removal: rows gone, files left
 		for _, g := range []string{orphan, orphanFull} {
-			if err := db.UpdateNewsgroupActive(g, false); err != nil {
-				t.Fatalf("deactivate %s: %v", g, err)
-			}
-			if ok, err := db.DeleteNewsgroup(g); err != nil || !ok {
-				t.Fatalf("DeleteNewsgroup %s: %t, %v", g, ok, err)
+			if _, err := db.GetMainDB().Exec(`DELETE FROM newsgroups WHERE name = ?`, g); err != nil {
+				t.Fatalf("delete the row of %s: %v", g, err)
 			}
 		}
 		if _, err := db.GetMainDB().Exec(`CREATE TRIGGER drop_test_block BEFORE DELETE ON newsgroups

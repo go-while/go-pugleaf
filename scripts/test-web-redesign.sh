@@ -469,8 +469,8 @@ redir() { # id desc url want_location [curl args]
   loc=$(hdr Location)
   [ "$st" = 301 ] && [ "$loc" = "$want" ] && pass "$id" legacy "$desc" || fail "$id" legacy "$desc" "status=$st location=$loc want=$want"
 }
-redir L01 "/groups/{g}/threads -> ?view=threads" "$G/threads" "$G?view=threads"
-redir L02 "/groups/{g}/threads?page=3 keeps the page" "$G/threads?page=3" "$G?view=threads&page=3"
+redir L01 "/groups/{g}/threads -> /groups/{g}" "$G/threads" "$G"
+redir L02 "/groups/{g}/threads?page=3 keeps the page" "$G/threads?page=3" "$G?page=3"
 redir L03 "/groups/{g}/tree/{root} -> /threads/{root}" "$G/tree/$A1" "$G/threads/$A1"
 redir L04 "HEAD /groups/{g}/tree/{root} -> /threads/{root}" "$G/tree/$A1" "$G/threads/$A1" -I
 redir L05 "/{section}/{g}/ -> /groups/{g}" "/$SEC/$GT/" "$G"

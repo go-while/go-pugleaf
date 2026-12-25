@@ -54,7 +54,7 @@ type TrimStats struct {
 	GroupRefs      int64
 	Removed        int64
 	GroupsMissing  int64 // refs to a group ID not in the main DB
-	GroupsSkipped  int64 // groups in the main DB without a readable group DB file: their refs are kept
+	GroupsSkipped  int64 // groups in the main DB whose group DB is missing, unreadable or empty against the main DB's count: their refs are kept
 	ArticleMissing int64 // refs where the group DB does not have the article
 	RejectsSkipped int64 // remembered rejects ("r<unixday>"): no location, left to the reject prune
 	Errors         int64
@@ -719,7 +719,7 @@ func parseTrimToken(token string) (groupID, articleNum int64, err error) {
 type trimGroupInfo struct {
 	name   string
 	usable bool // group exists in the main DB and has a group DB file
-	skip   bool // group exists in the main DB but its group DB file is missing or unreadable: keep its refs
+	skip   bool // group exists in the main DB but its group DB is missing, unreadable or unexpectedly empty: keep its refs
 }
 
 // runTrim sweeps every history row and removes group IDs whose article is gone from the group DB
@@ -737,7 +737,7 @@ func runTrim(ctx context.Context, db *database.Database, h historyIndex, dataDir
 			}
 		}
 		if ts.GroupsSkipped > 0 {
-			log.Printf("[TRIM] skipped %d group(s) without a readable group DB file: their history refs are kept", ts.GroupsSkipped)
+			log.Printf("[TRIM] skipped %d group(s) whose group DB is missing, unreadable or unexpectedly empty: their history refs are kept", ts.GroupsSkipped)
 		}
 	}()
 
@@ -921,7 +921,9 @@ func checkValidatePaths(dataDir, historyDir string) error {
 
 // resolveTrimGroup resolves (and caches) a group ID. A group that is not in the main DB is not
 // usable: none of its articles exist. A group in the main DB whose group DB file is missing or
-// unreadable is skipped (its refs are kept). Other lookup errors are returned (no removal).
+// unreadable, or holds no article although the main DB counts some (a service creates an empty
+// file while the dataset is not mounted), is skipped (its refs are kept). Other lookup errors are
+// returned (no removal).
 func resolveTrimGroup(db *database.Database, dataDir string, groupID int64, cache map[int64]*trimGroupInfo) (*trimGroupInfo, error) {
 	return resolveGroupFor(db, dataDir, groupID, cache, false)
 }
@@ -946,12 +948,16 @@ func resolveGroupFor(db *database.Database, dataDir string, groupID int64, cache
 		info.name = ng.Name
 		database.NewsgroupDBsIDcache.SetNewsgroupNameByID(groupID, ng.Name)
 		path := groupDBFilePath(dataDir, ng.Name)
-		if err := checkGroupDBFile(path); err != nil {
+		err := checkGroupDBFile(path)
+		if err == nil && ng.MessageCount > 0 && groupDBWithoutArticles(path) {
+			err = fmt.Errorf("no article in it, but the main DB counts %d: is the group DB dataset mounted?", ng.MessageCount)
+		}
+		if err != nil {
 			prefix := "[TRIM]"
 			if validate {
 				prefix = "[VALIDATE]"
 			}
-			log.Printf("%s group '%s' (id=%d) has no readable group DB file (%v): keeping its history refs", prefix, ng.Name, groupID, err)
+			log.Printf("%s group '%s' (id=%d) has no usable group DB file (%v): keeping its history refs", prefix, ng.Name, groupID, err)
 			info.skip = true
 		} else {
 			info.usable = true
@@ -976,6 +982,19 @@ func checkGroupDBFile(path string) error {
 		return err
 	}
 	return f.Close()
+}
+
+// groupDBWithoutArticles: the group DB file at path has no article or no articles table. Any other
+// error gives false: the scan of the group reports it.
+func groupDBWithoutArticles(path string) bool {
+	db, err := v3OpenGroupDB(path)
+	if err != nil {
+		return false
+	}
+	defer db.Close()
+	var one int
+	err = database.RetryableQueryRowScan(db, "SELECT 1 FROM articles LIMIT 1", nil, &one)
+	return errors.Is(err, sql.ErrNoRows) || (err != nil && strings.Contains(err.Error(), "no such table"))
 }
 
 // articleExistsInGroup is like GroupDB.LookupMsgIdInArticlesDB (the old ExistsMsgIdInArticlesDB is gone), but returns query errors
@@ -1049,7 +1068,7 @@ func (ts *TrimStats) PrintFinal(interrupted bool) {
 	fmt.Printf("History Rows Scanned: %d\n", ts.RowsScanned)
 	fmt.Printf("Group References:     %d\n", ts.GroupRefs)
 	fmt.Printf("Removed References:   %d (group gone: %d, article gone: %d)\n", ts.Removed, ts.GroupsMissing, ts.ArticleMissing)
-	fmt.Printf("Groups Skipped:       %d (no readable group DB file, refs kept)\n", ts.GroupsSkipped)
+	fmt.Printf("Groups Skipped:       %d (group DB missing, unreadable or unexpectedly empty, refs kept)\n", ts.GroupsSkipped)
 	fmt.Printf("Rejects Skipped:      %d\n", ts.RejectsSkipped)
 	fmt.Printf("Errors:               %d\n", ts.Errors)
 	fmt.Printf("Scan Time:            %v (without final flush)\n", ts.EndTime.Sub(ts.StartTime).Truncate(time.Millisecond))

@@ -44,6 +44,9 @@ func (s *WebServer) hierarchiesPage(c *Context) {
 	}
 
 	pagination := models.NewPaginationInfo(page, LIMIT_hierarchiesPage, totalCount)
+	if sortBy != "activity" {
+		pagination.Sort = sortBy
+	}
 
 	data := HierarchiesPageData{
 		TemplateData: s.getBaseTemplateData(c, "Hierarchies"),
@@ -86,6 +89,9 @@ func (s *WebServer) hierarchyGroupsPage(c *Context) {
 	}
 
 	pagination := models.NewPaginationInfo(page, LIMIT_hierarchyGroupsPage, totalCount)
+	if sortBy != "activity" {
+		pagination.Sort = sortBy
+	}
 
 	data := HierarchyGroupsPageData{
 		TemplateData:  s.getBaseTemplateData(c, "Hierarchy: "+hierarchyName),

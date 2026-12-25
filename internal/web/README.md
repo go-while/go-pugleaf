@@ -128,7 +128,7 @@ batched `IN` queries).
 
 | Old URL | Redirects to |
 |---|---|
-| `/groups/{g}/threads[?page=N]` | `/groups/{g}?view=threads[&page=N]` |
+| `/groups/{g}/threads[?page=N]` | `/groups/{g}[?page=N]` (the default view of the group) |
 | `/groups/{g}/tree/{root}` | `/groups/{g}/threads/{root}` |
 | `/{section}/{g}/` | `/groups/{g}` (no query carried over) |
 | `/{section}/{g}/articles/{n}` | `/groups/{g}/articles/{n}` |

@@ -143,6 +143,7 @@
                         </a>
                         {{if .IsActive}}
                         <form method="POST" action="/admin/nntpusers/toggle?tab=nntpusers" style="display: inline;">
+                            <input type="hidden" name="active" value="false">
                             <input type="hidden" name="id" value="{{.ID}}">
                             <button type="submit" class="pl-btn pl-btn-sm">
                                 <i class="bi bi-pause-circle" aria-hidden="true"></i>Deactivate

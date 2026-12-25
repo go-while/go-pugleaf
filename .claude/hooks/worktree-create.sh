@@ -41,8 +41,8 @@ mkdir -p "$root/$repo"
 if [ -d "$dir" ]; then
 	echo "worktree-create: reusing existing $dir" >&2
 elif git -C "$top" show-ref --verify --quiet "refs/heads/$branch"; then
+	# No claude-base here: the branch may hold older work, so worktree-remove.sh must keep it.
 	git -C "$top" worktree add "$dir" "$branch" >&2
-	git -C "$dir" rev-parse HEAD >"$(git -C "$dir" rev-parse --absolute-git-dir)/claude-base"
 else
 	git -C "$top" worktree add -b "$branch" "$dir" "$base" >&2
 	echo "$base" >"$(git -C "$dir" rev-parse --absolute-git-dir)/claude-base"

@@ -262,7 +262,7 @@ func LoadNewsgroupsFromFiles(ctx context.Context, db *database.Database, activeF
 				errors = append(errors, fmt.Sprintf("descriptions file: %v", err))
 			}
 		} else {
-			log.Printf("PreLoader: Descriptions file not found at %s, skipping", descFile)
+			return fmt.Errorf("preloader: descriptions file: %w", err)
 		}
 	}
 
@@ -286,8 +286,22 @@ func RepairNewsgroupWatermarks(ctx context.Context, db *database.Database) error
 
 	repairedCount := 0
 	errorCount := 0
+	noFile := 0
 
 	for _, newsgroup := range newsgroups {
+		// A group that never got an article has no database file, and GetGroupDB would create
+		// one: its marks are written without opening anything.
+		if _, err := os.Stat(database.GroupDBFile(db.GetDataDir(), newsgroup.Name)); os.IsNotExist(err) {
+			newsgroup.LastArticle, newsgroup.MessageCount, newsgroup.HighWater, newsgroup.LowWater = 0, 0, 0, 1
+			if err := db.UpdateNewsgroup(newsgroup); err != nil {
+				log.Printf("PreLoader: Failed to update watermarks for %s: %v", newsgroup.Name, err)
+				errorCount++
+			} else {
+				noFile++
+			}
+			continue
+		}
+
 		// Get group database to check actual articles
 		groupDB, err := db.GetGroupDB(newsgroup.Name)
 		if err != nil {
@@ -365,7 +379,7 @@ func RepairNewsgroupWatermarks(ctx context.Context, db *database.Database) error
 		}
 	}
 
-	log.Printf("PreLoader: Finished repairing watermarks - Repaired: %d, Errors: %d", repairedCount, errorCount)
+	log.Printf("PreLoader: Finished repairing watermarks - Repaired: %d, Errors: %d, without a database file (marks set to empty, not opened): %d", repairedCount, errorCount, noFile)
 
 	if errorCount > 0 {
 		return fmt.Errorf("repair completed with %d errors", errorCount)

@@ -160,11 +160,11 @@ func toolsTestDeleteArticlesTrimHistory(t *testing.T, v3 bool) {
 	toolsTestWaitPending(t, h)
 
 	// without trim: history is kept
-	if _, err := deleteArticles(g, []int64{4}, 0); err != nil {
+	if _, err := deleteArticles(g, []int64{4}, 0, new(replySpan)); err != nil {
 		t.Fatalf("deleteArticles (keep): %v", err)
 	}
 	// Trim on a later pass. A pass before the deadline must leave the IDs alone.
-	if _, err := deleteArticles(g, []int64{1, 2}, groupID); err != nil {
+	if _, err := deleteArticles(g, []int64{1, 2}, groupID, new(replySpan)); err != nil {
 		t.Fatalf("deleteArticles (trim): %v", err)
 	}
 	var trimAt int64
@@ -233,7 +233,7 @@ func TestToolsTestDeleteArticlesNoOverviewWarning(t *testing.T) {
 	prev := log.Writer()
 	log.SetOutput(&buf)
 	t.Cleanup(func() { log.SetOutput(prev) })
-	_, err := deleteArticles(g, []int64{1, 2, 3}, 0)
+	_, err := deleteArticles(g, []int64{1, 2, 3}, 0, new(replySpan))
 	log.SetOutput(prev)
 	if err != nil {
 		t.Fatalf("deleteArticles: %v", err)
@@ -267,7 +267,7 @@ func TestToolsTestDeleteArticlesKeepsSurvivingReplyRows(t *testing.T) {
 		(4, NULL, 4), (4, 4, 5), (4, 5, 2)`); err != nil {
 		t.Fatalf("insert threads: %v", err)
 	}
-	if _, err := deleteArticles(g, []int64{5}, 0); err != nil {
+	if _, err := deleteArticles(g, []int64{5}, 0, new(replySpan)); err != nil {
 		t.Fatalf("deleteArticles: %v", err)
 	}
 	var left int
@@ -306,7 +306,7 @@ func toolsTestDeleteAndCount(t *testing.T, db *database.Database, name string, n
 		t.Fatalf("GetGroupDB %s: %v", name, err)
 	}
 	defer g.Return()
-	if deleted, err := expireBatch(db, g, name, nums, 0); deleted != wantDeleted || err != nil {
+	if deleted, err := expireBatch(db, g, name, nums, 0, new(replySpan)); deleted != wantDeleted || err != nil {
 		t.Fatalf("expireBatch: deleted=%d err=%v, want %d", deleted, err, wantDeleted)
 	}
 	ng, err := db.MainDBGetNewsgroup(name)

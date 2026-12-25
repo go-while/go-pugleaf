@@ -26,8 +26,9 @@ var (
 	ampmRe           = regexp.MustCompile(`(?i)\d\s*([ap])\.?m\b`)
 	numOffsetRe      = regexp.MustCompile(`(?:^|\s)([+-])(\d{2}):?(\d{2})\b`)
 	// a zone name followed by a numeric offset ("GMT+1", "BST-1", "23:23:00BST-1"): the
-	// offset wins, as in INN's lax parser; group 1 is the character before the name
-	zoneOffsetRe = regexp.MustCompile(`(?i)(^|[^A-Za-z])(?:` + zoneAbbrAlternation() + `)\s*([+-])\s*(\d{1,2})(?::?(\d{2}))?\b`)
+	// offset wins, as in INN's lax parser; group 1 is the character before the name. More
+	// zone names before that one ("GMT BST+1") are dropped with it.
+	zoneOffsetRe = regexp.MustCompile(`(?i)(^|[^A-Za-z])(?:(?:` + zoneAbbrAlternation() + `) )*(?:` + zoneAbbrAlternation() + `)\s*([+-])\s*(\d{1,2})(?::?(\d{2}))?\b`)
 	// several numeric offsets in a row ("CET-1 +01:00" -> "-0100 +01:00"), each "+hhmm",
 	// "+hh:mm" or "+hmm": the last valid one wins, as in INN's lax parser
 	offsetRunRe = regexp.MustCompile(`(^|\s)(?:[+-](?:\d{2}:?\d{2}|\d{3})\s+)+[+-](?:\d{2}:?\d{2}|\d{3})\b`)
@@ -669,13 +670,17 @@ var zoneOffsets = map[string]string{
 	"AEST": "+1000", "AEDT": "+1100", "NZST": "+1200", "NZDT": "+1300",
 }
 
-// zoneLongNames are the spelled-out zone names some Windows mailers wrote.
-var zoneLongNames = []struct{ name, offset string }{
-	{"Eastern Daylight Time", "-0400"}, {"Eastern Standard Time", "-0500"},
-	{"Central Daylight Time", "-0500"}, {"Central Standard Time", "-0600"},
-	{"Mountain Daylight Time", "-0600"}, {"Mountain Standard Time", "-0700"},
-	{"Pacific Daylight Time", "-0700"}, {"Pacific Standard Time", "-0800"},
+// zoneLongOffsets maps the spelled-out zone names some Windows mailers wrote, in lower case.
+var zoneLongOffsets = map[string]string{
+	"eastern daylight time": "-0400", "eastern standard time": "-0500",
+	"central daylight time": "-0500", "central standard time": "-0600",
+	"mountain daylight time": "-0600", "mountain standard time": "-0700",
+	"pacific daylight time": "-0700", "pacific standard time": "-0800",
 }
+
+// zoneLongRe finds such a name in the value itself. The position found in a lower-case copy is
+// wrong behind a byte that is not UTF-8: strings.ToLower writes three bytes for it.
+var zoneLongRe = regexp.MustCompile(`(?i)(?:eastern|central|mountain|pacific) (?:daylight|standard) time`)
 
 func zoneAbbrAlternation() string {
 	names := make([]string, 0, len(zoneOffsets))
@@ -697,13 +702,14 @@ func normalizeDateString(dateStr string) string {
 		dateStr = m[3] + " " + m[2] + " " + m[1] + dateStr[len(m[0]):]
 	}
 	dateStr = rewriteObsYear(dateStr)
-	for _, z := range zoneLongNames {
-		if i := strings.Index(strings.ToLower(dateStr), strings.ToLower(z.name)); i >= 0 {
-			dateStr = dateStr[:i] + z.offset + dateStr[i+len(z.name):]
-			break
-		}
+	if m := zoneLongRe.FindStringIndex(dateStr); m != nil {
+		dateStr = dateStr[:m[0]] + zoneLongOffsets[strings.ToLower(dateStr[m[0]:m[1]])] + dateStr[m[1]:]
 	}
-	for m := zoneOffsetRe.FindStringSubmatchIndex(dateStr); m != nil; m = zoneOffsetRe.FindStringSubmatchIndex(dateStr) {
+	// One pass over the string: a Date value can hold thousands of zones, and a new search
+	// from the beginning for each of them would take hours.
+	var b strings.Builder
+	last := 0
+	for _, m := range zoneOffsetRe.FindAllStringSubmatchIndex(dateStr, -1) {
 		pre := dateStr[m[2]:m[3]]
 		if pre != "" && pre != " " {
 			pre += " " // "23:23:00BST-1" -> "23:23:00 -0100"
@@ -717,8 +723,10 @@ func normalizeDateString(dateStr string) string {
 		if m[8] >= 0 {
 			mm = dateStr[m[8]:m[9]]
 		}
-		dateStr = dateStr[:m[0]] + pre + sign + h + mm + dateStr[m[1]:]
+		b.WriteString(dateStr[last:m[0]] + pre + sign + h + mm)
+		last = m[1]
 	}
+	dateStr = b.String() + dateStr[last:]
 	dateStr = offsetRunRe.ReplaceAllStringFunc(dateStr, func(run string) string {
 		f := strings.Fields(run)
 		for i := len(f) - 1; i >= 0; i-- {
@@ -790,13 +798,13 @@ var fallbackDateHeaders = []string{"posted", "date-received", "nntp-posting-date
 // them like an unreadable Date and prefers a fallback header (Date-Received is usually sane).
 var minArchiveDate = time.Date(1980, 1, 1, 0, 0, 0, 0, time.UTC)
 
-// archiveDateUsable reports whether t is a parsed date from the Usenet era: not zero, not
+// ArchiveDateUsable reports whether t is a parsed date from the Usenet era: not zero, not
 // before 1980, and not further ahead than the future margin ProcessArticle allows. A
 // far-future Date (a broken clock, or a year a mailer wrote as "2099") is as unusable as a
 // pre-Usenet one: without the upper bound bulk intake would file the article with a date
 // threading.go then refuses as "date in the future" and remembers as a reject, although the
 // article carries a sane Date-Received or Posted.
-func archiveDateUsable(t time.Time) bool {
+func ArchiveDateUsable(t time.Time) bool {
 	return !t.IsZero() && !t.Before(minArchiveDate) && !t.After(time.Now().UTC().Add(MaxFutureDate))
 }
 
@@ -805,7 +813,7 @@ func archiveDateUsable(t time.Time) bool {
 func fallbackDate(headers map[string][]string) (time.Time, string) {
 	for _, name := range fallbackDateHeaders {
 		if v := common.GetHeaderFirst(headers, name); v != "" {
-			if t, ok := ParseNNTPDateStrict(v); ok && archiveDateUsable(t) {
+			if t, ok := ParseNNTPDateStrict(v); ok && ArchiveDateUsable(t) {
 				return t, name
 			}
 		}
@@ -819,7 +827,7 @@ func fallbackDate(headers map[string][]string) (time.Time, string) {
 // is still filed; only an unreadable Date without any fallback yields the zero time.
 func bulkArticleDate(dateString string, headers map[string][]string) (time.Time, string) {
 	t := ParseNNTPDate(dateString)
-	if archiveDateUsable(t) {
+	if ArchiveDateUsable(t) {
 		return t, ""
 	}
 	if ft, name := fallbackDate(headers); !ft.IsZero() {
@@ -985,8 +993,13 @@ func bruteForceDateParseOK(dateStr string) (time.Time, bool) {
 
 		// Third pass: handle ambiguous cases (00-31) - be more selective about skipping
 		if year == 0 && len(allMatches) > 0 {
+			var tried [100]bool // the checks below depend only on the number: run them once for each
 			for _, match := range allMatches {
 				if y, err := strconv.Atoi(match); err == nil {
+					if tried[y] {
+						continue
+					}
+					tried[y] = true
 					// Skip numbers that are definitely day/month if we already have them
 					if (y == day && day > 0) || (y == month && month > 0) {
 						continue
