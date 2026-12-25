@@ -157,7 +157,9 @@ func main() {
 			ftaExit(db, 1)
 		}
 		log.Printf("Fixing thread activity for group: %s", groupName)
-		if err := fixGroupThreadActivity(db, groupName); err != nil {
+		if err := fixGroupThreadActivity(db, groupName); errors.Is(err, errNoGroupDB) {
+			log.Printf("Group %s has no database file: nothing to fix", groupName)
+		} else if err != nil {
 			log.Printf("Failed to fix group %s: %v", groupName, err)
 			ftaExit(db, 1)
 		}
@@ -171,6 +173,7 @@ func main() {
 
 		fixed := 0
 		failed := 0
+		noFile := 0
 		for _, group := range groups {
 			if ftaStopReq.Load() {
 				log.Printf("Stopped by a signal: %d groups fixed, %d errors", fixed, failed)
@@ -180,14 +183,16 @@ func main() {
 				continue
 			}
 			log.Printf("Fixing group: %s", group.Name)
-			if err := fixGroupThreadActivity(db, group.Name); err != nil {
+			if err := fixGroupThreadActivity(db, group.Name); errors.Is(err, errNoGroupDB) {
+				noFile++
+			} else if err != nil {
 				log.Printf("Error fixing group %s: %v", group.Name, err)
 				failed++
 			} else {
 				fixed++
 			}
 		}
-		log.Printf("Completed: %d groups fixed, %d errors", fixed, failed)
+		log.Printf("Completed: %d groups fixed, %d errors, %d skipped without a database file", fixed, failed, noFile)
 		if failed > 0 {
 			ftaExit(db, 1)
 		}
@@ -195,7 +200,14 @@ func main() {
 	ftaExit(db, 0)
 }
 
+// errNoGroupDB: the group has no database file, so it has no threads to fix.
+var errNoGroupDB = errors.New("no group database file")
+
 func fixGroupThreadActivity(db *database.Database, groupName string) error {
+	// GetGroupDB would create the file of a group that never got an article
+	if _, err := os.Stat(database.GroupDBFile(db.GetDataDir(), groupName)); errors.Is(err, os.ErrNotExist) {
+		return errNoGroupDB
+	}
 	groupDB, err := db.GetGroupDB(groupName)
 	if err != nil {
 		return fmt.Errorf("failed to get group DB: %w", err)
