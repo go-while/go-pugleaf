@@ -159,6 +159,9 @@ func (s *WebServer) adminUpdateUser(c *Context) {
 
 	// Get form data
 	email := strings.TrimSpace(c.PostForm("email"))
+	displayName := strings.TrimSpace(c.PostForm("displayName"))
+	password := c.PostForm("password")
+	nntpPassword := strings.TrimSpace(c.PostForm("nntp_password"))
 
 	// Get checkbox values (checkboxes not present = 0, present = 1)
 	verified := 0
@@ -181,12 +184,72 @@ func (s *WebServer) adminUpdateUser(c *Context) {
 		return
 	}
 
-	// Update email
-	err = s.DB.UpdateUserEmail(userID, email)
-	if err != nil {
-		session.SetError("Failed to update user email")
+	// Like deleting it: a disabled account cannot log in to enable itself again
+	if disabled == 1 && userID == session.UserID {
+		session.SetError("Cannot disable your own account")
 		c.Redirect(http.StatusSeeOther, "/admin?tab=users")
 		return
+	}
+
+	if nntpPassword != "" && (len(nntpPassword) < nntpAdminPasswordMin || len(nntpPassword) > nntpAdminPasswordMax) {
+		session.SetError(fmt.Sprintf("NNTP password must be between %d and %d bytes", nntpAdminPasswordMin, nntpAdminPasswordMax))
+		c.Redirect(http.StatusSeeOther, "/admin?tab=users")
+		return
+	}
+
+	user, err := s.DB.GetUserByID(userID)
+	if err != nil {
+		session.SetError("User not found")
+		c.Redirect(http.StatusSeeOther, "/admin?tab=users")
+		return
+	}
+
+	// Only a changed display name is checked: the form sends an old one along with every other
+	// change, and one the check refuses today must not block that change.
+	var newDisplayName *string
+	if displayName != user.DisplayName {
+		if err := validateDisplayName(displayName); err != nil {
+			session.SetError(err.Error())
+			c.Redirect(http.StatusSeeOther, "/admin?tab=users")
+			return
+		}
+		newDisplayName = &displayName
+	}
+
+	// An empty password field keeps the current password
+	var newPasswordHash *string
+	if password != "" {
+		if err := validatePassword(password); err != nil {
+			session.SetError(err.Error())
+			c.Redirect(http.StatusSeeOther, "/admin?tab=users")
+			return
+		}
+		hashedPassword, err := hashPassword(password)
+		if err != nil {
+			session.SetError("Failed to update password")
+			c.Redirect(http.StatusSeeOther, "/admin?tab=users")
+			return
+		}
+		newPasswordHash = &hashedPassword
+	}
+
+	// Update password, email and display name together
+	err = s.DB.UpdateUserProfile(userID, newPasswordHash, &email, newDisplayName)
+	if err != nil {
+		log.Printf("[WEB]: adminUpdateUser: user %d: %v", userID, err)
+		session.SetError("Failed to update user")
+		c.Redirect(http.StatusSeeOther, "/admin?tab=users")
+		return
+	}
+
+	// A new password ends the open session: whoever holds the old session cookie is logged out.
+	if newPasswordHash != nil {
+		if err := s.DB.InvalidateUserSession(userID); err != nil {
+			log.Printf("[WEB]: adminUpdateUser: user %d: end session: %v", userID, err)
+			session.SetError("Password changed, but the user's open session could not be ended")
+			c.Redirect(http.StatusSeeOther, "/admin?tab=users")
+			return
+		}
 	}
 
 	// Update user status fields
@@ -197,9 +260,6 @@ func (s *WebServer) adminUpdateUser(c *Context) {
 		return
 	}
 
-	// Update display name (we need to add this method)
-	// For now, just update email
-
 	// Handle NNTP user updates if NNTP ID is provided
 	nntpIDStr := strings.TrimSpace(c.PostForm("nntp_id"))
 	if nntpIDStr != "" {
@@ -208,7 +268,6 @@ func (s *WebServer) adminUpdateUser(c *Context) {
 			// Update NNTP user permissions
 			nntpMaxConnsStr := strings.TrimSpace(c.PostForm("nntp_maxconns"))
 			nntpPosting := c.PostForm("nntp_posting") == "on"
-			nntpPassword := strings.TrimSpace(c.PostForm("nntp_password"))
 
 			// Update NNTP permissions
 			if nntpMaxConnsStr != "" {

@@ -58,6 +58,12 @@ func (s *WebServer) adminCreateCronJob(c *Context) {
 		return
 	}
 
+	if _, _, err := parseStartTime(startHourMinute); err != nil {
+		session.SetError("Invalid start time: " + err.Error())
+		c.Redirect(http.StatusSeeOther, "/admin?tab=crons")
+		return
+	}
+
 	// Create cron job
 	cronJob := &models.CronJob{
 		Name:            name,
@@ -132,6 +138,12 @@ func (s *WebServer) adminUpdateCronJob(c *Context) {
 	intervalMinutes, err := strconv.Atoi(intervalStr)
 	if err != nil || intervalMinutes < 1 {
 		session.SetError("Invalid interval minutes")
+		c.Redirect(http.StatusSeeOther, "/admin?tab=crons")
+		return
+	}
+
+	if _, _, err := parseStartTime(startHourMinute); err != nil {
+		session.SetError("Invalid start time: " + err.Error())
 		c.Redirect(http.StatusSeeOther, "/admin?tab=crons")
 		return
 	}

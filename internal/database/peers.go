@@ -1,6 +1,7 @@
 package database
 
 import (
+	"database/sql"
 	"errors"
 	"fmt"
 	"log"
@@ -298,13 +299,19 @@ func (db *Database) SetPeerOutPassword(id int64, password string) error {
 	return requireOneRow(res, id)
 }
 
-// DeletePeer removes a peer.
+// DeletePeer removes a peer. Peers that were its standby stand by for nobody afterwards: with a
+// reference to a peer that is gone UpdatePeer would refuse every change of them.
 func (db *Database) DeletePeer(id int64) error {
-	res, err := RetryableExec(db.mainDB, `DELETE FROM peers WHERE id = ?`, id)
-	if err != nil {
-		return err
-	}
-	return requireOneRow(res, id)
+	return RetryableTransactionExec(db.mainDB, func(tx *sql.Tx) error {
+		if _, err := tx.Exec(`UPDATE peers SET standby_for = 0, updated_at = CURRENT_TIMESTAMP WHERE standby_for = ?`, id); err != nil {
+			return err
+		}
+		res, err := tx.Exec(`DELETE FROM peers WHERE id = ?`, id)
+		if err != nil {
+			return err
+		}
+		return requireOneRow(res, id)
+	})
 }
 
 func requireOneRow(res interface{ RowsAffected() (int64, error) }, id int64) error {
