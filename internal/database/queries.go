@@ -189,7 +189,9 @@ func (db *Database) InsertNewsgroup(g *models.Newsgroup) error {
 
 // recountHierarchies sets the hierarchies rows of the given group names to their real
 // active group counts (one statement per distinct top level) and refreshes the cached
-// top-level list. Errors are logged: the groups' own change already succeeded.
+// top-level list. The cached tree below each top level is marked for a rebuild, once per top
+// level however many groups changed: it lists active groups only.
+// Errors are logged: the groups' own change already succeeded.
 func (db *Database) recountHierarchies(names ...string) {
 	done := make(map[string]bool, len(names))
 	for _, name := range names {
@@ -198,6 +200,9 @@ func (db *Database) recountHierarchies(names ...string) {
 			continue
 		}
 		done[top] = true
+		if db.HierarchyCache != nil {
+			db.HierarchyCache.InvalidateHierarchy(top)
+		}
 		if _, err := RetryableExec(db.mainDB, query_HierarchyRecount, top, top); err != nil {
 			log.Printf("[DB] recountHierarchies: hierarchy '%s': %v", top, err)
 			continue
@@ -1790,10 +1795,11 @@ func (db *Database) IsNewsGroupInSections(name string) bool {
 	return result
 }
 
-// GetTopGroupsByMessageCount returns the top N groups ordered by message count
+// GetTopGroupsByMessageCount returns the top N active groups ordered by message count
 const query_GetTopGroupsByMessageCount = `
 		SELECT name, description, message_count, last_article, created_at, updated_at
 		FROM newsgroups
+		WHERE active = 1
 		ORDER BY message_count DESC
 		LIMIT ?`
 
