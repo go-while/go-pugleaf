@@ -11,7 +11,8 @@ package main
 //     the same way; then both sorted lists are merged.
 //
 // Group handling as v2 (resolveTrimGroup, checkTrimPaths): a group whose group DB file is
-// missing or unreadable is skipped (its locations are kept, reported); a group DB scan that fails
+// missing or unreadable, or holds no article although the main DB counts some, is skipped (its
+// locations are kept, reported); a group DB scan that fails
 // midway aborts that group (locations kept, counted as an error); the locations of a group id
 // missing from the main DB are removed. -trim removes a location only when its key is absent from
 // a fully read group DB (History.RemoveLocationByKey through the writer); number-0 and
@@ -82,7 +83,7 @@ type v3TrimStats struct {
 	RejRows       int64 // remembered rejects (no location: left to the reject prune)
 	BadRows       int64 // loc rows whose blob does not decode (kept)
 	GroupsChecked int64 // group DBs read in full
-	GroupsSkipped int64 // in the main DB, group DB file missing or unreadable: locations kept
+	GroupsSkipped int64 // in the main DB, group DB missing, unreadable or unexpectedly empty: locations kept
 	GroupsAborted int64 // group DB scan failed midway: locations kept
 	GroupsMissing int64 // group id not in the main DB: locations removed
 	GroupsNoFile  int64 // validate: group without locations in the index and without a group DB file
@@ -942,7 +943,7 @@ func (s *v3TrimStats) PrintFinal(interrupted bool, err error) {
 	fmt.Printf("Index rows scanned:   %d (%d locations, %d remembered rejects, %d rows that do not decode)\n",
 		s.RowsScanned, s.LocsScanned, s.RejRows, s.BadRows)
 	fmt.Printf("Group DBs read:       %d (%d articles)\n", s.GroupsChecked, s.GroupArticles)
-	fmt.Printf("Groups skipped:       %d (no readable group DB file, locations kept)\n", s.GroupsSkipped)
+	fmt.Printf("Groups skipped:       %d (group DB missing, unreadable or unexpectedly empty, locations kept)\n", s.GroupsSkipped)
 	fmt.Printf("Groups aborted:       %d (group DB scan failed, locations kept)\n", s.GroupsAborted)
 	fmt.Printf("Locations kept:       %d (of skipped or aborted groups)\n", s.KeptLocs)
 	fmt.Printf("Groups gone:          %d (not in the main DB: %d locations)\n", s.GroupsMissing, s.GoneGroupLocs)
