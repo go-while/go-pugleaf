@@ -893,9 +893,16 @@ func runPass(proc *processor.Processor, pool *nntp.Pool, bq *processor.BatchQueu
 						mux.Lock()
 						startDates[*ng] = start
 						mux.Unlock()
+					} else if err := progressDB.UpdateProgress(providerName, *ng, -1); err != nil {
+						// No local articles: the group starts at the provider's first article,
+						// and -1 says so. With 0, a first range that stops after it stored some
+						// articles would make the next run start by date (above) and never
+						// fetch the older ones.
+						log.Printf("[FETCHER]: Failed to mark the first fetch of '%s' on provider '%s': %v", *ng, providerName, err)
+						continue
 					}
 
-				case -1: // User-requested date rescan
+				case -1: // from article 1: the first fetch of a group, or a user-requested date rescan
 					//log.Printf("[FETCHER]: Date rescan '%s'", *ng)
 					// Set date-based download from epoch for complete rescan
 					mux.Lock()
@@ -907,6 +914,17 @@ func runPass(proc *processor.Processor, pool *nntp.Pool, bq *processor.BatchQueu
 					lastArticle = 0
 				default:
 					// pass
+				}
+				if lastArticle > groupInfo.Last {
+					// The provider numbers the group below our position: it renumbered the
+					// group, or this front end is a few articles behind. Nothing is fetched
+					// now, and after a renumbering nothing below the position ever is.
+					restart := fmt.Sprintf("-reset-progress %d", groupInfo.First-1)
+					if groupInfo.First <= 1 {
+						restart = "-download-start-date 1970-01-01" // -reset-progress takes no 0
+					}
+					log.Printf("[FETCHER]: WARNING ng '%s': position %d on provider '%s' is above its last article (range %d-%d), nothing to fetch. If the provider renumbered the group (and this is not a front end a few articles behind), start it again with: ./pugleaf-fetcher -group '%s' -provider '%s' %s",
+						*ng, lastArticle, providerName, groupInfo.First, groupInfo.Last, *ng, providerName, restart)
 				}
 				if groupInfo.First > lastArticle {
 					lastArticle = groupInfo.First - 1
@@ -1202,7 +1220,7 @@ func runPass(proc *processor.Processor, pool *nntp.Pool, bq *processor.BatchQueu
 				log.Printf("[FETCHER]: Failed to get the progress of '%s' from provider '%s': %v", groupInfo.Name, providerName, err)
 				return nil, false
 			}
-			if articleCount == 0 && cursor == 0 {
+			if cursor < 0 || (articleCount == 0 && cursor == 0) { // -1: the group's first fetch is not done
 				// Initial download: use expiry_days to avoid downloading old articles
 				startDate := time.Now().AddDate(0, 0, -nga.ExpiryDays)
 				log.Printf("[FETCHER]: Initial download for group with expiry_days=%d, starting from calculated date: %s", nga.ExpiryDays, startDate.Format("2006-01-02"))
