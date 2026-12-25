@@ -23,7 +23,7 @@ const (
 	DefaultConnectTimeout  = 30 * time.Second
 	DefaultConnectErrSleep = 5 * time.Second
 	DefaultRequeueDelay    = 10 * time.Second
-	DefaultMaxArticleSize  = 256 * 1024 // 256 KiB default max article size (providers and the NNTP server fallback)
+	DefaultMaxArticleSize  = 256 * 1024 // 256 KiB default max article size of the NNTP server (the provider presets have no limit)
 
 	// NNTPServer defaults
 	NNTPServerMaxConns = 500 // Maximum concurrent NNTP connections
@@ -248,6 +248,9 @@ type WebConfig struct {
 	CronEdit   bool   `json:"cron_edit"` // Allow editing cron jobs via web interface
 }
 
+// DefaultProviders are the providers a fresh database is seeded with. MaxArtSize is 0 (no
+// limit) in every entry: the fetcher skips each article over a provider's limit and never
+// comes back to it, so a limit is the admin's own choice.
 var DefaultProviders = []Provider{
 	{
 		Grp:          "localhost",
@@ -260,7 +263,7 @@ var DefaultProviders = []Provider{
 		MaxConns:     100,
 		Enabled:      false,
 		Priority:     97,
-		MaxArtSize:   262144,
+		MaxArtSize:   0,
 		ProxyEnabled: false,
 		ProxyType:    "socks5",
 		ProxyHost:    "127.0.0.1",
@@ -277,7 +280,7 @@ var DefaultProviders = []Provider{
 		MaxConns:     3,
 		Enabled:      false,
 		Priority:     99,
-		MaxArtSize:   262144,
+		MaxArtSize:   0,
 		ProxyEnabled: false,
 		ProxyType:    "socks5",
 		ProxyHost:    "127.0.0.1",
@@ -294,7 +297,7 @@ var DefaultProviders = []Provider{
 		MaxConns:     3,
 		Enabled:      false,
 		Priority:     100,
-		MaxArtSize:   262144,
+		MaxArtSize:   0,
 		ProxyEnabled: true,
 		ProxyType:    "socks5",
 		ProxyHost:    "127.0.0.1",
@@ -311,7 +314,7 @@ var DefaultProviders = []Provider{
 		MaxConns:     3,
 		Enabled:      false,
 		Priority:     99,
-		MaxArtSize:   262144,
+		MaxArtSize:   0,
 		ProxyEnabled: false,
 		ProxyType:    "socks5",
 		ProxyHost:    "127.0.0.1",
@@ -328,7 +331,7 @@ var DefaultProviders = []Provider{
 		MaxConns:     3,
 		Enabled:      false,
 		Priority:     100,
-		MaxArtSize:   262144,
+		MaxArtSize:   0,
 		ProxyEnabled: true,
 		ProxyType:    "socks5",
 		ProxyHost:    "127.0.0.1",
@@ -345,7 +348,7 @@ var DefaultProviders = []Provider{
 		MaxConns:     3,
 		Enabled:      false,
 		Priority:     99,
-		MaxArtSize:   262144,
+		MaxArtSize:   0,
 		ProxyEnabled: false,
 		ProxyType:    "socks5",
 		ProxyHost:    "127.0.0.1",
@@ -362,7 +365,7 @@ var DefaultProviders = []Provider{
 		MaxConns:     3,
 		Enabled:      false,
 		Priority:     100,
-		MaxArtSize:   262144,
+		MaxArtSize:   0,
 		ProxyEnabled: true,
 		ProxyType:    "socks5",
 		ProxyHost:    "127.0.0.1",
@@ -379,7 +382,7 @@ var DefaultProviders = []Provider{
 		MaxConns:     3,
 		Enabled:      false,
 		Priority:     99,
-		MaxArtSize:   262144,
+		MaxArtSize:   0,
 		ProxyEnabled: false,
 		ProxyType:    "socks5",
 		ProxyHost:    "127.0.0.1",
@@ -396,7 +399,7 @@ var DefaultProviders = []Provider{
 		MaxConns:     3,
 		Enabled:      false,
 		Priority:     100,
-		MaxArtSize:   262144,
+		MaxArtSize:   0,
 		ProxyEnabled: true,
 		ProxyType:    "socks5",
 		ProxyHost:    "127.0.0.1",
@@ -413,7 +416,7 @@ var DefaultProviders = []Provider{
 		MaxConns:     3,
 		Enabled:      false,
 		Priority:     99,
-		MaxArtSize:   262144,
+		MaxArtSize:   0,
 		ProxyEnabled: false,
 		ProxyType:    "socks5",
 		ProxyHost:    "127.0.0.1",
@@ -430,7 +433,7 @@ var DefaultProviders = []Provider{
 		MaxConns:     3,
 		Enabled:      false,
 		Priority:     100,
-		MaxArtSize:   262144,
+		MaxArtSize:   0,
 		ProxyEnabled: true,
 		ProxyType:    "socks5",
 		ProxyHost:    "127.0.0.1",
@@ -447,7 +450,7 @@ var DefaultProviders = []Provider{
 		MaxConns:     3,
 		Enabled:      false,
 		Priority:     99,
-		MaxArtSize:   262144,
+		MaxArtSize:   0,
 		ProxyEnabled: false,
 		ProxyType:    "socks5",
 		ProxyHost:    "127.0.0.1",
@@ -464,7 +467,7 @@ var DefaultProviders = []Provider{
 		MaxConns:     3,
 		Enabled:      false,
 		Priority:     100,
-		MaxArtSize:   262144,
+		MaxArtSize:   0,
 		ProxyEnabled: true,
 		ProxyType:    "socks5",
 		ProxyHost:    "127.0.0.1",
@@ -481,7 +484,7 @@ var DefaultProviders = []Provider{
 		MaxConns:     3,
 		Enabled:      false,
 		Priority:     99,
-		MaxArtSize:   262144,
+		MaxArtSize:   0,
 		ProxyEnabled: false,
 		ProxyType:    "socks5",
 		ProxyHost:    "127.0.0.1",
@@ -498,7 +501,7 @@ var DefaultProviders = []Provider{
 		MaxConns:     3,
 		Enabled:      false,
 		Priority:     100,
-		MaxArtSize:   262144,
+		MaxArtSize:   0,
 		ProxyEnabled: true,
 		ProxyType:    "socks5",
 		ProxyHost:    "127.0.0.1",
@@ -515,7 +518,7 @@ var DefaultProviders = []Provider{
 		MaxConns:     3,
 		Enabled:      false,
 		Priority:     99,
-		MaxArtSize:   262144,
+		MaxArtSize:   0,
 		ProxyEnabled: false,
 		ProxyType:    "socks5",
 		ProxyHost:    "127.0.0.1",
@@ -532,7 +535,7 @@ var DefaultProviders = []Provider{
 		MaxConns:     3,
 		Enabled:      false,
 		Priority:     100,
-		MaxArtSize:   262144,
+		MaxArtSize:   0,
 		ProxyEnabled: true,
 		ProxyType:    "socks5",
 		ProxyHost:    "127.0.0.1",
@@ -549,7 +552,7 @@ var DefaultProviders = []Provider{
 		MaxConns:     3,
 		Enabled:      false,
 		Priority:     99,
-		MaxArtSize:   262144,
+		MaxArtSize:   0,
 		ProxyEnabled: false,
 		ProxyType:    "socks5",
 		ProxyHost:    "127.0.0.1",
@@ -566,7 +569,7 @@ var DefaultProviders = []Provider{
 		MaxConns:     3,
 		Enabled:      false,
 		Priority:     100,
-		MaxArtSize:   262144,
+		MaxArtSize:   0,
 		ProxyEnabled: true,
 		ProxyType:    "socks5",
 		ProxyHost:    "127.0.0.1",
@@ -584,7 +587,7 @@ var DefaultProviders = []Provider{
 		Enabled:      false,
 		Posting:      true,
 		Priority:     101,
-		MaxArtSize:   262144,
+		MaxArtSize:   0,
 		ProxyEnabled: false,
 		ProxyType:    "socks5",
 		ProxyHost:    "127.0.0.1",
@@ -602,7 +605,7 @@ var DefaultProviders = []Provider{
 		Enabled:      false,
 		Posting:      true,
 		Priority:     102,
-		MaxArtSize:   262144,
+		MaxArtSize:   0,
 		ProxyEnabled: true,
 		ProxyType:    "socks5",
 		ProxyHost:    "127.0.0.1",
@@ -619,7 +622,7 @@ var DefaultProviders = []Provider{
 		MaxConns:   3,
 		Enabled:    false,
 		Priority:   199,
-		MaxArtSize: 262144,
+		MaxArtSize: 0,
 	},
 	{
 		// news.blueworldhosting.com is BlueWorldHosting's smaller public server; the archive is
@@ -634,7 +637,7 @@ var DefaultProviders = []Provider{
 		MaxConns:   3,
 		Enabled:    false,
 		Priority:   200,
-		MaxArtSize: 262144,
+		MaxArtSize: 0,
 	},
 }
 
