@@ -115,8 +115,8 @@ func TestW1APIThreadsPaged(t *testing.T) {
 	}
 }
 
-// TestW1APIOverviewPastLastPage: a page behind the last article is empty and keeps its
-// page number; it is not the first page's articles under that number.
+// TestW1APIOverviewPastLastPage: a page behind the last article is empty ("data":[], not
+// null) and keeps its page number; it is not the first page's articles under that number.
 func TestW1APIOverviewPastLastPage(t *testing.T) {
 	w1APIEnable(t)
 	db := w0DB(t)
@@ -131,7 +131,7 @@ func TestW1APIOverviewPastLastPage(t *testing.T) {
 		t.Fatalf("status %d, body %s", rec.Code, rec.Body.String())
 	}
 	body := rec.Body.String()
-	if n := strings.Count(body, `"message_id"`); n != 0 || !strings.Contains(body, `"page":5`) {
+	if n := strings.Count(body, `"message_id"`); n != 0 || !strings.Contains(body, `"page":5`) || !strings.Contains(body, `"data":[]`) {
 		t.Fatalf("page 5 of a one-article group: %d articles, body %s; want an empty page 5", n, body)
 	}
 }
