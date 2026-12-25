@@ -322,7 +322,7 @@
                                   {{end}}
                                   <input type="hidden" name="ng_page" value="{{$.NewsgroupPagination.CurrentPage}}">
                                   <button type="submit" class="pl-btn pl-btn-sm pl-btn-danger"
-                                          onclick="return confirm('Are you sure you want to delete newsgroup {{.Name}}? This cannot be undone.')">
+                                          onclick="return confirm('Are you sure you want to delete newsgroup {{.Name}} and all its articles? This cannot be undone.')">
                                       <i class="bi bi-trash" aria-hidden="true"></i>Delete
                                   </button>
                               </form>
@@ -643,7 +643,7 @@ function confirmBulkAction(action) {
             message = `Are you sure you want to disable ${checkboxes.length} newsgroups?`;
             break;
         case 'delete':
-            message = `Are you sure you want to delete ${checkboxes.length} newsgroups? This cannot be undone! Only inactive newsgroups will be deleted.`;
+            message = `Are you sure you want to delete ${checkboxes.length} newsgroups and all their articles? This cannot be undone! Only inactive newsgroups will be deleted.`;
             break;
         case 'settings':
             message = `Apply the given settings to ${checkboxes.length} newsgroups? Blank fields stay unchanged.`;

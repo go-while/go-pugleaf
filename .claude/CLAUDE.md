@@ -25,12 +25,12 @@ go vet ./...                          # clean baseline, ~2s
 go build ./...
 go test -race ./internal/database/... ./internal/web/... ./internal/history/... ./internal/nntp/... \
               ./internal/processor/... ./internal/models/... ./internal/cache/... ./internal/common/... \
-              ./internal/postmgr/... ./internal/feed/... ./internal/peerstats/... ./cmd/expire-news/... ./cmd/history-rebuild/... ./cmd/nntp-server/... \
+              ./internal/postmgr/... ./internal/feed/... ./internal/peerstats/... ./internal/preloader/... ./cmd/expire-news/... ./cmd/history-rebuild/... ./cmd/nntp-server/... \
               ./cmd/nntp-fetcher/... ./cmd/nntp-analyze/... ./cmd/recover-db/... ./cmd/tcp2tor/... ./cmd/web/... \
               ./cmd/post-queue/... ./cmd/import-flat-files/... ./cmd/rslight-importer/... ./cmd/fix-references/... \
               ./cmd/fix-thread-activity/... ./cmd/audit-web-posts/... ./cmd/extract_hierarchies/... \
               ./cmd/merge-active/... ./cmd/merge-descriptions/... ./cmd/nntp-transfer/... ./cmd/usermgr/... \
-              ./cmd/mbox-importer/... ./cmd/backup-importer/... ./cmd/author-convert/... ./internal/inpaths/... ./cmd/sendinpaths/...
+              ./cmd/mbox-importer/... ./cmd/backup-importer/... ./cmd/author-convert/... ./internal/inpaths/... ./cmd/sendinpaths/... ./cmd/nntpmgr/...
 # the same list runs in .github/workflows/tests.yml (manual: `gh workflow run tests.yml`); PUGLEAF_TEST_DEADLINE (default 60s) bounds the test hang guards
 ```
 - `PUGLEAF_KNOWN_BUGS=1 go test ./internal/nntp/ ./cmd/nntp-server/` lists the open NNTP known bugs (fails on purpose);
