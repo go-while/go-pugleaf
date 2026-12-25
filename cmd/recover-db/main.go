@@ -1082,9 +1082,10 @@ func checkGroupDates(groupDB *database.GroupDB, newsgroupName string, rewriteDat
 
 	for rows.Next() {
 		var articleNum int64
-		var messageID, dateString, dateSentStr string
+		var messageID, dateString string
+		var storedDate sql.NullString // NULL in legacy rows
 
-		err := rows.Scan(&articleNum, &messageID, &dateString, &dateSentStr)
+		err := rows.Scan(&articleNum, &messageID, &dateString, &storedDate)
 		if err != nil {
 			res.Failed++
 			if verbose {
@@ -1092,6 +1093,13 @@ func checkGroupDates(groupDB *database.GroupDB, newsgroupName string, rewriteDat
 			}
 			continue
 		}
+		if !storedDate.Valid {
+			if verbose {
+				fmt.Printf("   ⚠️  Article %d has no stored date_sent, skipped\n", articleNum)
+			}
+			continue
+		}
+		dateSentStr := storedDate.String
 
 		res.Checked++
 

@@ -76,3 +76,21 @@ func TestRecoverDateRewriteFailsOnArticleError(t *testing.T) {
 		t.Fatalf("mismatches=%d fixed=%d, want 1 and 0", totals.Mismatches, totals.Fixed)
 	}
 }
+
+// TestRecoverDateCheckSkipsNullDate: a legacy row without a stored date is skipped; it does
+// not fail the run.
+func TestRecoverDateCheckSkipsNullDate(t *testing.T) {
+	db := adfOptOpenDB(t)
+	gdb := flOpsGroupDB(t, db, "date.null.group")
+	flOpsInsertArticle(t, gdb, 1, "2024-01-01 12:00:00", "Mon, 01 Jan 2024 12:00:00 +0000")
+	if _, err := gdb.DB.Exec(`UPDATE articles SET date_sent = NULL`); err != nil {
+		t.Fatalf("clear date_sent: %v", err)
+	}
+	ng, err := db.MainDBGetNewsgroup("date.null.group")
+	if err != nil {
+		t.Fatalf("MainDBGetNewsgroup: %v", err)
+	}
+	if _, err := checkAndFixDates(db, []*models.Newsgroup{ng}, true, false); err != nil {
+		t.Fatalf("a row without a stored date failed the run: %v", err)
+	}
+}
