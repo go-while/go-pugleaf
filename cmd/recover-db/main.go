@@ -615,7 +615,7 @@ func repairDatabase(db *database.Database, newsgroup string, report *database.Co
 	if report.ArticlesMaxNum != report.OverviewMaxNum {
 		totalIssues++
 	}
-	if report.MainDBLastArticle != report.ArticlesMaxNum {
+	if report.MainDBLastArticle < report.ArticlesMaxNum {
 		totalIssues++
 	}
 
@@ -666,8 +666,9 @@ func repairDatabase(db *database.Database, newsgroup string, report *database.Co
 		fmt.Printf("📝 Skipping missing overview creation (unified schema)...\n\n")
 	}
 
-	// Repair 4: Fix main database last_article mismatch
-	if report.MainDBLastArticle != report.ArticlesMaxNum && report.ArticlesMaxNum > 0 {
+	// Repair 4: raise a main database last_article below the highest article; never lower
+	// it (expiry keeps the high mark when it deletes the newest articles)
+	if report.MainDBLastArticle < report.ArticlesMaxNum {
 		fmt.Printf("🔧 Fixing main DB last_article mismatch (%d → %d)...\n", report.MainDBLastArticle, report.ArticlesMaxNum)
 		_, err := db.GetMainDB().Exec("UPDATE newsgroups SET last_article = ? WHERE name = ?", report.ArticlesMaxNum, newsgroup)
 		if err != nil {
@@ -969,6 +970,7 @@ type dateCheckResult struct {
 	Mismatches    int64 // re-parsed date differs from the stored one
 	Fixed         int64 // mismatches rewritten by a successful UPDATE (-rewritedates only)
 	ParseFailures int64 // date strings the strict parser rejects (listed or not)
+	Failed        int64 // rows that could not be scanned and rewrites whose UPDATE failed
 	Problems      []DateProblem
 }
 
@@ -1010,8 +1012,14 @@ func checkAndFixDates(db *database.Database, newsgroups []*models.Newsgroup, rew
 		totals.Mismatches += res.Mismatches
 		totals.Fixed += res.Fixed
 		totals.ParseFailures += res.ParseFailures
+		totals.Failed += res.Failed
 		totals.Problems = append(totals.Problems, res.Problems...)
 		groupDB.Return()
+
+		if res.Failed > 0 {
+			fmt.Printf("   ❌ %d articles could not be read or rewritten\n", res.Failed)
+			failed++
+		}
 
 		if res.ParseFailures > 0 {
 			fmt.Printf("   ⚠️  %d unparseable date strings", res.ParseFailures)
@@ -1078,6 +1086,7 @@ func checkGroupDates(groupDB *database.GroupDB, newsgroupName string, rewriteDat
 
 		err := rows.Scan(&articleNum, &messageID, &dateString, &dateSentStr)
 		if err != nil {
+			res.Failed++
 			if verbose {
 				fmt.Printf("   ⚠️  Error scanning article %d: %v\n", articleNum, err)
 			}
@@ -1158,6 +1167,7 @@ func checkGroupDates(groupDB *database.GroupDB, newsgroupName string, rewriteDat
 				reparsedDateStr := reparsedDate.UTC().Format("2006-01-02 15:04:05")
 				_, err := tx.Exec(query_rewriteDateSent, reparsedDateStr, articleNum)
 				if err != nil {
+					res.Failed++
 					if verbose {
 						fmt.Printf("   ❌ Failed to update article %d: %v\n", articleNum, err)
 					}
