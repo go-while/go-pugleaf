@@ -74,6 +74,8 @@ def cmd_perl_log(a):
                     continue
                 code, site, mid, rest = m.group(6), m.group(7), m.group(8), m.group(9)
                 r = get(mid)
+                if code == "-" and r["decision"] in ("accept", "reject", "junk") and not CODE_RE.search(rest):
+                    continue  # "Duplicate" from another peer: the first verdict stands
                 r["epoch"] = str(legacy_epoch(*m.group(1, 2, 3, 4, 5), year, now) - off)
                 r["feedsite"] = site
                 if code == "-":
