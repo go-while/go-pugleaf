@@ -204,7 +204,7 @@ func main() {
 
 		// Date filtering options
 		startDate = flag.String("date-beg", "", "Start date for article transfer (format: 2006-01-02 [YYYY-MM-DD] or 2006-01-02T15:04:05)")
-		endDate   = flag.String("date-end", "", "End date for article transfer (format: 2006-01-02 [YYYY-MM-DD] or 2006-01-02T15:04:05)")
+		endDate   = flag.String("date-end", "", "End date for article transfer (format: 2006-01-02 [YYYY-MM-DD], the whole day, or 2006-01-02T15:04:05)")
 
 		// header filtering
 		ignoreGoogleHeaders = flag.Bool("ignore-google-headers", true, "Ignores specific header: 'X-Google-*'")
@@ -300,6 +300,7 @@ func main() {
 		if err != nil {
 			log.Fatalf("Invalid end-date format: %v. Use format: 2006-01-02 or 2006-01-02T15:04:05", err)
 		}
+		parsed = endOfDay(parsed, *endDate)
 		endTime = &parsed
 		log.Printf("Filtering articles to: %s", endTime.Format("2006-01-02 15:04:05"))
 	}
@@ -699,6 +700,15 @@ func parseDateTime(dateStr string) (time.Time, error) {
 	}
 
 	return time.Time{}, fmt.Errorf("unsupported date format: %s", dateStr)
+}
+
+// endOfDay returns the end of the day for a -date-end given without a time ("2024-12-31"
+// covers all of December 31; the end is inclusive); a value with a time is returned as it is.
+func endOfDay(parsed time.Time, dateStr string) time.Time {
+	if _, err := time.Parse("2006-01-02", dateStr); err == nil {
+		return parsed.Add(24*time.Hour - time.Second)
+	}
+	return parsed
 }
 
 // ProxyConfig holds proxy configuration parsed from command line flags
