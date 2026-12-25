@@ -120,6 +120,7 @@ type dlFake struct {
 	// hungClosed counts the hung connections the client closed, hungReused the commands
 	// the client still sent on one.
 	hungIDs    map[string]bool
+	hungAsked  atomic.Int64 // ARTICLEs for hungIDs received
 	hungClosed atomic.Int64
 	hungReused atomic.Int64
 
@@ -420,6 +421,7 @@ func (f *dlFake) article(c *fakeserver.Conn, group string, args []string) bool {
 	id := args[0]
 	// a hung or dripping article answers so whatever the ARTICLE count (auth480From)
 	if f.hungIDs[id] {
+		f.hungAsked.Add(1)
 		f.hung(c, group, id)
 		return true
 	}
@@ -432,6 +434,11 @@ func (f *dlFake) article(c *fakeserver.Conn, group string, args []string) bool {
 		return true
 	}
 	if f.auth480From > 0 && seen >= f.auth480From && f.auth480Left.Add(-1) >= 0 {
+		// with hung articles the login expires once one of them is in flight, so the stopped
+		// run has a hung connection to close
+		for stop := time.Now().Add(f.deadline); len(f.hungIDs) > 0 && f.hungAsked.Load() == 0 && time.Now().Before(stop); {
+			time.Sleep(time.Millisecond)
+		}
 		f.sent480.Add(1)
 		_ = c.WriteLines("480 login expired")
 		return false
