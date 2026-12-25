@@ -1,6 +1,7 @@
 package nntp
 
 import (
+	"database/sql"
 	"errors"
 	"fmt"
 	"io"
@@ -45,13 +46,25 @@ func (c *ClientConnection) handlePost() error {
 		return c.sendResponse(480, "Authentication required for posting")
 	}
 
+	// Read the user again: the admin may have changed or deleted it since the login. When
+	// the read fails, what was read at the login still counts.
+	if c.user != nil && c.server.DB != nil {
+		u, err := c.server.DB.GetNNTPUserByID(c.user.ID)
+		if errors.Is(err, sql.ErrNoRows) {
+			return c.sendResponse(440, "Posting not permitted for this user")
+		}
+		if err == nil {
+			c.user = u
+		}
+	}
+
 	// Check if user has posting permission
-	if c.user != nil && !c.user.Posting {
+	if c.user != nil && (!c.user.IsActive || !c.user.Posting) {
 		return c.sendResponse(440, "Posting not permitted for this user")
 	}
-	// A web user muted by the admin (users.no_posting) may not post over NNTP either.
+	// A web user disabled or muted by the admin (users.no_posting) may not post over NNTP either.
 	if c.user != nil && c.user.WebUserID > 0 && c.server.DB != nil {
-		if u, err := c.server.DB.GetUserByID(c.user.WebUserID); err == nil && u.NoPosting != 0 {
+		if u, err := c.server.DB.GetUserByID(c.user.WebUserID); err == nil && (u.Disabled != 0 || u.NoPosting != 0) {
 			return c.sendResponse(440, "Posting not permitted for this user")
 		}
 	}

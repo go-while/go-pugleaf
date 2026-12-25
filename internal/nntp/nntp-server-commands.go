@@ -64,10 +64,12 @@ func (c *ClientConnection) postingAllowed() bool {
 // feedAllowed reports whether this client may use the feed commands IHAVE, CHECK,
 // TAKETHIS and MODE STREAM: the server has a processor and the connection is a peer
 // connection (plan nntp-peering, table peers). A user with posting rights may not feed.
+// It asks the peer list each time, so an admin's change also reaches an open connection.
 func (c *ClientConnection) feedAllowed() bool {
 	if c.server == nil || c.server.Processor == nil {
 		return false
 	}
+	c.refreshPeer()
 	return c.peer != nil
 }
 
