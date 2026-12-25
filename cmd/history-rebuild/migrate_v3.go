@@ -335,7 +335,7 @@ func (m *v3Migration) run(ctx context.Context) error {
 	if err := m.fingerprint(); err != nil {
 		return err
 	}
-	if m.v2Count == 0 && m.manifest == nil {
+	if m.v2Count == 0 { // a resumed run too: it would start over with the groups that are left
 		if err := m.checkGroupDBsPresent(); err != nil {
 			return err
 		}

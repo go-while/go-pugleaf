@@ -1354,7 +1354,6 @@ func printDateProblemsSummary(problems []DateProblem, omittedParseFailures int64
 
 // OutOfOrderArticle represents an article that has an out-of-order date_sent
 type OutOfOrderArticle struct {
-	Newsgroup      string
 	ArticleNum     int64
 	DateSent       time.Time
 	PreviousArtNum int64
@@ -1366,7 +1365,6 @@ func scanOutOfOrderOverview(db *database.Database, newsgroups []*models.Newsgrou
 	const batchSize = 10000
 	var totalArticles int64
 	var totalOutOfOrder int64
-	var allProblems []OutOfOrderArticle
 	failed := 0
 	newsgroups, missing := groupsWithFile(db, newsgroups)
 
@@ -1404,7 +1402,8 @@ func scanOutOfOrderOverview(db *database.Database, newsgroups []*models.Newsgrou
 		fmt.Printf("   Total articles: %d\n", count)
 		totalArticles += count
 
-		var groupProblems []OutOfOrderArticle
+		var groupProblems []OutOfOrderArticle // the first ones, for the report
+		var outOfOrder int64
 		var lastArticleNum int64
 		var lastDateSent time.Time
 		offset := int64(0)
@@ -1442,15 +1441,15 @@ func scanOutOfOrderOverview(db *database.Database, newsgroups []*models.Newsgrou
 				// Check if this article's date is before the previous one
 				if offset > 0 || articlesInBatch > 0 {
 					if dateSent.Before(lastDateSent) {
-						problem := OutOfOrderArticle{
-							Newsgroup:      newsgroup.Name,
-							ArticleNum:     articleNum,
-							DateSent:       dateSent,
-							PreviousArtNum: lastArticleNum,
-							PreviousDate:   lastDateSent,
+						outOfOrder++
+						if len(groupProblems) < 10 {
+							groupProblems = append(groupProblems, OutOfOrderArticle{
+								ArticleNum:     articleNum,
+								DateSent:       dateSent,
+								PreviousArtNum: lastArticleNum,
+								PreviousDate:   lastDateSent,
+							})
 						}
-						groupProblems = append(groupProblems, problem)
-						allProblems = append(allProblems, problem)
 					}
 				}
 
@@ -1458,7 +1457,12 @@ func scanOutOfOrderOverview(db *database.Database, newsgroups []*models.Newsgrou
 				lastDateSent = dateSent
 				articlesInBatch++
 			}
+			err = rows.Err()
 			rows.Close()
+			if err != nil {
+				groupDB.Return()
+				return fmt.Errorf("failed to read articles at offset %d: %w", offset, err)
+			}
 
 			if articlesInBatch == 0 {
 				break
@@ -1471,23 +1475,17 @@ func scanOutOfOrderOverview(db *database.Database, newsgroups []*models.Newsgrou
 			}
 		}
 
-		if len(groupProblems) > 0 {
-			fmt.Printf("⚠️  Found %d out-of-order articles in %s\n", len(groupProblems), newsgroup.Name)
-			totalOutOfOrder += int64(len(groupProblems))
+		if outOfOrder > 0 {
+			fmt.Printf("⚠️  Found %d out-of-order articles in %s\n", outOfOrder, newsgroup.Name)
+			totalOutOfOrder += outOfOrder
 
-			// Show first few problems
-			showCount := len(groupProblems)
-			if showCount > 10 {
-				showCount = 10
-			}
-			for i := 0; i < showCount; i++ {
-				p := groupProblems[i]
+			for _, p := range groupProblems {
 				fmt.Printf("   • Article %d (%s) comes AFTER article %d (%s)\n",
 					p.ArticleNum, p.DateSent.Format("2006-01-02 15:04:05"),
 					p.PreviousArtNum, p.PreviousDate.Format("2006-01-02 15:04:05"))
 			}
-			if len(groupProblems) > 10 {
-				fmt.Printf("   ... and %d more out-of-order articles\n", len(groupProblems)-10)
+			if more := outOfOrder - int64(len(groupProblems)); more > 0 {
+				fmt.Printf("   ... and %d more out-of-order articles\n", more)
 			}
 		} else {
 			fmt.Printf("✅ All articles are in chronological order by date_sent\n")

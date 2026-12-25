@@ -67,3 +67,35 @@ func TestRRMigrateRefusesGroupsWithoutTheirArticles(t *testing.T) {
 		})
 	}
 }
+
+// TestRRMigrateResumeRefusesMissingGroups: the same check for a run that goes on after an
+// interruption, when the group DBs were not mounted again (after a reboot)
+func TestRRMigrateResumeRefusesMissingGroups(t *testing.T) {
+	fx := newV3Fixture(t, true)
+	rr5Exec(t, filepath.Join(fx.dataDir, "cfg", "pugleaf.sq3"), "UPDATE newsgroups SET message_count = 3 WHERE name = 'v3mig.g05'")
+	o := fx.opts()
+	o.FromGroupDBs, o.crashAt = true, "pass1"
+	if _, err := runV3Migrate(context.Background(), o); !errors.Is(err, errV3SimulatedCrash) {
+		t.Fatalf("crash run: %v", err)
+	}
+	db := filepath.Join(fx.dataDir, "db")
+	if err := os.Rename(db, db+".away"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(db, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	o.crashAt = ""
+	if _, err := runV3Migrate(context.Background(), o); err == nil || !strings.Contains(err.Error(), "v3mig.g05") {
+		t.Fatalf("resumed without the group DBs: err %v, want a refusal naming v3mig.g05", err)
+	}
+	if err := os.Remove(db); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(db+".away", db); err != nil {
+		t.Fatal(err)
+	}
+	if st := v3Run(t, o); !st.Done {
+		t.Fatalf("resumed with the group DBs: %+v", *st)
+	}
+}

@@ -331,6 +331,14 @@ func (s *WebServer) adminUpdateNewsgroup(c *Context) {
 	c.Redirect(http.StatusSeeOther, buildNewsgroupAdminRedirectURL(c))
 }
 
+// forgetDeletedGroups takes deleted groups out of the group search and the From search filters.
+func (s *WebServer) forgetDeletedGroups(names ...string) {
+	s.groupSearch.invalidate() // /groups?q= shows the change at once, not after the snapshot TTL
+	if b := s.authorBloom.Load(); b != nil {
+		b.Remove(names...)
+	}
+}
+
 // adminDeleteNewsgroup handles newsgroup deletion
 func (s *WebServer) adminDeleteNewsgroup(c *Context) {
 	if !s.requireAdminAuth(c) {
@@ -351,7 +359,7 @@ func (s *WebServer) adminDeleteNewsgroup(c *Context) {
 	// not mean a row went away - report success only when one did (B3).
 	deleted, err := s.DB.DeleteNewsgroup(name)
 	if deleted {
-		s.groupSearch.invalidate() // /groups?q= shows the change at once, not after the snapshot TTL
+		s.forgetDeletedGroups(name)
 	}
 	if err != nil {
 		session.SetError("Failed to delete newsgroup: " + err.Error())
@@ -376,7 +384,7 @@ func (s *WebServer) adminDeleteNewsgroup(c *Context) {
 		return
 	}
 
-	session.SetSuccess("Newsgroup deleted successfully")
+	session.SetSuccess("Newsgroup deleted successfully. Wait 10 minutes before you create it again: a running NNTP server or fetcher may still have its old files open.")
 	c.Redirect(http.StatusSeeOther, buildNewsgroupAdminRedirectURL(c))
 }
 
@@ -510,7 +518,7 @@ func (s *WebServer) adminBulkDeleteNewsgroups(c *Context) {
 	// Bulk delete newsgroups (only inactive ones will be deleted)
 	rowsAffected, err := s.DB.BulkDeleteNewsgroups(newsgroups)
 	if rowsAffected > 0 {
-		s.groupSearch.invalidate()
+		s.forgetDeletedGroups(newsgroups...) // one that stays gets its filter back with the next update
 	}
 	if err != nil {
 		session.SetError("Failed to delete newsgroups: " + err.Error())

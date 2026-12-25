@@ -166,6 +166,18 @@ func (b *AuthorBloom) AddKeys(group string, keys []string, hw int64) {
 	b.dirty.Store(true)
 }
 
+// Remove drops the filters of deleted groups: a group created later with the same name starts at
+// article 1 again, below the old high-water mark.
+func (b *AuthorBloom) Remove(groups ...string) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	for _, group := range groups {
+		delete(b.groups, group)
+		delete(b.noKey, group)
+	}
+	b.dirty.Store(true)
+}
+
 // HighWater returns the high-water mark of group; ok is false when the group has no filter.
 func (b *AuthorBloom) HighWater(group string) (hw int64, ok bool) {
 	b.mu.RLock()

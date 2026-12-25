@@ -51,6 +51,20 @@ func TestRRDeletedGroupComesBackEmpty(t *testing.T) {
 	}
 }
 
+// TestRRRecreatedGroupKeepsFiles: a group created again between the delete of its row and the
+// removal of its files (a bulk delete removes them group by group) keeps the files.
+func TestRRRecreatedGroupKeepsFiles(t *testing.T) {
+	db := w0DB(t)
+	name := fuQueriesGroup(t, true)
+	adfBatchExec(t, db, name, rr11Article, 1, adfBatchMsgID(), "2024-01-01 10:00:00", "new")
+	if err := db.removeDeletedGroupDB(name); err == nil {
+		t.Error("no error for a group that exists again")
+	}
+	if _, err := os.Stat(GroupDBFile(db.GetDataDir(), name)); err != nil {
+		t.Errorf("the database file of the new group is gone: %v", err)
+	}
+}
+
 // TestRRDeletedGroupFileLeft: a file that cannot be removed is reported, the delete stands.
 func TestRRDeletedGroupFileLeft(t *testing.T) {
 	db := w0DB(t)

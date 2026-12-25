@@ -19,7 +19,8 @@ and a group that has the `author_key` column of the From search: the copy would 
 article number sequence goes on where the group's stands, so no number is handed out twice after
 the swap. The history index still has the old numbers: after swapping a copy in, run
 `history-rebuild -restart` and then `history-rebuild -trim` before the NNTP server serves the
-group again.
+group again. The trim works on the whole index: it also forgets the message-ids of articles that
+expired in other groups, so a peer that offers one of those again can deliver it.
 
 ## Threading what a -no-threading run stored (`-thread-pending`)
 

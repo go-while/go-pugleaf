@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/go-while/go-pugleaf/internal/database"
 	"github.com/go-while/go-pugleaf/internal/models"
 )
 
@@ -61,7 +62,14 @@ func TestFuQueriesAdminDeleteNewsgroupFlash(t *testing.T) {
 	_, cookie := w0NewUser(t, true)
 
 	inactive := w0NewGroup(t, false)
+	bloom := database.NewAuthorBloom()
+	bloom.SetGroup(inactive, 1000, []string{"a@example.org"}, database.DefaultAuthorBloomBitsPerKey)
+	w0Srv.authorBloom.Store(bloom)
+	t.Cleanup(func() { w0Srv.authorBloom.Store(nil) })
 	code, success, failure := fuQueriesDeletePost(t, cookie, inactive)
+	if _, ok := bloom.HighWater(inactive); ok {
+		t.Error("the From search filter of the deleted group is still there: a new group of that name would not be searched up to article 1000")
+	}
 	if code != http.StatusSeeOther {
 		t.Fatalf("POST delete %s = %d, want 303", inactive, code)
 	}

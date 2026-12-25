@@ -674,6 +674,14 @@ func (db *Database) BulkDeleteNewsgroups(names []string) (int, error) {
 // closed even while somebody still works with it: kept open, it would serve the old articles
 // under the new group. Missing files are no error; any other error is logged and returned.
 func (db *Database) removeDeletedGroupDB(name string) error {
+	// A bulk delete gets here some time after the rows went: a group that an importer or a
+	// fetcher created again meanwhile may hold new articles.
+	var again int
+	if err := RetryableQueryRowScan(db.mainDB, `SELECT COUNT(*) FROM newsgroups WHERE name = ?`, []any{name}, &again); err != nil {
+		return fmt.Errorf("newsgroup '%s' is deleted, but its database files stay: %w", name, err)
+	} else if again > 0 {
+		return fmt.Errorf("newsgroup '%s' was created again meanwhile: its database files stay, with the old articles", name)
+	}
 	var open *sql.DB
 	db.MainMutex.Lock()
 	if g := db.groupDB[name]; g != nil {

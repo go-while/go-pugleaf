@@ -560,18 +560,12 @@ func existingGroupDB(db *database.Database, groupName string) (*database.GroupDB
 type replySpan struct{ lo, hi int64 }
 
 // note widens the span by the replies that stay although their thread root is one of nums.
-func (s *replySpan) note(groupDB *database.GroupDB, nums []int64) error {
-	placeholders := getPlaceholders(len(nums))
-	args := make([]any, 0, 2*len(nums))
-	for range 2 {
-		for _, num := range nums {
-			args = append(args, num)
-		}
-	}
+// It runs in the delete transaction, which holds the write lock: no reply comes in between.
+func (s *replySpan) note(tx *sql.Tx, placeholders string, twice []any) error {
 	var lo, hi sql.NullInt64
-	if err := database.RetryableQueryRowScan(groupDB.DB, fmt.Sprintf(
+	if err := tx.QueryRow(fmt.Sprintf(
 		"SELECT MIN(child_article), MAX(child_article) FROM threads WHERE root_article IN (%s) AND child_article NOT IN (%s)",
-		placeholders, placeholders), args, &lo, &hi); err != nil {
+		placeholders, placeholders), twice...).Scan(&lo, &hi); err != nil {
 		return fmt.Errorf("find the replies of expired thread roots: %w", err)
 	}
 	if lo.Valid && (s.lo == 0 || lo.Int64 < s.lo) {
@@ -656,10 +650,7 @@ func expireArticlesInGroup(db *database.Database, groupName string, cutoffDate t
 
 		// Delete articles in this batch if not dry run
 		if !dryRun && len(articlesToDelete) > 0 {
-			if err := orphans.note(groupDB, articlesToDelete); err != nil {
-				return totalExpired, totalScanned, err
-			}
-			deleted, err := expireBatch(db, groupDB, groupName, articlesToDelete, trimGroupID)
+			deleted, err := expireBatch(db, groupDB, groupName, articlesToDelete, trimGroupID, &orphans)
 			expiredInBatch = deleted
 			if err != nil {
 				return totalExpired + deleted, totalScanned, err
@@ -764,8 +755,9 @@ func toNullTime(v interface{}) sql.NullTime {
 }
 
 // deleteArticles returns the number of article rows actually deleted and committed.
-// With trim enabled, it records the future history removals in the same transaction.
-func deleteArticles(groupDB *database.GroupDB, articleNums []int64, trimGroupID int64) (int, error) {
+// With trim enabled, it records the future history removals in the same transaction. orphans gets
+// the replies that lose their thread row with their root.
+func deleteArticles(groupDB *database.GroupDB, articleNums []int64, trimGroupID int64, orphans *replySpan) (int, error) {
 	if len(articleNums) == 0 {
 		return 0, nil
 	}
@@ -842,6 +834,9 @@ func deleteArticles(groupDB *database.GroupDB, articleNums []int64, trimGroupID 
 		copy(threadArgs[0:len(args)], args)
 		copy(threadArgs[len(args):], args)
 
+		if err := orphans.note(tx, placeholders, threadArgs); err != nil {
+			return 0, err
+		}
 		_, err = tx.Exec(threadQuery, threadArgs...)
 		if err != nil {
 			// Don't fail if threads table doesn't exist
@@ -976,10 +971,7 @@ func pruneArticlesInGroup(db *database.Database, groupName string, maxArticles i
 			}
 
 			batch := articlesToDelete[i:end]
-			if err := orphans.note(groupDB, batch); err != nil {
-				return totalPruned, totalArticles, err
-			}
-			deleted, err := expireBatch(db, groupDB, groupName, batch, trimGroupID)
+			deleted, err := expireBatch(db, groupDB, groupName, batch, trimGroupID, &orphans)
 			totalPruned += deleted
 			if err != nil {
 				return totalPruned, totalArticles, err
@@ -996,8 +988,8 @@ func pruneArticlesInGroup(db *database.Database, groupName string, maxArticles i
 }
 
 // expireBatch accounts for each committed delete before starting the next batch.
-func expireBatch(db *database.Database, groupDB *database.GroupDB, groupName string, nums []int64, trimGroupID int64) (int, error) {
-	deleted, err := deleteArticles(groupDB, nums, trimGroupID)
+func expireBatch(db *database.Database, groupDB *database.GroupDB, groupName string, nums []int64, trimGroupID int64, orphans *replySpan) (int, error) {
+	deleted, err := deleteArticles(groupDB, nums, trimGroupID, orphans)
 	if err != nil || deleted == 0 {
 		return deleted, err
 	}

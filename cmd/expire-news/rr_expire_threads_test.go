@@ -100,7 +100,7 @@ func TestRRInactiveGroupHistoryTrimsRun(t *testing.T) {
 	if _, err := groupDB.DB.Exec("UPDATE articles SET date_sent = '2000-01-01 00:00:00'"); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := expireBatch(db, groupDB, inactive, []int64{1}, ng.ID); err != nil {
+	if _, err := expireBatch(db, groupDB, inactive, []int64{1}, ng.ID, new(replySpan)); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := groupDB.DB.Exec("UPDATE expire_history_pending SET trim_at = 1"); err != nil {
