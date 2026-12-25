@@ -188,12 +188,14 @@ var maxANewsArticle = 4 * defaultMaxArticleSize
 // header block (Path, From, Newsgroups, Subject, Date, Message-ID) and the body. The body
 // runs to the next header block, so the lines of a block that is broken (no readable ctime
 // date) stay with the previous article; text before the first block, and every "#! rnews"
-// framing line, is dropped. A block with a pre-Usenet date gets no Date line and an article
+// framing line, is dropped. In a batch that starts with such a line each of them ends the
+// article before it, and what follows without an A-news header block is not imported and
+// reported in the error. A block with a pre-Usenet date gets no Date line and an article
 // without a title no Subject value, so handleLines skips those as no-date and no-subject;
 // an article whose body or one of whose header lines passes maxANewsArticle is logged and
-// not emitted. An error is returned for a read error, and for a batch that holds no article
-// at all (with the dropped, oversized and article counts in its message); emit may have been
-// called before either.
+// not emitted. An error is returned for a read error, for such a mixed batch, and for a batch
+// that holds no article at all (with the dropped, oversized and article counts in its message);
+// emit may have been called before each.
 // After a read error the article being read is cut short and is not emitted.
 func parseANews(r io.Reader, emit func(head []string, body io.Reader)) error {
 	a := &anewsReader{br: bufio.NewReader(r)}
@@ -203,7 +205,9 @@ func parseANews(r io.Reader, emit func(head []string, body io.Reader)) error {
 		tooBig   bool            // the body (or a header line) of the current article passed maxANewsArticle
 		emitted  int
 		oversize int
-		dropped  int // non-blank lines before the first article
+		dropped  int  // non-blank lines before the first article
+		framed   bool // a "#! rnews" line stands before the first article: such a line ends each one
+		foreign  int  // non-blank lines of framed articles that are not A-news
 	)
 	addLine := func(line string) {
 		if tooBig {
@@ -248,8 +252,16 @@ func parseANews(r io.Reader, emit func(head []string, body io.Reader)) error {
 		a.advance(1)
 		switch {
 		case strings.HasPrefix(line, rnewsPrefix):
+			if head == nil && emitted+oversize == 0 {
+				framed = true
+			}
+			if framed {
+				flush()
+			}
 		case head != nil:
 			addLine(line)
+		case strings.TrimSpace(line) != "" && emitted+oversize > 0:
+			foreign++
 		case strings.TrimSpace(line) != "":
 			dropped++
 		}
@@ -262,6 +274,9 @@ func parseANews(r io.Reader, emit func(head []string, body io.Reader)) error {
 	if emitted == 0 {
 		return fmt.Errorf("no A-news article in the batch (%d lines dropped, %d over %d bytes)",
 			dropped, oversize, maxANewsArticle)
+	}
+	if foreign > 0 {
+		return fmt.Errorf("the batch also holds articles that are not A-news: %d lines not imported", foreign)
 	}
 	return nil
 }

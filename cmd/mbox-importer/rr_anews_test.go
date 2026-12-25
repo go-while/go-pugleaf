@@ -70,3 +70,17 @@ func TestRRANewsLongLine(t *testing.T) {
 		}
 	}
 }
+
+// TestRRANewsMixedBatch: an RFC article between A-news articles of an rnews batch does not
+// become the text of the one before it, and the batch is reported.
+func TestRRANewsMixedBatch(t *testing.T) {
+	mtQuiet(t)
+	got, err := collectANews(t, "#! rnews 90\n"+anewsWatmath+"#! rnews 300\n"+
+		spoolArticleText("<a@b.example>", "net.games", "s")+"#! rnews 198\n"+anewsBatch)
+	if err == nil || !strings.Contains(err.Error(), "not A-news") {
+		t.Errorf("err = %v, want one that says the batch holds other articles", err)
+	}
+	if len(got) != 3 || got[0].body != "Pipeline jokes.....\n" {
+		t.Errorf("%d articles, want 3, the first with only its own text: %+v", len(got), got)
+	}
+}

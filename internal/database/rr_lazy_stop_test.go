@@ -59,6 +59,29 @@ func TestRRLazyThreadsQueuedAtStop(t *testing.T) {
 	}
 }
 
+// TestRRLazyDuplicateLast: when the last batch of a run holds only an article that is stored
+// already, the articles of the batches before it still get into the thread list.
+func TestRRLazyDuplicateLast(t *testing.T) {
+	db := fuBatchIsolatedDB(t)
+	db.dbconfig.LazyThreadChunk = LazyThreadDefaultChunk
+	db.Batch.maxDBbatch = 2
+	group := w0Name("rr6.dup")
+	task := db.Batch.GetOrCreateTasksMapKey(group)
+	root := thrIntakeMsgID("root")
+	thrIntakeRun(t, db, task,
+		thrIntakeArticle(root, 1, nil, task),
+		thrIntakeArticle(thrIntakeMsgID("r1"), 2, []string{root}, task),
+		thrIntakeArticle(root, 1, nil, task),
+	)
+	if got := rr6Listed(t, db, group); got != 0 {
+		t.Fatalf("%d articles listed after the first batch, want 0: the test needs a waiting backlog", got)
+	}
+	fuBatchRun(t, db, task, testWait, &fuBatchLogs{})
+	if got := rr6Listed(t, db, group); got != 2 {
+		t.Errorf("the thread list shows %d articles, want 2", got)
+	}
+}
+
 // TestRRLazyStopsAfterOneChunk: with a large backlog a stop still ends the call after one chunk.
 func TestRRLazyStopsAfterOneChunk(t *testing.T) {
 	db, group := thrLazyUnthreaded(t, newThrLazyIDs()) // articles 1-10, none threaded

@@ -332,6 +332,13 @@ func (sq *SQ3batch) lazyThreadBatch(groupDB *GroupDB, maxArticleNum int64, drain
 		log.Printf("[THR-LAZY] %v", err)
 		return
 	}
+	if maxArticleNum == 0 && drained {
+		// only stored duplicates in the last batch: the articles of the batches before it wait
+		if err := RetryableQueryRowScan(groupDB.DB, "SELECT COALESCE(MAX(article_num), 0) FROM articles", nil, &maxArticleNum); err != nil {
+			log.Printf("[THR-LAZY] group '%s': highest article number: %v", groupDB.Newsgroup, err)
+			return
+		}
+	}
 	if maxArticleNum <= mark || (!drained && maxArticleNum-mark < int64(chunk)) {
 		return
 	}

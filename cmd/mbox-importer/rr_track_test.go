@@ -37,6 +37,27 @@ func TestRRFollowReadsInputOnce(t *testing.T) {
 	}
 }
 
+// TestRRTwoFollowersReadInputOnce: two running importers on one tracking database each read a
+// broken input once, not again and again in turn.
+func TestRRTwoFollowersReadInputOnce(t *testing.T) {
+	mtQuiet(t)
+	dir := t.TempDir()
+	in := plannedFromPaths([]string{miWrite(t, t.TempDir(), "broken.mbox.gz", "this is no gzip stream\n")})
+	runs := []*tracker{mtOpen(t, dir, false, false), mtOpen(t, dir, false, false)}
+	read := 0
+	for range 3 {
+		for _, tr := range runs {
+			read += importPlanned(in, &runOptions{tracked: true}, newCountingSink(), nil, tr).Inputs
+		}
+	}
+	if read != 2 {
+		t.Errorf("the input was read %d times in 3 scans of 2 importers, want 2", read)
+	}
+	for _, tr := range runs {
+		tr.close(nil, 1)
+	}
+}
+
 // TestRRTakeInputOfDeadHolder: a running importer leaves an input alone that a second one
 // holds, and takes it once that one was killed.
 func TestRRTakeInputOfDeadHolder(t *testing.T) {

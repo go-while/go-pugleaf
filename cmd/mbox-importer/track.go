@@ -462,6 +462,13 @@ func (t *tracker) remember(path string, id int64) {
 	t.mu.Unlock()
 }
 
+// tookBefore reports whether this process has claimed the input at path before.
+func (t *tracker) tookBefore(path string) bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.ids[path] != 0
+}
+
 // inputIDFor returns the row id of the input a log line belongs to, 0 when the line names
 // no file (or an unknown one).
 func (t *tracker) inputIDFor(msg string) int64 {
@@ -578,9 +585,10 @@ func (t *tracker) claimInput(in plannedInput) (int64, claimState, error) {
 // claimInputRow takes the input for this run: it inserts or updates its row to "importing"
 // in one BEGIN IMMEDIATE transaction, so two runs on the same tracking DB never import the
 // same input. It returns claimDone when the row says done and the file on disk is the same
-// one (size, mtime, and the md5 when both are known), or when this very run has read the same
-// file already, done (-reimport) or failed: every scan of -follow would read it again.
-// The next process takes a failed one again. It returns claimHeld when another run holds it,
+// one (size, mtime, and the md5 when both are known), or when this very process has taken the
+// input before and the row, done (-reimport) or failed, is about the same file: every scan of
+// -follow would read it again, and two such processes in turn. The next process takes a failed
+// one again. It returns claimHeld when another run holds it,
 // and with claimTake the state the row had before (prev), read in the same transaction.
 // With a nil tracker every input is claimTake with id 0 and an empty prev.
 func (t *tracker) claimInputRow(in plannedInput) (int64, claimState, claimPrev, error) {
@@ -632,7 +640,7 @@ func (t *tracker) claimInputRow(in plannedInput) (int64, claimState, claimPrev, 
 				id, state = rowID, claimHeld
 				return nil
 			}
-		case (status == trackDone && !t.reimport || (status == trackDone || status == trackFailed) && lastRun.Int64 == t.runID) &&
+		case (status == trackDone && !t.reimport || (status == trackDone || status == trackFailed) && t.tookBefore(in.Path)) &&
 			trackSameFile(in, size, mtime, md5):
 			id, state = rowID, claimDone
 			return nil

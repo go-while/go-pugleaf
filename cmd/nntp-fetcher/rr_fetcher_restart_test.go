@@ -55,7 +55,7 @@ func TestRRFetcherGroupRestart(t *testing.T) {
 			out := e.fetch(t)
 			routeE2EContains(t, out,
 				fmt.Sprintf("WARNING ng '%s': position 40 on provider '%s' is above its last article (range %d-12)", gapE2EGroup, gapE2EProvider, c.first),
-				"./pugleaf-fetcher -group '"+gapE2EGroup+"' -provider '"+gapE2EProvider+"' "+strings.Join(c.restart, " "))
+				"./pugleaf-fetcher -data '"+e.data+"' -group '"+gapE2EGroup+"' -provider '"+gapE2EProvider+"' "+strings.Join(c.restart, " "))
 			if n := e.srv.Count("ARTICLE"); n != 0 {
 				t.Errorf("%d ARTICLE commands with the position above the last article, want 0", n)
 			}
@@ -74,43 +74,62 @@ func TestRRFetcherGroupRestart(t *testing.T) {
 	// and 4 were stored; article 2 had failed before. The next run starts the group at its
 	// first article again and fetches the rest. Before, it started at the date of the newest
 	// stored article (4) and never asked for article 2.
-	t.Run("first-range-interrupted", func(t *testing.T) {
-		id := func(n int) string { return routeE2EArticle("g", gapE2EGroup, n).MessageID }
-		day0 := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
-		date := func(n int) time.Time { return day0.AddDate(0, 0, 10*n) }
-		nums := []int{1, 2, 3, 4, 5, 6, 7, 8}
-		e := gapE2EStart(t, bin, host, nums, date, fakeserver.StoreOptions{}, fakeserver.Faults{})
-		bad := gapE2EStart(t, bin, host, nums, date, fakeserver.StoreOptions{}, fakeserver.Faults{
-			OverrideLine: map[string][]string{
-				"ARTICLE " + id(2): {"503 try again later"},
-				"ARTICLE " + id(5): {"480 Authentication required"},
-			},
-		})
-		usePort := func(port int) {
-			routeE2EWithDB(t, e.data, func(db *database.Database) {
-				ps, err := db.GetProviders()
-				if err != nil {
-					t.Fatalf("GetProviders: %v", err)
-				}
-				for _, p := range ps {
-					if p.Name == gapE2EProvider {
-						p.Port, p.MaxConns = port, 1 // one connection: the articles are asked in order
-						if err := db.SetProvider(p); err != nil {
-							t.Fatalf("SetProvider: %v", err)
+	// The same for a first run with a start date, also in a group with expiry_days, whose limit
+	// must not replace that date in the next run.
+	for _, c := range []struct {
+		name   string
+		expiry int
+		first  []string
+	}{
+		{"first-range-interrupted", 0, nil},
+		{"date-start-interrupted", 0, []string{"-download-start-date", "1970-01-01"}},
+		{"date-start-interrupted-expiry", 30, []string{"-download-start-date", "1970-01-01"}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			id := func(n int) string { return routeE2EArticle("g", gapE2EGroup, n).MessageID }
+			day0 := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
+			date := func(n int) time.Time { return day0.AddDate(0, 0, 10*n) }
+			nums := []int{1, 2, 3, 4, 5, 6, 7, 8}
+			e := gapE2EStart(t, bin, host, nums, date, fakeserver.StoreOptions{}, fakeserver.Faults{})
+			bad := gapE2EStart(t, bin, host, nums, date, fakeserver.StoreOptions{}, fakeserver.Faults{
+				OverrideLine: map[string][]string{
+					"ARTICLE " + id(2): {"503 try again later"},
+					"ARTICLE " + id(5): {"480 Authentication required"},
+				},
+			})
+			usePort := func(port int) {
+				routeE2EWithDB(t, e.data, func(db *database.Database) {
+					ps, err := db.GetProviders()
+					if err != nil {
+						t.Fatalf("GetProviders: %v", err)
+					}
+					for _, p := range ps {
+						if p.Name == gapE2EProvider {
+							p.Port, p.MaxConns = port, 1 // one connection: the articles are asked in order
+							if err := db.SetProvider(p); err != nil {
+								t.Fatalf("SetProvider: %v", err)
+							}
 						}
 					}
-				}
-			})
-		}
-		usePort(bad.srv.Port())
-		e.fetch(t, "-max-batch", "100")
-		usePort(e.srv.Port())
-		out := e.fetch(t, "-max-batch", "100")
-		if asked := routeE2EArticleIDs(e.srv.Lines()); !slices.Contains(asked, id(2)) {
-			t.Errorf("the second run never asked for article 2 (asked %v)\noutput tail:\n%s", asked, routeE2ETail(out, 40))
-		}
-		if got := e.progress(t); got != 8 {
-			t.Errorf("progress after the second run %d, want 8", got)
-		}
-	})
+				})
+			}
+			usePort(bad.srv.Port())
+			if c.expiry > 0 {
+				routeE2EWithDB(t, e.data, func(db *database.Database) {
+					if err := db.UpdateNewsgroupExpiry(gapE2EGroup, c.expiry); err != nil {
+						t.Fatalf("UpdateNewsgroupExpiry: %v", err)
+					}
+				})
+			}
+			e.fetch(t, append([]string{"-max-batch", "100"}, c.first...)...)
+			usePort(e.srv.Port())
+			out := e.fetch(t, "-max-batch", "100")
+			if asked := routeE2EArticleIDs(e.srv.Lines()); !slices.Contains(asked, id(2)) {
+				t.Errorf("the second run never asked for article 2 (asked %v)\noutput tail:\n%s", asked, routeE2ETail(out, 40))
+			}
+			if got := e.progress(t); got != 8 {
+				t.Errorf("progress after the second run %d, want 8", got)
+			}
+		})
+	}
 }
