@@ -29,6 +29,7 @@ func TestRRStoredControlMessageNotSent(t *testing.T) {
 		"Subject: cmsg cancel <rr.victim@tx-ihave.invalid>",
 		"Date: Mon, 01 Jan 2024 00:00:09 +0000",
 		"Message-ID: " + cancelID,
+		"Control: ", // a second field counts too
 		"Control: cancel <rr.victim@tx-ihave.invalid>",
 	}, "\n")
 	gdb, err := db.GetGroupDB(group)

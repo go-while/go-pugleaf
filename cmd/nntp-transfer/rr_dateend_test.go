@@ -9,6 +9,7 @@ func TestRRDateEndWithoutTimeIsTheWholeDay(t *testing.T) {
 	const layout = "2006-01-02 15:04:05"
 	for in, want := range map[string]string{
 		"2024-12-31":          "2024-12-31 23:59:59",
+		"9999-12-31":          "9999-12-31 23:59:58",
 		"2024-12-31T00:00:00": "2024-12-31 00:00:00",
 		"2024-12-31 12:30:00": "2024-12-31 12:30:00",
 	} {

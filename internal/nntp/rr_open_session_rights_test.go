@@ -63,6 +63,54 @@ func TestRROpenPeerConnection(t *testing.T) {
 	}
 }
 
+// TestRROpenPeerConnectionHosts: a connection admitted by its address stops feeding when the
+// peer's hosts no longer hold it or the peer now needs a login, not when hosts are added.
+func TestRROpenPeerConnectionHosts(t *testing.T) {
+	for name, tc := range map[string]struct {
+		hosts, login string
+		want         int
+	}{
+		"host added":   {"127.0.0.1, 192.0.2.7", "", 238},
+		"host removed": {"192.0.2.7", "", 502},
+		"no hosts":     {"", "", 502},
+		"login needed": {"127.0.0.1", "feeder", 480},
+	} {
+		g := hGroup(t, "rr12.hosts", 0, nil)
+		row := *hPeerSpec("127.0.0.1", "*")
+		store := &peerTestStore{peers: []*models.Peer{&row}}
+		reg := NewPeerRegistry(store)
+		hs := newTestServer(t, hServerOpts{Proc: iwPass(), Peers: reg, Hostname: peerFeedHost})
+		c := hs.dial(t)
+		aoExpect(t, c, 238, "CHECK %s", iwID(g))
+		changed := row
+		changed.Hosts, changed.InUsername = tc.hosts, tc.login
+		store.setPeers([]*models.Peer{&changed})
+		reg.Invalidate()
+		if code, line := c.Cmd("CHECK %s", iwID(g)); code != tc.want {
+			t.Errorf("%s: CHECK: %q, want %d", name, line, tc.want)
+		}
+	}
+}
+
+// TestRRPeerReplacedThenLogin: a peer that was replaced by a new row with the same login may
+// feed at once after its login, although the peer list was read before the change.
+func TestRRPeerReplacedThenLogin(t *testing.T) {
+	g := hGroup(t, "rr12.replaced", 0, nil)
+	row := *hPeerSpec("127.0.0.1", "*")
+	row.InUsername = "rr12feeder"
+	store := &peerTestStore{peers: []*models.Peer{&row}, logins: map[string]string{row.InUsername: "rr12secret"}}
+	reg := NewPeerRegistry(store)
+	hs := newTestServer(t, hServerOpts{Proc: iwPass(), Peers: reg, Hostname: peerFeedHost})
+	reg.Enabled() // the list is cached with the old row
+	replaced := row
+	replaced.ID = row.ID + 100
+	store.setPeers([]*models.Peer{&replaced})
+	c := hs.dial(t)
+	aoExpect(t, c, 381, "AUTHINFO USER %s", row.InUsername)
+	aoExpect(t, c, 281, "AUTHINFO PASS rr12secret")
+	aoExpect(t, c, 238, "CHECK %s", iwID(g))
+}
+
 // TestRROpenUserSession: POST on an open session after the admin changed the account.
 func TestRROpenUserSession(t *testing.T) {
 	db := hTestDB(t)

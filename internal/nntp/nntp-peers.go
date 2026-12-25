@@ -118,8 +118,8 @@ func NewPeerRegistry(store PeerStore) *PeerRegistry {
 	}
 }
 
-// Invalidate drops the cached peer list, so the next match reads the table again. Nothing
-// calls it yet (the web admin runs in another process); an edit applies within peerListTTL.
+// Invalidate drops the cached peer list, so the next match reads the table again. Login calls
+// it; the web admin runs in another process, so its edits apply within peerListTTL.
 func (r *PeerRegistry) Invalidate() {
 	if r == nil {
 		return
@@ -336,6 +336,7 @@ func (r *PeerRegistry) Login(username, password string, ip net.IP) (peer *models
 		log.Printf("[NNTP-PEER] peer %q logged in from %s, which its hosts do not hold: refused", p.Name, ip)
 		return nil, true
 	}
+	r.Invalidate() // the cached list may be older than the row that just logged in (refreshPeer)
 	return p, true
 }
 
@@ -504,19 +505,25 @@ func (c *ClientConnection) resolvePeer() bool {
 
 // refreshPeer replaces the connection's peer with its current row from the cached list of
 // enabled peers, found by its id. A peer that was disabled or deleted is no longer in the
-// list: the connection is then no peer connection any more, and stays none until it logs in
-// or connects again.
+// list, and one whose login or hosts were changed must still admit this connection: if not,
+// the connection is no peer connection any more, and stays none until it logs in or connects
+// again.
 func (c *ClientConnection) refreshPeer() {
 	if c.peer == nil || c.server.Peers == nil {
 		return
 	}
 	for _, p := range c.server.Peers.enabledPeers() {
-		if p.ID == c.peer.ID {
-			c.peer = p
-			return
+		if p.ID != c.peer.ID {
+			continue
 		}
+		if p.InUsername != c.peer.InUsername || p.Hosts != c.peer.Hosts &&
+			!(p.Hosts == "" && c.peerLoggedIn) && !c.server.Peers.hostsMatch(p, c.remoteIP()) {
+			break
+		}
+		c.peer = p
+		return
 	}
-	log.Printf("[NNTP-PEER] %s may no longer feed: peer %q is disabled or deleted", c.conn.RemoteAddr(), c.peer.Name)
+	log.Printf("[NNTP-PEER] %s may no longer feed: peer %q is disabled or deleted, or its login or hosts were changed", c.conn.RemoteAddr(), c.peer.Name)
 	c.peer = nil
 }
 

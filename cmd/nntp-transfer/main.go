@@ -704,9 +704,13 @@ func parseDateTime(dateStr string) (time.Time, error) {
 
 // endOfDay returns the end of the day for a -date-end given without a time ("2024-12-31"
 // covers all of December 31; the end is inclusive); a value with a time is returned as it is.
+// The queries compare dates as text up to the next second, which must not be in year 10000.
 func endOfDay(parsed time.Time, dateStr string) time.Time {
 	if _, err := time.Parse("2006-01-02", dateStr); err == nil {
-		return parsed.Add(24*time.Hour - time.Second)
+		parsed = parsed.Add(24*time.Hour - time.Second)
+	}
+	if last := time.Date(9999, 12, 31, 23, 59, 58, 0, time.UTC); parsed.After(last) {
+		return last
 	}
 	return parsed
 }
@@ -2034,7 +2038,7 @@ func dropOverviewOnly(articles []*models.Article, job *nntp.CHTTJob) []*models.A
 			missing++
 			continue
 		}
-		if a != nil && common.HeaderValue(strings.Split(a.HeadersJSON, "\n"), "Control") != "" {
+		if a != nil && len(common.HeaderValues(strings.Split(a.HeadersJSON, "\n"), "Control")) > 0 {
 			control++
 			continue
 		}
