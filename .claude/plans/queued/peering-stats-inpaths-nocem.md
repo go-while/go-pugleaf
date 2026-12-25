@@ -157,3 +157,6 @@ CLAUDE.md checks (gofmt, go vet, go build, the full `go test -race` list) plus t
 4. Mail: `sendinpaths -c` against a local fake SMTP (relay mode), and mx mode with the MX override pointing to it.
 5. NoCeM: a notice signed with a test key, issuer configured → listed article hidden in its group and a later
    IHAVE of that id is refused; a notice with a bad signature changes nothing.
+
+## Status (audit 2026-12-22)
+Peer stats are done (internal/peerstats). Left: inpaths (port the staged Codex tree, see codex-inpaths-preview-results.md) and optional NoCeM.
