@@ -797,13 +797,13 @@ var fallbackDateHeaders = []string{"posted", "date-received", "nntp-posting-date
 // them like an unreadable Date and prefers a fallback header (Date-Received is usually sane).
 var minArchiveDate = time.Date(1980, 1, 1, 0, 0, 0, 0, time.UTC)
 
-// archiveDateUsable reports whether t is a parsed date from the Usenet era: not zero, not
+// ArchiveDateUsable reports whether t is a parsed date from the Usenet era: not zero, not
 // before 1980, and not further ahead than the future margin ProcessArticle allows. A
 // far-future Date (a broken clock, or a year a mailer wrote as "2099") is as unusable as a
 // pre-Usenet one: without the upper bound bulk intake would file the article with a date
 // threading.go then refuses as "date in the future" and remembers as a reject, although the
 // article carries a sane Date-Received or Posted.
-func archiveDateUsable(t time.Time) bool {
+func ArchiveDateUsable(t time.Time) bool {
 	return !t.IsZero() && !t.Before(minArchiveDate) && !t.After(time.Now().UTC().Add(MaxFutureDate))
 }
 
@@ -812,7 +812,7 @@ func archiveDateUsable(t time.Time) bool {
 func fallbackDate(headers map[string][]string) (time.Time, string) {
 	for _, name := range fallbackDateHeaders {
 		if v := common.GetHeaderFirst(headers, name); v != "" {
-			if t, ok := ParseNNTPDateStrict(v); ok && archiveDateUsable(t) {
+			if t, ok := ParseNNTPDateStrict(v); ok && ArchiveDateUsable(t) {
 				return t, name
 			}
 		}
@@ -826,7 +826,7 @@ func fallbackDate(headers map[string][]string) (time.Time, string) {
 // is still filed; only an unreadable Date without any fallback yields the zero time.
 func bulkArticleDate(dateString string, headers map[string][]string) (time.Time, string) {
 	t := ParseNNTPDate(dateString)
-	if archiveDateUsable(t) {
+	if ArchiveDateUsable(t) {
 		return t, ""
 	}
 	if ft, name := fallbackDate(headers); !ft.IsZero() {
