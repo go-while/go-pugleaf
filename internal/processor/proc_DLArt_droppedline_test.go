@@ -4,8 +4,8 @@ package processor
 // queued: its line is malformed, or 5 is named only in the reply to a later request. The range
 // is listed once more in the same run (Pool.XHdrFetchRangeStats), so a line garbled once costs
 // no article; before, the progress passed article 5 unfetched (issues.md 14). A line garbled
-// every time does not hold the group, nor does a second listing that fails: the range passes
-// with the WARNING, as before.
+// every time does not hold the group: the range passes with the WARNING, as before. So it does
+// when the second listing fails: that one has no effect.
 //
 // The provider is dlFake (proc_DLArt_fake_srv_test.go) on 127.0.0.1:0.
 
@@ -28,7 +28,7 @@ func TestDLArtDroppedLineListsRangeAgain(t *testing.T) {
 		name  string
 		high  int64
 		lines func(group string, call int32, lines []string) []string // call: 1 for the first XHDR
-		lost  bool                                                    // 5 is never listed
+		lost  bool                                                    // no complete listing names 5
 	}{
 		{"malformed-once", 10, func(_ string, call int32, lines []string) []string {
 			if call == 1 {
@@ -38,8 +38,8 @@ func TestDLArtDroppedLineListsRangeAgain(t *testing.T) {
 		}, false},
 		{"malformed-always", 10, func(_ string, _ int32, lines []string) []string { return garble(lines) }, true},
 		{"second-listing-fails", 10, func(_ string, call int32, lines []string) []string {
-			if call == 2 {
-				lines = append(lines, lines...) // more lines than asked for: an error
+			if call == 2 { // it names 5, but is no complete listing: more lines than asked for
+				return append(lines, lines...)
 			}
 			return garble(lines)
 		}, true},

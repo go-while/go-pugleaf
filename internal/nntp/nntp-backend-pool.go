@@ -290,30 +290,29 @@ func (pool *Pool) XHdrFetchRange(group string, start, end int64, xhdrChan chan<-
 //
 // A dropped line that may stand for a missing article of the range (Malformed, MisplacedMin)
 // makes it list the range once more and stream the numbers the first listing did not have, so
-// a line that was garbled once costs no article. stats then counts the second listing only.
-// When the second listing fails, the first one, which was complete, counts with its dropped lines.
+// a line that was garbled once costs no article. stats then counts the second listing only. A
+// second listing that fails has no effect: the first one, which was complete, is the result.
 func (pool *Pool) XHdrFetchRangeStats(group string, start, end int64, xhdrChan chan<- HeaderLine, shutdownChan <-chan struct{}, stats *XHdrRangeStats) error {
 	defer close(xhdrChan)
 	if stats == nil {
 		stats = new(XHdrRangeStats)
 	}
-	listed := make(map[int64]bool)
-	list := func(again bool) error {
+	list := func(take func(HeaderLine)) error {
 		*stats = XHdrRangeStats{}
 		lines, errc := make(chan HeaderLine, cap(xhdrChan)), make(chan error, 1)
 		go func() {
 			errc <- pool.readXHdrRange(group, "message-id", start, end, lines, shutdownChan, true, stats)
 		}()
 		for hdr := range lines {
-			if again && listed[hdr.ArticleNum] {
-				continue
-			}
-			listed[hdr.ArticleNum] = true
-			xhdrChan <- hdr
+			take(hdr)
 		}
 		return <-errc
 	}
-	err := list(false)
+	listed := make(map[int64]bool)
+	err := list(func(hdr HeaderLine) {
+		listed[hdr.ArticleNum] = true
+		xhdrChan <- hdr
+	})
 	// a misplaced number that was also listed in its own place is not missing (a server that
 	// names one number more than asked)
 	missing := stats.Malformed > 0 || (stats.MisplacedMin > 0 && !listed[stats.MisplacedMin])
@@ -322,9 +321,19 @@ func (pool *Pool) XHdrFetchRangeStats(group string, start, end int64, xhdrChan c
 	}
 	log.Printf("[NNTP-CLIENT] XHDR '%s' %d-%d: %d reply lines dropped (%d malformed, lowest misplaced %d), listing the range once more", group, start, end, stats.Dropped, stats.Malformed, stats.MisplacedMin)
 	first := *stats
-	if err := list(true); err != nil {
+	var more []HeaderLine // held back until the second listing is complete
+	err = list(func(hdr HeaderLine) {
+		if !listed[hdr.ArticleNum] {
+			more = append(more, hdr)
+		}
+	})
+	if err != nil {
 		log.Printf("[NNTP-CLIENT] XHDR '%s' %d-%d: the second listing failed, the first one counts: %v", group, start, end, err)
 		*stats = first
+		return nil
+	}
+	for _, hdr := range more {
+		xhdrChan <- hdr
 	}
 	return nil
 }
