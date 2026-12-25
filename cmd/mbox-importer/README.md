@@ -771,8 +771,12 @@ mbox-importer -data /path/to/data -drop-empty-groups empty-groups.txt
 - A listed group is deleted only when its `newsgroups` row exists with `message_count` 0 (or NULL)
   **and** its group database has no article (it is opened read-only; a missing file counts as
   empty). Every other listed group is skipped and logged with the reason (`no newsgroups row`,
-  `message_count=…`, `group database has articles`); groups not in the list are never looked at.
-  A group database with an article is never removed.
+  `message_count=…`, `group database has articles`, `… pending history trims`); groups not in the
+  list are never looked at. A group database with an article is never removed.
+- **Pending history trims:** `expire-news -trim-history` keeps the Message-IDs of expired articles
+  in the group database for 24 hours before it takes them out of the history. A group where such
+  IDs still wait is skipped, because without that file they would stay blocked for good. Run
+  `expire-news -trim-history` after the 24 hours, then drop the group again.
 - The deletable groups are deleted in chunks of 500 like the web admin's bulk delete: set
   inactive, then `BulkDeleteNewsgroups` (the row, its section memberships, spam flags and spam
   rows), then each row is checked gone. If the delete of a chunk fails, its groups get their
