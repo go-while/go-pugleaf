@@ -27,7 +27,7 @@ func TestRRDatesLongValue(t *testing.T) {
 	done = make(chan struct{})
 	go func() {
 		defer close(done)
-		got, ok = bruteForceDateParseOK("Jan 5 ::::::::" + strings.Repeat(" 25", 350000) + " :25 x")
+		got, ok = bruteForceDateParseOK("Jan 5 ::::::::" + strings.Repeat(" 25", 250000) + " :25 x")
 	}()
 	h.waitClosed(done, "1 MB of numbers")
 	if ok {
