@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"syscall"
@@ -205,6 +206,17 @@ func main() {
 	if *rewriteDates && !*parseDates {
 		fmt.Fprintf(os.Stderr, "Error: -rewritedates requires -parsedates flag\n")
 		os.Exit(1)
+	}
+	// Every mode ends the run when it is done, so a second one would be skipped without a word.
+	modeCount := 0
+	for _, on := range []bool{*repair, *rebuildThreads, *threadPending, *parseDates, *scanOutOfOrderCheck, *reorderByDateSent, *convertPageSize, *mergeCaseVariants} {
+		if on {
+			modeCount++
+		}
+	}
+	if modeCount > 1 {
+		fmt.Fprintf(os.Stderr, "Error: one mode per run (-repair, -rebuild-threads, -thread-pending, -parsedates, -scan-out-of-order-overview, -reorder-by-datesent, -convert-pagesize, -merge-case-variants); nothing was opened or changed.\n")
+		os.Exit(2)
 	}
 	if *verbose {
 		log.SetFlags(log.LstdFlags | log.Lshortfile)
@@ -1278,14 +1290,9 @@ func printDateProblemsSummary(problems []DateProblem, omittedParseFailures int64
 		sortedMismatches := make([]DateProblem, len(dateMismatches))
 		copy(sortedMismatches, dateMismatches)
 
-		// Simple bubble sort by difference (descending)
-		for i := 0; i < len(sortedMismatches)-1; i++ {
-			for j := 0; j < len(sortedMismatches)-i-1; j++ {
-				if sortedMismatches[j].Difference < sortedMismatches[j+1].Difference {
-					sortedMismatches[j], sortedMismatches[j+1] = sortedMismatches[j+1], sortedMismatches[j]
-				}
-			}
-		}
+		sort.SliceStable(sortedMismatches, func(i, j int) bool {
+			return sortedMismatches[i].Difference > sortedMismatches[j].Difference
+		})
 
 		for i, problem := range sortedMismatches {
 			fmt.Printf("   %d. %s article %d (%s)\n", i+1, *problem.Newsgroup, problem.ArticleNum, *problem.MessageID)
