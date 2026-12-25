@@ -4,6 +4,7 @@ import (
 	"errors"
 	"log"
 	"net/http"
+	"net/url"
 	"os"
 	"sort"
 	"strconv"
@@ -41,6 +42,12 @@ type FromSearchPageData struct {
 	Page       int
 	PrevPage   int // 0 = none
 	NextPage   int // 0 = none
+}
+
+// MessagePath returns a Message-ID as one segment of a URL path. html/template alone would leave
+// '/', '?', '#' and '%41' in it as they are, and the link would miss the article.
+func (FromSearchPageData) MessagePath(messageID string) string {
+	return url.PathEscape(messageID)
 }
 
 // StartAuthorSearch loads the author bloom file and starts the goroutine that keeps the filters

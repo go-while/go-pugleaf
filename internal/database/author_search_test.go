@@ -43,6 +43,16 @@ var authorFromHeaders = []string{
 	`Name < spaced@example.net >`,
 	`news@host.invalid (News Admin) <other@x.invalid>`,
 	`\"quoted\" <q@x.invalid>`,
+	// raw 8-bit bytes that are not UTF-8
+	"Pawe\xb3 Nowak <Pawel@x.invalid>",      // ISO-8859-2
+	"\x93Bob\x94 <bob@x.invalid>",           // CP1252 quotes
+	"\"\xb9\xfe\xb6\xfb\" <gb@x.invalid>",   // GB2312
+	"\"\xa4\xa4\xa4\xe5\" <big5@x.invalid>", // Big5
+	"\"\x93\xfa\x96\x7b\" <sjis@x.invalid>", // Shift_JIS
+	"Bob\xa9<bob@x.invalid>",                // right before the '<'
+	"Bob <b\xb3b@x.invalid>",                // inside the address
+	"b\xb3b@x.invalid\xa0 (Bob)",            // before the space
+	"\xb3\xb1\xb6",
 }
 
 // TestAuthorKeySQLMatchesGo: SQLite's author_key expression and common.AuthorKey give the same
