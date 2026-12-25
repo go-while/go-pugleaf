@@ -75,12 +75,17 @@ func TestRRANewsLongLine(t *testing.T) {
 // become the text of the one before it, and the batch is reported.
 func TestRRANewsMixedBatch(t *testing.T) {
 	mtQuiet(t)
-	got, err := collectANews(t, "#! rnews 90\n"+anewsWatmath+"#! rnews 300\n"+
-		spoolArticleText("<a@b.example>", "net.games", "s")+"#! rnews 198\n"+anewsBatch)
-	if err == nil || !strings.Contains(err.Error(), "not A-news") {
-		t.Errorf("err = %v, want one that says the batch holds other articles", err)
-	}
-	if len(got) != 3 || got[0].body != "Pipeline jokes.....\n" {
-		t.Errorf("%d articles, want 3, the first with only its own text: %+v", len(got), got)
+	for name, cut := range map[string]string{
+		"rfc article": "",
+		"behind an A-news header without a title": "#! rnews 70\nAalice.1\nnet.general\nutzoo!alice!ark\nTue Jan 12 20:03:13 1982\n",
+	} {
+		got, err := collectANews(t, "#! rnews 90\n"+anewsWatmath+cut+"#! rnews 300\n"+
+			spoolArticleText("<a@b.example>", "net.games", "s")+"#! rnews 198\n"+anewsBatch)
+		if err == nil || !strings.Contains(err.Error(), "not A-news") {
+			t.Errorf("%s: err = %v, want one that says the batch holds other articles", name, err)
+		}
+		if len(got) != 3 || got[0].body != "Pipeline jokes.....\n" {
+			t.Errorf("%s: %d articles, want 3, the first with only its own text: %+v", name, len(got), got)
+		}
 	}
 }

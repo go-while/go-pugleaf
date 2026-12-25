@@ -118,7 +118,8 @@ func (a *anewsReader) advance(n int) {
 // anewsHeader builds the RFC 5322 header block of the A-news article that starts at the
 // next unread line, or reports that none starts there: the first of the five lines must be
 // an A-news id (trailing blanks and all) and the fourth a ctime date (a line that only looks
-// like an id belongs to the body). The lines are not consumed.
+// like an id belongs to the body). A "#! rnews" line as the fifth is the start of the next
+// article, not a title: the block is cut short. The lines are not consumed.
 func anewsHeader(a *anewsReader) (head []string, ok bool) {
 	block := make([]string, 0, anewsHeaderLines)
 	for i := 0; i < anewsHeaderLines; i++ {
@@ -133,7 +134,7 @@ func anewsHeader(a *anewsReader) (head []string, ok bool) {
 		return nil, false
 	}
 	date, dated := parseCtime(block[3])
-	if !dated {
+	if !dated || strings.HasPrefix(block[4], rnewsPrefix) {
 		return nil, false
 	}
 	head = make([]string, 0, anewsHeaderLines+1)
