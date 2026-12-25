@@ -1028,7 +1028,7 @@ per-input summary line gains five counters:
   article (`alt/cad/autocad/1005`), counted and not read — the article itself is in the group the
   pointer names, and crossposts are not processed by this importer anyway;
 - `anews-batches`: files in the old A-news batch format (several articles in one file), as in the
-  earliest utzoo tapes;
+  earliest utzoo tapes, with or without `#! rnews N` lines before the articles;
 - `file-errors`: files or directories that could not be opened or read to their end (each one is
   logged with its name). A one-article file is read whole before it is handed on, so a read error
   never stores a truncated article. Unreadable files do **not** keep the input from being marked

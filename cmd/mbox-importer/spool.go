@@ -591,11 +591,17 @@ func classifySpoolFile(peek []byte, truncated bool) spoolClass {
 	if len(peek) == 0 {
 		return spoolNotArticle
 	}
+	// an "#! rnews" line is a separator of the mbox parser, but it also frames A-news
+	// articles: what stands behind it decides (parseANews drops the framing lines)
+	first := peek
+	if bytes.HasPrefix(peek, []byte(rnewsPrefix)) {
+		_, first = spoolLine(peek)
+	}
+	if spoolIsANewsStart(first) {
+		return spoolANewsBatch
+	}
 	if spoolIsMboxStart(peek) {
 		return spoolMboxFile
-	}
-	if spoolIsANewsStart(peek) {
-		return spoolANewsBatch
 	}
 	if spoolIsArticleStart(peek, truncated) {
 		return spoolArticle
