@@ -261,6 +261,11 @@ history-rebuild -data /path/to/data -v3-migrate -tmp /scratch/pugleaf-tmp [-mem 
 - `-v3-migrate-from-groupdbs`: without v2 files but with group DBs that hold articles the tool
   refuses (an unmounted history dataset looks the same). This flag builds the index from the
   group DBs alone (remembered rejects and expired-not-trimmed ids are lost).
+- Without v2 files the tool also refuses, with or without that flag, when a group the main DB
+  counts articles for has no group DB file, or one without articles (an unmounted group DB
+  dataset, or an empty DB created meanwhile). Mount the dataset and run again. Only when these
+  articles are really gone: stop everything and run the web server once with
+  `-repair-watermarks`, which sets the counts of the main DB to what the group DBs hold.
 - Rows of a v2 entry without a usable token keep their message-id "seen" as a reject of the
   migration day (they expire with the reject retention).
 

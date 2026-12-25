@@ -335,6 +335,11 @@ func (m *v3Migration) run(ctx context.Context) error {
 	if err := m.fingerprint(); err != nil {
 		return err
 	}
+	if m.v2Count == 0 && m.manifest == nil {
+		if err := m.checkGroupDBsPresent(); err != nil {
+			return err
+		}
+	}
 	if m.v2Count == 0 && m.manifest == nil && m.groupsHaveArticles() {
 		if !o.FromGroupDBs {
 			return fmt.Errorf("no v2 history files in %s, but group DBs with articles exist: is the history dataset mounted? "+
@@ -388,6 +393,24 @@ func (m *v3Migration) run(ctx context.Context) error {
 		return err
 	}
 	return m.pass3()
+}
+
+// checkGroupDBsPresent: without v2 files the group DBs are the only source, so a group the main DB
+// counts articles for whose group DB is missing, has no articles table or no article (an unmounted
+// dataset, or an empty DB a service created meanwhile) would be missing from the new index
+func (m *v3Migration) checkGroupDBsPresent() error {
+	var missing []string
+	for i, g := range m.groups {
+		if fp := m.groupFP[i]; g.Articles > 0 && (fp.missing || fp.noArticles || fp.max <= 0) {
+			missing = append(missing, g.Name)
+		}
+	}
+	if len(missing) == 0 {
+		return nil
+	}
+	return fmt.Errorf("no v2 history files in %s, and %d groups with articles in the main DB have no group DB file or no article in it (%s): "+
+		"are the history and the group DB datasets mounted? The new index would lack their articles", m.hd, len(missing),
+		strings.Join(missing[:min(len(missing), 5)], ", "))
 }
 
 // groupsHaveArticles: a group DB with at least one article exists
