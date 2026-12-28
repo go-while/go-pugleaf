@@ -962,8 +962,8 @@ func (db *Database) rebuildReplyCounts(groupDB *GroupDB, st *threadRebuildState)
 		defer stmt.Close()
 
 		// In the order of the table. In the order of the map, every update of a group larger
-		// than the page cache reads and writes another page: over an hour for a group of
-		// 1.4 million articles.
+		// than the page cache reads and writes another page: a group of 1.4 million articles
+		// (5.3 GB) was not through after 15 minutes, in order it takes 20 seconds.
 		for _, articleNum := range slices.Sorted(maps.Keys(counts)) {
 			if _, err := stmt.Exec(counts[articleNum], articleNum); err != nil {
 				return fmt.Errorf("failed to set reply_count of article %d: %w", articleNum, err)

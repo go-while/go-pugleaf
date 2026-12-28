@@ -14,7 +14,7 @@ One mode per run: two modes in one call are refused (exit 2) and nothing is open
 the services stopped. Ties use the old article number, and undated articles come last.
 The copy is published with a hard link in its own directory after the thread rebuild. An existing
 copy or SQLite sidecar is left untouched and fails the run. Move the old output aside before retrying.
-An interrupted run leaves its unfinished copy behind as a hidden file as large as the group
+An interrupted run leaves its unfinished copy behind, a hidden file of up to the size of the group
 (`DIR/db.new/<hash>/.reorder-*.db`): delete it by hand.
 It refuses a group that has `spam` or `user_spam_flags` rows: they are keyed
 by article number and would mark other articles after the swap. It also refuses a group with
