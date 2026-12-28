@@ -422,15 +422,10 @@ func (f *dlFake) article(c *fakeserver.Conn, group string, args []string) bool {
 		return true
 	}
 	id, seen := args[0], int64(0)
-	if !strings.HasPrefix(id, "<") {
+	byNumber := !strings.HasPrefix(id, "<")
+	if byNumber {
 		n, _ := strconv.ParseInt(id, 10, 64)
-		if id = dlFakeMsgID(group, n); !f.lostIDs[id] {
-			_ = c.WriteLines("423 no article with that number")
-			return true
-		}
-	} else if _, lost := f.lostIDs[id]; lost {
-		_ = c.WriteLines("430 no such article")
-		return true
+		id = dlFakeMsgID(group, n)
 	} else {
 		seen = f.articles.Add(1)
 	}
@@ -442,6 +437,15 @@ func (f *dlFake) article(c *fakeserver.Conn, group string, args []string) bool {
 	}
 	if f.failIDs[id] {
 		_ = c.WriteLines("503 provider trouble")
+		return true
+	}
+	served, lost := f.lostIDs[id]
+	switch {
+	case byNumber && !served:
+		_ = c.WriteLines("423 no article with that number")
+		return true
+	case !byNumber && lost:
+		_ = c.WriteLines("430 no such article")
 		return true
 	}
 	if f.dripIDs[id] {

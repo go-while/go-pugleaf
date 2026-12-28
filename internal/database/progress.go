@@ -526,6 +526,13 @@ func FetchRetryBackoff(attempts int) time.Duration {
 type FetchRetry struct {
 	MessageID string
 	Attempts  int
+	Num       int64 // the article's number in the group (NumberedReason); 0: not recorded
+}
+
+// NumberedReason is the failure text (last_error) of a listed article, its number in front:
+// the retry of an article the provider has by number only needs it. DueFetchRetries reads it.
+func NumberedReason(num int64, reason string) string {
+	return fmt.Sprintf("number %d: %s", num, reason)
 }
 
 func (p *ProgressDB) DueFetchRetryGroups(provider string, now time.Time) (map[string]bool, error) {
@@ -547,7 +554,7 @@ func (p *ProgressDB) DueFetchRetryGroups(provider string, now time.Time) (map[st
 }
 
 func (p *ProgressDB) DueFetchRetries(provider, group string, now time.Time, limit int) ([]FetchRetry, error) {
-	rows, err := RetryableQuery(p.db, `SELECT message_id, attempts FROM fetch_retries
+	rows, err := RetryableQuery(p.db, `SELECT message_id, attempts, last_error FROM fetch_retries
  WHERE backend_name=? AND newsgroup_name=? AND next_attempt<=?
  ORDER BY next_attempt,message_id LIMIT ?`, provider, group, now.Unix(), limit)
 	if err != nil {
@@ -557,9 +564,11 @@ func (p *ProgressDB) DueFetchRetries(provider, group string, now time.Time, limi
 	var retries []FetchRetry
 	for rows.Next() {
 		var retry FetchRetry
-		if err := rows.Scan(&retry.MessageID, &retry.Attempts); err != nil {
+		var lastError string
+		if err := rows.Scan(&retry.MessageID, &retry.Attempts, &lastError); err != nil {
 			return nil, err
 		}
+		_, _ = fmt.Sscanf(lastError, "number %d:", &retry.Num) // a row without it: 0
 		retries = append(retries, retry)
 	}
 	return retries, rows.Err()
@@ -572,6 +581,9 @@ func (p *ProgressDB) FinishFetchRetry(provider, group string, retry FetchRetry, 
 	if reason == "" {
 		_, err := RetryableExec(p.db, "DELETE FROM fetch_retries WHERE backend_name=? AND newsgroup_name=? AND message_id=?", provider, group, retry.MessageID)
 		return err
+	}
+	if retry.Num > 0 {
+		reason = NumberedReason(retry.Num, reason)
 	}
 	// attempts counts the failed retries; this failure is retry.Attempts+1
 	next := now.Add(FetchRetryBackoff(retry.Attempts + 1)).Unix()

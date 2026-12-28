@@ -1187,7 +1187,7 @@ forProcessing:
 								if failures == nil {
 									failures = make(map[string]string)
 								}
-								failures[*item.MessageID] = fmt.Sprint(item.Error)
+								failures[*item.MessageID] = database.NumberedReason(itemNum, fmt.Sprint(item.Error))
 							}
 							log.Printf("DownloadArticles: '%s' Error fetching article %s: %v .. continue", newsgroup, *item.MessageID, item.Error)
 						} else {
@@ -1221,7 +1221,7 @@ forProcessing:
 							if failures == nil {
 								failures = make(map[string]string)
 							}
-							failures[*item.MessageID] = err.Error()
+							failures[*item.MessageID] = database.NumberedReason(itemNum, err.Error())
 						}
 						errs++
 					} else {

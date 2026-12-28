@@ -319,11 +319,12 @@ func TestDLArtFakeLaggingFrontend(t *testing.T) {
 }
 
 // The provider lists articles it does not find by message-id (news.digitalmars.com: an INN
-// whose history lost them): they are fetched by number. One is gone there too.
+// whose history lost them): they are fetched by number, also the one that fails at first and
+// comes with the retry pass. One is gone there too.
 func TestDLArtFakeListedByNumberOnly(t *testing.T) {
-	const high, gone = 30, 5
+	const high, gone, late = 30, 5, 7
 	group := dlFakeNewGroup()
-	f := &dlFake{high: high, lostIDs: make(map[string]bool)}
+	f := &dlFake{high: high, lostIDs: make(map[string]bool), failIDs: map[string]bool{dlFakeMsgID(group, late): true}}
 	for n := int64(1); n <= 10; n++ {
 		f.lostIDs[dlFakeMsgID(group, n)] = n != gone
 	}
@@ -331,6 +332,10 @@ func TestDLArtFakeListedByNumberOnly(t *testing.T) {
 	logs := postCommitCaptureLog(t)
 	if err := e.run(1, high); err != nil {
 		t.Fatalf("DownloadArticles: %v", err)
+	}
+	f.failIDs = nil
+	if err := e.proc.RetryFetchArticles(group, e.pdb, e.stop); err != nil {
+		t.Fatalf("RetryFetchArticles: %v", err)
 	}
 	if got := e.stored(); len(got) != high-1 || got[dlFakeMsgID(group, gone)] != 0 {
 		t.Errorf("%d articles stored, want %d, without %s: %v", len(got), high-1, dlFakeMsgID(group, gone), got)
