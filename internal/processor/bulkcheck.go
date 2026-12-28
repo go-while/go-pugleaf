@@ -76,10 +76,14 @@ func (proc *Processor) bulkArticleChecks(article *models.Article, legacyNewsgrou
 		if verbose {
 			logHeaderDefects(article.MessageID, defects)
 		}
-		// A-intake-3: the fetched Message-ID header must be the requested id
+		// A-intake-3: the fetched Message-ID header must name the requested id; what else it
+		// holds (sameMessageID) is not stored, HEAD, ARTICLE and peers need the bare id
 		if mid := common.HeaderValue(normalized, "Message-ID"); mid != "" && mid != article.MessageID {
-			logf("[INTAKE] article '%s' (bulk) rejected: Message-ID header %q differs", article.MessageID, mid)
-			return res, rejected("invalid message-id")
+			if !sameMessageID(mid, article.MessageID) {
+				logf("[INTAKE] article '%s' (bulk) rejected: Message-ID header %q differs", article.MessageID, mid)
+				return res, rejected("invalid message-id")
+			}
+			normalized = common.ReplaceHeader(normalized, "Message-ID", article.MessageID)
 		}
 		res.lines = normalized
 	}

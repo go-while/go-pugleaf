@@ -370,7 +370,54 @@ func TestDLArtFakeOverviewOutOfStep(t *testing.T) {
 		}
 	})
 
-	// 3c: the articles are served without a Subject header. ProcessArticle rejects them
+	// 3c: the Message-ID header holds more than the id, or the id without its brackets, as in
+	// old mails. That is the article asked for: it is stored, with the bare id as its header.
+	t.Run("more than the id in the message-id header", func(t *testing.T) {
+		forms := []func(id string) string{
+			func(id string) string { return id + " (sfid-20080312_101112_123456_ABCDEF01)" },
+			func(id string) string { return id + "\n\t(remark)" },
+			func(id string) string { return id + "+20240712" },
+			func(id string) string { return id + " <poster@example.invalid>" },
+			func(id string) string { return "remark " + id },
+			func(id string) string { return strings.Replace(id, "@", "@\n ", 1) },
+			func(id string) string { return strings.Trim(id, "<>") },
+		}
+		high := int64(len(forms))
+		group := dlFakeNewGroup()
+		f := &dlFake{
+			high: high,
+			articleHeaders: func(n int64, headers []string) []string {
+				var out []string
+				for _, h := range headers {
+					if strings.HasPrefix(h, "Message-ID:") {
+						h = "Message-ID: " + forms[n-1](dlFakeMsgID(group, n))
+					}
+					out = append(out, strings.Split(h, "\n")...)
+				}
+				return out
+			},
+		}
+		e := dlFakeSetup(t, group, f, nil)
+		// article 1 comes with the retry pass, the others with the run
+		if err := e.pdb.UpdateFetchProgress(dlFakeProvider, group, 1, map[string]string{dlFakeMsgID(group, 1): "seeded"}); err != nil {
+			t.Fatal(err)
+		}
+		if err := e.proc.RetryFetchArticles(group, e.pdb, e.stop); err != nil {
+			t.Fatalf("RetryFetchArticles: %v", err)
+		}
+		if err := e.run(2, high); err != nil {
+			t.Fatalf("DownloadArticles: %v", err)
+		}
+		e.wantStoredRange(1, high)
+		headers := "\n" + e.storedHeaders() + "\n"
+		for n := int64(1); n <= high; n++ {
+			if want := "\nMessage-ID: " + dlFakeMsgID(group, n) + "\n"; !strings.Contains(headers, want) {
+				t.Errorf("article %d: no stored line %q in %s", n, want, headers)
+			}
+		}
+	})
+
+	// 3d: the articles are served without a Subject header. ProcessArticle rejects them
 	// one by one ([HDR-SPAM]); nothing is stored. Pinned, not changed.
 	t.Run("blank subject", func(t *testing.T) {
 		const high = 20

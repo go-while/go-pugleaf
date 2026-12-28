@@ -204,7 +204,7 @@ func (proc *Processor) fetchRetryArticle(groupDB *database.GroupDB, id string, s
 	if article == nil || article.MessageID != id {
 		return nil, true, fmt.Errorf("upstream did not return article %s", id)
 	}
-	if mid := fetchedMsgIDHeader(article.HeadersJSON); mid != "" && mid != id {
+	if mid := fetchedMsgIDHeader(article.HeadersJSON); mid != "" && !sameMessageID(mid, id) {
 		return nil, true, fmt.Errorf("upstream returned Message-ID %s for %s", mid, id)
 	}
 	return article, true, nil

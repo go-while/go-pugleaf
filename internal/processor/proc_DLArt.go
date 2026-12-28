@@ -712,6 +712,14 @@ func fetchedMsgIDHeader(headersJSON string) string {
 	return strings.TrimSpace(common.HeaderValue(strings.Split(headersJSON, "\n"), "Message-ID"))
 }
 
+// sameMessageID reports whether the Message-ID header of a fetched article names id. In old
+// mails the header holds more than the id ("<id> (sfid-...)" of a spam filter, "<id>+2407",
+// "<id> <address>"), a blank or a fold inside it, or no brackets.
+func sameMessageID(header, id string) bool {
+	h := strings.Join(strings.Fields(header), "")
+	return strings.Contains(h, id) || "<"+h+">" == id
+}
+
 // resetLateMsgID sets the message-id cache entry of an item that a DownloadArticles run will not
 // process to CaseError with a 5 s TTL, as the processing loop does for failed items, so the
 // CaseLock taken by the feeder does not block a later run. A nil messageID is ignored.
@@ -1196,7 +1204,7 @@ forProcessing:
 				// ARTICLE <id> with another article. ProcessArticle rejects that too
 				// (A-intake-3), but once per article; a provider out of step does it for
 				// the whole group, so the fetcher drops it here and logs once per run.
-				if mid := fetchedMsgIDHeader(item.Article.HeadersJSON); mid != "" && mid != item.Article.MessageID {
+				if mid := fetchedMsgIDHeader(item.Article.HeadersJSON); mid != "" && !sameMessageID(mid, item.Article.MessageID) {
 					mismatch++
 					resetLateMsgID(item.MessageID) // a later run may fetch it again
 					if mismatch == 1 {
