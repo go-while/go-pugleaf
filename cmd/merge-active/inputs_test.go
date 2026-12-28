@@ -53,6 +53,14 @@ func TestActiveFilterRefresh(t *testing.T) {
 	if files, err := collectActiveFiles(dir, "active.isc"); err != nil || len(files) != 0 {
 		t.Errorf("merge picked up its filter results: %v, %v", files, err)
 	}
+	// Promoting the clean file must not cause the next merge to read
+	// the rejected groups back into the list.
+	if err := os.Rename(file+".new", file); err != nil {
+		t.Fatal(err)
+	}
+	if files, err := collectActiveFiles(dir, "active.isc"); err != nil || len(files) != 0 {
+		t.Errorf("merge after promoting the clean file: %v, %v", files, err)
+	}
 	out := filter("alt.test 0 1 y\n")
 	if strings.Contains(out, "NaN") || !strings.Contains(out, "10-99 messages") {
 		t.Errorf("incorrect empty-group statistics:\n%s", out)

@@ -251,9 +251,10 @@ func collectActiveFiles(activeDir, primaryFile string) ([]string, error) {
 func isFilterOutput(name string, names map[string]bool) bool {
 	for _, suffix := range []string{".new", ".filtered", ".filtered.moreThan1000"} {
 		if input, ok := strings.CutSuffix(name, suffix); ok {
-			// A lone active.*.new can be an ordinary input. The filter
-			// produces the clean and rejected lists together.
-			return names[input+".new"] && names[input+".filtered"]
+			// A lone active.*.new can be an ordinary input. After the
+			// clean file is promoted, the two reports still form a pair.
+			return names[input+".filtered"] &&
+				(names[input+".new"] || names[input+".filtered.moreThan1000"])
 		}
 	}
 	return false
