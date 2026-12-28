@@ -138,7 +138,27 @@ func (c *BackendConn) GetArticle(messageID *string, bulkmode bool) (*models.Arti
 	}
 	c.mux.Lock()
 	defer c.mux.Unlock()
+	return c.articleLocked(*messageID, messageID, bulkmode)
+}
 
+// articleByNumber retrieves article num of group, which the server listed there as messageID.
+// ErrArticleNotFound: it has no such number either. The caller compares the Message-ID header.
+func (c *BackendConn) articleByNumber(messageID *string, group string, num int64, bulkmode bool) (article *models.Article, err error) {
+	if _, _, err = c.selectGroupFor(group, num); err != nil {
+		return nil, err
+	}
+	defer c.settleGroup(&err)
+	c.mux.Lock()
+	defer c.mux.Unlock()
+	if !c.selectedIs(group) {
+		return nil, fmt.Errorf("%w: GROUP %s answered for %q, ARTICLE %d not sent", ErrWrongGroup, group, c.selectedAs, num)
+	}
+	return c.articleLocked(strconv.FormatInt(num, 10), messageID, bulkmode)
+}
+
+// articleLocked sends ARTICLE arg (the message-id, or its number in the selected group) and
+// reads the article. The caller holds c.mux.
+func (c *BackendConn) articleLocked(arg string, messageID *string, bulkmode bool) (*models.Article, error) {
 	if !c.IsConnected() {
 		return nil, fmt.Errorf("not connected")
 	}
@@ -149,7 +169,7 @@ func (c *BackendConn) GetArticle(messageID *string, bulkmode bool) (*models.Arti
 		dc.setHardDeadline(time.Now().Add(d))
 		defer dc.setHardDeadline(time.Time{})
 	}
-	id, err := c.sendCmd("ARTICLE %s", *messageID)
+	id, err := c.sendCmd("ARTICLE %s", arg)
 	if err != nil {
 		return nil, fmt.Errorf("failed to send ARTICLE '%s' command: %w", *messageID, err)
 	}
@@ -163,6 +183,9 @@ func (c *BackendConn) GetArticle(messageID *string, bulkmode bool) (*models.Arti
 		return nil, fmt.Errorf("failed to read ARTICLE '%s' code=%d message='%s' err: %w", *messageID, code, message, err)
 	}
 
+	if code == 423 && arg != *messageID {
+		return nil, ErrArticleNotFound // no article with that number
+	}
 	if code != ArticleFollows {
 		switch code {
 		case NoSuchArticle:

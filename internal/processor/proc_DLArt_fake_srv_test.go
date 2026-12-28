@@ -170,7 +170,11 @@ type dlFake struct {
 	// deadline bounds the endless writer; 0: dlFakeDeadline.
 	deadline time.Duration
 
-	articles atomic.Int64 // ARTICLE commands over all connections
+	// lostIDs: ARTICLE for these message-ids answers 430. true: the number still gets the
+	// article (an INN whose history lost the id); false: 423, the article is gone.
+	lostIDs map[string]bool
+
+	articles atomic.Int64 // ARTICLE <message-id> commands over all connections
 	sent480  atomic.Int64 // 480 replies written to ARTICLE
 }
 
@@ -410,15 +414,26 @@ func dlFakeRange(s string) (int64, int64, bool) {
 	return from, to, true
 }
 
-// article answers "ARTICLE <message-id>". It returns false when it wrote a 480 (the
-// connection's login ended).
+// article answers "ARTICLE <message-id>", and "ARTICLE <number>" for lostIDs (423 for every
+// other number). It returns false when it wrote a 480 (the connection's login ended).
 func (f *dlFake) article(c *fakeserver.Conn, group string, args []string) bool {
-	seen := f.articles.Add(1)
-	if len(args) != 1 || !strings.HasPrefix(args[0], "<") {
-		_ = c.WriteLines("501 ARTICLE by number not served")
+	if len(args) != 1 {
+		_ = c.WriteLines("501 syntax error")
 		return true
 	}
-	id := args[0]
+	id, seen := args[0], int64(0)
+	if !strings.HasPrefix(id, "<") {
+		n, _ := strconv.ParseInt(id, 10, 64)
+		if id = dlFakeMsgID(group, n); !f.lostIDs[id] {
+			_ = c.WriteLines("423 no article with that number")
+			return true
+		}
+	} else if _, lost := f.lostIDs[id]; lost {
+		_ = c.WriteLines("430 no such article")
+		return true
+	} else {
+		seen = f.articles.Add(1)
+	}
 	// a hung or dripping article answers so whatever the ARTICLE count (auth480From)
 	if f.hungIDs[id] {
 		f.hungAsked.Add(1)

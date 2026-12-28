@@ -386,6 +386,14 @@ func (pool *Pool) GetArticle(messageID *string, bulkmode bool) (*models.Article,
 // fails and the error wraps ErrArticleStopped. Every failed exchange but 430/451 closes its
 // connection.
 func (pool *Pool) GetArticleStop(messageID *string, bulkmode bool, stop <-chan struct{}) (*models.Article, error) {
+	return pool.GetListedArticle(messageID, "", 0, bulkmode, stop)
+}
+
+// GetListedArticle is GetArticleStop for an article the server listed as number num of group
+// (0: not known). When it answers 430 to the message-id, the same connection asks for the
+// number: an INN that lost old ids from its history still has the articles (all of
+// news.digitalmars.com before July 2006).
+func (pool *Pool) GetListedArticle(messageID *string, group string, num int64, bulkmode bool, stop <-chan struct{}) (*models.Article, error) {
 	pool.mux.RLock()
 	if pool.closed {
 		pool.mux.RUnlock()
@@ -436,6 +444,9 @@ func (pool *Pool) GetArticleStop(messageID *string, bulkmode bool, stop <-chan s
 		}()
 	}
 	article, err := client.GetArticle(messageID, bulkmode)
+	if err == ErrArticleNotFound && num > 0 {
+		article, err = client.articleByNumber(messageID, group, num, bulkmode)
+	}
 	close(done)
 	watcher.Wait() // no CloseNow after this point: the connection may go back to the pool
 	if stopped.Load() {

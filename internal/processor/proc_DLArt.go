@@ -55,13 +55,14 @@ type BatchItem struct {
 }
 
 // FetchBatchItem is what a download worker does with an item from Batch.GetQ: nothing when the
-// item's run drains (Skipped: nntp.ErrArticleStopped), else the ARTICLE through pool, ended
-// when the run returns (item.Stop).
+// item's run drains (Skipped: nntp.ErrArticleStopped), else the ARTICLE through pool, by
+// message-id and, when the provider has none, by its number; ended when the run returns
+// (item.Stop).
 func FetchBatchItem(pool *nntp.Pool, item *BatchItem) (*models.Article, error) {
 	if item.Skipped() {
 		return nil, nntp.ErrArticleStopped
 	}
-	return pool.GetArticleStop(item.MessageID, true, item.Stop)
+	return pool.GetListedArticle(item.MessageID, *item.GroupName, item.ArticleNum, true, item.Stop)
 }
 
 // Skipped reports whether the item's run drains and the item must not be fetched (Skip).
@@ -1344,7 +1345,7 @@ forProcessing:
 	}
 	// threading.go:296: GroupCounter.Increment(newsgroup) // Increment the group counter
 	groupCnt := GroupCounter.GetReset(newsgroup)
-	log.Printf("DownloadArticles: '%s' processed %d articles [gotQueued=%d] (dups: %d, gots: %d, errs: %d, mismatch: %d, adds: %d, reused: %d, numbers passed unlisted: %d, dupe check lookups: %d) in %v end=%d", newsgroup, gots+errs+dups, gotQueued, dups, gots, errs, mismatch, groupCnt, reused.Load(), unlisted, lookups.Load(), time.Since(startTime), end)
+	log.Printf("DownloadArticles: '%s' processed %d articles [gotQueued=%d] (dups: %d, gots: %d, errs: %d, mismatch: %d, not found: %d, adds: %d, reused: %d, numbers passed unlisted: %d, dupe check lookups: %d) in %v end=%d", newsgroup, gots+errs+dups, gotQueued, dups, gots, errs, mismatch, notf, groupCnt, reused.Load(), unlisted, lookups.Load(), time.Since(startTime), end)
 	// do another one if we haven't run enough times
 	runtime.GC()
 
