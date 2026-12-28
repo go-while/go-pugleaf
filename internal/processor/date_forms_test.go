@@ -256,6 +256,9 @@ func TestDateYearFields(t *testing.T) {
 	for _, in := range []string{
 		"Fri, 28 May 11:01:02 +0100",
 		"May 12, 08:15 PM",
+		"Fri, 28 May 11:59: 05 +0100",
+		"Fri, 28 May 11:59:(comment)05 +0100",
+		"Fri, 28 May 11:59:02.05 +0100",
 		"28 May 9:17:24 +02:00",
 		"28 May 999 11:01:02 +0000",
 	} {
@@ -270,6 +273,7 @@ func TestDateYearFields(t *testing.T) {
 		{"on 11 May 11 at 09:11:12", "2011-05-11 09:11:12"},
 		{"on May 10, 05 at 09:11:12", "2005-05-10 09:11:12"},
 		{"on 19 Jun 07 at 13:47:07", "2007-06-19 13:47:07"},
+		{"on 13 Jun 05 at 11:59:02.05", "2005-06-13 11:59:02"},
 		{"on 13 Jun 97 at 09:14:00", "1997-06-13 09:14:00"},
 	} {
 		got, ok := ParseNNTPDateStrict(tc.in)

@@ -18,7 +18,7 @@ var (
 	yearRegex            = regexp.MustCompile(`\b(19\d\d|20\d\d)\b`)
 	monthRegex           = regexp.MustCompile(`\b(jan|january|feb|february|mar|march|apr|april|may|jun|june|jul|july|aug|august|sep|sept|september|oct|october|nov|november|dec|december)\b`)
 	dayRegex             = regexp.MustCompile(`\b(0?[1-9]|[12]\d|3[01])\b`)
-	timeRegex            = regexp.MustCompile(`\b(\d{1,2}):(\d{1,2})(?::(\d{1,2}))?\b`)
+	timeRegex            = regexp.MustCompile(`\b(\d{1,2})\s*:\s*(\d{1,2})(?:\s*:\s*(\d{1,2}))?(?:[.,]\d+)?\b`)
 	// day next to a month name: "3 Mar", "03-Mar", "Mar 3", "Nov10", "May 19th", "February 11,"
 	dayBeforeMonthRe = regexp.MustCompile(`(?i)\b(0?[1-9]|[12]\d|3[01])(?:\s?(?:st|nd|rd|th))?[-\s/.,]*(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\b`)
 	dayAfterMonthRe  = regexp.MustCompile(`(?i)\b(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\.?[-\s/.,]*(0?[1-9]|[12]\d|3[01])(?:\s?(?:st|nd|rd|th))?\b`)
@@ -866,7 +866,7 @@ func bruteForceDateParse(dateStr string) time.Time {
 	return t
 }
 
-// clockField identifies digits next to a colon in a clock or a zone offset.
+// clockField also excludes digits next to a colon in an incomplete clock.
 func clockField(s string, start, end int) bool {
 	return (start > 0 && s[start-1] == ':') || (end < len(s) && s[end] == ':')
 }
@@ -908,8 +908,12 @@ func bruteForceDateParseOK(dateStr string) (time.Time, bool) {
 	var year, month, day int
 	var hour, min, sec int = 12, 0, 0 // Default to noon if no time found
 
+	// Exclude the whole clock from calendar fields, including fractional
+	// seconds and spaces left by stripped comments. Keep a separator so
+	// digits on opposite sides cannot join into a new number.
+	calendar := timeRegex.ReplaceAllString(dateStr, "#")
 	// Pattern 1: Find 4-digit year (1970-2099)
-	if yearMatch := yearRegex.FindString(dateStr); yearMatch != "" {
+	if yearMatch := yearRegex.FindString(calendar); yearMatch != "" {
 		if y, err := strconv.Atoi(yearMatch); err == nil {
 			year = y
 		}
@@ -926,17 +930,17 @@ func bruteForceDateParseOK(dateStr string) (time.Time, bool) {
 	// otherwise the first 1..31 that is not part of a time (next to a colon). A leading
 	// zero is allowed ("09-Jan-2007"), and a day may equal the month number ("3 Mar").
 	dayStart := -1
-	if m := dayBeforeMonthRe.FindStringSubmatchIndex(dateStr); m != nil && !clockField(dateStr, m[2], m[3]) {
+	if m := dayBeforeMonthRe.FindStringSubmatchIndex(calendar); m != nil && !clockField(calendar, m[2], m[3]) {
 		dayStart = m[2]
-		day, _ = strconv.Atoi(dateStr[m[2]:m[3]])
-	} else if m := dayAfterMonthRe.FindStringSubmatchIndex(dateStr); m != nil && !clockField(dateStr, m[2], m[3]) {
+		day, _ = strconv.Atoi(calendar[m[2]:m[3]])
+	} else if m := dayAfterMonthRe.FindStringSubmatchIndex(calendar); m != nil && !clockField(calendar, m[2], m[3]) {
 		dayStart = m[2]
-		day, _ = strconv.Atoi(dateStr[m[2]:m[3]])
+		day, _ = strconv.Atoi(calendar[m[2]:m[3]])
 	} else {
-		for _, loc := range dayRegex.FindAllStringIndex(dateStr, -1) {
-			if !clockField(dateStr, loc[0], loc[1]) {
+		for _, loc := range dayRegex.FindAllStringIndex(calendar, -1) {
+			if !clockField(calendar, loc[0], loc[1]) {
 				dayStart = loc[0]
-				day, _ = strconv.Atoi(dateStr[loc[0]:loc[1]])
+				day, _ = strconv.Atoi(calendar[loc[0]:loc[1]])
 				break
 			}
 		}
@@ -969,11 +973,11 @@ func bruteForceDateParseOK(dateStr string) (time.Time, bool) {
 	// repeat their digits, and an hour alone must never supply a missing year.
 	if year == 0 && month != 0 {
 		candidate := -1
-		for _, loc := range twoDigitYearRegex.FindAllStringIndex(dateStr, -1) {
-			if loc[0] == dayStart || clockField(dateStr, loc[0], loc[1]) {
+		for _, loc := range twoDigitYearRegex.FindAllStringIndex(calendar, -1) {
+			if loc[0] == dayStart || clockField(calendar, loc[0], loc[1]) {
 				continue
 			}
-			y, _ := strconv.Atoi(dateStr[loc[0]:loc[1]])
+			y, _ := strconv.Atoi(calendar[loc[0]:loc[1]])
 			// Keep the existing preference for 60..99, then 32..59, then 00..31.
 			if y >= 60 {
 				candidate = y
