@@ -57,7 +57,7 @@ func (db *Database) GetLatestArticleNumbers(newsgroup string) (map[string]int64,
 		latest[group] = lastID
 	}
 
-	return latest, nil
+	return latest, rows.Err()
 }
 
 // ConsistencyReport represents the results of a database consistency check

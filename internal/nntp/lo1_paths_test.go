@@ -1,6 +1,7 @@
 package nntp
 
 import (
+	"io"
 	"os"
 	"path/filepath"
 	"testing"
@@ -77,5 +78,26 @@ func TestLo1PathsFileCachedListNewsgroupsMiss(t *testing.T) {
 	groups, err := pool.FileCachedListNewsgroups(cacheDir)
 	if err == nil {
 		t.Fatalf("cache miss against 127.0.0.1:1 returned %d groups and no error", len(groups))
+	}
+}
+
+func TestNewsgroupListRefreshKeepsOpenSnapshot(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "provider.list")
+	if err := os.WriteFile(path, []byte("old.group\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	if err := WriteNewsgroupListToFile(path, []GroupInfo{{Name: "fresh.group"}}); err != nil {
+		t.Fatal(err)
+	}
+	if b, err := io.ReadAll(f); err != nil || string(b) != "old.group\n" {
+		t.Errorf("refresh changed an open snapshot: %q, %v", b, err)
+	}
+	if groups, err := LoadNewsgroupListFromFile(path); err != nil || len(groups) != 1 || groups[0] != "fresh.group" {
+		t.Errorf("reopening got %v, %v", groups, err)
 	}
 }

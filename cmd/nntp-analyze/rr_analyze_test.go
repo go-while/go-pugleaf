@@ -98,3 +98,19 @@ func TestRRAnalyzeInvalidDates(t *testing.T) {
 		}
 	}
 }
+
+func TestSummaryOutputFailure(t *testing.T) {
+	dir := t.TempDir()
+	active := rr1Cache(t, dir, "summary.failure", fmt.Sprintf(rr1Row, 1, "Mon, 02 Jan 2006 15:04:05 +0000", 1))
+	if err := os.Mkdir(summaryFileName(dir, active), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if code, out := rr1Run(t, dir, "-groups-file", active, "-validate-cache"); code != 1 {
+		t.Errorf("summary destination is a directory: exit %d, want 1\n%s", code, out)
+	}
+	if _, err := os.Stat("/dev/full"); err == nil {
+		if err := writeSummaryToFile("/dev/full", nil, 0, 0, 0, 0, nil, nil, nil); err == nil {
+			t.Error("summary write succeeded on a full device")
+		}
+	}
+}

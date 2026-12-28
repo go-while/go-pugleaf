@@ -231,3 +231,77 @@ func TestRRSeveralModesAreRefused(t *testing.T) {
 		t.Errorf("recover-db -parsedates -rewritedates: exit code %d, want 0", code)
 	}
 }
+
+func TestReorderPreservesSparseRows(t *testing.T) {
+	db := adfOptOpenDB(t)
+	const group = "copy.sparse"
+	cmGroups(t, db, map[string]bool{group: true})
+	rr4Article(t, db, group, 1, "2024-01-01 10:00:00")
+	g, err := db.GetGroupDB(group)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = g.DB.Exec(`INSERT INTO articles (message_id, imported_at) VALUES ('<undated@test>', NULL)`)
+	g.Return()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(database.GroupDBFile(db.GetDataDir(), group), 0640); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := reorderSingleNewsgroup(db, group, false); err != nil || n != 2 {
+		t.Fatalf("reorder = %d, %v, want both rows", n, err)
+	}
+	dest, path, err := db.GetGroupDBWithSuffix(group, "new")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dest.Close()
+	if runtime.GOOS != "windows" {
+		if info, err := os.Stat(path); err != nil {
+			t.Fatal(err)
+		} else if info.Mode().Perm() != 0640 {
+			t.Errorf("reordered mode = %o, want 640", info.Mode().Perm())
+		}
+	}
+	var n int
+	if err := dest.QueryRow(`SELECT count(*) FROM articles WHERE
+		(article_num=1 AND downloaded=1 AND body_text='body') OR
+		(article_num=2 AND downloaded=0 AND body_text IS NULL AND imported_at IS NULL AND date_sent IS NULL)`).Scan(&n); err != nil || n != 2 {
+		t.Fatalf("matching articles = %d, %v, want 2", n, err)
+	}
+}
+
+func TestReorderRefusesOldOutput(t *testing.T) {
+	db := adfOptOpenDB(t)
+	const group = "copy.twice"
+	cmGroups(t, db, map[string]bool{group: true})
+	rr4Article(t, db, group, 1, "2024-01-01 10:00:00")
+	dest, _, err := db.GetGroupDBWithSuffix(group, "new")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dest.Close()
+	if _, err := dest.Exec(`INSERT INTO articles (message_id) VALUES ('<previous@test>')`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := reorderSingleNewsgroup(db, group, false); err == nil {
+		t.Error("reused a previous run's output")
+	}
+	var id string
+	if err := dest.QueryRow("SELECT group_concat(message_id) FROM articles").Scan(&id); err != nil || id != "<previous@test>" {
+		t.Errorf("previous copy changed: %q, %v", id, err)
+	}
+	g, err := db.GetGroupDB(group)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = g.DB.Exec("DELETE FROM articles")
+	g.Return()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := reorderSingleNewsgroup(db, group, false); err == nil {
+		t.Error("reported success with an empty source and a stale copy")
+	}
+}

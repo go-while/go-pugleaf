@@ -1583,7 +1583,7 @@ func reorderArticlesByDateSent(db *database.Database, newsgroups []*models.Newsg
 	fmt.Printf("=====================================\n")
 
 	if failed > 0 {
-		return fmt.Errorf("%d newsgroups failed: their .new copies are incomplete", failed)
+		return fmt.Errorf("%d newsgroups failed: do not use their db.new files", failed)
 	}
 	return nil
 }
@@ -1593,8 +1593,6 @@ func reorderArticlesByDateSent(db *database.Database, newsgroups []*models.Newsg
 const reorderHistorySteps = "run `history-rebuild -restart` and then `history-rebuild -trim` before the NNTP server serves the group again"
 
 // reorderSingleNewsgroup reorders articles in a single newsgroup by date_sent
-const query_reorderSingleNewsgroup_insertSQL = `INSERT INTO articles (message_id, subject, from_header, date_sent, date_string, "references", bytes, lines, reply_count, path, headers_json, body_text, imported_at, spam, hide) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-
 func reorderSingleNewsgroup(db *database.Database, newsgroupName string, verbose bool) (int64, error) {
 	// spam and user_spam_flags (main DB) are keyed by article number: once the renumbered
 	// copy is swapped in, they would mark other articles. Write no copy for such a group.
@@ -1632,168 +1630,5 @@ func reorderSingleNewsgroup(db *database.Database, newsgroupName string, verbose
 		return 0, fmt.Errorf("refused: the group has the author_key column of the From search and the copy would lose it; author-convert is the tool that renumbers a group by date and gives it that column")
 	}
 
-	// Count articles in source database
-	var totalArticles int64
-	err = sourceDB.DB.QueryRow("SELECT COUNT(*) FROM articles WHERE date_sent IS NOT NULL").Scan(&totalArticles)
-	if err != nil {
-		return 0, fmt.Errorf("failed to count articles: %w", err)
-	}
-
-	if totalArticles == 0 {
-		return 0, nil // No articles to process
-	}
-
-	// Open destination database with db.new suffix in db folder path
-	destDB, destPath, err := db.GetGroupDBWithSuffix(newsgroupName, "new")
-	if err != nil {
-		return 0, fmt.Errorf("failed to create destination database: %w", err)
-	}
-	defer database.CloseGroupDBDirectly(destDB)
-
-	if verbose {
-		fmt.Printf("   Source: %s\n", sourceDB.Newsgroup)
-		fmt.Printf("   Dest:   %s\n", destPath)
-		fmt.Printf("   Articles to reorder: %d\n", totalArticles)
-	}
-
-	// Process articles in batches to avoid memory issues with large newsgroups
-	const batchSize = 1000
-	var processed int64
-	var offset int64 = 0
-
-	// Create a temporary newsgroup model for GetArticlesBatchWithDateFilter
-	tempNG := &models.Newsgroup{
-		Name: newsgroupName,
-	}
-
-	for offset < totalArticles {
-		// Use existing GetArticlesBatchWithDateFilter function to fetch articles
-		// Pass nil for startTime/endTime to get all articles, ordered by date_sent
-		articles, err := db.GetArticlesBatchWithDateFilter(tempNG, offset, nil, nil, batchSize)
-		if err != nil {
-			return processed, fmt.Errorf("failed to query source database at offset %d: %w", offset, err)
-		}
-
-		// Break if no articles returned
-		if len(articles) == 0 {
-			break
-		}
-
-		// Begin transaction for this batch
-		tx, err := destDB.Begin()
-		if err != nil {
-			return processed, fmt.Errorf("failed to begin transaction at offset %d: %w", offset, err)
-		}
-
-		stmt, err := tx.Prepare(query_reorderSingleNewsgroup_insertSQL)
-		if err != nil {
-			tx.Rollback()
-			return processed, fmt.Errorf("failed to prepare insert statement: %w", err)
-		}
-
-		// Process batch
-		batchCount := 0
-		for _, article := range articles {
-			if article == nil {
-				continue
-			}
-
-			var body any = article.BodyText
-			if article.BodyMissing {
-				body = nil // a row without a body yet stays one
-			}
-
-			// Insert with new sequential article_num
-			_, err = stmt.Exec(
-				article.MessageID,
-				article.Subject,
-				article.FromHeader,
-				article.DateSent,
-				article.DateString,
-				article.References,
-				article.Bytes,
-				article.Lines,
-				article.ReplyCount,
-				article.Path,
-				article.HeadersJSON,
-				body,
-				article.ImportedAt,
-				article.Spam,
-				article.Hide,
-			)
-			if err != nil {
-				stmt.Close()
-				tx.Rollback()
-				return processed, fmt.Errorf("failed to insert article %w", err)
-			}
-
-			processed++
-			batchCount++
-		}
-
-		stmt.Close()
-
-		// Commit batch transaction
-		if err = tx.Commit(); err != nil {
-			return processed, fmt.Errorf("failed to commit transaction at offset %d: %w", offset, err)
-		}
-
-		if verbose {
-			fmt.Printf("   Progress: %d/%d articles (batch: %d)\n", processed, totalArticles, batchCount)
-		}
-
-		// Break if we got fewer articles than batch size (end of data)
-		if batchCount < int(batchSize) {
-			break
-		}
-
-		offset += int64(batchCount)
-	}
-
-	// A number the source ever handed out is not handed out again after the swap: the copy's
-	// sequence goes on where the source's stands.
-	next, err := db.NNTPGroupNextArticleNum(sourceDB)
-	if err != nil {
-		return processed, fmt.Errorf("failed to read the article number sequence: %w", err)
-	}
-	if _, err := database.RetryableExec(destDB, `UPDATE article_num_seq SET last_num = ?1 WHERE id = 1 AND last_num < ?1`, next-1); err != nil {
-		return processed, fmt.Errorf("failed to carry the article number sequence: %w", err)
-	}
-
-	// Close destination database before rebuilding threads
-	if err := database.CloseGroupDBDirectly(destDB); err != nil {
-		log.Printf("Warning: failed to close destination database: %v", err)
-	}
-
-	// Rebuild threads in the new database
-	if verbose {
-		fmt.Printf("   Rebuilding thread relationships...\n")
-	}
-
-	// Reopen the destination database for thread rebuild
-	destDB, err = sql.Open("sqlite3", destPath)
-	if err != nil {
-		return processed, fmt.Errorf("failed to reopen destination database for thread rebuild: %w", err)
-	}
-	defer destDB.Close()
-
-	// Create a temporary GroupDB wrapper for the new database
-	tempGroupDB := &database.GroupDB{
-		Newsgroup: newsgroupName,
-		DB:        destDB,
-	}
-
-	// Rebuild threads using the existing RebuildThreadsFromScratch function
-	var report *database.ThreadRebuildReport
-	report, err = db.RebuildThreadsFromScratch(newsgroupName, verbose, tempGroupDB)
-	if err != nil {
-		return processed, fmt.Errorf("failed to rebuild threads: %w", err)
-	}
-
-	if verbose {
-		fmt.Printf("   Thread rebuild complete: %d threads from %d articles\n",
-			report.ThreadsRebuilt, report.TotalArticles)
-	}
-
-	return processed, nil
+	return db.WriteReorderedGroup(context.Background(), sourceDB, verbose)
 }

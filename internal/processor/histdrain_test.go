@@ -151,3 +151,19 @@ func TestHistDrainCloseWaitsForHeldCapture(t *testing.T) {
 		t.Fatalf("history locations of the stored article %s = %+v, want one with an article number", msgid, locs)
 	}
 }
+
+func TestProcessorCloseStopsCacheCleanup(t *testing.T) {
+	stop := history.NewMsgIdItemCache().StartCleanupRoutine()
+	defer stop()
+	stopped := false
+	proc := &Processor{stopCacheCleanup: func() {
+		stop()
+		stopped = true
+	}}
+	if err := proc.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if !stopped {
+		t.Fatal("Close returned without stopping cache cleanup")
+	}
+}

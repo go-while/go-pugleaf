@@ -312,18 +312,7 @@ func (db *Database) ConvertGroupForAuthorSearch(ctx context.Context, group strin
 
 	// threads, on a pool of its own (the rebuild runs reads and writes side by side)
 	t := time.Now()
-	tdb, err := openAuthorConvertDB(dst, authorConvertDSN)
-	if err != nil {
-		return res, err
-	}
-	report, err := db.RebuildThreadsFromScratch(group, false, &GroupDB{Newsgroup: group, DB: tdb})
-	if cerr := tdb.Close(); cerr != nil && err == nil {
-		err = cerr
-	}
-	if err == nil && report != nil && len(report.Errors) > 0 {
-		err = fmt.Errorf("thread rebuild: %s", strings.Join(report.Errors, "; "))
-	}
-	if err != nil {
+	if err := db.rebuildCopyThreads(group, dst, false); err != nil {
 		return res, err
 	}
 	res.Threads = time.Since(t)
@@ -468,6 +457,92 @@ func (db *Database) authorConvertPageSize(src string) int {
 		return cur
 	}
 	return ps
+}
+
+// WriteReorderedGroup writes a standalone copy for recover-db after its checks
+// for references to old article numbers. Use the same column-preserving copy as
+// author-convert, without adding an author index or replacing the source.
+func (db *Database) WriteReorderedGroup(ctx context.Context, source *GroupDB, verbose bool) (int64, error) {
+	group := source.Newsgroup
+	src := GroupDBFile(db.GetDataDir(), group)
+	dir := filepath.Join(db.GetDataDir(), "db.new", MD5Hash(group))
+	dst := filepath.Join(dir, filepath.Base(src))
+	// Never append to an earlier run or open its SQLite sidecars.
+	for _, suffix := range []string{"", "-wal", "-shm", "-journal"} {
+		if _, err := os.Lstat(dst + suffix); err == nil {
+			return 0, fmt.Errorf("refused: %s already exists", dst+suffix)
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return 0, err
+		}
+	}
+	res := &AuthorConvertResult{Group: group}
+	if err := source.DB.QueryRowContext(ctx, "SELECT COUNT(*) FROM articles").Scan(&res.Articles); err != nil {
+		return 0, fmt.Errorf("count articles: %w", err)
+	}
+	if res.Articles == 0 {
+		return 0, nil
+	}
+	next, err := db.NNTPGroupNextArticleNum(source)
+	if err != nil {
+		return 0, fmt.Errorf("read article number sequence: %w", err)
+	}
+	st, err := os.Stat(src)
+	if err != nil {
+		return 0, err
+	}
+	if err := os.MkdirAll(dir, 0755); err != nil {
+		return 0, err
+	}
+	f, err := os.CreateTemp(dir, ".reorder-*.db")
+	if err != nil {
+		return 0, err
+	}
+	tmp := f.Name()
+	defer func() {
+		if err := removeSQLiteFiles(tmp); err != nil {
+			log.Printf("[RESCAN] clean up %s: %v", tmp, err)
+		}
+	}()
+	if err := f.Close(); err != nil {
+		return 0, err
+	}
+	if err := db.authorConvertCopy(ctx, res, src, tmp, next-1); err != nil {
+		return 0, err
+	}
+	if err := db.rebuildCopyThreads(group, tmp, verbose); err != nil {
+		return 0, err
+	}
+	// The copy can replace the source. Match author-convert's access policy.
+	if err := os.Chmod(tmp, st.Mode().Perm()); err != nil {
+		return 0, err
+	}
+	if err := chownLike(tmp, st); err != nil {
+		return 0, err
+	}
+	if err := syncFile(tmp); err != nil {
+		return 0, err
+	}
+	// Publish only a complete file. Link also refuses a concurrent winner.
+	if err := os.Link(tmp, dst); err != nil {
+		return 0, fmt.Errorf("publish reordered group: %w", err)
+	}
+	return res.Articles, nil
+}
+
+// Rebuild on the copy with its own pool for parallel reads and writes.
+func (db *Database) rebuildCopyThreads(group, path string, verbose bool) error {
+	tdb, err := openAuthorConvertDB(path, authorConvertDSN)
+	if err != nil {
+		return err
+	}
+	report, err := db.RebuildThreadsFromScratch(group, verbose, &GroupDB{Newsgroup: group, DB: tdb})
+	if err = errors.Join(err, tdb.Close()); err != nil {
+		return fmt.Errorf("rebuild threads: %w", err)
+	}
+	if len(report.Errors) != 0 {
+		return fmt.Errorf("thread rebuild: %s", strings.Join(report.Errors, "; "))
+	}
+	return nil
 }
 
 // authorConvertCopy creates dst with the group schema and copies the articles of src into it,

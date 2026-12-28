@@ -29,7 +29,8 @@ const (
 	`
 
 	// Batch size for transactions (balance between memory and performance)
-	BATCH_SIZE = 10000
+	BATCH_SIZE      = 10000
+	batchBytesLimit = 8 << 20 // per worker, plus at most one article
 
 	// Worker count for parallel processing
 	DEFAULT_WORKERS = 32
@@ -374,6 +375,7 @@ func worker(id int, articles <-chan *Article, dbManager *DBManager, wg *sync.Wai
 	defer wg.Done()
 
 	batch := make([]*Article, 0, BATCH_SIZE)
+	var batchBytes int
 	var currentDB *sql.DB
 	var currentDBName string
 
@@ -385,12 +387,11 @@ func worker(id int, articles <-chan *Article, dbManager *DBManager, wg *sync.Wai
 		if len(batch) == 0 {
 			return nil
 		}
-		defer func() { batch = batch[:0] }()
-
-		if *dryRun {
-			atomic.AddInt64(&totalProcessed, int64(len(batch)))
-			return nil
-		}
+		defer func() {
+			clear(batch)
+			batch = batch[:0]
+			batchBytes = 0
+		}()
 
 		// Group articles by table for more efficient batching
 		articlesByTable := make(map[string][]*Article)
@@ -503,6 +504,10 @@ func worker(id int, articles <-chan *Article, dbManager *DBManager, wg *sync.Wai
 			continue
 		}
 
+		if *dryRun {
+			atomic.AddInt64(&totalProcessed, 1)
+			continue
+		}
 		article.Head = headContent
 		article.Body = bodyContent
 
@@ -512,23 +517,21 @@ func worker(id int, articles <-chan *Article, dbManager *DBManager, wg *sync.Wai
 			if err := processBatch(); err != nil { // counts its own errors and empties the batch
 				log.Printf("Worker %d: Error processing batch: %v", id, err)
 			}
-			// Get new database connection (a dry run opens none: processBatch only counts)
-			if !*dryRun {
-				currentDB, err = dbManager.GetDB(dbName)
-				if err != nil {
-					log.Printf("Worker %d: Error getting database %s: %v", id, dbName, err)
-					atomic.AddInt64(&totalErrors, 1)
-					continue
-				}
+			nextDB, err := dbManager.GetDB(dbName)
+			if err != nil {
+				log.Printf("Worker %d: Error getting database %s: %v", id, dbName, err)
+				atomic.AddInt64(&totalErrors, 1)
+				continue
 			}
-			currentDBName = dbName
+			currentDB, currentDBName = nextDB, dbName
 		}
 
 		// Add to batch
 		batch = append(batch, article)
+		batchBytes += len(article.Head) + len(article.Body)
 
 		// Process batch if full
-		if len(batch) >= BATCH_SIZE {
+		if len(batch) >= BATCH_SIZE || batchBytes >= batchBytesLimit {
 			if err := processBatch(); err != nil { // counts its own errors and empties the batch
 				log.Printf("Worker %d: Error processing batch: %v", id, err)
 			}
@@ -555,12 +558,16 @@ func readFile(filename string) (string, error) {
 }
 
 // Stats reporter
-func statsReporter() {
+func statsReporter(stop <-chan struct{}) {
 	ticker := time.NewTicker(30 * time.Second)
 	defer ticker.Stop()
 
 	for {
-		<-ticker.C
+		select {
+		case <-stop:
+			return
+		case <-ticker.C:
+		}
 		processed := atomic.LoadInt64(&totalProcessed)
 		errors := atomic.LoadInt64(&totalErrors)
 		skipped := atomic.LoadInt64(&totalSkipped)
@@ -589,6 +596,10 @@ func main() { os.Exit(runImport()) }
 
 func runImport() int {
 	flag.Parse()
+	if *workers < 1 {
+		log.Print("-workers must be positive")
+		return 2
+	}
 
 	log.SetFlags(log.LstdFlags | log.Lshortfile)
 
@@ -622,7 +633,9 @@ func runImport() int {
 	startTime = time.Now()
 
 	// Start stats reporter
-	go statsReporter()
+	stopStats := make(chan struct{})
+	var stats sync.WaitGroup
+	stats.Go(func() { statsReporter(stopStats) })
 
 	// Create database manager
 	dbManager := NewDBManager()
@@ -641,6 +654,8 @@ func runImport() int {
 
 	// Wait for all workers to complete
 	wg.Wait()
+	close(stopStats)
+	stats.Wait()
 
 	elapsed := time.Since(startTime)
 	processed := atomic.LoadInt64(&totalProcessed)

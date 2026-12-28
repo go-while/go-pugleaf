@@ -1288,23 +1288,29 @@ func WriteNewsgroupListToFile(filename string, groups []GroupInfo) error {
 	if err := os.MkdirAll(dir, 0755); err != nil {
 		return fmt.Errorf("failed to create directory %s: %w", dir, err)
 	}
-	file, err := os.Create(filename)
+	// A partial list would silently exclude groups from routing for 24 hours.
+	file, err := os.CreateTemp(dir, ".newsgroups-*")
 	if err != nil {
 		return fmt.Errorf("failed to create file: %w", err)
 	}
-	defer file.Close()
+	defer os.Remove(file.Name())
 	writer := bufio.NewWriter(file)
 	for _, group := range groups {
 		line := fmt.Sprintf("%s\n", group.Name)
 		_, err := writer.WriteString(line)
 		if err != nil {
+			_ = file.Close()
 			return fmt.Errorf("failed to write to file: %w", err)
 		}
 	}
 	if err := writer.Flush(); err != nil {
+		_ = file.Close()
 		return fmt.Errorf("failed to flush writer: %w", err)
 	}
-	return nil
+	if err := file.Close(); err != nil {
+		return fmt.Errorf("failed to close newsgroup list: %w", err)
+	}
+	return os.Rename(file.Name(), filename)
 }
 
 func LoadNewsgroupListFromFile(filename string) ([]string, error) {
@@ -1320,10 +1326,7 @@ func LoadNewsgroupListFromFile(filename string) ([]string, error) {
 		return nil, fmt.Errorf("failed to stat file: %w", err)
 	}
 	if time.Since(info.ModTime()) > 24*time.Hour {
-		err := os.Remove(filename)
-		if err != nil {
-			return nil, fmt.Errorf("failed to remove stale cache file: %w", err)
-		}
+		// A concurrent refresh may already have replaced the file we opened.
 		log.Printf("[NNTP-POOL] Cache file %s is stale (age: %v), refreshing...", filename, time.Since(info.ModTime()))
 		return nil, nil
 	}

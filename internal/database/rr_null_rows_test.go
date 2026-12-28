@@ -86,3 +86,58 @@ func TestRRReadNullArticle(t *testing.T) {
 		t.Errorf("GetArticleByMessageID = %+v, %v; want the article with its body", a, err)
 	}
 }
+
+func TestOverviewPagesWithNullColumns(t *testing.T) {
+	db := w0DB(t)
+	name := fuQueriesGroup(t, true)
+	for i := 1; i <= 2; i++ {
+		adfBatchExec(t, db, name, rr11Null, i, adfBatchMsgID(), nil)
+	}
+	g, err := db.GetGroupDB(name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer g.Return()
+	for _, tc := range []struct {
+		cursor, want int64
+		more         bool
+	}{{0, 2, true}, {2, 1, false}} {
+		got, _, more, err := db.GetOverviewsPaginated(g, tc.cursor, 1)
+		if err != nil || len(got) != 1 || got[0].ArticleNum != tc.want || !got[0].DateSent.IsZero() || more != tc.more {
+			t.Errorf("cursor %d: got %v, more %v, error %v", tc.cursor, got, more, err)
+		}
+	}
+}
+
+func TestOverviewPageReportsIterationError(t *testing.T) {
+	db := w0DB(t)
+	name := fuQueriesGroup(t, false)
+	t.Cleanup(func() { _, _ = db.DeleteNewsgroup(name) })
+	for i := 1; i <= 2; i++ {
+		adfBatchExec(t, db, name, rr11Article, i, adfBatchMsgID(), "2024-01-01 10:00:00", "bad json")
+	}
+	adfBatchExec(t, db, name, `ALTER TABLE articles RENAME TO originals`)
+	adfBatchExec(t, db, name, `CREATE VIEW articles AS SELECT article_num, message_id,
+		CASE WHEN article_num=1 THEN json_extract(body_text, '$') ELSE subject END AS subject,
+		from_header, date_sent, date_string, "references", bytes, lines, reply_count, downloaded, spam, hide FROM originals`)
+	g, err := db.GetGroupDB(name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer g.Return()
+	if page, _, _, err := db.GetOverviewsPaginated(g, 0, 10); err == nil {
+		t.Errorf("got %d rows and no error after the read failed", len(page))
+	}
+}
+
+func TestThreadReplyWithNullColumns(t *testing.T) {
+	db, g := fuThreadcountArticles(t, 1)
+	fuBatchFaultsHealthyRow(t, g, 1, "2")
+	if _, err := RetryableExec(g.DB, "UPDATE articles SET subject=NULL, date_sent=NULL WHERE article_num=2"); err != nil {
+		t.Fatal(err)
+	}
+	replies, total, err := db.GetCachedThreadReplies(g, 1, 1, 10)
+	if err != nil || len(replies) != 1 || replies[0].ArticleNum != 2 || total != 1 {
+		t.Fatalf("got %v replies, total %d, err %v, want reply 2", replies, total, err)
+	}
+}

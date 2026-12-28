@@ -252,12 +252,25 @@ func (c *MsgIdItemCache) CleanExpiredEntries() int {
 	return evicted
 }
 
-// StartCleanupRoutine starts a background goroutine to clean expired entries
-func (c *MsgIdItemCache) StartCleanupRoutine() {
+// StartCleanupRoutine returns an idempotent stop function that waits for this
+// processor's cleanup loop. Other users of the shared cache keep their own loops.
+func (c *MsgIdItemCache) StartCleanupRoutine() func() {
+	stop, done := make(chan struct{}), make(chan struct{})
 	go func() {
+		defer close(done)
+		ticker := time.NewTicker(TmpCacheTTL)
+		defer ticker.Stop()
 		for {
-			time.Sleep(TmpCacheTTL)
-			c.CleanExpiredEntries()
+			select {
+			case <-stop:
+				return
+			case <-ticker.C:
+				c.CleanExpiredEntries()
+			}
 		}
 	}()
+	return sync.OnceFunc(func() {
+		close(stop)
+		<-done
+	})
 }

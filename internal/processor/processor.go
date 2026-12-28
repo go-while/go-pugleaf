@@ -59,7 +59,8 @@ type Processor struct {
 
 	// capture hands the captures of ProcessArticle to the batch writer in call order
 	// (capture_order.go, plan artnum-intake-order).
-	capture captureOrder
+	capture          captureOrder
+	stopCacheCleanup func()
 }
 
 // xrefMissTTL is how long XrefLocations skips a group ID the main DB did not know.
@@ -215,7 +216,7 @@ func NewProcessorE(db *database.Database, nntpPool *nntp.Pool, useShortHashLen i
 
 	// Start cache cleanup routine for automatic memory management
 	if proc.MsgIdCache != nil {
-		proc.MsgIdCache.StartCleanupRoutine()
+		proc.stopCacheCleanup = proc.MsgIdCache.StartCleanupRoutine()
 	}
 
 	// DISABLED: threading processor - now handled by SQ3CronProcessThreading in db_batch.go
@@ -276,6 +277,10 @@ func (proc *Processor) Close() error {
 
 	// Wait for all batch processing to complete before closing
 	proc.WaitForBatchCompletion()
+
+	if proc.stopCacheCleanup != nil {
+		proc.stopCacheCleanup()
+	}
 
 	// Close history system
 	if proc.History != nil {

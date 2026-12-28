@@ -160,7 +160,7 @@ func (db *Database) ListAPITokens() ([]*APIToken, error) {
 		tokens = append(tokens, &token)
 	}
 
-	return tokens, nil
+	return tokens, rows.Err()
 }
 
 // DisableAPIToken deactivates a token

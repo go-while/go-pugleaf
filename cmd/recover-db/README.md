@@ -11,7 +11,10 @@ One mode per run: two modes in one call are refused (exit 2) and nothing is open
 (a group that never got an article) and say at the end how many they skipped.
 
 `-reorder-by-datesent` writes a renumbered copy (`DIR/db.new/...`) for swapping in by hand with
-the services stopped. It refuses a group that has `spam` or `user_spam_flags` rows: they are keyed
+the services stopped. Ties use the old article number, and undated articles come last.
+The copy is published with a hard link in its own directory after the thread rebuild. An existing
+copy or SQLite sidecar is left untouched and fails the run. Move the old output aside before retrying.
+It refuses a group that has `spam` or `user_spam_flags` rows: they are keyed
 by article number and would mark other articles after the swap. It also refuses a group with
 pending history trims of `expire-news -trim-history` (run that again after their 24-hour hold)
 and a group that has the `author_key` column of the From search: the copy would have neither.

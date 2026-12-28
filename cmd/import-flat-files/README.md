@@ -118,10 +118,10 @@ is added.
 
 ## Performance Characteristics
 
-- **Batch Processing**: each worker writes transactions of up to 10,000 articles; a batch is also
-  written when the worker moves on to another database
+- **Batch Processing**: each worker writes transactions of up to 10,000 articles. A worker also flushes when
+  its payload reaches 8 MiB or it moves to another database. An individual article is never split.
 - **Parallel Workers**: one scanner walks the directories in order and feeds `-workers` workers
-- **Memory Efficient**: each file is read whole, one article at a time per worker
+- **Memory Efficient**: a dry run discards each article immediately after reading both files
 - **Database Optimization**: WAL mode, `synchronous = OFF`, larger cache and mmap
 - **Progress Reporting**: reports progress and memory usage every 30 seconds
 

@@ -132,7 +132,7 @@ func (db *Database) GetProviders() ([]*models.Provider, error) {
 		}
 		out = append(out, &p)
 	}
-	return out, nil
+	return out, rows.Err()
 }
 
 // InsertNewsgroup inserts a new newsgroup
@@ -1208,7 +1208,7 @@ func (db *Database) GetUserPermissions(userID int64) ([]*models.UserPermission, 
 		}
 		out = append(out, &up)
 	}
-	return out, nil
+	return out, rows.Err()
 }
 
 // GetArticleByNum retrieves an article by its article number. NULL columns (old imports) read
@@ -1484,13 +1484,13 @@ func (db *Database) GetNewsgroupsPaginatedAdmin(page, pageSize int) ([]*models.N
 
 // GetOverviewsPaginated returns overview entries from articles table with cursor-based pagination
 // Uses article_num as cursor for better performance with large datasets
-const query_GetOverviewsPaginated1 = `SELECT article_num, subject, from_header, date_sent, date_string, message_id, "references", bytes, lines, reply_count, downloaded, spam, hide
-		         FROM articles
+const query_GetOverviewsPaginated1 = `SELECT ` + overviewCols + `
+		         FROM articles AS a
 		         WHERE hide = 0 AND article_num < ?
 		         ORDER BY article_num DESC
 		         LIMIT ?`
-const query_GetOverviewsPaginated2 = `SELECT article_num, subject, from_header, date_sent, date_string, message_id, "references", bytes, lines, reply_count, downloaded, spam, hide
-		         FROM articles
+const query_GetOverviewsPaginated2 = `SELECT ` + overviewCols + `
+		         FROM articles AS a
 		         WHERE hide = 0
 		         ORDER BY article_num DESC
 		         LIMIT ?`
@@ -1500,6 +1500,10 @@ const query_GetOverviewsPaginated3 = `SELECT article_num FROM articles
 			 LIMIT 1`
 
 func (db *Database) GetOverviewsPaginated(groupDB *GroupDB, lastArticleNum int64, pageSize int) ([]*models.Overview, int, bool, error) {
+
+	if pageSize <= 0 {
+		return nil, 0, false, fmt.Errorf("invalid overview page size %d", pageSize)
+	}
 
 	// Get total count from newsgroups table in main database (much faster than COUNT(*) on articles)
 	var totalCount int
@@ -1533,10 +1537,15 @@ func (db *Database) GetOverviewsPaginated(groupDB *GroupDB, lastArticleNum int64
 	var out []*models.Overview
 	for rows.Next() {
 		var o models.Overview
-		if err := rows.Scan(&o.ArticleNum, &o.Subject, &o.FromHeader, &o.DateSent, &o.DateString, &o.MessageID, &o.References, &o.Bytes, &o.Lines, &o.ReplyCount, &o.Downloaded, &o.Spam, &o.Hide); err != nil {
+		dest, finish := overviewDest(&o)
+		if err := rows.Scan(dest...); err != nil {
 			return nil, 0, false, err
 		}
+		finish()
 		out = append(out, &o)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, 0, false, err
 	}
 
 	// Check if there are more pages by trying to get one more record
@@ -1547,6 +1556,8 @@ func (db *Database) GetOverviewsPaginated(groupDB *GroupDB, lastArticleNum int64
 			out[len(out)-1].ArticleNum).Scan(&nextArticleNum)
 		if err == nil {
 			hasMore = true
+		} else if !errors.Is(err, sql.ErrNoRows) {
+			return nil, 0, false, err
 		}
 	}
 
@@ -1584,7 +1595,7 @@ func (db *Database) GetSections() ([]*models.Section, error) {
 		}
 		out = append(out, &s)
 	}
-	return out, nil
+	return out, rows.Err()
 }
 
 // GetSectionByName returns a section by its name
@@ -1779,7 +1790,7 @@ func (db *Database) GetSectionGroupsByName(newsgroupName string) ([]*models.Sect
 		}
 		out = append(out, &sg)
 	}
-	return out, nil
+	return out, rows.Err()
 }
 
 const query_GetProviderByName = `SELECT id, COALESCE(name,''), COALESCE(grp,''), COALESCE(host,''), port, ssl, COALESCE(username,''), COALESCE(password,''), max_conns, enabled, priority, max_art_size, posting, compress, COALESCE(routing,''), proxy_enabled, COALESCE(proxy_type,''), COALESCE(proxy_host,''), proxy_port, COALESCE(proxy_username,''), COALESCE(proxy_password,'')
@@ -2138,7 +2149,7 @@ func (db *Database) GetAllUsers() ([]*models.User, error) {
 		}
 		users = append(users, &user)
 	}
-	return users, nil
+	return users, rows.Err()
 }
 
 // SearchUsers searches for users by username, email, or display name with a limit
@@ -2164,7 +2175,7 @@ func (db *Database) SearchUsers(searchTerm string, limit int) ([]*models.User, e
 		}
 		users = append(users, &user)
 	}
-	return users, nil
+	return users, rows.Err()
 }
 
 // GetOverviewsRange returns at most limit visible (hide = 0) overview entries with
@@ -2353,7 +2364,7 @@ func (db *Database) GetNewsgroupsByPattern(pattern string) ([]*models.Newsgroup,
 		}
 		out = append(out, &g)
 	}
-	return out, nil
+	return out, rows.Err()
 }
 
 // GetNewsgroupsByPrefix gets newsgroups with names starting with the given prefix
@@ -2441,7 +2452,7 @@ func (db *Database) getHierarchySubLevelsDirect(prefix string, page int, pageSiz
 		result[subHierarchy] = count
 	}
 
-	return result, totalCount, nil
+	return result, totalCount, rows.Err()
 }
 
 var empty []*models.Newsgroup
@@ -2504,7 +2515,7 @@ func (db *Database) getDirectGroupsAtLevelDirect(prefix string, sortBy string, p
 		}
 		out = append(out, &g)
 	}
-	return out, totalCount, nil
+	return out, totalCount, rows.Err()
 }
 
 // HIERARCHY FUNCTIONS
@@ -3597,7 +3608,7 @@ func (db *Database) GetAllSiteNews() ([]*models.SiteNews, error) {
 		news = append(news, &item)
 	}
 
-	return news, nil
+	return news, rows.Err()
 }
 
 // GetVisibleSiteNews returns only visible site news entries ordered by date_published DESC
@@ -4099,9 +4110,7 @@ func (db *Database) GetMessageIDsWithDateFilter(ctx context.Context, ng *models.
 }
 
 // GetArticlesBatchWithDateFilter retrieves articles from a group database with optional date filtering.
-// NULL columns read as empty and a NULL body_text sets BodyMissing. A NULL date_sent stays an
-// error: recover-db -reorder-by-datesent counts the dated rows only, so reading undated ones
-// here could leave the newest articles out of the copy.
+// NULL columns read as empty and a NULL body_text sets BodyMissing. A NULL date_sent stays an error.
 func (db *Database) GetArticlesBatchWithDateFilter(ng *models.Newsgroup, offset int64, startTime, endTime *time.Time, dbBatchSize int64) ([]*models.Article, error) {
 	// Get group database
 	groupDB, err := db.GetGroupDB(ng.Name)
