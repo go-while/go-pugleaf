@@ -289,7 +289,16 @@ func writeActiveFileFromDB(db *database.Database, filePath string, activeOnly bo
 		tmp := filepath.Join(filepath.Dir(filePath), ".active-"+rand.Text())
 		mode := os.FileMode(0666)
 		if info != nil {
-			mode = info.Mode().Perm()
+			// A rename alone only checks the directory. Require the same
+			// write access to the existing file as the original os.Create.
+			dst, err := os.OpenFile(filePath, os.O_WRONLY, 0)
+			if err != nil {
+				return fmt.Errorf("open active file for writing: %w", err)
+			}
+			if err := dst.Close(); err != nil {
+				return fmt.Errorf("close existing active file: %w", err)
+			}
+			mode = 0600
 		}
 		file, err = os.OpenFile(tmp, os.O_CREATE|os.O_EXCL|os.O_WRONLY, mode)
 	} else {
@@ -307,6 +316,9 @@ func writeActiveFileFromDB(db *database.Database, filePath string, activeOnly bo
 		}
 	}()
 	if staged && info != nil {
+		if err := preserveActiveOwner(file, info); err != nil {
+			return fmt.Errorf("preserve active file ownership: %w", err)
+		}
 		if err := file.Chmod(info.Mode().Perm()); err != nil {
 			return fmt.Errorf("preserve active file permissions: %w", err)
 		}

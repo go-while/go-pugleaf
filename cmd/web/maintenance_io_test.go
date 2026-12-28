@@ -1,10 +1,12 @@
 package main
 
 import (
+	"crypto/rand"
 	"database/sql"
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -75,6 +77,23 @@ func TestMaintenanceExport(t *testing.T) {
 	}
 }
 
+func TestMaintenanceExportReadOnly(t *testing.T) {
+	adfOptWebSkipDB(t)
+	if runtime.GOOS == "windows" {
+		t.Skip("Unix file permissions")
+	}
+	out := adfWebCmdWriteFile(t, "previous\n")
+	if err := os.Chmod(out, 0400); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeActiveFileFromDB(adfWebCmdDB, out, true); !errors.Is(err, os.ErrPermission) {
+		t.Errorf("expected permission error, got %v", err)
+	}
+	if b, err := os.ReadFile(out); err != nil || string(b) != "previous\n" {
+		t.Errorf("read-only export was replaced, read error %v", err)
+	}
+}
+
 func TestMaintenanceExpiryMissingGroup(t *testing.T) {
 	adfOptWebSkipDB(t)
 	adfOptWebResetFlags(t)
@@ -90,7 +109,7 @@ func TestMaintenanceExpiryMissingGroup(t *testing.T) {
 
 func TestMaintenanceActivityUnsetDate(t *testing.T) {
 	adfOptWebSkipDB(t)
-	const group = "maint.activity"
+	group := "maint.activity." + strings.ToLower(rand.Text())
 	adfOptWebGroup(t, group, true)
 	db := adfWebCmdDB.GetMainDB()
 	if _, err := database.RetryableExec(db, "UPDATE newsgroups SET updated_at = NULL, message_count = 1 WHERE name = ?", group); err != nil {
