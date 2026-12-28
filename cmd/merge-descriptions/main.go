@@ -7,7 +7,9 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
+	"time"
 )
 
 func main() {
@@ -33,44 +35,56 @@ func main() {
 	log.Printf("Successfully wrote %d newsgroup descriptions to %s", len(descriptions), outputFile)
 }
 
-// mergeDescriptionFiles reads newsgroups.isc.latest first and then the
-// newsgroups.isc.year.* files newest first. The first file that has a group wins,
-// so a newer description is never replaced by an older one.
+// The explicit latest file wins. Order update.sh's Unix timestamps and
+// historical year files together, treating a year as January 1 UTC.
 func mergeDescriptionFiles(activeFilesDir string) (map[string]string, error) {
-	// Initialize the newsgroup descriptions map
-	descriptions := make(map[string]string)
-	filesRead := 0
-
-	// Read the latest newsgroups file first
-	latestFile := filepath.Join(activeFilesDir, "newsgroups.isc.latest")
-	if err := readNewsgroupsFile(latestFile, descriptions); err != nil {
-		log.Printf("Warning: Could not read %s: %v", latestFile, err)
-	} else {
-		filesRead++
-		log.Printf("Read %d descriptions from %s", len(descriptions), latestFile)
-	}
-
-	// Read all year files and merge missing groups
-	yearFiles, err := filepath.Glob(filepath.Join(activeFilesDir, "newsgroups.isc.year.*"))
+	entries, err := os.ReadDir(activeFilesDir)
 	if err != nil {
-		return nil, fmt.Errorf("error finding year files: %w", err)
+		return nil, fmt.Errorf("list description inputs: %w", err)
 	}
-	// Newest year first: Glob sorts ascending, and the first file with a group wins.
-	sort.Sort(sort.Reverse(sort.StringSlice(yearFiles)))
-
-	for _, yearFile := range yearFiles {
-		initialCount := len(descriptions)
-		if err := readNewsgroupsFile(yearFile, descriptions); err != nil {
-			log.Printf("Warning: Could not read %s: %v", yearFile, err)
+	type source struct {
+		name string
+		date int64
+	}
+	var files []source
+	for _, entry := range entries {
+		suffix, ok := strings.CutPrefix(entry.Name(), "newsgroups.isc.")
+		if !ok {
 			continue
 		}
-		filesRead++
-		addedCount := len(descriptions) - initialCount
-		log.Printf("Read %s: added %d new descriptions (total: %d)",
-			filepath.Base(yearFile), addedCount, len(descriptions))
+		var date int64
+		if suffix == "latest" {
+			date = 1<<63 - 1
+		} else if year, ok := strings.CutPrefix(suffix, "year."); ok {
+			y, err := strconv.Atoi(year)
+			if err != nil || len(year) != 4 {
+				continue
+			}
+			date = time.Date(y, 1, 1, 0, 0, 0, 0, time.UTC).Unix()
+		} else {
+			stamp, err := strconv.ParseUint(suffix, 10, 63)
+			if err != nil {
+				continue
+			}
+			date = int64(stamp)
+		}
+		files = append(files, source{entry.Name(), date})
 	}
-	if filesRead == 0 {
-		return nil, fmt.Errorf("no readable newsgroup description inputs in %s", activeFilesDir)
+	sort.SliceStable(files, func(i, j int) bool { return files[i].date > files[j].date })
+
+	descriptions := make(map[string]string)
+	for _, file := range files {
+		initialCount := len(descriptions)
+		// A scan can fail after modifying the map. Do not publish a mixture
+		// of the partial input and older fallback descriptions.
+		if err := readNewsgroupsFile(filepath.Join(activeFilesDir, file.name), descriptions); err != nil {
+			return nil, fmt.Errorf("read %s: %w", file.name, err)
+		}
+		log.Printf("Read %s: added %d new descriptions (total: %d)",
+			file.name, len(descriptions)-initialCount, len(descriptions))
+	}
+	if len(descriptions) == 0 {
+		return nil, fmt.Errorf("no usable newsgroup descriptions in %s", activeFilesDir)
 	}
 	return descriptions, nil
 }
@@ -133,7 +147,7 @@ func readNewsgroupsFile(filename string, descriptions map[string]string) error {
 	}
 
 	if err := scanner.Err(); err != nil {
-		return fmt.Errorf("error reading file: %v", err)
+		return fmt.Errorf("error reading file: %w", err)
 	}
 
 	return nil
