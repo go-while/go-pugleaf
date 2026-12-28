@@ -251,6 +251,7 @@ func TestDateFormsArchiveFutureFallback(t *testing.T) {
 // Clock fields and the separately parsed day can have the same digits as a year.
 func TestDateYearFields(t *testing.T) {
 	const received = "Sat, 8 Aug 1987 15:47:19 +0000"
+	want := time.Date(1987, time.August, 8, 15, 47, 19, 0, time.UTC)
 	headers := map[string][]string{"date-received": {received}}
 	for _, in := range []string{
 		"Fri, 28 May 11:01:02 +0100",
@@ -261,8 +262,8 @@ func TestDateYearFields(t *testing.T) {
 		if got, ok := ParseNNTPDateStrict(in); ok || !got.IsZero() {
 			t.Errorf("%q supplied no usable year, got %v, ok=%t", in, got, ok)
 		}
-		if got, name := bulkArticleDate(in, headers); name != "date-received" || got.UTC().Format(time.RFC1123Z) != received {
-			t.Errorf("%q got %v via %q, want Date-Received", in, got, name)
+		if got, name := bulkArticleDate(in, headers); name != "date-received" || !got.Equal(want) {
+			t.Errorf("%q got %v via %q, want %v via Date-Received", in, got, name, want)
 		}
 	}
 	for _, tc := range []struct{ in, want string }{
