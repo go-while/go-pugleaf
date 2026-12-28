@@ -31,6 +31,7 @@ func main() {
 
 	if parsedTime.IsZero() {
 		fmt.Println("❌ Failed to parse date")
+		os.Exit(1)
 	} else {
 		fmt.Printf("✅ Parsed successfully:\n")
 		fmt.Printf("   RFC3339: %s\n", parsedTime.Format(time.RFC3339))

@@ -226,6 +226,11 @@ func main() {
 		os.Exit(1)
 	}
 
+	if *limit < 0 || *batchSize <= 0 {
+		fmt.Fprintln(os.Stderr, "Error: -limit must be nonnegative and -batch-size must be positive")
+		os.Exit(1)
+	}
+
 	// Validate database path
 	if _, err := os.Stat(*dataDir); os.IsNotExist(err) {
 		fmt.Fprintf(os.Stderr, "Error: Database path '%s' does not exist\n", *dataDir)
@@ -372,20 +377,16 @@ func main() {
 }
 
 func fixReferencesInNewsgroup(groupDB *database.GroupDB, dryRun, verbose bool, limit, batchSize int) (int, int, error) {
-	// Get total count for progress tracking
+	// Expiry leaves gaps in the article numbers. Limit the eligible rows themselves.
+	if limit == 0 {
+		limit = -1 // SQLite LIMIT -1 returns all rows.
+	}
 	var totalCount int
-	countQuery := "SELECT COUNT(*) FROM articles WHERE headers_json IS NOT NULL AND headers_json != ''"
-	if limit > 0 {
-		countQuery += fmt.Sprintf(" AND article_num <= (SELECT MIN(article_num) + %d - 1 FROM articles WHERE headers_json IS NOT NULL AND headers_json != '')", limit)
-	}
-
-	err := database.RetryableQueryRowScan(groupDB.DB, countQuery, nil, &totalCount)
-	if err != nil {
+	const countQuery = `SELECT COUNT(*) FROM (
+		SELECT 1 FROM articles WHERE headers_json IS NOT NULL AND headers_json != '' LIMIT ?
+	)`
+	if err := database.RetryableQueryRowScan(groupDB.DB, countQuery, []any{limit}, &totalCount); err != nil {
 		return 0, 0, fmt.Errorf("failed to get article count: %w", err)
-	}
-
-	if limit > 0 && limit < totalCount {
-		totalCount = limit
 	}
 
 	if verbose {
@@ -393,22 +394,18 @@ func fixReferencesInNewsgroup(groupDB *database.GroupDB, dryRun, verbose bool, l
 	}
 
 	var totalProcessed, totalFixed int
-	offset := 0
-
-	for offset < totalCount {
-		currentBatchSize := batchSize
-		if offset+batchSize > totalCount {
-			currentBatchSize = totalCount - offset
-		}
-
-		processed, fixed, err := processBatch(groupDB, dryRun, verbose, offset, currentBatchSize)
+	var last sql.NullInt64
+	for totalProcessed < totalCount {
+		n := min(batchSize, totalCount-totalProcessed)
+		processed, fixed, err := processBatch(groupDB, dryRun, verbose, &last, n)
 		if err != nil {
-			return totalProcessed, totalFixed, fmt.Errorf("failed to process batch at offset %d: %w", offset, err)
+			return totalProcessed, totalFixed, fmt.Errorf("failed to process batch at offset %d: %w", totalProcessed, err)
 		}
-
+		if processed == 0 {
+			break // articles may have expired since the count
+		}
 		totalProcessed += processed
 		totalFixed += fixed
-		offset += currentBatchSize
 
 		if verbose {
 			fmt.Printf("   📊 Progress: %d/%d articles processed (%d%%), %d fixed so far\n",
@@ -419,17 +416,18 @@ func fixReferencesInNewsgroup(groupDB *database.GroupDB, dryRun, verbose bool, l
 	return totalProcessed, totalFixed, nil
 }
 
-func processBatch(groupDB *database.GroupDB, dryRun, verbose bool, offset, batchSize int) (int, int, error) {
-	// Query articles with potentially broken references
-	query := `
-		SELECT article_num, message_id, "references", headers_json
-		FROM articles
-		WHERE headers_json IS NOT NULL AND headers_json != ''
-		ORDER BY article_num
-		LIMIT ? OFFSET ?
-	`
-
-	rows, err := database.RetryableQuery(groupDB.DB, query, batchSize, offset)
+func processBatch(groupDB *database.GroupDB, dryRun, verbose bool, last *sql.NullInt64, batchSize int) (int, int, error) {
+	// Resume after the last row without rescanning the prefix or skipping rows
+	// when an earlier batch's articles expire.
+	query := `SELECT article_num, message_id, "references", headers_json
+		FROM articles WHERE headers_json IS NOT NULL AND headers_json != ''`
+	var args []any
+	if last.Valid {
+		query += " AND article_num > ?"
+		args = append(args, last.Int64)
+	}
+	query += " ORDER BY article_num LIMIT ?"
+	rows, err := database.RetryableQuery(groupDB.DB, query, append(args, batchSize)...)
 	if err != nil {
 		return 0, 0, fmt.Errorf("failed to query articles: %w", err)
 	}
@@ -447,14 +445,16 @@ func processBatch(groupDB *database.GroupDB, dryRun, verbose bool, offset, batch
 	}
 
 	for rows.Next() {
-		var articleNum int64
 		var messageID, headersJSON string
 		var storedReferences sql.NullString // NULL is legal: it compares as ""
 
-		if err := rows.Scan(&articleNum, &messageID, &storedReferences, &headersJSON); err != nil {
-			return processed, fixed, fmt.Errorf("failed to scan article after %d: %w", articleNum, err)
+		if err := rows.Scan(last, &messageID, &storedReferences, &headersJSON); err != nil {
+			return processed, fixed, fmt.Errorf("failed to scan article: %w", err)
 		}
-		log.Printf("processing: ng:'%s' msgId='%s' (%d)", groupDB.Newsgroup, messageID, articleNum)
+		articleNum := last.Int64
+		if verbose {
+			log.Printf("processing: ng:'%s' msgId='%s' (%d)", groupDB.Newsgroup, messageID, articleNum)
+		}
 		processed++
 
 		// Parse the raw headers string (not JSON, despite the field name)
@@ -462,10 +462,6 @@ func processBatch(groupDB *database.GroupDB, dryRun, verbose bool, offset, batch
 
 		// Extract the correct references using our fixed function
 		correctReferences := common.GetHeaderFirst(headers, "references")
-		if messageID == "<106kmd6$vnsl$1@dont-email.me>" {
-			log.Printf("DEBUG storedReferences:  '%s'", storedReferences.String)
-			log.Printf("DEBUG correctReferences: '%s'", correctReferences)
-		}
 		// Check if the stored references differ from the correct ones
 		if storedReferences.String != correctReferences {
 			if verbose {

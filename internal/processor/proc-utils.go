@@ -1,7 +1,6 @@
 package processor
 
 import (
-	"fmt"
 	"log"
 	"regexp"
 	"sort"
@@ -19,7 +18,7 @@ var (
 	yearRegex            = regexp.MustCompile(`\b(19\d\d|20\d\d)\b`)
 	monthRegex           = regexp.MustCompile(`\b(jan|january|feb|february|mar|march|apr|april|may|jun|june|jul|july|aug|august|sep|sept|september|oct|october|nov|november|dec|december)\b`)
 	dayRegex             = regexp.MustCompile(`\b(0?[1-9]|[12]\d|3[01])\b`)
-	timeRegex            = regexp.MustCompile(`\b(\d{1,2}):(\d{1,2})(?::(\d{1,2}))?\b`)
+	timeRegex            = regexp.MustCompile(`\b(\d{1,2})\s*:\s*(\d{1,2})(?:\s*:\s*(\d{1,2}))?(?:[.,]\d+)?\b`)
 	// day next to a month name: "3 Mar", "03-Mar", "Mar 3", "Nov10", "May 19th", "February 11,"
 	dayBeforeMonthRe = regexp.MustCompile(`(?i)\b(0?[1-9]|[12]\d|3[01])(?:\s?(?:st|nd|rd|th))?[-\s/.,]*(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\b`)
 	dayAfterMonthRe  = regexp.MustCompile(`(?i)\b(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\.?[-\s/.,]*(0?[1-9]|[12]\d|3[01])(?:\s?(?:st|nd|rd|th))?\b`)
@@ -867,6 +866,11 @@ func bruteForceDateParse(dateStr string) time.Time {
 	return t
 }
 
+// clockField also excludes digits next to a colon in an incomplete clock.
+func clockField(s string, start, end int) bool {
+	return (start > 0 && s[start-1] == ':') || (end < len(s) && s[end] == ':')
+}
+
 // bruteForceDateParseOK is bruteForceDateParse that also reports success: ok is false,
 // with the zero time, when the string holds no year (1900-2099) or no month.
 func bruteForceDateParseOK(dateStr string) (time.Time, bool) {
@@ -904,8 +908,12 @@ func bruteForceDateParseOK(dateStr string) (time.Time, bool) {
 	var year, month, day int
 	var hour, min, sec int = 12, 0, 0 // Default to noon if no time found
 
+	// Exclude the whole clock from calendar fields, including fractional
+	// seconds and spaces left by stripped comments. Keep a separator so
+	// digits on opposite sides cannot join into a new number.
+	calendar := timeRegex.ReplaceAllString(dateStr, "#")
 	// Pattern 1: Find 4-digit year (1970-2099)
-	if yearMatch := yearRegex.FindString(dateStr); yearMatch != "" {
+	if yearMatch := yearRegex.FindString(calendar); yearMatch != "" {
 		if y, err := strconv.Atoi(yearMatch); err == nil {
 			year = y
 		}
@@ -921,17 +929,18 @@ func bruteForceDateParseOK(dateStr string) (time.Time, bool) {
 	// Pattern 3: the day. A number next to the month name wins ("3 Mar", "Mar 3", "Nov10");
 	// otherwise the first 1..31 that is not part of a time (next to a colon). A leading
 	// zero is allowed ("09-Jan-2007"), and a day may equal the month number ("3 Mar").
-	if m := dayBeforeMonthRe.FindStringSubmatch(dateStr); m != nil {
-		day, _ = strconv.Atoi(m[1])
-	} else if m := dayAfterMonthRe.FindStringSubmatchIndex(dateStr); m != nil && (m[3] >= len(dateStr) || dateStr[m[3]] != ':') {
-		day, _ = strconv.Atoi(dateStr[m[2]:m[3]])
+	dayStart := -1
+	if m := dayBeforeMonthRe.FindStringSubmatchIndex(calendar); m != nil && !clockField(calendar, m[2], m[3]) {
+		dayStart = m[2]
+		day, _ = strconv.Atoi(calendar[m[2]:m[3]])
+	} else if m := dayAfterMonthRe.FindStringSubmatchIndex(calendar); m != nil && !clockField(calendar, m[2], m[3]) {
+		dayStart = m[2]
+		day, _ = strconv.Atoi(calendar[m[2]:m[3]])
 	} else {
-		for _, loc := range dayRegex.FindAllStringIndex(dateStr, -1) {
-			if (loc[0] > 0 && dateStr[loc[0]-1] == ':') || (loc[1] < len(dateStr) && dateStr[loc[1]] == ':') {
-				continue // hour, minute or second
-			}
-			if d, err := strconv.Atoi(dateStr[loc[0]:loc[1]]); err == nil && d >= 1 && d <= 31 {
-				day = d
+		for _, loc := range dayRegex.FindAllStringIndex(calendar, -1) {
+			if !clockField(calendar, loc[0], loc[1]) {
+				dayStart = loc[0]
+				day, _ = strconv.Atoi(calendar[loc[0]:loc[1]])
 				break
 			}
 		}
@@ -960,66 +969,28 @@ func bruteForceDateParseOK(dateStr string) (time.Time, bool) {
 		}
 	}
 
-	// If we couldn't find a year, try to extract 2-digit year and guess the century
-	if year == 0 {
-		// Look for all 2-digit numbers and filter intelligently
-		allMatches := twoDigitYearRegex.FindAllString(dateStr, -1)
-
-		// First pass: look for numbers >= 60 (clearly years from 1960s-1990s)
-		for _, match := range allMatches {
-			if y, err := strconv.Atoi(match); err == nil {
-				if y >= 60 { // Likely a year if >= 60
-					if y >= 69 {
-						year = 1900 + y
-					} else {
-						year = 2000 + y
-					}
-					break
-				}
+	// Exclude the actual day and clock fields by position. A real year may
+	// repeat their digits, and an hour alone must never supply a missing year.
+	if year == 0 && month != 0 {
+		candidate := -1
+		for _, loc := range twoDigitYearRegex.FindAllStringIndex(calendar, -1) {
+			if loc[0] == dayStart || clockField(calendar, loc[0], loc[1]) {
+				continue
+			}
+			y, _ := strconv.Atoi(calendar[loc[0]:loc[1]])
+			// Keep the existing preference for 60..99, then 32..59, then 00..31.
+			if y >= 60 {
+				candidate = y
+				break
+			}
+			if candidate < 0 || (candidate < 32 && y >= 32) {
+				candidate = y
 			}
 		}
-
-		// Second pass: look for numbers that could be 2000s years (32-59 range)
-		if year == 0 {
-			for _, match := range allMatches {
-				if y, err := strconv.Atoi(match); err == nil {
-					if y >= 32 && y <= 59 {
-						year = 2000 + y
-						break
-					}
-				}
-			}
-		}
-
-		// Third pass: handle ambiguous cases (00-31) - be more selective about skipping
-		if year == 0 && len(allMatches) > 0 {
-			var tried [100]bool // the checks below depend only on the number: run them once for each
-			for _, match := range allMatches {
-				if y, err := strconv.Atoi(match); err == nil {
-					if tried[y] {
-						continue
-					}
-					tried[y] = true
-					// Skip numbers that are definitely day/month if we already have them
-					if (y == day && day > 0) || (y == month && month > 0) {
-						continue
-					}
-					// Skip obvious time components (appeared in HH:MM:SS context)
-					if y <= 23 && strings.Contains(dateStr, fmt.Sprintf(":%02d", y)) {
-						continue
-					}
-					if y <= 59 && (strings.Contains(dateStr, fmt.Sprintf(":%02d:", y)) || strings.Contains(dateStr, fmt.Sprintf(":%02d ", y))) {
-						continue
-					}
-					// Apply 2-digit year logic
-					if y >= 69 {
-						year = 1900 + y
-					} else {
-						year = 2000 + y
-					}
-					break
-				}
-			}
+		if candidate >= 69 {
+			year = 1900 + candidate
+		} else if candidate >= 0 {
+			year = 2000 + candidate
 		}
 	}
 
