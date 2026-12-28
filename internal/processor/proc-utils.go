@@ -35,8 +35,11 @@ var (
 	yyMonDDRe = regexp.MustCompile(`^(\d{2})([A-Za-z]{3})(\d{2})\b`)
 	// an RFC 5322 §4.3 obs-year (two or three digits) in the year position: after the
 	// month name, before the time ("28 May 104 11:01:32", "28 May 60 11:01:32")
-	obsYearRe     = regexp.MustCompile(`(?i)\b((?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\.?[-\s]+)(\d{2,3})([-\s]+\d{1,2}:)`)
-	letterDigitRe = regexp.MustCompile(`([A-Za-z])(\d)|(\d)([A-Za-z])`)
+	obsYearRe = regexp.MustCompile(`(?i)\b((?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\.?[-\s]+)(\d{2,3})([-\s]+\d{1,2}:)`)
+	// a one-digit year, only after a day and a month ("1 Mar  1 11:19:23"): alone after the
+	// month the digit is the day ("Mar 1 11:19:23")
+	oneDigitYearRe = regexp.MustCompile(`(?i)\b(\d{1,2}[-\s]+(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\.?[-\s]+)(\d)([-\s]+\d{1,2}:)`)
+	letterDigitRe  = regexp.MustCompile(`([A-Za-z])(\d)|(\d)([A-Za-z])`)
 	// everything up to the time and an optional zone/offset: what remains of a date line
 	// that carries trailing junk ("<br>", " ,", "From: ...", a JIS escape)
 	dateCoreRe        = regexp.MustCompile(`^(.*?\d{1,2}:\d{2}(?::\d{2})?(?:\s*[ap]\.?m\.?)?(?:\s*(?:[+-]\d{4}|[+-]\d{2}:\d{2}|GMT\s*[+-]\d{1,2}|[A-Za-z]{1,5}))?)`)
@@ -760,11 +763,16 @@ func normalizeDateString(dateStr string) string {
 // so no date that parses today changes its reading. A misread year matters: it trips the
 // 72 h stale / 24 h future check of peer intake and 437s an otherwise valid article.
 //
+// A one-digit year is 200x: some mailers wrote 2000 and 2001 as "0" and "1".
+//
 // A three-digit year is only expanded up to next year: "199" (2099) or "999" is a broken
 // field, not a date, and stays unreadable, so a bulk article keeps falling back to its other
 // date headers instead of being filed with, and then refused for, a far-future date.
 func rewriteObsYear(dateStr string) string {
 	m := obsYearRe.FindStringSubmatchIndex(dateStr)
+	if m == nil {
+		m = oneDigitYearRe.FindStringSubmatchIndex(dateStr)
+	}
 	if m == nil {
 		return dateStr
 	}
@@ -773,6 +781,8 @@ func rewriteObsYear(dateStr string) string {
 		return dateStr
 	}
 	switch {
+	case m[5]-m[4] == 1:
+		y += 2000
 	case m[5]-m[4] == 3:
 		if y+1900 > time.Now().UTC().Year()+1 {
 			return dateStr

@@ -129,6 +129,11 @@ func TestDateFormsObsYear(t *testing.T) {
 		{"99", "Fri, 28 May 99 11:01:32 +0000", true, dfUnix(1999, time.May, 28, 11, 1, 32), "-", ""},
 		{"104", "Fri, 28 May 104 11:01:32 +0000", true, dfUnix(2004, time.May, 28, 11, 1, 32), "-", ""},
 		{"004", "28 May 004 11:01:32 +0000", true, dfUnix(1904, time.May, 28, 11, 1, 32), "-", ""},
+		// one digit, from real articles: the weekday fits 2001, 2000 and 2001
+		{"1", "Thu,  1 Mar  1 11:19:23 +0300", true, dfUnix(2001, time.March, 1, 8, 19, 23), "-", ""},
+		{"0", "Mon, 20 Nov  0 13:00:31 +0300", true, dfUnix(2000, time.November, 20, 10, 0, 31), "-", ""},
+		{"1-gmt", "Sat, 16 Jun 1 02:16:20 GMT", true, dfUnix(2001, time.June, 16, 2, 16, 20), "-", ""},
+		{"day-without-year", "Thu Mar 1 11:19:23", false, 0, "-", ""},
 		// a three-digit year beyond next year is not expanded and stays unreadable, so the
 		// archive path keeps using the article's fallback date headers
 		{"199", "28 May 199 11:01:32 +0000", false, 0, "-", ""},
