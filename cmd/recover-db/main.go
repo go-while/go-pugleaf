@@ -281,10 +281,10 @@ func main() {
 	dbConfig := database.DefaultDBConfig()
 	dbConfig.DataDir = resolvedDataDir
 	dbConfig.PageSize = *pageSize
-	if *convertPageSize {
-		// SQLite's process-wide temp directory (the VACUUM copy), set before the first connection
+	if *convertPageSize || *reorderByDateSent {
+		// Keep VACUUM copies and reorder sorts on the database filesystem.
 		if err := database.SetSQLiteTempDir(filepath.Join(resolvedDataDir, "db")); err != nil {
-			log.Fatalf("-convert-pagesize: %v", err)
+			log.Fatalf("set SQLite temp directory: %v", err)
 		}
 	}
 
