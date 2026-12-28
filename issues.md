@@ -485,3 +485,12 @@ Open (small):
 - mbox-importer -drop-empty-groups: a group that is dropped and created again later keeps its old mark in the filter of
   the From search, so a search may open that group for nothing. No wrong result.
 - contrib/cleanfeed-compare/cfjudge is a module of its own: its tests are in no test list and run only by hand.
+
+Found 2026-12-28 in the review and the test of merge-1228 with real groups; all older than the merge, open (small):
+- recover-db -reorder-by-datesent: newsgroups.low_water keeps the old value when the renumbered copy is swapped in, and
+  only ever grows (cmd/expire-news/main.go:1017), so LIST ACTIVE can show a low mark above existing articles until it is
+  set by hand. GROUP reads the group database and is right; author-convert sets the mark.
+- history-rebuild -v3-migrate: the first step, the estimate, does not react to Ctrl+C (5 million articles: a minute).
+  Nothing is written before it ends.
+- Two programs started for the first time at the same moment on a new data folder: one of them ends with "UNIQUE
+  constraint failed: providers.name". Its next start works.
