@@ -246,3 +246,34 @@ func TestDateFormsArchiveFutureFallback(t *testing.T) {
 		t.Error("ArchiveDateUsable refused the present")
 	}
 }
+
+// A missing year must leave the archive importer free to try Date-Received.
+// Clock fields and the separately parsed day can have the same digits as a year.
+func TestDateYearFields(t *testing.T) {
+	const received = "Sat, 8 Aug 1987 15:47:19 +0000"
+	headers := map[string][]string{"date-received": {received}}
+	for _, in := range []string{
+		"Fri, 28 May 11:01:02 +0100",
+		"May 12, 08:15 PM",
+		"28 May 9:17:24 +02:00",
+		"28 May 999 11:01:02 +0000",
+	} {
+		if got, ok := ParseNNTPDateStrict(in); ok || !got.IsZero() {
+			t.Errorf("%q supplied no usable year, got %v, ok=%t", in, got, ok)
+		}
+		if got, name := bulkArticleDate(in, headers); name != "date-received" || got.UTC().Format(time.RFC1123Z) != received {
+			t.Errorf("%q got %v via %q, want Date-Received", in, got, name)
+		}
+	}
+	for _, tc := range []struct{ in, want string }{
+		{"on 11 May 11 at 09:11:12", "2011-05-11 09:11:12"},
+		{"on May 10, 05 at 09:11:12", "2005-05-10 09:11:12"},
+		{"on 19 Jun 07 at 13:47:07", "2007-06-19 13:47:07"},
+		{"on 13 Jun 97 at 09:14:00", "1997-06-13 09:14:00"},
+	} {
+		got, ok := ParseNNTPDateStrict(tc.in)
+		if !ok || got.UTC().Format(time.DateTime) != tc.want {
+			t.Errorf("%q got %v, ok=%t, want %s UTC", tc.in, got, ok, tc.want)
+		}
+	}
+}
