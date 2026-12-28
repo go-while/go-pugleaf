@@ -380,3 +380,24 @@ func TestV3RebuildRefusals(t *testing.T) {
 	v3CheckAnswers(t, fx)
 	v3RebuildCheckLayout(t, fx)
 }
+
+// TestV3StoppedBeforeStart: a signal while the sources are counted leaves no MANIFEST, with which
+// the services would refuse the history directory until the job has run to its end.
+func TestV3StoppedBeforeStart(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	check := func(job string, fx *v3Fixture, err error) {
+		if !errors.Is(err, context.Canceled) {
+			t.Errorf("%s: err %v, want context.Canceled", job, err)
+		}
+		if _, err := os.Lstat(filepath.Join(fx.hd, history.V3ManifestFile)); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("%s: MANIFEST written (%v)", job, err)
+		}
+	}
+	fx := newV3Fixture(t, false)
+	_, err := runV3Migrate(ctx, fx.opts())
+	check("-v3-migrate", fx, err)
+	fx = newV3RebuildFixture(t)
+	_, err = runV3Rebuild(ctx, fx.rebuildOpts(false))
+	check("-v3-rebuild", fx, err)
+}

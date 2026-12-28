@@ -364,6 +364,9 @@ func (r *v3Rebuild) run(ctx context.Context) error {
 	if err := r.mig.spillPlan(); err != nil {
 		return err
 	}
+	if err := ctx.Err(); err != nil { // stopped before the start: no MANIFEST, as in -v3-migrate
+		return err
+	}
 	if err := r.writeManifest(text, hash); err != nil {
 		return err
 	}

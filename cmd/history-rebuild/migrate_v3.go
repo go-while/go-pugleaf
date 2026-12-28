@@ -357,6 +357,11 @@ func (m *v3Migration) run(ctx context.Context) error {
 	if err := m.spillPlan(); err != nil {
 		return err
 	}
+	// A stop while the sources were counted (a minute for 5 million articles): with MANIFEST
+	// written, the services refuse the history directory until the migration has run to its end.
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if err := m.writeManifest(); err != nil {
 		return err
 	}
