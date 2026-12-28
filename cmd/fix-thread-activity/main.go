@@ -214,11 +214,13 @@ func fixGroupThreadActivity(db *database.Database, groupName string) error {
 	}
 	defer groupDB.Return()
 
-	// Get only thread cache entries that have future last_activity timestamps
+	// Keep the index lower bound, then compare in UTC. A T separator or an
+	// explicit offset can put a text comparison on the wrong side of the cutoff.
 	rows, err := database.RetryableQuery(groupDB.DB, `
-		SELECT thread_root, child_articles, last_activity
+		SELECT thread_root, COALESCE(child_articles, ''), last_activity
 		FROM thread_cache
-		WHERE last_activity > datetime('now', '+25 hour')
+		WHERE last_activity >= date('now')
+		  AND datetime(last_activity) > datetime('now', '+25 hour')
 		ORDER BY thread_root`)
 	if err != nil {
 		return fmt.Errorf("failed to query thread cache: %w", err)
@@ -299,7 +301,7 @@ func fixGroupThreadActivity(db *database.Database, groupName string) error {
 			dateSent, ok := dateValue.(time.Time)
 
 			// Skip hidden articles, articles without a usable date and obvious future posts
-			if hide != 0 || !ok || dateSent.UTC().After(time.Now().UTC().Add(25*time.Hour)) {
+			if hide != 0 || !ok || dateSent.IsZero() || dateSent.UTC().After(time.Now().UTC().Add(25*time.Hour)) {
 				continue
 			}
 
