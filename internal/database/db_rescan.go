@@ -5,7 +5,9 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"maps"
 	"os"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -959,8 +961,11 @@ func (db *Database) rebuildReplyCounts(groupDB *GroupDB, st *threadRebuildState)
 		}
 		defer stmt.Close()
 
-		for articleNum, count := range counts {
-			if _, err := stmt.Exec(count, articleNum); err != nil {
+		// In the order of the table. In the order of the map, every update of a group larger
+		// than the page cache reads and writes another page: over an hour for a group of
+		// 1.4 million articles.
+		for _, articleNum := range slices.Sorted(maps.Keys(counts)) {
+			if _, err := stmt.Exec(counts[articleNum], articleNum); err != nil {
 				return fmt.Errorf("failed to set reply_count of article %d: %w", articleNum, err)
 			}
 		}
