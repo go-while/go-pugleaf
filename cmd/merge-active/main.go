@@ -4,6 +4,7 @@ package main
 import (
 	"bufio"
 	"crypto/sha256"
+	"errors"
 	"flag"
 	"fmt"
 	"log"
@@ -219,36 +220,43 @@ func writeActiveMap(outputPath string, activeMap ActiveMap, what string) error {
 	return nil
 }
 
-// collectActiveFiles returns the active files in activeDir to merge into the
-// primary file: *.active and active.*, without the primary file itself and
-// without mergedActiveName (the output of a previous run). The list is sorted
-// and has no duplicates.
+// ReadDir treats the directory literally and returns entries in name order.
+// Exclude the primary, the last merge and -filter output sets.
 func collectActiveFiles(activeDir, primaryFile string) ([]string, error) {
-	activeFiles, err := filepath.Glob(filepath.Join(activeDir, "*.active"))
+	entries, err := os.ReadDir(activeDir)
 	if err != nil {
-		return nil, fmt.Errorf("failed to find active files: %w", err)
+		return nil, fmt.Errorf("list active files: %w", err)
 	}
-
-	// Also check for other active.* files (not just *.active)
-	otherActiveFiles, err := filepath.Glob(filepath.Join(activeDir, "active.*"))
-	if err != nil {
-		log.Printf("Warning: Failed to find active.* files: %v", err)
-	} else {
-		activeFiles = append(activeFiles, otherActiveFiles...)
+	names := make(map[string]bool, len(entries))
+	for _, entry := range entries {
+		names[entry.Name()] = true
 	}
-
-	seen := make(map[string]bool, len(activeFiles))
 	var out []string
-	for _, file := range activeFiles {
-		base := filepath.Base(file)
-		if base == primaryFile || base == mergedActiveName || seen[file] {
+	for _, entry := range entries {
+		name := entry.Name()
+		if name == primaryFile || name == mergedActiveName {
 			continue
 		}
-		seen[file] = true
-		out = append(out, file)
+		if !strings.HasSuffix(name, ".active") && !strings.HasPrefix(name, "active.") {
+			continue
+		}
+		if isFilterOutput(name, names) {
+			continue
+		}
+		out = append(out, filepath.Join(activeDir, name))
 	}
-	sort.Strings(out)
 	return out, nil
+}
+
+func isFilterOutput(name string, names map[string]bool) bool {
+	for _, suffix := range []string{".new", ".filtered", ".filtered.moreThan1000"} {
+		if input, ok := strings.CutSuffix(name, suffix); ok {
+			// A lone active.*.new can be an ordinary input. The filter
+			// produces the clean and rejected lists together.
+			return names[input+".new"] && names[input+".filtered"]
+		}
+	}
+	return false
 }
 
 // mergedActiveName is the output file of the default (merge) mode.
@@ -384,25 +392,16 @@ func filterAndWriteCleanFile(inputFile string) error {
 		return fmt.Errorf("failed to write clean active file: %w", err)
 	}
 
-	// Write the filtered groups file
-	if len(invalidGroups) > 0 {
-		if err := writeFilteredGroupsFile(filteredPath, invalidGroups); err != nil {
-			return fmt.Errorf("failed to write filtered groups file: %w", err)
-		}
+	// Refresh empty results too, otherwise a later run leaves stale groups.
+	if err := writeFilteredGroupsFile(filteredPath, invalidGroups); err != nil {
+		return fmt.Errorf("failed to write filtered groups file: %w", err)
 	}
-
-	// Calculate statistics
-	printGroupStatistics(validGroups)
-	// Write the filtered groups file
-	if len(moreThan1000) > 0 {
-		if err := writeFilteredGroupsFile(filteredPath+".moreThan1000", moreThan1000); err != nil {
-			return fmt.Errorf("failed to write moreThan1000 groups file: %w", err)
-		}
+	large := printGroupStatistics(validGroups, false)
+	if err := writeFilteredGroupsFile(filteredPath+".moreThan1000", large); err != nil {
+		return fmt.Errorf("failed to write moreThan1000 groups file: %w", err)
 	}
-	// Calculate statistics for filtered groups
 	if len(invalidGroups) > 0 {
-		fmt.Printf("\n=== FILTERED GROUPS STATISTICS ===\n")
-		printFilteredGroupStatistics(invalidGroups)
+		printGroupStatistics(invalidGroups, true)
 	}
 
 	fmt.Printf("=== FILTERING COMPLETE ===\n")
@@ -438,140 +437,63 @@ func writeFilteredGroupsFile(outputPath string, invalidGroups ActiveMap) error {
 	return nil
 }
 
-var moreThan1000 = make(ActiveMap)
-
-// printGroupStatistics prints statistics about message counts in newsgroups
-func printGroupStatistics(activeMap ActiveMap) {
-	if len(activeMap) == 0 {
-		fmt.Println("No newsgroups to analyze")
-		return
+// printGroupStatistics reports disjoint ranges and returns the large valid
+// groups for the current run's .moreThan1000 file.
+func printGroupStatistics(groups ActiveMap, filtered bool) ActiveMap {
+	var large ActiveMap
+	label := "Groups"
+	if filtered {
+		fmt.Println("\n=== FILTERED GROUPS STATISTICS ===")
+		label = "Filtered groups"
+	} else {
+		fmt.Println("=== GROUP STATISTICS ===")
+		large = make(ActiveMap)
 	}
-
-	var totalMessages int64
-	var groupsLessThan10, groupsLessThan100, groupsLessThan1000 int
-	var messagesLessThan10, messagesLessThan100, messagesLessThan1000, messagesLarger int64
+	var counts, messages [4]int64
+	var total int64
 	var parseErrors int
-
-	for _, entry := range activeMap {
-		// Calculate message count: highwater - lowwater + 1
-		highWater, err1 := strconv.ParseInt(entry.HighWater, 10, 64)
-		lowWater, err2 := strconv.ParseInt(entry.LowWater, 10, 64)
-
+	for _, entry := range groups {
+		high, err1 := strconv.ParseInt(entry.HighWater, 10, 64)
+		low, err2 := strconv.ParseInt(entry.LowWater, 10, 64)
 		if err1 != nil || err2 != nil {
 			parseErrors++
 			continue
 		}
-
-		messageCount := highWater - lowWater + 1
-		if messageCount < 0 {
-			messageCount = 0 // Handle invalid ranges
+		n := max(high-low+1, 0)
+		bucket := 0
+		switch {
+		case n >= 1000:
+			bucket = 3
+			if !filtered {
+				large[entry.GroupName] = entry
+			}
+		case n >= 100:
+			bucket = 2
+		case n >= 10:
+			bucket = 1
 		}
-
-		totalMessages += messageCount
-
-		// Count groups and messages by ranges
-		if messageCount < 10 {
-			groupsLessThan10++
-			messagesLessThan10 += messageCount
-		} else if messageCount < 100 {
-			groupsLessThan100++
-			messagesLessThan100 += messageCount
-		} else if messageCount < 1000 {
-			groupsLessThan1000++
-			messagesLessThan1000 += messageCount
-		} else {
-			messagesLarger += messageCount
-			moreThan1000[entry.GroupName] = entry
-		}
+		counts[bucket]++
+		messages[bucket] += n
+		total += n
 	}
-
-	totalGroups := len(activeMap)
-	groupsLarger := totalGroups - groupsLessThan10 - groupsLessThan100 - groupsLessThan1000 - parseErrors
-
-	fmt.Printf("=== GROUP STATISTICS ===\n")
-	fmt.Printf("Total groups analyzed: %d\n", totalGroups)
-	fmt.Printf("Total estimated messages: %d\n", totalMessages)
+	fmt.Printf("Total %s analyzed: %d\n", strings.ToLower(label), len(groups))
+	fmt.Printf("Total estimated messages: %d\n", total)
 	if parseErrors > 0 {
 		fmt.Printf("Parse errors (skipped): %d\n", parseErrors)
 	}
-	fmt.Printf("Groups with <10 messages: %d (%.1f%%) - %d messages (%.1f%%)\n",
-		groupsLessThan10, float64(groupsLessThan10)/float64(totalGroups)*100,
-		messagesLessThan10, float64(messagesLessThan10)/float64(totalMessages)*100)
-	fmt.Printf("Groups with <100 messages: %d (%.1f%%) - %d messages (%.1f%%)\n",
-		groupsLessThan100, float64(groupsLessThan100)/float64(totalGroups)*100,
-		messagesLessThan100, float64(messagesLessThan100)/float64(totalMessages)*100)
-	fmt.Printf("Groups with <1000 messages: %d (%.1f%%) - %d messages (%.1f%%)\n",
-		groupsLessThan1000, float64(groupsLessThan1000)/float64(totalGroups)*100,
-		messagesLessThan1000, float64(messagesLessThan1000)/float64(totalMessages)*100)
-	fmt.Printf("Groups with >=1000 messages: %d (%.1f%%) - %d messages (%.1f%%)\n",
-		groupsLarger, float64(groupsLarger)/float64(totalGroups)*100,
-		messagesLarger, float64(messagesLarger)/float64(totalMessages)*100)
+	for i, span := range []string{"<10", "10-99", "100-999", ">=1000"} {
+		fmt.Printf("%s with %s messages: %d (%.1f%%) - %d messages (%.1f%%)\n",
+			label, span, counts[i], percentage(counts[i], int64(len(groups))),
+			messages[i], percentage(messages[i], total))
+	}
+	return large
 }
 
-// printFilteredGroupStatistics prints statistics about message counts in filtered (malformed) newsgroups
-func printFilteredGroupStatistics(activeMap ActiveMap) {
-	if len(activeMap) == 0 {
-		fmt.Println("No filtered newsgroups to analyze")
-		return
+func percentage(count, total int64) float64 {
+	if total == 0 {
+		return 0
 	}
-
-	var totalMessages int64
-	var groupsLessThan10, groupsLessThan100, groupsLessThan1000 int
-	var messagesLessThan10, messagesLessThan100, messagesLessThan1000, messagesLarger int64
-	var parseErrors int
-
-	for _, entry := range activeMap {
-		// Calculate message count: highwater - lowwater + 1
-		highWater, err1 := strconv.ParseInt(entry.HighWater, 10, 64)
-		lowWater, err2 := strconv.ParseInt(entry.LowWater, 10, 64)
-
-		if err1 != nil || err2 != nil {
-			parseErrors++
-			continue
-		}
-
-		messageCount := highWater - lowWater + 1
-		if messageCount < 0 {
-			messageCount = 0 // Handle invalid ranges
-		}
-
-		totalMessages += messageCount
-
-		// Count groups and messages by ranges
-		if messageCount < 10 {
-			groupsLessThan10++
-			messagesLessThan10 += messageCount
-		} else if messageCount < 100 {
-			groupsLessThan100++
-			messagesLessThan100 += messageCount
-		} else if messageCount < 1000 {
-			groupsLessThan1000++
-			messagesLessThan1000 += messageCount
-		} else {
-			messagesLarger += messageCount
-		}
-	}
-
-	totalGroups := len(activeMap)
-	groupsLarger := totalGroups - groupsLessThan10 - groupsLessThan100 - groupsLessThan1000 - parseErrors
-
-	fmt.Printf("Total filtered groups analyzed: %d\n", totalGroups)
-	fmt.Printf("Total estimated messages in filtered groups: %d\n", totalMessages)
-	if parseErrors > 0 {
-		fmt.Printf("Parse errors (skipped): %d\n", parseErrors)
-	}
-	fmt.Printf("Filtered groups with <10 messages: %d (%.1f%%) - %d messages (%.1f%%)\n",
-		groupsLessThan10, float64(groupsLessThan10)/float64(totalGroups)*100,
-		messagesLessThan10, float64(messagesLessThan10)/float64(totalMessages)*100)
-	fmt.Printf("Filtered groups with <100 messages: %d (%.1f%%) - %d messages (%.1f%%)\n",
-		groupsLessThan100, float64(groupsLessThan100)/float64(totalGroups)*100,
-		messagesLessThan100, float64(messagesLessThan100)/float64(totalMessages)*100)
-	fmt.Printf("Filtered groups with <1000 messages: %d (%.1f%%) - %d messages (%.1f%%)\n",
-		groupsLessThan1000, float64(groupsLessThan1000)/float64(totalGroups)*100,
-		messagesLessThan1000, float64(messagesLessThan1000)/float64(totalMessages)*100)
-	fmt.Printf("Filtered groups with >=1000 messages: %d (%.1f%%) - %d messages (%.1f%%)\n",
-		groupsLarger, float64(groupsLarger)/float64(totalGroups)*100,
-		messagesLarger, float64(messagesLarger)/float64(totalMessages)*100)
+	return float64(count) / float64(total) * 100
 }
 
 // processOverviewFiles processes overview files for groups with <100 messages.
@@ -607,8 +529,12 @@ func processOverviewFiles(activeFile, overviewDir string) error {
 	fmt.Printf("Found %d groups with <100 messages\n", len(smallGroups))
 
 	// Process overview files
-	if _, err := os.Stat(overviewDir); os.IsNotExist(err) {
-		return fmt.Errorf("overview directory not found: %s", overviewDir)
+	info, err := os.Stat(overviewDir)
+	if err != nil {
+		return fmt.Errorf("stat overview directory: %w", err)
+	}
+	if !info.IsDir() {
+		return fmt.Errorf("not an overview directory: %s", overviewDir)
 	}
 
 	overviewMap := make(OverviewMap)
@@ -619,17 +545,13 @@ func processOverviewFiles(activeFile, overviewDir string) error {
 	for groupName := range smallGroups {
 		overviewFile := overviewFilePath(overviewDir, groupName)
 
-		// Skip (and count) groups without an overview file
-		if _, err := os.Stat(overviewFile); os.IsNotExist(err) {
+		entries, err := loadOverviewFile(overviewFile, groupName)
+		if errors.Is(err, os.ErrNotExist) {
 			missingFiles++
 			continue
 		}
-
-		// Load overview file
-		entries, err := loadOverviewFile(overviewFile, groupName)
 		if err != nil {
-			fmt.Printf("Warning: Failed to load overview file for group %s: %v\n", groupName, err)
-			continue
+			return fmt.Errorf("load overview for %s: %w", groupName, err)
 		}
 
 		// Add entries to overview map
