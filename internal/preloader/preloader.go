@@ -4,6 +4,8 @@ package preloader
 import (
 	"bufio"
 	"context"
+	"database/sql"
+	"errors"
 	"fmt"
 	"log"
 	"os"
@@ -89,7 +91,10 @@ func LoadNewsgroupsFromActive(ctx context.Context, db *database.Database, filePa
 		*/
 		// Check if newsgroup already exists
 		highWater, lowWater := 0, 1 // Default values if not specified
-		_, err := db.GetNewsgroupByName(groupName)
+		_, err := db.MainDBGetNewsgroup(groupName)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return fmt.Errorf("preloader line %d: look up %q: %w", lineNum, groupName, err)
+		}
 		if err != nil {
 			// Newsgroup doesn't exist, create it
 			newsgroup := &models.Newsgroup{
@@ -108,8 +113,7 @@ func LoadNewsgroupsFromActive(ctx context.Context, db *database.Database, filePa
 			}
 
 			if err := db.InsertNewsgroup(newsgroup); err != nil {
-				log.Printf("PreLoader: Warning: Failed to create newsgroup %s: %v", groupName, err)
-				continue
+				return fmt.Errorf("preloader line %d: create %q: %w", lineNum, groupName, err)
 			}
 			createdCount++
 		} else {
@@ -177,7 +181,10 @@ func LoadNewsgroupsFromDescriptions(ctx context.Context, db *database.Database, 
 		}
 
 		// Check if newsgroup already exists
-		existing, err := db.GetNewsgroupByName(groupName)
+		existing, err := db.MainDBGetNewsgroup(groupName)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return fmt.Errorf("preloader line %d: look up %q: %w", lineNum, groupName, err)
+		}
 		if err != nil {
 			// Newsgroup doesn't exist
 			if createMissing {
@@ -198,8 +205,7 @@ func LoadNewsgroupsFromDescriptions(ctx context.Context, db *database.Database, 
 				}
 
 				if err := db.InsertNewsgroup(newsgroup); err != nil {
-					log.Printf("PreLoader: Warning: Failed to create newsgroup %s: %v", groupName, err)
-					continue
+					return fmt.Errorf("preloader line %d: create %q: %w", lineNum, groupName, err)
 				}
 				createdCount++
 			}
@@ -210,8 +216,7 @@ func LoadNewsgroupsFromDescriptions(ctx context.Context, db *database.Database, 
 		// Newsgroup exists, update description if needed
 		if existing.Description == "" || existing.Description != description {
 			if err := db.UpdateNewsgroupDescription(groupName, description); err != nil {
-				log.Printf("PreLoader: Warning: Failed to update description for newsgroup %s: %v", groupName, err)
-				continue
+				return fmt.Errorf("preloader line %d: update description for %q: %w", lineNum, groupName, err)
 			}
 			updatedCount++
 		}
@@ -243,8 +248,6 @@ func LoadNewsgroupDescriptions(ctx context.Context, db *database.Database, fileP
 // descFile: path to descriptions file (groupname\tdescription) - optional, can be empty
 // createFromDesc: whether to create missing newsgroups from description file
 func LoadNewsgroupsFromFiles(ctx context.Context, db *database.Database, activeFile, descFile string, createFromDesc bool) error {
-	var errors []string
-
 	// Load from active file if provided. A failed active file ends the import before the
 	// descriptions file can create groups without the requested status.
 	if activeFile != "" {
@@ -254,20 +257,10 @@ func LoadNewsgroupsFromFiles(ctx context.Context, db *database.Database, activeF
 		}
 	}
 
-	// Load from descriptions file if provided
 	if descFile != "" {
-		if _, err := os.Stat(descFile); err == nil {
-			log.Printf("PreLoader: Loading descriptions from %s (createMissing=%v)...", descFile, createFromDesc)
-			if err := LoadNewsgroupsFromDescriptions(ctx, db, descFile, createFromDesc); err != nil {
-				errors = append(errors, fmt.Sprintf("descriptions file: %v", err))
-			}
-		} else {
+		if err := LoadNewsgroupsFromDescriptions(ctx, db, descFile, createFromDesc); err != nil {
 			return fmt.Errorf("preloader: descriptions file: %w", err)
 		}
-	}
-
-	if len(errors) > 0 {
-		return fmt.Errorf("preloader encountered errors: %s", strings.Join(errors, "; "))
 	}
 
 	return nil

@@ -398,12 +398,27 @@ func (db *Database) UpdateNewsgroup(g *models.Newsgroup) error {
 	return err
 }
 
+// A single-group edit must not report success when the name matched no row.
+func (db *Database) updateNamedGroup(query string, value any, name string) error {
+	result, err := RetryableExec(db.mainDB, query, value, name)
+	if err != nil {
+		return err
+	}
+	n, err := result.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n == 0 {
+		return fmt.Errorf("newsgroup %q: %w", name, sql.ErrNoRows)
+	}
+	return nil
+}
+
 // UpdateNewsgroupExpiry updates the expiry_days for a newsgroup
 const query_UpdateNewsgroupExpiry = `UPDATE newsgroups SET expiry_days = ? WHERE name = ?`
 
 func (db *Database) UpdateNewsgroupExpiry(name string, expiryDays int) error {
-	_, err := RetryableExec(db.mainDB, query_UpdateNewsgroupExpiry, expiryDays, name)
-	return err
+	return db.updateNamedGroup(query_UpdateNewsgroupExpiry, expiryDays, name)
 }
 
 // UpdateNewsgroupExpiryPrefix updates the expiry_days for a newsgroup
@@ -740,8 +755,7 @@ func (db *Database) removeGroupDBFiles(name string) error {
 const query_UpdateNewsgroupDescription = `UPDATE newsgroups SET description = ? WHERE name = ?`
 
 func (db *Database) UpdateNewsgroupDescription(name string, description string) error {
-	_, err := RetryableExec(db.mainDB, query_UpdateNewsgroupDescription, description, name)
-	return err
+	return db.updateNamedGroup(query_UpdateNewsgroupDescription, description, name)
 }
 
 // DeleteNewsgroup deletes a newsgroup from the main database

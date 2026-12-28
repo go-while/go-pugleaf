@@ -3,6 +3,7 @@ package main
 import (
 	"bufio"
 	"context"
+	"crypto/rand"
 	"database/sql"
 	"errors"
 	"fmt"
@@ -41,14 +42,14 @@ func updateNewsgroupLastActivity(db *database.Database, updateNGAConcurrent int)
 	var id int
 	var name string
 	// Get newsgroups
-	rows, err := db.GetMainDB().Query(query_updateNewsgroupLastActivity)
+	rows, err := database.RetryableQuery(db.GetMainDB(), query_updateNewsgroupLastActivity)
 	if err != nil {
 		return fmt.Errorf("failed to query newsgroups: %w", err)
 	}
 	defer rows.Close()
 	for rows.Next() {
-		if err := rows.Scan(&id, &name); err != nil {
-			return fmt.Errorf("error [WEB]: updateNewsgroupLastActivity rows.Scan newsgroup: %v", err)
+		if err = rows.Scan(&id, &name); err != nil {
+			break
 		}
 		wg.Add(1)
 		parChan <- struct{}{} // acquire a slot
@@ -86,14 +87,19 @@ func updateNewsgroupLastActivity(db *database.Database, updateNGAConcurrent int)
 			}
 		}(id, name, &mux, &wg)
 	}
-	// Check for iteration errors
-	if err := rows.Err(); err != nil {
-		return fmt.Errorf("error updateNewsgroupLastActivity iterating newsgroups: %w", err)
+	// Release the reader and join workers even if a scan or iteration failed.
+	// The caller shuts down the database as soon as we return.
+	if err == nil {
+		err = rows.Err()
+	}
+	if closeErr := rows.Close(); err == nil {
+		err = closeErr
 	}
 	wg.Wait()
-	mux.Lock()
+	if err != nil {
+		return fmt.Errorf("read newsgroups for activity update: %w", err)
+	}
 	log.Printf("[WEB]: updateNewsgroupLastActivity completed: processed %d total newsgroups, updated %d, failed %d", totalProcessed, updatedCount, failedCount)
-	mux.Unlock()
 	if failedCount > 0 {
 		return fmt.Errorf("%d newsgroups failed, see the log lines above", failedCount)
 	}
@@ -105,70 +111,35 @@ func updateNewsgroupLastActivity(db *database.Database, updateNGAConcurrent int)
 var errNoVisibleArticle = errors.New("no visible article")
 
 const query_updateNewsGroupActivityValue1 = "SELECT MAX(date_sent) FROM articles WHERE hide = 0"
-const query_updateNewsGroupActivityValue2 = "UPDATE newsgroups SET updated_at = ? WHERE id = ? AND updated_at != ?"
+const query_updateNewsGroupActivityValue2 = "UPDATE newsgroups SET updated_at = ? WHERE id = ? AND updated_at IS NOT ?"
 
-func updateNewsGroupActivityValue(db *database.Database, id int, groupDB *database.GroupDB) error {
-	defer db.ForceCloseGroupDB(groupDB)
-
-	var formattedDate string
-	var parsedDate time.Time
-	var latestDate sql.NullString
-
-	/*
-		_, err = database.RetryableExec(groupDB.DB, "UPDATE articles SET spam = 1 WHERE spam = 0 AND hide = 1", nil)
-		if err != nil {
-			db.ForceCloseGroupDB(groupDB)
-			log.Printf("[WEB]: Failed to update spam flags for newsgroup %s: %v", name, err)
-			continue
+func updateNewsGroupActivityValue(db *database.Database, id int, groupDB *database.GroupDB) (err error) {
+	defer func() {
+		if closeErr := db.ForceCloseGroupDB(groupDB); closeErr != nil {
+			err = closeErr
 		}
-	*/
+	}()
 
-	// Query the latest article date from the group's articles table (excluding hidden articles)
-	rows, err := database.RetryableQuery(groupDB.DB, query_updateNewsGroupActivityValue1, nil, latestDate)
-	//groupDB.Return(db) // Always return the database connection
-	if err != nil {
-		log.Printf("[WEB]: updateNewsgroupLastActivity RetryableQueryRowScan %s: %v", groupDB.Newsgroup, err)
+	var latestDate sql.NullString
+	if err := database.RetryableQueryRowScan(groupDB.DB, query_updateNewsGroupActivityValue1, nil, &latestDate); err != nil {
 		return err
 	}
-	defer rows.Close()
-	for rows.Next() {
-		if err := rows.Scan(&latestDate); err != nil {
-			return err
-		}
-		// Only update if we found a latest date
-		if !latestDate.Valid {
-			return errNoVisibleArticle
-		}
-
-		// Parse the date and format it consistently as UTC
-		if latestDate.String == "" {
-			log.Printf("[WEB]: updateNewsgroupLastActivity empty latestDate.String in ng: '%s'", groupDB.Newsgroup)
-			return fmt.Errorf("error updateNewsgroupLastActivity empty latestDate.String in ng: '%s'", groupDB.Newsgroup)
-		}
-		// Try multiple date formats to handle various edge cases
-		for _, format := range testFormats {
-			parsedDate, err = time.Parse(format, latestDate.String)
-			if err == nil {
-				break
-			}
-		}
-		if err != nil {
-			log.Printf("[WEB]: updateNewsgroupLastActivity parsing date '%s' for %s: %v", latestDate.String, groupDB.Newsgroup, err)
-			return err
-		}
-
-		// Format as UTC without timezone info to match db_batch.go format
-		formattedDate = parsedDate.UTC().Format("2006-01-02 15:04:05")
-		result, err := db.GetMainDB().Exec(query_updateNewsGroupActivityValue2, formattedDate, id, formattedDate)
-		if err != nil {
-			log.Printf("[WEB]: error updateNewsgroupLastActivity updating newsgroup %s: %v", groupDB.Newsgroup, err)
-			return err
-		}
-		if _, err := result.RowsAffected(); err != nil {
-			log.Printf("[WEB]: updateNewsgroupLastActivity: '%s' dateStr=%s formattedDate=%s", groupDB.Newsgroup, latestDate.String, formattedDate)
+	if !latestDate.Valid {
+		return errNoVisibleArticle
+	}
+	var parsedDate time.Time
+	for _, format := range testFormats {
+		parsedDate, err = time.Parse(format, latestDate.String)
+		if err == nil {
+			break
 		}
 	}
-	return rows.Err()
+	if err != nil {
+		return fmt.Errorf("parse activity date %q: %w", latestDate.String, err)
+	}
+	formattedDate := parsedDate.UTC().Format("2006-01-02 15:04:05")
+	_, err = database.RetryableExec(db.GetMainDB(), query_updateNewsGroupActivityValue2, formattedDate, id, formattedDate)
+	return err
 }
 
 const query_hideFuturePosts = "SELECT id, name FROM newsgroups WHERE message_count > 0 AND active = 1"
@@ -294,8 +265,8 @@ func writeActiveFileFromDB(db *database.Database, filePath string, activeOnly bo
 	if activeOnly {
 		active = 1
 	}
-	rows, err := db.GetMainDB().Query(`
-		SELECT name, high_water, low_water, status
+	rows, err := database.RetryableQuery(db.GetMainDB(), `
+		SELECT name, COALESCE(high_water, 0), COALESCE(low_water, 1), COALESCE(status, 'y')
 		FROM newsgroups
 		WHERE active = ?
 		ORDER BY name
@@ -305,12 +276,41 @@ func writeActiveFileFromDB(db *database.Database, filePath string, activeOnly bo
 	}
 	defer rows.Close()
 
-	// Create the output file
-	file, err := os.Create(filePath)
-	if err != nil {
-		return fmt.Errorf("failed to create active file '%s': %w", filePath, err)
+	// Stage regular files beside the destination so a failed scan or write
+	// cannot replace the last complete export. Keep streams and symlinks
+	// on the original direct-write path.
+	info, err := os.Lstat(filePath)
+	if err != nil && !os.IsNotExist(err) {
+		return fmt.Errorf("stat active file: %w", err)
 	}
-	defer file.Close()
+	staged := info == nil || info.Mode().IsRegular()
+	var file *os.File
+	if staged {
+		tmp := filepath.Join(filepath.Dir(filePath), ".active-"+rand.Text())
+		mode := os.FileMode(0666)
+		if info != nil {
+			mode = info.Mode().Perm()
+		}
+		file, err = os.OpenFile(tmp, os.O_CREATE|os.O_EXCL|os.O_WRONLY, mode)
+	} else {
+		file, err = os.Create(filePath)
+	}
+	if err != nil {
+		return fmt.Errorf("create active file %q: %w", filePath, err)
+	}
+	if staged {
+		defer os.Remove(file.Name())
+	}
+	defer func() {
+		if file != nil {
+			_ = file.Close()
+		}
+	}()
+	if staged && info != nil {
+		if err := file.Chmod(info.Mode().Perm()); err != nil {
+			return fmt.Errorf("preserve active file permissions: %w", err)
+		}
+	}
 
 	totalGroups := 0
 	log.Printf("[WEB]: Writing active file to: %s (writeActiveOnly=%t)", filePath, activeOnly)
@@ -322,8 +322,7 @@ func writeActiveFileFromDB(db *database.Database, filePath string, activeOnly bo
 		var status string
 
 		if err := rows.Scan(&name, &highWater, &lowWater, &status); err != nil {
-			log.Printf("[WEB]: Warning: Failed to scan newsgroup row: %v", err)
-			continue
+			return fmt.Errorf("scan active file row %d: %w", totalGroups+1, err)
 		}
 
 		// Validate status field (y, m, n, j, x or an alias =group, as the import accepts)
@@ -348,6 +347,17 @@ func writeActiveFileFromDB(db *database.Database, filePath string, activeOnly bo
 		return fmt.Errorf("error iterating newsgroups: %w", err)
 	}
 
+	name := file.Name()
+	err = file.Close()
+	file = nil
+	if err != nil {
+		return fmt.Errorf("close active file: %w", err)
+	}
+	if staged {
+		if err := os.Rename(name, filePath); err != nil {
+			return fmt.Errorf("publish active file: %w", err)
+		}
+	}
 	log.Printf("[WEB]: Successfully wrote %d newsgroups to active file: %s", totalGroups, filePath)
 	return nil
 }
