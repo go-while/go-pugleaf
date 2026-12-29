@@ -148,26 +148,48 @@ func V3ApplyRemove(locs []Location, groupID int64) (out []Location, changed bool
 	return locs, false
 }
 
-// V3Version is the content of the VERSION file of a v3 history directory (written with mode 0600: the salt is
+// V3Version is the content of the VERSION file of a v3 or v4 history directory (written with mode 0600: the salt is
 // secret).
 type V3Version struct {
-	Format  int
-	Files   int
-	Salt    [V3SaltSize]byte
-	Created time.Time
+	Format     int
+	Files      int
+	Salt       [V3SaltSize]byte
+	Created    time.Time
+	BucketSize int // v4 only; 0 = a v3 index
 }
+
+// IsV4 reports whether the directory holds a v4 index.
+func (v *V3Version) IsV4() bool { return v.BucketSize != 0 }
 
 // V3FormatVersionFile renders a VERSION file.
 func V3FormatVersionFile(v V3Version) string {
+	if v.IsV4() {
+		return fmt.Sprintf("%s\nformat %d\nfiles %d\nbucket-size %d\nsalt %x\ncreated %s\n", V4VersionLine, v.Format, v.Files,
+			v.BucketSize, v.Salt[:], v.Created.UTC().Format(time.RFC3339))
+	}
 	return fmt.Sprintf("%s\nformat %d\nfiles %d\nsalt %x\ncreated %s\n", V3VersionLine, v.Format, v.Files, v.Salt[:],
 		v.Created.UTC().Format(time.RFC3339))
 }
 
-// V3ParseVersionFile parses a VERSION file strictly: the first line must be V3VersionLine, every key known, once,
-// and present.
+// V3ParseVersionFile parses the VERSION file of a v3 index; the one of a v4 index is an error.
 func V3ParseVersionFile(text string) (V3Version, error) {
+	v, err := ParseVersionFile(text)
+	if err == nil && v.IsV4() {
+		return V3Version{}, fmt.Errorf("%w: a v4 index, not v3", ErrV3Version)
+	}
+	return v, err
+}
+
+// ParseVersionFile parses a VERSION file strictly: the first line must be V3VersionLine or V4VersionLine, every key
+// known, once, and present.
+func ParseVersionFile(text string) (V3Version, error) {
 	lines := strings.Split(strings.TrimRight(text, "\n"), "\n")
-	if strings.TrimSpace(lines[0]) != V3VersionLine {
+	keys, format := []string{"format", "files", "salt", "created"}, V3FormatVersion
+	switch strings.TrimSpace(lines[0]) {
+	case V3VersionLine:
+	case V4VersionLine:
+		keys, format = append(keys, "bucket-size"), V4FormatVersion
+	default:
 		return V3Version{}, fmt.Errorf("%w: first line is not %q", ErrV3Version, V3VersionLine)
 	}
 	var v V3Version
@@ -180,6 +202,11 @@ func V3ParseVersionFile(text string) (V3Version, error) {
 		seen[key] = true
 		var err error
 		switch key {
+		case "bucket-size":
+			v.BucketSize, err = strconv.Atoi(value)
+			if err == nil && !V4ValidBucketSize(v.BucketSize) {
+				err = errors.New("not a bucket size")
+			}
 		case "format":
 			v.Format, err = strconv.Atoi(value)
 		case "files":
@@ -200,14 +227,16 @@ func V3ParseVersionFile(text string) (V3Version, error) {
 			return V3Version{}, fmt.Errorf("%w: line %q: %v", ErrV3Version, v3SafeLine(line), err)
 		}
 	}
-	for _, key := range []string{"format", "files", "salt", "created"} {
+	for _, key := range keys {
 		if !seen[key] {
 			return V3Version{}, fmt.Errorf("%w: missing %s", ErrV3Version, key)
 		}
 	}
 	switch {
-	case v.Format != V3FormatVersion:
-		return V3Version{}, fmt.Errorf("%w: format %d (this build reads %d)", ErrV3Version, v.Format, V3FormatVersion)
+	case len(seen) != len(keys): // bucket-size in a v3 file
+		return V3Version{}, fmt.Errorf("%w: unknown key", ErrV3Version)
+	case v.Format != format:
+		return V3Version{}, fmt.Errorf("%w: format %d (this build reads %d)", ErrV3Version, v.Format, format)
 	case v.Files != V3NumFiles:
 		return V3Version{}, fmt.Errorf("%w: %d files", ErrV3Version, v.Files)
 	}

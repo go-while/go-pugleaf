@@ -32,18 +32,27 @@ inserts 5.4x v3, ~10 MB of process memory.
    (FPBits in the header, lookups mask it). Rejects and remembered ids survive.
 6. **Fixed file headers.** The used-slot count leaves the header, so a flush journals and writes only buckets, and there is
    no header to tear. The load is estimated from a sample of buckets at open; -v4-verify counts exactly.
-7. **Recovery.** Replay merges the batches first and writes each bucket once. More after the review of the protocol.
+7. **Recovery** (after the review of the prototype's protocol, findings F1-F6 in
+   /claude/projects/go-pugleaf/reviews/history-v4-2026-12-29/protocol.md):
+   - F1: the journal position moves only past a batch that is in the tables. After any error the next catch-up repairs it.
+   - F2: the journal is fsynced before a replay.
+   - F3: a replay merges the batches and writes each bucket once, so no lookup sees an older state. A lookup that hits a
+     half-written bucket runs the catch-up. A batch of a killed writer that is only in the journal shows up with the next
+     write or open; v2 and v3 lose such a batch.
+   - F4: the journal holds the checksum of every changed bucket. Damage it can not repair stays unreadable.
+   - F5: a checkpoint empties the journal before it writes the new header, so a lost header means an empty journal.
+   - F6: VERSION is read under history.init.lock, which stays held; the table files carry an id of the salt.
 
 ## Slices
 | # | Slice | Content | Code | Tests |
 |---|---|---|---|---|
-| 1 | backend | format, open/recover, lookups, writer, checkpoint, reject prune, verify, dispatch in history.go | 1,300 | 800 |
-| 2 | build | -v4-build from v3, growing, -v4-verify, recordsize warning | 450 | 350 |
+| 1 | backend | format, open/recover, lookups, writer, checkpoint, reject prune, verify, table builder, dispatch in history.go | 1,600 | 700 |
+| 2 | build | -v4-build from v3, growing, -v4-verify, recordsize warning | 350 | 300 |
 | 3 | numbers | article numbers from the group databases for -xref full, with a limit per article (after the user's answer) | 150 | 150 |
 | 4 | maintenance | top-up, -trim, -validate, -analyze on v4; expire-news -trim-history; README | 300 | 300 |
 | 5 | measure | recordsize 16K, buckets of 16 KiB against 4 KiB, on HDDs; the benchmark tool does not land | - | - |
 
-About 3,800 lines with tests; the prototype had 5,300 without slices 2 (growing), 3 and 4.
+About 3,850 lines with tests; the prototype had 5,300 without slices 2 (growing), 3 and 4.
 Every slice: full test list on a test host, then one frozen commit to history-v4-review, at most two rounds.
 
 ## Limits, on purpose
@@ -57,3 +66,5 @@ Every slice: full test list on a test host, then one frozen commit to history-v4
 1. No article numbers in v4? Recommended: yes. 2. recordsize=16K required? Yes. 3. First version without Windows? Yes.
 
 ## Progress
+- Slice 1 (2026-12-29): done, in review. 1,473 lines of v4 code, 111 changed in shared files, 694 of tests. Full tests of
+  internal/history, cmd/history-rebuild and cmd/expire-news green with -race on CT 100; 8 bugs put back on purpose are all caught.
