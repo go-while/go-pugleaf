@@ -190,11 +190,12 @@ INN feeds only articles it accepted: articles Perl refuses on web-can1 never rea
   current cleanfeed.local (PHN off) and decide whether go-cleanfeed-ng gets published (v0.x) so cfjudge can require it.
 - Still open from before: classify the 280 structure.header_line ids of the 12-06 replay (results/lax1/audit_diff.tsv).
 
-## Status 2026-12-29
-- No live feed planned: Perl's decisions come from web-can1's logs, the refused articles from go.pugleaf.net (test: 32 of 32 of
-  11 December in one group). arc1-ca had 206 of 1,500 (14 %) and gets no daily articles, so it is not the source. The arc1-ca peer row
-  and the web-can1 newsfeeds entry are not needed unless this turns out too thin.
-- Judge with go-cleanfeed-ng 962df0c (port/2026-12-25); the self-test passes with it on CT 100, against Perl 1385eaf. Go profile
-  for web-can1's settings made (private), repeat checks off on both sides.
-- The 280 structure.header_line ids are classified: all are body lines over 16 KiB, no header line. Fixed in Perl since 2026.12.2-gw.
-- Waits for the user: how web-can1's logs may be read; whether judging refusals only where another server has the article is enough.
+## Status 2026-12-29: finished
+- Done without a live feed: no peer row on arc1-ca, no newsfeeds entry on web-can1. Perl's decisions came from web-can1's logs (read-only,
+  the user's OK), today's refused articles from go.pugleaf.net, and the Go port (962df0c) judged web-can1's stored year in one stream.
+- Result: same decision on all 828 refused articles of 26 to 29 December that could be found, and on 2,873,152 stored articles except 61
+  posts with PGP parts (a Perl mistake, fixed in newer versions) and 2 cancel messages. No Perl rule tested here needs porting. The repeat
+  checks and the scoring filter are off on web-can1 and were not tested.
+- For a Go profile made from a Perl site with scoring off: leave bad_url empty (Perl only scores on it, Go refuses).
+- The 280 structure.header_line ids: all body lines over 16 KiB, no header line. Fixed in Perl since 2026.12.2-gw.
+- Report: /claude/projects/go-pugleaf/cleanfeed-compare-2026-12/REPORT.md (private).
