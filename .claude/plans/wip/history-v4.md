@@ -1,0 +1,59 @@
+# Plan: history index v4 (own file format, 8 bytes per entry)
+
+Status: wip (2026-12-29). Replaces the parked design (rev 3) and builds on the prototype of 2026-12-24 (f8df1211, its
+plan section "Prototype and measurements" holds all numbers). Branch history-v4, from testing-001 5d9ef419.
+
+## Goal
+v4 in testing-001 beside v2 and v3. A history directory becomes v4 only when the operator runs `history-rebuild
+-v4-build`; nothing else creates one, and no default changes. Measured at 100M ids: 8.7 bytes per id (v3 21.5, v2 37.8),
+inserts 5.4x v3, ~10 MB of process memory.
+
+## What stays from the prototype
+- 16 table files of 2^b buckets of 16 KiB. Bucket = CRC, flags, 2047 slots. Slot = 40-bit fingerprint, 22-bit value
+  (group id or reject day), 2-bit code. A full bucket spills locations into the next one only; both full = ErrV4Full.
+- One redo journal (slot-level entries, fsynced before the tables are written), one flush lock, checkpoints.
+- Readers take no lock and check the CRC. No article numbers in the index.
+
+## What changes
+1. **v3's key.** The v4 key is V3Key (top 64 bits of the salted MD5, same salt): 4 bits file, b bits bucket, 40 bits
+   fingerprint, so b <= 20 (34 billion slots). V4Key, Bits64 and an own salt go away; KeyOf, AddLocationByKey and
+   RemoveLocationByKey work on v4 as they are (the unused low bits are masked).
+2. **v3's directory frame.** The first line of VERSION names the format, and every opener (Format Auto) follows it. The lock is
+   history.init.lock: v4 holds it shared while open, a build exclusive. No LOCK file and no format config; only
+   V4Resolver is added (see slice 3). Old binaries refuse the directory (unknown VERSION line).
+3. **One way in: from v3.** `-v4-build` reads the 16 hist3 files in key order and writes the buckets one after the other
+   (no spill files, little RAM). A v2 index or the group databases go through the existing `-v3-migrate`
+   (`-from-group-dbs`) first. So there is no second scan, merge or MANIFEST. The v3 files stay as the way back.
+4. **Publish.** Under the exclusive lock: write hist4_X.dat.new and the journal, fsync, rename, fsync the directory, keep
+   VERSION as VERSION.v3, then replace VERSION: that is the commit point. A stop before it leaves a working v3 index;
+   run it again. The files are staged inside the history directory, because it can be a mountpoint.
+5. **Growing.** `-v4-build` on a v4 index doubles the buckets file by file (bucket j goes to 2j and 2j+1). Each file is
+   replaced by a rename and is valid alone, so a stopped run is just run again. Each doubling costs one fingerprint bit
+   (FPBits in the header, lookups mask it). Rejects and remembered ids survive.
+6. **Fixed file headers.** The used-slot count leaves the header, so a flush journals and writes only buckets, and there is
+   no header to tear. The load is estimated from a sample of buckets at open; -v4-verify counts exactly.
+7. **Recovery.** Replay merges the batches first and writes each bucket once. More after the review of the protocol.
+
+## Slices
+| # | Slice | Content | Code | Tests |
+|---|---|---|---|---|
+| 1 | backend | format, open/recover, lookups, writer, checkpoint, reject prune, verify, dispatch in history.go | 1,300 | 800 |
+| 2 | build | -v4-build from v3, growing, -v4-verify, recordsize warning | 450 | 350 |
+| 3 | numbers | article numbers from the group databases for -xref full, with a limit per article (after the user's answer) | 150 | 150 |
+| 4 | maintenance | top-up, -trim, -validate, -analyze on v4; expire-news -trim-history; README | 300 | 300 |
+| 5 | measure | recordsize 16K, buckets of 16 KiB against 4 KiB, on HDDs; the benchmark tool does not land | - | - |
+
+About 3,800 lines with tests; the prototype had 5,300 without slices 2 (growing), 3 and 4.
+Every slice: full test list on a test host, then one frozen commit to history-v4-review, at most two rounds.
+
+## Limits, on purpose
+- A new Message-ID is wrongly taken as known about once per billion (v3: about 0.07). Documented in the README.
+- The table has a fixed size. Above load 0.85 the log warns at every open; the answer is `-v4-build`.
+- Group ids above 4,194,303 are refused and counted as errors.
+- No Windows: without flock v4 refuses to open (waits for the user's answer).
+- On ZFS the history dataset needs recordsize = bucket size (waits for the user's answer).
+
+## Questions to the user (2026-12-29, open)
+1. No article numbers in v4? Recommended: yes. 2. recordsize=16K required? Yes. 3. First version without Windows? Yes.
+
+## Progress

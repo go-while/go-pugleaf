@@ -3,7 +3,7 @@
 Status: wip, design rev 4 (2026-12-03) after design rounds 1 (Sol 7, Sonnet 7), 2 (Sol 8, Sonnet 8) and 3 (Sol 7,
 Sonnet 7;
 /claude/projects/go-pugleaf/council-historyv3-2026-12-03/design*/). The user: "it must be extremely smaller and
-somehow be faster"; v4 (own format) parked (.claude/plans/queued/history-v4-own-format.md), then "Back to v3
+somehow be faster"; v4 (own format) parked (now .claude/plans/wip/history-v4.md), then "Back to v3
 (SQLite)", "Keep them" (article numbers stay) and "Salt it" (secret per-installation salt in the key). Do this before
 the history rebuild that follows the arc1-ca imports (importers run -history=false since 2026-11-29; cron fetchers
 write the v2 history meanwhile).
@@ -156,7 +156,7 @@ write the v2 history meanwhile).
     behaviour, the public API.
 
 ## Not chosen
-- v4 own bucket table (~13 GB): parked (.claude/plans/queued/history-v4-own-format.md).
+- v4 own bucket table (~13 GB): parked (now .claude/plans/wip/history-v4.md).
 - Group ids only without article numbers (~21 GB): needs a resolver and an Xref fan-out cap (the user: keep numbers).
 - Unsalted MD5 (the migration could reuse v2's table layout): open to forged collisions (the user: salt it).
 
