@@ -84,5 +84,6 @@ Every slice: full test list on a test host, then one frozen commit to history-v4
 - 100 million ids with this code (CT 100, busy host): 9.4 bytes per id on ZFS (128K records), 8 s to write the tables, nothing
   lost after a kill. Inserts in turns with the prototype, 5 s each: 10,300 per second, prototype 12,000, with the buckets
   written in ascending order (now in) 14,200; the rates of one version differ by a factor of two from run to run.
+  Review round 2 (slice4-round2.md): passed at 556e2fa5, no open finding in slices 1, 2 and 4.
 - 16 bugs put back on purpose, one for every repair path, are all caught by the tests.
 - Open: slice 3 (waits for answer 1), slice 5 (waits for the disks of arc1-ca, after the fetches, about 2 January).

@@ -79,7 +79,8 @@ An own file format: about 9 bytes per message-id instead of 21 (v3) or 38 (v2), 
 ZFS with compression. The buckets are half empty after a build, so without compression the files take 16 to 30
 bytes per id. The keys and the salt are those of v3. What is different:
 
-- **No article numbers.** The index knows the groups of a message-id, not its number in them.
+- **No article numbers.** The index knows the groups of a message-id, not its number in them. `nntp-server -xref full`
+  therefore serves the current group only, like `-xref partial`.
 - **A new message-id is taken for a known one** about once in a billion (v3: once in 15 billion). Every doubling
   (below) that fills up again doubles this; `-analyze-only` prints it.
 - **The size is fixed** when the index is built. Every start logs how full it is and warns above 85%; then
@@ -103,7 +104,8 @@ use and you run it again.
 
 **Growing:** `-v4-build` on a v4 index that is at least half full doubles the buckets of every file (`-force`:
 also when it is emptier). Rejects and "seen" entries stay. When it stops half-way, the index works and the next
-run does the other files. An index can be doubled 8 times.
+run does the other files. An index can be doubled at most 8 times, and up
+to 2^20 buckets per file.
 
 **Back to v3:** stop everything, `mv VERSION.v3 VERSION` in `<data>/history`, then run
 `history-rebuild -data /path/to/data -restart` to add what came in meanwhile. Rejects of that time, and ids that came
