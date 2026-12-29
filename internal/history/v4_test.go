@@ -149,6 +149,9 @@ func TestV4Rules(t *testing.T) {
 			}
 		}
 		locs, err := h.LookupLocationsBatch([]string{"<a@x>", "<r@x>", "<never@x>", "<a@x>", ""})
+		if none, err := h.LookupLocationsBatch([]string{"", ""}); none != nil || err != nil {
+			t.Errorf("batch of empty ids: %v, %v", none, err)
+		}
 		if want := (map[string][]Location{"<a@x>": {{GroupID: 11}, {GroupID: 12}}, "<r@x>": {}}); err != nil || !reflect.DeepEqual(locs, want) {
 			t.Errorf("batch: %v, %v", locs, err)
 		}
@@ -465,6 +468,120 @@ func TestV4FailedCheckpoint(t *testing.T) {
 	}
 }
 
+// TestV4FailedCheckpointPeer: the process whose checkpoint failed is gone; one that was open all the time and knows the
+// whole journal must replay it, too, before it empties it
+func TestV4FailedCheckpointPeer(t *testing.T) {
+	dir := v4TestDir(t, 1)
+	x, peer := v4TestIndex(t, dir), v4TestIndex(t, dir)
+	k := v4TestKey(1, 0, 7)
+	v4TestWrite(t, x, v4TestOps(opAdd, 1, k)...)
+	if err := peer.locked(func() error { return nil }); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := x.jnl.WriteAt(v4JournalHeader{seq: x.jSeq, bootID: v4BootUnsure}.encode(), 0); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := x.tables[0].f.WriteAt(make([]byte, V4MinBucketSize), x.offset(0)); err != nil { // the write the disk lost
+		t.Fatal(err)
+	}
+	x.closeFiles()
+	if err := peer.close(); err != nil {
+		t.Fatal(err)
+	}
+	if v4TestGroups(t, v4TestIndex(t, dir), k) == nil {
+		t.Fatal("entry lost")
+	}
+}
+
+// TestV4FailedCatchUp: a catch-up fails after another process emptied the journal; the next one starts from its beginning
+func TestV4FailedCatchUp(t *testing.T) {
+	dir := v4TestDir(t, 1)
+	x, other := v4TestIndex(t, dir), v4TestIndex(t, dir)
+	keys := []int64{v4TestKey(1, 0, 7), v4TestKey(1, 0, 8), v4TestKey(1, 0, 9), v4TestKey(1, 0, 10)}
+	v4TestWrite(t, x, v4TestOps(opAdd, 1, keys[0])...)
+	v4TestWrite(t, x, v4TestOps(opAdd, 1, keys[1])...)
+	if err := other.locked(other.checkpoint); err != nil {
+		t.Fatal(err)
+	}
+	v4TestStopAt(other, "journal synced", 1)
+	_, _ = other.write(v4TestOps(opAdd, 1, keys[2]))
+	other.closeFiles()
+	journal := x.jnl
+	readOnly, err := os.Open(journal.Name())
+	if err != nil {
+		t.Fatal(err)
+	}
+	x.jnl = readOnly
+	if err := x.locked(func() error { return nil }); err == nil {
+		t.Fatal("wrote a read-only journal")
+	}
+	readOnly.Close()
+	x.jnl = journal
+	v4TestWrite(t, x, v4TestOps(opAdd, 1, keys[3])...)
+	x.closeFiles()
+	st, err := os.Stat(journal.Name())
+	if err != nil {
+		t.Fatal(err)
+	}
+	v4TestReboot(t, dir)
+	y := v4TestIndex(t, dir)
+	if want := int64(v4JournalHeaderLen + 2*(v4RecordHeaderLen+2*v4EntryLen) + 2*v4RecordHeaderLen); st.Size() != want {
+		t.Fatalf("the journal has %d bytes, want %d without a gap", st.Size(), want)
+	}
+	for i, k := range keys {
+		if v4TestGroups(t, y, k) == nil {
+			t.Fatalf("entry %d lost", i)
+		}
+	}
+}
+
+// TestV4SpillMoves: a key moves between its home bucket and the next one while others look it up. It is always known.
+func TestV4SpillMoves(t *testing.T) {
+	dir := v4TestDir(t, 1)
+	x, reader := v4TestIndex(t, dir), v4TestIndex(t, dir)
+	k := v4TestKey(1, 0, 600)
+	var fill []int64
+	for i := uint64(1); i <= 511; i++ {
+		fill = append(fill, v4TestKey(1, 0, i))
+	}
+	v4TestWrite(t, x, v4TestOps(opAdd, 1, fill...)...)
+	v4TestWrite(t, x, v4TestOps(opAdd, 1, k)...) // spills
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for i := range 300 {
+			from, to := uint32(1+i%2), uint32(2-i%2)
+			// free a home slot, move there, fill the slot again: the next round spills
+			var ops []v4Op
+			if i%2 == 0 {
+				ops = v4TestOps(opRemove, 1, fill[0])
+			}
+			ops = append(ops, v4Op{kind: opAdd, k: k, value: to}, v4Op{kind: opRemove, k: k, value: from})
+			if failed, err := x.write(ops); failed != 0 || err != nil {
+				t.Errorf("write: %d %v", failed, err)
+			}
+			if i%2 == 1 {
+				if failed, err := x.write(v4TestOps(opAdd, 1, fill[0])); failed != 0 || err != nil {
+					t.Errorf("write: %d %v", failed, err)
+				}
+			}
+		}
+	}()
+	for running := true; running; {
+		select {
+		case <-done:
+			running = false
+		default:
+		}
+		if groups, _, err := reader.lookup(k); err != nil || len(groups) == 0 {
+			t.Errorf("lookup: %v %v", groups, err)
+			<-done
+			running = false
+		}
+	}
+	v4TestVerify(t, x)
+}
+
 // TestV4Processes writes, reads and prunes through three open indexes at once
 func TestV4Processes(t *testing.T) {
 	dir := v4TestDir(t, 2)
@@ -607,6 +724,119 @@ func TestV4Builder(t *testing.T) {
 	if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("the unfinished file stayed: %v", err)
 	}
+}
+
+// TestV4BuilderMerges: keys that differ only in the bits v4 does not keep are one key
+func TestV4BuilderMerges(t *testing.T) {
+	dir := v4TestDir(t, 1)
+	path := filepath.Join(dir, V4FileName(0))
+	w, err := NewV4Builder(path+".new", 0, V4MinBucketSize, 1, v4TestSalt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a, b, c := v4TestKey(1, 0, 5), v4TestKey(1, 0, 6), v4TestKey(1, 0, 7)
+	if err := errors.Join(w.AddLocation(a, 7), w.AddLocation(a, 8), w.AddLocation(a+1, 7), w.AddLocation(a+1, 9), w.AddReject(a+2, 50),
+		w.AddReject(b, 50), w.AddReject(b+1, 60), w.AddReject(c, 50), w.AddLocation(c+1, 3), w.Finish()); err != nil {
+		t.Fatal(err)
+	}
+	if w.Slots != 5 || w.Merged != 4 || w.Dropped != 0 {
+		t.Fatalf("%d slots, %d merged", w.Slots, w.Merged)
+	}
+	if err := os.Rename(path+".new", path); err != nil {
+		t.Fatal(err)
+	}
+	x := v4TestIndex(t, dir)
+	for k, want := range map[int64][]int64{a: {7, 8, 9}, b: nil, c: {3}} {
+		if got, found, err := x.lookup(k); err != nil || !found || !slices.Equal(got, want) {
+			t.Errorf("key %x: %v %v %v, want %v", k, got, found, err, want)
+		}
+	}
+	if st := v4TestVerify(t, x); st.Rejects != 1 {
+		t.Errorf("%+v", st)
+	}
+}
+
+// TestV4Grow doubles an index with spilled locations and rejects, once stopped half-way, and compares every answer
+func TestV4Grow(t *testing.T) {
+	dir := v4TestDir(t, 1)
+	x := v4TestIndex(t, dir)
+	r := rand.New(rand.NewPCG(5, 5))
+	want := make(map[int64][]int64)
+	var ops []v4Op
+	for i := range 16 * 700 {
+		k := int64(r.Uint64())
+		if i%10 == 0 && V3File(k) != 0 { // file 0 gets full buckets, which drop rejects
+			want[k] = nil
+			ops = append(ops, v4Op{kind: opReject, k: k, value: 9})
+			continue
+		}
+		want[k] = []int64{int64(1 + i%50)}
+		ops = append(ops, v4Op{kind: opAdd, k: k, value: uint32(1 + i%50)})
+	}
+	for i := range 250 { // file 0 bucket 1 overflows into bucket 0
+		k := v4TestKey(1, 1, uint64(1+i)<<20|uint64(i))
+		want[k] = []int64{7}
+		ops = append(ops, v4Op{kind: opAdd, k: k, value: 7})
+	}
+	v4TestWrite(t, x, ops...)
+	if st := v4TestVerify(t, x); st.Spilled == 0 {
+		t.Fatal("nothing spilled")
+	}
+	x.closeFiles() // the journal still holds the batches, as after a kill
+	check := func(b, fpBits uint) {
+		t.Helper()
+		y := v4TestIndex(t, dir)
+		for k, groups := range want {
+			got, found, err := y.lookup(k)
+			if err != nil || !found || !slices.Equal(got, groups) {
+				t.Fatalf("2^%d buckets, key %x: %v %v %v, want %v", b, uint64(k), got, found, err, groups)
+			}
+		}
+		st := v4TestVerify(t, y)
+		if st.MaxLog2Buckets != b || st.MinFPBits != fpBits || st.Slots != uint64(len(want)) {
+			t.Fatalf("2^%d buckets, %d bits: %+v", b, fpBits, st)
+		}
+		// writes find the grown entries
+		for k, groups := range want {
+			if groups != nil {
+				v4TestWrite(t, y, v4Op{kind: opAdd, k: k, value: uint32(groups[0])}, v4Op{kind: opReject, k: k, value: 9})
+				break
+			}
+		}
+		if after := v4TestVerify(t, y); after.Slots != st.Slots {
+			t.Fatalf("an old entry was stored again: %d slots, before %d", after.Slots, st.Slots)
+		}
+		y.closeFiles()
+		v4TestReboot(t, dir) // everything in the journal is replayed
+	}
+	check(1, 40)
+	// a run that is killed after some files: file 9 can not be written
+	block := filepath.Join(dir, V4FileName(9)+".new")
+	if err := os.MkdirAll(filepath.Join(block, "x"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	x = v4TestIndex(t, dir)
+	v4TestWrite(t, x, v4Op{kind: opAdd, k: v4TestKey(1, 1, 1<<20), value: 7}) // stored already
+	v4TestWrite(t, x, v4Op{kind: opAdd, k: v4TestKey(1, 1, 3), value: 7}, v4Op{kind: opRemove, k: v4TestKey(1, 1, 3), value: 7})
+	if err := x.growAll(dir); err == nil {
+		t.Fatal("grew over a directory")
+	}
+	x.closeFiles()
+	v4TestReboot(t, dir)
+	check(2, 39)
+	if err := os.RemoveAll(block); err != nil {
+		t.Fatal(err)
+	}
+	for b := uint(2); b <= 9; b++ {
+		if err := V4Grow(dir); err != nil {
+			t.Fatal(err)
+		}
+		check(b, 41-b)
+	}
+	if err := V4Grow(dir); err == nil || !strings.Contains(err.Error(), "can not grow") {
+		t.Fatalf("no fingerprint bits left: %v", err)
+	}
+	check(9, 32)
 }
 
 // TestV4Open: who may open what

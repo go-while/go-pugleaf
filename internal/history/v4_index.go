@@ -17,7 +17,8 @@ package history
 // Without a boot id (not Linux) every open does that.
 //
 // Lookups take no lock. A bucket whose checksum does not match is either being written (read again) or was left half
-// written by a killed process: then the lookup runs the catch-up, too.
+// written by a killed process: then the lookup runs the catch-up, too. Only a lookup that needs two buckets, because
+// the home bucket has spilled, takes the write lock: one write can change both.
 //
 // Assumption about the disk, as in SQLite: a power loss leaves a sector old or new and does not change bytes nobody
 // wrote. Replay checks the checksum of every bucket it repaired and leaves a bucket that is still wrong unreadable.
@@ -216,13 +217,13 @@ func (x *v4Index) catchUp() error {
 		// new, or stopped inside a checkpoint: the tables were durable before it emptied the journal
 		return x.startJournal(h.seq)
 	}
-	if x.jEnd == st.Size() && x.jSeq == h.seq {
-		return nil
-	}
-	from, all := x.jEnd, false
-	if x.jEnd == 0 || x.jSeq != h.seq {
+	all := x.redoAll || h.bootID == v4BootUnsure || !x.opened && (h.bootID != x.bootID || x.bootID == [16]byte{})
+	from := x.jEnd
+	switch {
+	case all, x.jEnd == 0, x.jSeq != h.seq:
 		from = v4JournalHeaderLen
-		all = x.redoAll || h.bootID == v4BootUnsure || !x.opened && (h.bootID != x.bootID || x.bootID == [16]byte{})
+	case x.jEnd == st.Size():
+		return nil
 	}
 	return x.recover(h.seq, from, st.Size(), all)
 }
@@ -272,23 +273,22 @@ func (x *v4Index) recover(seq uint64, from, size int64, all bool) error {
 			return fmt.Errorf("cut journal: %w", err)
 		}
 	}
-	x.jSeq = seq
 	if all {
-		x.jEnd = end
+		x.jSeq, x.jEnd = seq, end
 		return x.checkpoint()
 	}
 	for n := range batches {
-		if err := x.markWritten(n, &end); err != nil {
+		if err := x.markWritten(seq, n, &end); err != nil {
 			return err
 		}
 	}
-	x.jEnd = end
+	x.jSeq, x.jEnd = seq, end // together, and only now: an end belongs to its sequence
 	return nil
 }
 
 // markWritten appends the record "batch n is in the tables" at *end
-func (x *v4Index) markWritten(n uint64, end *int64) error {
-	rec := v4EncodeRecord(x.jSeq, n, nil)
+func (x *v4Index) markWritten(seq, n uint64, end *int64) error {
+	rec := v4EncodeRecord(seq, n, nil)
 	if _, err := x.jnl.WriteAt(rec, *end); err != nil {
 		return fmt.Errorf("write journal: %w", err)
 	}
@@ -407,10 +407,7 @@ func (x *v4Index) lookup(k int64) (groups []int64, found bool, err error) {
 	buf := x.bufs.Get().(*v4Bucket)
 	defer x.bufs.Put(buf)
 	p := *buf
-	for _, code := range []uint8{v4Location, v4Spilled} {
-		if err := x.read(t, bucket, p); err != nil {
-			return nil, false, err
-		}
+	scan := func(code uint8) {
 		for i := 1; i < p.words(); i++ {
 			s := p.word(i)
 			if s == 0 {
@@ -427,10 +424,27 @@ func (x *v4Index) lookup(k int64) (groups []int64, found bool, err error) {
 				found = true
 			}
 		}
-		if p.flags()&v4FlagSpilled == 0 {
-			break
+	}
+	if err := x.read(t, bucket, p); err != nil {
+		return nil, false, err
+	}
+	if p.flags()&v4FlagSpilled == 0 {
+		scan(v4Location)
+		return groups, found, nil
+	}
+	err = x.locked(func() error {
+		if err := x.readForWrite(t, bucket, p); err != nil {
+			return err
 		}
-		bucket = t.next(bucket)
+		scan(v4Location)
+		if err := x.readForWrite(t, t.next(bucket), p); err != nil {
+			return err
+		}
+		scan(v4Spilled)
+		return nil
+	})
+	if err != nil {
+		return nil, false, err
 	}
 	return groups, found, nil
 }
@@ -497,7 +511,7 @@ func (w *v4Write) page(bucket uint64) (*v4Page, error) {
 	return p, nil
 }
 
-// readForWrite reads a bucket under the write locks, where nobody else writes
+// readForWrite reads a bucket under the write locks, while nobody else writes
 func (x *v4Index) readForWrite(t *v4Table, bucket uint64, p v4Bucket) error {
 	if _, err := t.f.ReadAt(p, x.offset(bucket)); err != nil {
 		return err
@@ -680,7 +694,7 @@ func (x *v4Index) commit(writes []*v4Write) error {
 		return fmt.Errorf("write table: %w", err)
 	}
 	end := x.jEnd + int64(len(rec))
-	if err := x.markWritten(batch, &end); err != nil {
+	if err := x.markWritten(x.jSeq, batch, &end); err != nil {
 		log.Printf("[HISTORY] WARN: v4: %v (the next write replays the batch)", err)
 		return nil
 	}

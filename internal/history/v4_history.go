@@ -10,6 +10,8 @@ import (
 	"path/filepath"
 )
 
+var errV4JustBuilt = errors.New("history: the index was replaced just now, start again")
+
 // openV4 opens the v4 index of dir. It holds history.init.lock shared until Close, so no build can replace the
 // files underneath, and reads VERSION under it.
 func (h *History) openV4(dir string) error {
@@ -22,7 +24,7 @@ func (h *History) openV4(dir string) error {
 	}
 	ver, err := readV3Version(dir)
 	if err == nil && (ver == nil || !ver.IsV4()) {
-		err = errors.New("history: the v4 index was replaced just now, start again")
+		err = errV4JustBuilt
 	}
 	if err == nil {
 		h.v4, err = openV4Index(dir, ver, unlock)
@@ -73,10 +75,12 @@ func (h *History) v4LookupLocations(messageID string) ([]Location, error) {
 
 func (h *History) v4LookupLocationsBatch(messageIDs []string) (map[string][]Location, error) {
 	out := make(map[string][]Location)
+	done := make(map[string]bool, len(messageIDs))
 	for _, id := range messageIDs {
-		if _, done := out[id]; done || id == "" {
+		if id == "" || done[id] {
 			continue
 		}
+		done[id] = true
 		locs, err := h.v4LookupLocations(id)
 		if err != nil {
 			return nil, err
@@ -84,6 +88,9 @@ func (h *History) v4LookupLocationsBatch(messageIDs []string) (map[string][]Loca
 		if locs != nil {
 			out[id] = locs
 		}
+	}
+	if len(done) == 0 {
+		return nil, nil
 	}
 	return out, nil
 }

@@ -4,10 +4,12 @@ package history
 
 import (
 	"bufio"
+	"errors"
 	"fmt"
 	"log"
 	"os"
 	"path/filepath"
+	"slices"
 )
 
 // V4Builder writes one table file from entries in ascending key order.
@@ -21,8 +23,10 @@ type V4Builder struct {
 	used    int      // slots in cur
 	late    []uint64 // rejects of cur: they get the room the locations leave
 	spill   []uint64 // locations of cur that go to the next bucket
+	same    []uint64 // locations of cur with the last fingerprint
 	Slots   uint64
 	Dropped uint64 // rejects without room
+	Merged  uint64 // entries of different keys that are the same entry here, and rejects of a key with a location
 }
 
 // NewV4Builder creates path (a new file) for table file number file with 2^log2Buckets buckets.
@@ -80,9 +84,34 @@ func (b *V4Builder) put(bucket uint64, slot uint64) error {
 			return err
 		}
 	}
+	// v4 keeps fewer key bits than v3, so keys that follow each other can be one key here
+	if len(b.same) > 0 && b.same[0]>>24 != slot>>24 {
+		b.same = b.same[:0]
+	}
+	rej := len(b.late) - 1
+	sameRej := rej >= 0 && b.late[rej]>>24 == slot>>24
+	if v4Code(slot) == v4Reject {
+		switch {
+		case len(b.same) > 0:
+			b.Merged++
+		case sameRej:
+			b.late[rej] = max(b.late[rej], slot)
+			b.Merged++
+		default:
+			b.late = append(b.late, slot)
+		}
+		return nil
+	}
+	if sameRej {
+		b.late = b.late[:rej]
+		b.Merged++
+	}
+	if slices.Contains(b.same, slot) {
+		b.Merged++
+		return nil
+	}
+	b.same = append(b.same, slot)
 	switch {
-	case v4Code(slot) == v4Reject:
-		b.late = append(b.late, slot)
 	case b.used < b.cur.words()-1:
 		b.used++
 		b.cur.setWord(b.used, slot)
@@ -120,7 +149,7 @@ func (b *V4Builder) flush() error {
 	}
 	clear(b.cur)
 	b.bucket++
-	b.used = 0
+	b.used, b.same = 0, b.same[:0]
 	if len(b.spill) > b.cur.words()-1 {
 		return ErrV4Full
 	}
@@ -210,5 +239,127 @@ func V4Publish(dir string, ver V3Version) error {
 		return err
 	}
 	log.Printf("[HISTORY] v4 index created in %s", dir)
+	return nil
+}
+
+// V4Load estimates how full the v4 index of dir is. The caller holds history.init.lock.
+func V4Load(dir string) (load float64, err error) {
+	x, err := v4OpenForBuild(dir)
+	if err != nil {
+		return 0, err
+	}
+	load, err = x.load()
+	return load, errors.Join(err, x.close())
+}
+
+func v4OpenForBuild(dir string) (*v4Index, error) {
+	ver, err := readV3Version(dir)
+	if err != nil {
+		return nil, err
+	}
+	if ver == nil || !ver.IsV4() {
+		return nil, fmt.Errorf("%s holds no v4 index", dir)
+	}
+	return openV4Index(dir, ver, func() {})
+}
+
+// V4Grow doubles the buckets of the v4 index of dir, file by file. Every file is replaced by a rename and is valid
+// on its own; after an interrupted run some files have twice the buckets of the others, and the next run does only
+// those others. Remembered rejects and ids whose article is gone stay. The caller holds history.init.lock
+// exclusively.
+func V4Grow(dir string) error {
+	x, err := v4OpenForBuild(dir)
+	if err != nil {
+		return err
+	}
+	return errors.Join(x.growAll(dir), x.close())
+}
+
+func (x *v4Index) growAll(dir string) error {
+	// the journal names buckets by their old numbers: it must be empty before the first file is replaced
+	if err := x.locked(x.checkpoint); err != nil {
+		return err
+	}
+	smallest := uint(V4MaxLog2Buckets)
+	for _, t := range x.tables {
+		smallest = min(smallest, t.b)
+	}
+	for i, t := range x.tables {
+		if t.b == smallest {
+			if err := x.grow(dir, i, t); err != nil {
+				return fmt.Errorf("history v4: grow file %x: %w", i, err)
+			}
+		}
+	}
+	return nil
+}
+
+// grow writes table t with twice the buckets: home bucket j becomes 2j or 2j+1 by the top fingerprint bit
+func (x *v4Index) grow(dir string, file int, t *v4Table) error {
+	if t.fpBits <= v4MinFPBits || t.b >= V4MaxLog2Buckets {
+		return errors.New("it can not grow any more, build a new index from the group databases")
+	}
+	path := filepath.Join(dir, V4FileName(file))
+	if err := os.Remove(path + ".new"); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	b, err := newV4Builder(path+".new", v4Header{v4Geom: v4Geom{b: t.b + 1, fpBits: t.fpBits - 1}, bucketSize: x.bsize,
+		file: file, saltID: v4SaltID(x.salt)})
+	if err != nil {
+		return err
+	}
+	if err := x.locked(func() error { return x.copyTable(t, b) }); err != nil {
+		b.Abort()
+		return err
+	}
+	if err := b.Finish(); err != nil {
+		return err
+	}
+	if err := os.Rename(path+".new", path); err != nil {
+		return err
+	}
+	log.Printf("[HISTORY] v4 file %x: 2^%d buckets, %d entries", file, t.b+1, b.Slots)
+	return syncDir(dir)
+}
+
+func (x *v4Index) copyTable(t *v4Table, b *V4Builder) error {
+	home, next := make(v4Bucket, x.bsize), make(v4Bucket, x.bsize)
+	first := make(v4Bucket, x.bsize)
+	if err := x.readForWrite(t, 0, first); err != nil {
+		return err
+	}
+	copy(home, first)
+	for j := uint64(0); j < t.buckets(); j++ {
+		if j+1 == t.buckets() {
+			copy(next, first)
+		} else if err := x.readForWrite(t, j+1, next); err != nil {
+			return err
+		}
+		var half [2][]uint64
+		add := func(p v4Bucket, spilled bool) {
+			for i := 1; i <= p.used(); i++ {
+				s := p.word(i)
+				if code := v4Code(s); (code == v4Spilled) == spilled {
+					if spilled {
+						code = v4Location
+					}
+					// the fingerprint moves up by one bit, its top bit becomes the last bit of the bucket number
+					half[s>>63] = append(half[s>>63], v4Slot(s>>24<<1&(1<<v4FPBits-1), v4Value(s), code))
+				}
+			}
+		}
+		add(home, false)
+		if home.flags()&v4FlagSpilled != 0 {
+			add(next, true)
+		}
+		for bit, slots := range half {
+			for _, s := range slots {
+				if err := b.put(2*j+uint64(bit), s); err != nil {
+					return err
+				}
+			}
+		}
+		home, next = next, home
+	}
 	return nil
 }

@@ -149,7 +149,7 @@ func (h *History) openIndex() error {
 		return h.classifyAndOpen(dir)
 	}
 	if ver.IsV4() {
-		return errors.New("history: a v4 index was built just now, start again")
+		return errV4JustBuilt
 	}
 	if h.config.Format == HistoryFormatV2 {
 		return fmt.Errorf("history directory %s holds a v3 index (VERSION): v2 mode refused", dir)
@@ -200,6 +200,9 @@ func (h *History) openV3Locked(dir string) (done bool, err error) {
 	defer unlock()
 	if ver, err = readV3Version(dir); err != nil || ver == nil {
 		return err != nil, err
+	}
+	if ver.IsV4() {
+		return true, errV4JustBuilt
 	}
 	if ver, err = v3CheckManifest(dir, ver); err != nil {
 		return true, err
