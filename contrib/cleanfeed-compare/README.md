@@ -1,6 +1,6 @@
 # cleanfeed-compare: Perl cleanfeed-ng vs go-cleanfeed-ng on a captured feed
 
-Tools of plan `.claude/plans/queued/cleanfeed-shadow-compare.md`. Topology (2026-12-24): the INN
+Tools of plan `.claude/plans/done/cleanfeed-shadow-compare.md`. Topology (2026-12-24): the INN
 node web-can1 (news-can.pugleaf.net, Perl cleanfeed-ng) feeds the go-pugleaf nntp-server on
 arc1-ca port 119 (the capture node, no cleanfeed in go-pugleaf). Perl's decisions come from
 web-can1's logs; go-cleanfeed-ng judges the captured articles offline. Nothing here runs on a
