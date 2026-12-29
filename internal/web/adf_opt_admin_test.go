@@ -281,6 +281,15 @@ func TestAdfOptProviderUpdate(t *testing.T) {
 	if got, err := db.GetProviderByID(p.ID); err != nil || got == nil || got.ProxyEnabled {
 		t.Errorf("after the refused socks4 update: %+v, %v; want no proxy", got, err)
 	}
+	// A provider saved as socks4 by an older version: its form says so, instead of showing SOCKS5.
+	got.ProxyType = "socks4"
+	if err := db.SetProvider(got); err != nil {
+		t.Fatal(err)
+	}
+	rec := w0Do(t, w0Req{Path: "/admin?tab=providers", Cookies: []*http.Cookie{cookie}})
+	if n := strings.Count(rec.Body.String(), `<option value="socks4" selected>`); n != 1 {
+		t.Errorf("GET /admin?tab=providers = %d, stored socks4 shown %d times, want once", rec.Code, n)
+	}
 }
 
 // TestAdfOptNewsgroupCreateValidation (A-web-16): invalid names are refused, an existing

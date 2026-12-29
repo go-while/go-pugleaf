@@ -207,7 +207,7 @@ func main() {
 		// header filtering
 		ignoreGoogleHeaders = flag.Bool("ignore-google-headers", true, "Ignores specific header: 'X-Google-*'")
 		RewriteDates        = flag.Bool("rewrite-dates", false, "Rewrite invalid date headers (e.g. utzoo articles) needs '-dry-run -date-beg 1969-01-01 -date-end 1979-01-01' to see results")
-		debugCapture        = flag.Bool("debug-capture", false, "Capture debug information. use with -dry-run -date-beg 1979-01-01 -date-end 1983-01-01 to see results")
+		debugCapture        = flag.Bool("debug-capture", false, "Capture debug information of every selected article (keeps their Message-IDs in memory). use with -dry-run -date-beg 1979-01-01 -date-end 1983-01-01 to see results")
 		dataDir             = flag.String("data", "./data", "Directory to store database files")
 
 		// History configuration
@@ -516,6 +516,9 @@ func main() {
 		debugMutex.Lock()
 		defer debugMutex.Unlock()
 		for newsgroup, messageIDs := range debugArticles {
+			if common.WantShutdown() {
+				break
+			}
 			fmt.Printf("Debug capture - Newsgroup: %s, Articles: %d\n", newsgroup, len(messageIDs))
 
 			// Get group database for updates if needed
@@ -526,6 +529,9 @@ func main() {
 			}
 
 			for _, messageId := range messageIDs {
+				if common.WantShutdown() {
+					break
+				}
 				article, err := db.GetArticleByMessageID(groupDB, *messageId)
 				if err != nil {
 					fmt.Printf("! Error getting article '%s': %v\n", *messageId, err)
