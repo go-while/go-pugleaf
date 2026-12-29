@@ -99,7 +99,7 @@ func main() {
 		v3NewSalt        = flag.Bool("new-salt", false, "-v3-rebuild: build the index with a new salt from the group DBs alone (remembered rejects and expired-not-trimmed message-ids are lost)")
 		v3TmpDir         = flag.String("tmp", "", "scratch directory for the spill files, outside the history dataset: required by -v3-migrate and -v3-rebuild; -trim/-validate-only on a v3 index use a new directory in $TMPDIR (removed afterwards) when it is not given and the spill estimate is at most 1 GiB; above that give a directory on a disk filesystem (not a tmpfs)")
 		v3Mem            = flag.String("mem", "1G", "-v3-migrate, -v3-rebuild, and -trim/-validate-only on a v3 index: memory budget for sorting (e.g. 512M, 1G)")
-		trimForce        = flag.Bool("force", false, "-trim on a v3 index: remove the locations of group ids missing from the main DB even when there are any (without it such a run refuses, as a wrong or older main DB looks the same); -v3-rebuild -new-salt: build even when group DBs of groups with articles are missing (their locations are lost; without it the run refuses, as an unmounted group DB dataset looks the same)")
+		trimForce        = flag.Bool("force", false, "-trim on a v3 index: remove the locations of group ids missing from the main DB even when there are any (without it such a run refuses, as a wrong or older main DB looks the same); -v3-rebuild -new-salt: build even when group DBs of groups with articles are missing (their locations are lost; without it the run refuses, as an unmounted group DB dataset looks the same); -v4-build on a v4 index: double the buckets although it is not half full")
 		v3FromGroupDBs   = flag.Bool("v3-migrate-from-groupdbs", false, "-v3-migrate without v2 files: build the index from the group DBs alone (rejects and expired-not-trimmed ids are lost); refused otherwise, as an empty history directory may be an unmounted dataset")
 		v4Build          = flag.Bool("v4-build", false, "Build the v4 history index from the v3 index, or double the buckets of a v4 index that is getting full (offline: stop every go-pugleaf process first)")
 	)
@@ -167,17 +167,18 @@ func main() {
 	}
 	if *v4Build {
 		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-		err := runV4Build(ctx, *dataDir, historyDir, history.V4DefaultBucketSize)
+		err := runV4Build(ctx, *dataDir, historyDir, history.V4DefaultBucketSize, *trimForce)
 		stop()
 		if err != nil {
 			log.Fatalf("-v4-build: %v", err)
 		}
 		return
 	}
-	if ver != nil && ver.IsV4() {
-		if !*analyzeOnly {
-			log.Fatalf("History directory %s holds a v4 index: only -analyze-only and -v4-build work on it", historyDir)
-		}
+	isV4 := ver != nil && ver.IsV4()
+	if isV4 && (*convertPageSize || *v3Migrate || *v3Rebuild) {
+		log.Fatalf("History directory %s holds a v4 index: -convert-pagesize, -v3-migrate and -v3-rebuild do not work on it", historyDir)
+	}
+	if isV4 && *analyzeOnly {
 		ok, err := analyzeV4(historyDir)
 		if err != nil {
 			log.Fatalf("Failed to analyze history: %v", err)
@@ -187,7 +188,7 @@ func main() {
 		}
 		return
 	}
-	isV3 := ver != nil
+	isV3 := ver != nil // v3 or v4: every mode below works on keys
 	if *v3Rebuild && !isV3 && !history.DirExists(historyDir) {
 		log.Fatalf("History directory %s does not exist, nothing to rebuild with -v3-rebuild", historyDir)
 	}
@@ -197,6 +198,8 @@ func main() {
 	fmt.Printf("  Data dir:       %s\n", *dataDir)
 	fmt.Printf("  History dir:    %s\n", historyDir)
 	switch {
+	case isV4:
+		fmt.Printf("  Index:          v4 (VERSION)\n")
 	case isV3:
 		fmt.Printf("  Index:          v3 (VERSION present)\n")
 	case checkV2IndexPresent(historyDir) == nil:
@@ -357,7 +360,7 @@ func main() {
 	hcfg.HistoryDir = historyDir
 	switch {
 	case isV3:
-		hcfg.Format = history.HistoryFormatV3
+		hcfg.Format = keyIndexFormat(historyDir)
 	case *validateOnly || *trim:
 		hcfg.Format = history.HistoryFormatV2 // the v2 files were checked above
 	}

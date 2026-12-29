@@ -72,4 +72,12 @@ Every slice: full test list on a test host, then one frozen commit to history-v4
   in v4; B5 batch lookups count an id once. The reviewer's 10 tests pass on the fix.
 - Slice 2 (2026-12-29): -v4-build (from v3, or doubling), -analyze-only on v4 as the check. An end-to-end run with the
   real programs passed: import into v3, build, import into v4, damage found, back to v3 and top-up.
-- 13 bugs put back on purpose, one for every repair path, are all caught by the tests.
+  Review round 1 (slice2-round1.md there): B1-B5 closed; C1 (a full bucket could push out a stored reject), C2 (an interrupted
+  doubling is always finished, -force doubles anyway), C4 (old build files go before the space check) and C5 (an interrupt
+  stops the doubling) fixed. C3 (an idle v3 process without any open file) is a note: every program that opens the history
+  keeps the main database open for its whole life, and the build looks for that.
+- Slice 4 (2026-12-29): top-up, -trim and -validate-only on v4 through the v3 code, with V4Reader and a mask for the key bits v4
+  does not hold; README. expire-news needed no change. End-to-end run with the real programs: validate, trim, import again,
+  two importers and a top-up at the same time.
+- 16 bugs put back on purpose, one for every repair path, are all caught by the tests.
+- Open: slice 3 (waits for answer 1), slice 5 (waits for the disks of arc1-ca, after the fetches, about 2 January).

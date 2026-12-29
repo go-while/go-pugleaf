@@ -3,6 +3,7 @@
 package history
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"math/rand/v2"
@@ -688,13 +689,16 @@ func TestV4Builder(t *testing.T) {
 		}
 	}
 	add(1, 600)
+	if err := w.AddReject(v4TestKey(1, 1, 700), 100); err != nil { // the bucket is full: a location makes room
+		t.Fatal(err)
+	}
 	if err := w.AddLocation(v4TestKey(1, 0, 900), 5); err == nil {
 		t.Fatal("bucket 0 after bucket 1 accepted")
 	}
 	if err := w.Finish(); err != nil {
 		t.Fatal(err)
 	}
-	if w.Slots != 810 {
+	if w.Slots != 811 {
 		t.Fatalf("%d slots", w.Slots)
 	}
 	if err := os.Rename(path, strings.TrimSuffix(path, ".new")); err != nil {
@@ -708,7 +712,7 @@ func TestV4Builder(t *testing.T) {
 			}
 		}
 	}
-	if st := v4TestVerify(t, x); st.Spilled != 89 || st.Rejects != 10 {
+	if st := v4TestVerify(t, x); st.Spilled != 90 || st.Rejects != 11 {
 		t.Fatalf("%+v", st)
 	}
 
@@ -739,7 +743,7 @@ func TestV4BuilderMerges(t *testing.T) {
 		w.AddReject(b, 50), w.AddReject(b+1, 60), w.AddReject(c, 50), w.AddLocation(c+1, 3), w.Finish()); err != nil {
 		t.Fatal(err)
 	}
-	if w.Slots != 5 || w.Merged != 4 || w.Dropped != 0 {
+	if w.Slots != 5 || w.Merged != 4 {
 		t.Fatalf("%d slots, %d merged", w.Slots, w.Merged)
 	}
 	if err := os.Rename(path+".new", path); err != nil {
@@ -783,7 +787,7 @@ func TestV4Grow(t *testing.T) {
 		t.Fatal("nothing spilled")
 	}
 	x.closeFiles() // the journal still holds the batches, as after a kill
-	check := func(b, fpBits uint) {
+	check := func(b, fpBits uint, buckets uint64) {
 		t.Helper()
 		y := v4TestIndex(t, dir)
 		for k, groups := range want {
@@ -793,7 +797,7 @@ func TestV4Grow(t *testing.T) {
 			}
 		}
 		st := v4TestVerify(t, y)
-		if st.MaxLog2Buckets != b || st.MinFPBits != fpBits || st.Slots != uint64(len(want)) {
+		if st.MaxLog2Buckets != b || st.MinFPBits != fpBits || st.Buckets != buckets || st.Slots != uint64(len(want)) {
 			t.Fatalf("2^%d buckets, %d bits: %+v", b, fpBits, st)
 		}
 		// writes find the grown entries
@@ -809,34 +813,49 @@ func TestV4Grow(t *testing.T) {
 		y.closeFiles()
 		v4TestReboot(t, dir) // everything in the journal is replayed
 	}
-	check(1, 40)
-	// a run that is killed after some files: file 9 can not be written
-	block := filepath.Join(dir, V4FileName(9)+".new")
+	check(1, 40, 32)
+	// a run that is killed after some files: file c can not be written
+	block := filepath.Join(dir, V4FileName(12)+".new")
 	if err := os.MkdirAll(filepath.Join(block, "x"), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	x = v4TestIndex(t, dir)
 	v4TestWrite(t, x, v4Op{kind: opAdd, k: v4TestKey(1, 1, 1<<20), value: 7}) // stored already
 	v4TestWrite(t, x, v4Op{kind: opAdd, k: v4TestKey(1, 1, 3), value: 7}, v4Op{kind: opRemove, k: v4TestKey(1, 1, 3), value: 7})
-	if err := x.growAll(dir); err == nil {
+	if err := x.growAll(context.Background(), dir, true); err == nil {
 		t.Fatal("grew over a directory")
 	}
 	x.closeFiles()
 	v4TestReboot(t, dir)
-	check(2, 39)
+	check(2, 39, 12*4+4*2)
 	if err := os.RemoveAll(block); err != nil {
 		t.Fatal(err)
 	}
-	for b := uint(2); b <= 9; b++ {
-		if err := V4Grow(dir); err != nil {
+	// finished although the index is less than half full now
+	if err := V4Grow(context.Background(), dir, false); err != nil {
+		t.Fatal(err)
+	}
+	check(2, 39, 64)
+	if err := V4Grow(context.Background(), dir, false); err != nil { // about a third full
+		t.Fatal(err)
+	}
+	check(2, 39, 64)
+	stopped, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := V4Grow(stopped, dir, true); !errors.Is(err, context.Canceled) {
+		t.Fatalf("not stopped: %v", err)
+	}
+	check(2, 39, 64)
+	for b := uint(3); b <= 9; b++ {
+		if err := V4Grow(context.Background(), dir, true); err != nil {
 			t.Fatal(err)
 		}
-		check(b, 41-b)
+		check(b, 41-b, 16<<b)
 	}
-	if err := V4Grow(dir); err == nil || !strings.Contains(err.Error(), "can not grow") {
+	if err := V4Grow(context.Background(), dir, true); err == nil || !strings.Contains(err.Error(), "can not grow") {
 		t.Fatalf("no fingerprint bits left: %v", err)
 	}
-	check(9, 32)
+	check(9, 32, 16<<9)
 }
 
 // TestV4Open: who may open what

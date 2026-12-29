@@ -65,6 +65,14 @@ func readIndexVersion(hd string) (*history.V3Version, error) {
 	return &v, nil
 }
 
+// keyIndexFormat is the config format to open an existing v3 or v4 index with: v3 can be asked for, v4 opens by its VERSION
+func keyIndexFormat(hd string) int {
+	if ver, err := readIndexVersion(hd); err == nil && ver != nil && ver.IsV4() {
+		return history.HistoryFormatAuto
+	}
+	return history.HistoryFormatV3
+}
+
 // v3ReadManifest reads MANIFEST: nil, nil when it does not exist
 func v3ReadManifest(hd string) (*history.V3Manifest, error) {
 	path := filepath.Join(hd, history.V3ManifestFile)

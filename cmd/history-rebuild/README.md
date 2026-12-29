@@ -13,8 +13,10 @@ The per-group databases (`<data>/db/...`) are the source of truth for the locati
 mirrors them, so it can always be rebuilt from the group databases; only the remembered rejects
 and the "seen" entries of articles expired without `-trim-history` exist in the index alone.
 
-There are two formats. The tool picks the mode by the history directory: **a `VERSION` file
-means v3**, and every mode then works on the v3 files; without it the directory is v2 (or empty).
+There are three formats. The tool and the services follow the history directory: **a `VERSION` file
+means v3 or v4** (its first line says which); without it the directory is v2 (or empty). A new
+index is v3; v4 is used only after you built it with `-v4-build` (see [v4](#v4-smaller-and-faster-opt-in)).
+What this page says about v3 holds for v4, too, unless the v4 section says otherwise.
 A `VERSION` file that cannot be read stops the tool (it is never taken for a v2 directory).
 
 ## v3 layout (current)
@@ -64,6 +66,52 @@ Each token is `groupID:articleNum`; rows written before the numbers were recorde
 `groupID` (number unknown). Routing: `md5(message-id)` as hex; the 1st char selects the file,
 chars 2-3 select the table. `-useshorthashlen` is still accepted but has no effect.
 
+## v4: smaller and faster, opt-in
+
+```
+<data>/history/VERSION                                  "pugleaf-history v4", format, files, bucket-size, salt, created (mode 0600)
+<data>/history/hist4_0.dat ... hist4_f.dat              16 tables of 16 KiB buckets, 8 bytes per entry
+<data>/history/hist4.jnl                                journal of the writes since the last checkpoint
+<data>/history/VERSION.v3, hist3_X.sqlite3              the v3 index it was built from (until you delete it)
+```
+
+An own file format: about 9 bytes per message-id instead of 21 (v3) or 38 (v2). The keys and the salt
+are those of v3. What is different:
+
+- **No article numbers.** The index knows the groups of a message-id, not its number in them.
+- **A new message-id is taken for a known one** about once in a billion (v3: once in 15 billion).
+- **The size is fixed** when the index is built. Every start logs how full it is and warns above 85%; then
+  run `-v4-build` again. When a bucket and the next one are full, new entries are refused: they are
+  counted as errors and logged.
+- **On ZFS set `recordsize=16K`** on the history dataset before the build. With larger records every
+  lookup unpacks a whole record. The build warns when it does not match.
+- Not on Windows, and not on a network filesystem: v4 needs file locks (flock) that all processes see.
+- Group IDs above 4,194,303 are refused.
+
+**Building:** stop every go-pugleaf process (services, cron jobs, importers), then
+
+```bash
+history-rebuild -data /path/to/data -v4-build        # reads the v3 files; minutes, no -tmp, little memory
+history-rebuild -data /path/to/data -analyze-only    # checks every bucket, says how full the index is
+```
+
+A v2 index goes through `-v3-migrate` first, a lost one through `-v3-migrate -v3-migrate-from-groupdbs`.
+Until its last step, the new `VERSION`, the build changes nothing: when it stops, the v3 index is still in
+use and you run it again.
+
+**Growing:** `-v4-build` on a v4 index that is at least half full doubles the buckets of every file (`-force`:
+also when it is emptier). Rejects and "seen" entries stay. When it stops half-way, the index works and the next
+run does the other files.
+
+**Back to v3:** stop everything, `mv VERSION.v3 VERSION`, then run `history-rebuild -restart` to add what came
+in meanwhile (rejects of that time are lost). To stay with v4, delete `hist3_*` and `VERSION.v3`.
+
+**Damage:** every bucket has a checksum. Lookups in a damaged bucket fail with an error, the others work, and
+`-analyze-only` exits 1. Build a new index: go back to v3 as above, then `-v4-build`; without the v3 files
+move the history directory's files away and build from the group databases.
+
+After a crash or a power loss the next program that opens the index repairs it from the journal.
+
 ## Modes
 
 Only one mode flag per run. Without a mode flag the tool rebuilds (v2) or tops up (v3).
@@ -77,6 +125,11 @@ Only one mode flag per run. Without a mode flag the tool rebuilds (v2) or tops u
 | `-convert-pagesize [-history-page-size N]` | Rewrite the 16 files with another page size | Rewrite the hist3 files back to 16384 (the v3 page size; `-history-page-size` does not apply) | yes |
 | `-v3-migrate -tmp DIR` | Migrate to v3 (offline, below) | Only finishes a migration's cleanup | yes |
 | `-v3-rebuild -tmp DIR [-new-salt]` | refused (migrate first) | **Full offline rebuild** (below) | yes |
+| `-v4-build` | refused (migrate first) | Build the v4 index (offline, above) | yes |
+
+On a **v4** directory the default mode, `-validate-only` and `-trim` work as on v3 (without article
+numbers), `-analyze-only` checks every bucket, `-v4-build` doubles the buckets, and
+`-convert-pagesize`, `-v3-migrate` and `-v3-rebuild` refuse.
 
 Other flags: `-data <dir>` (default `./data`), `-progress N` (progress line every N articles,
 default 100000), `-batch-size N` (article_num range per query, default 10000), `-verbose`,

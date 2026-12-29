@@ -75,6 +75,11 @@ func (g v4Geom) locate(k int64) (home, fp uint64) {
 	return u >> (64 - g.b), u << g.b >> (64 - v4FPBits) &^ (1<<(v4FPBits-g.fpBits) - 1)
 }
 
+// key is the inverse of locate, with 0 for the key bits the file does not hold
+func (g v4Geom) key(file int, home, fp uint64) int64 {
+	return int64(uint64(file)<<60 | home<<(60-g.b) | fp<<(60-v4FPBits)>>g.b)
+}
+
 // v4Slot packs a slot; v4Value and v4Code read it, slot>>24 is the fingerprint
 func v4Slot(fp uint64, value uint32, code uint8) uint64 {
 	return fp<<24 | uint64(value)<<2 | uint64(code)

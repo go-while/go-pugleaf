@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"log"
-	"os"
 	"path/filepath"
 )
 
@@ -43,6 +42,9 @@ func (h *History) openV4(dir string) error {
 	}
 	return nil
 }
+
+// IsV4 reports whether the index runs in v4 mode. A v4 index holds no article numbers.
+func (h *History) IsV4() bool { return h != nil && h.enabled && h.v4 != nil }
 
 // v4Lookup returns the group ids of messageID: nil when it is not known, empty for a remembered reject
 func (h *History) v4Lookup(messageID string) (groups []int64, found bool, err error) {
@@ -131,27 +133,4 @@ func (h *History) flushV4(batch []historyOp) {
 		h.stats.errors.Add(int64(failed))
 		h.recordAdmissionError(fmt.Errorf("write history: %w", err))
 	}
-}
-
-// V4Verify checks every bucket of the index in dir. Other processes may have it open; their writes wait while a file
-// is read.
-func V4Verify(dir string) (V4Stats, error) {
-	unlock, err := lockV3InitNoWait(filepath.Join(dir, V3InitLockFile), false)
-	if err != nil {
-		return V4Stats{}, err
-	}
-	ver, err := readV3Version(dir)
-	if err == nil && (ver == nil || !ver.IsV4()) {
-		err = fmt.Errorf("%s holds no v4 index: %w", dir, os.ErrNotExist)
-	}
-	var x *v4Index
-	if err == nil {
-		x, err = openV4Index(dir, ver, unlock)
-	}
-	if err != nil {
-		unlock()
-		return V4Stats{}, err
-	}
-	st, err := x.verify()
-	return st, errors.Join(err, x.close())
 }

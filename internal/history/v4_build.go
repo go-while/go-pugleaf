@@ -4,6 +4,7 @@ package history
 
 import (
 	"bufio"
+	"context"
 	"errors"
 	"fmt"
 	"log"
@@ -14,19 +15,19 @@ import (
 
 // V4Builder writes one table file from entries in ascending key order.
 type V4Builder struct {
-	h       v4Header
-	f       *os.File
-	w       *bufio.Writer
-	path    string
-	cur     v4Bucket
-	bucket  uint64   // of cur
-	used    int      // slots in cur
-	late    []uint64 // rejects of cur: they get the room the locations leave
-	spill   []uint64 // locations of cur that go to the next bucket
-	same    []uint64 // locations of cur with the last fingerprint
-	Slots   uint64
-	Dropped uint64 // rejects without room
-	Merged  uint64 // entries of different keys that are the same entry here, and rejects of a key with a location
+	h      v4Header
+	f      *os.File
+	w      *bufio.Writer
+	path   string
+	cur    v4Bucket
+	bucket uint64   // of cur
+	used   int      // slots in cur
+	spill  []uint64 // locations of cur that go to the next bucket
+	lastFP uint64   // of the last entry
+	same   []uint64 // the last locations, as long as their fingerprint is lastFP
+	rej    int      // word of the reject with lastFP; 0 = none
+	Slots  uint64
+	Merged uint64 // entries of different keys that are the same entry here, and rejects of a key with a location
 }
 
 // NewV4Builder creates path (a new file) for table file number file with 2^log2Buckets buckets.
@@ -85,53 +86,48 @@ func (b *V4Builder) put(bucket uint64, slot uint64) error {
 		}
 	}
 	// v4 keeps fewer key bits than v3, so keys that follow each other can be one key here
-	if len(b.same) > 0 && b.same[0]>>24 != slot>>24 {
-		b.same = b.same[:0]
+	if fp := slot >> 24; fp != b.lastFP {
+		b.lastFP, b.same, b.rej = fp, b.same[:0], 0
 	}
-	rej := len(b.late) - 1
-	sameRej := rej >= 0 && b.late[rej]>>24 == slot>>24
-	if v4Code(slot) == v4Reject {
-		switch {
-		case len(b.same) > 0:
-			b.Merged++
-		case sameRej:
-			b.late[rej] = max(b.late[rej], slot)
-			b.Merged++
-		default:
-			b.late = append(b.late, slot)
-		}
-		return nil
-	}
-	if sameRej {
-		b.late = b.late[:rej]
-		b.Merged++
-	}
-	if slices.Contains(b.same, slot) {
-		b.Merged++
-		return nil
-	}
-	b.same = append(b.same, slot)
+	reject := v4Code(slot) == v4Reject
 	switch {
+	case reject && len(b.same) > 0, slices.Contains(b.same, slot):
+		b.Merged++
+		return nil
+	case b.rej != 0:
+		b.Merged++
+		if reject {
+			slot = max(slot, b.cur.word(b.rej))
+		}
+		b.cur.setWord(b.rej, slot)
 	case b.used < b.cur.words()-1:
 		b.used++
 		b.cur.setWord(b.used, slot)
-	default:
+		if reject {
+			b.rej = b.used
+		}
+	case !reject:
 		b.spill = append(b.spill, slot&^3|uint64(v4Spilled))
+	default: // a reject can not spill: a location makes room
+		i := b.used
+		for i > 0 && v4Code(b.cur.word(i)) != v4Location {
+			i--
+		}
+		if i == 0 {
+			return ErrV4Full
+		}
+		b.spill = append(b.spill, b.cur.word(i)&^3|uint64(v4Spilled))
+		b.cur.setWord(i, slot)
+		b.rej = i
+	}
+	if !reject {
+		b.same, b.rej = append(b.same, slot), 0
 	}
 	return nil
 }
 
-// finishBucket places the rejects of the current bucket and seals it
-func (b *V4Builder) finishBucket() {
-	for _, s := range b.late {
-		if b.used == b.cur.words()-1 {
-			b.Dropped++
-			continue
-		}
-		b.used++
-		b.cur.setWord(b.used, s)
-	}
-	b.late = b.late[:0]
+// flush writes the current bucket and starts the next one with the locations that spilled
+func (b *V4Builder) flush() error {
 	if len(b.spill) > 0 {
 		b.cur.setFlags(v4FlagSpilled)
 	}
@@ -139,17 +135,12 @@ func (b *V4Builder) finishBucket() {
 	if b.used > 0 {
 		b.cur.seal()
 	}
-}
-
-// flush writes the current bucket and starts the next one with the locations that spilled
-func (b *V4Builder) flush() error {
-	b.finishBucket()
 	if _, err := b.w.Write(b.cur); err != nil {
 		return err
 	}
 	clear(b.cur)
 	b.bucket++
-	b.used, b.same = 0, b.same[:0]
+	b.used, b.same, b.rej = 0, b.same[:0], 0
 	if len(b.spill) > b.cur.words()-1 {
 		return ErrV4Full
 	}
@@ -242,53 +233,52 @@ func V4Publish(dir string, ver V3Version) error {
 	return nil
 }
 
-// V4Load estimates how full the v4 index of dir is. The caller holds history.init.lock.
-func V4Load(dir string) (load float64, err error) {
-	x, err := v4OpenForBuild(dir)
-	if err != nil {
-		return 0, err
-	}
-	load, err = x.load()
-	return load, errors.Join(err, x.close())
-}
+// V4GrowAbove: V4Grow leaves an index alone that is less full than this
+const V4GrowAbove = 0.5
 
-func v4OpenForBuild(dir string) (*v4Index, error) {
-	ver, err := readV3Version(dir)
-	if err != nil {
-		return nil, err
-	}
-	if ver == nil || !ver.IsV4() {
-		return nil, fmt.Errorf("%s holds no v4 index", dir)
-	}
-	return openV4Index(dir, ver, func() {})
-}
-
-// V4Grow doubles the buckets of the v4 index of dir, file by file. Every file is replaced by a rename and is valid
-// on its own; after an interrupted run some files have twice the buckets of the others, and the next run does only
-// those others. Remembered rejects and ids whose article is gone stay. The caller holds history.init.lock
-// exclusively.
-func V4Grow(dir string) error {
+// V4Grow doubles the buckets of the v4 index of dir, file by file, when it is more than half full or with always.
+// Every file is replaced by a rename and is valid on its own; when a run was interrupted some files have twice the
+// buckets of the others, and the next run does only those others. Remembered rejects and ids whose article is gone
+// stay. The caller holds history.init.lock exclusively.
+func V4Grow(ctx context.Context, dir string, always bool) error {
 	x, err := v4OpenForBuild(dir)
 	if err != nil {
 		return err
 	}
-	return errors.Join(x.growAll(dir), x.close())
+	return errors.Join(x.growAll(ctx, dir, always), x.close())
 }
 
-func (x *v4Index) growAll(dir string) error {
+func (x *v4Index) growAll(ctx context.Context, dir string, always bool) error {
+	smallest, largest := uint(V4MaxLog2Buckets), uint(0)
+	for _, t := range x.tables {
+		smallest, largest = min(smallest, t.b), max(largest, t.b)
+	}
+	load, err := x.load()
+	if err != nil {
+		return err
+	}
+	switch {
+	case smallest != largest:
+		log.Printf("[HISTORY] v4: finishing an interrupted run")
+	case load < V4GrowAbove && !always:
+		log.Printf("[HISTORY] the v4 index is about %.0f%% full: nothing to do", load*100)
+		return nil
+	default:
+		log.Printf("[HISTORY] the v4 index is about %.0f%% full: doubling its buckets", load*100)
+	}
 	// the journal names buckets by their old numbers: it must be empty before the first file is replaced
 	if err := x.locked(x.checkpoint); err != nil {
 		return err
 	}
-	smallest := uint(V4MaxLog2Buckets)
-	for _, t := range x.tables {
-		smallest = min(smallest, t.b)
-	}
 	for i, t := range x.tables {
-		if t.b == smallest {
-			if err := x.grow(dir, i, t); err != nil {
-				return fmt.Errorf("history v4: grow file %x: %w", i, err)
-			}
+		if t.b != smallest {
+			continue
+		}
+		if err := ctx.Err(); err != nil {
+			return fmt.Errorf("stopped before file %x, run it again to finish: %w", i, err)
+		}
+		if err := x.grow(dir, i, t); err != nil {
+			return fmt.Errorf("history v4: grow file %x: %w", i, err)
 		}
 	}
 	return nil

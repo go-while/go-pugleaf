@@ -5,7 +5,8 @@ package main
 // and, per article_num range, looks the message-ids up in one batch and sends a key-level add
 // through the writer for every location the index lacks: the group is missing, or it holds
 // another or no article number (a numbered add is authoritative). Locations already present with
-// their number are not written again. Live: the services may keep running.
+// their number are not written again. Live: the services may keep running. A v4 index holds no numbers: there an add
+// is sent when the group is missing.
 
 import (
 	"fmt"
@@ -17,6 +18,7 @@ import (
 // v3KeyIndex is the part of *history.History the v3 top-up uses (tests pass a fake)
 type v3KeyIndex interface {
 	IsV3() bool
+	IsV4() bool
 	KeyOf(messageID string) (int64, bool)
 	AddLocationByKey(k, groupID, articleNum int64) error
 	LookupLocationsBatch(messageIDs []string) (map[string][]history.Location, error)
@@ -28,10 +30,10 @@ type v3Article struct {
 	num       int64
 }
 
-// v3IndexOf returns h as a v3 key index when it runs in v3 mode
+// v3IndexOf returns h as a key index when it runs in v3 or v4 mode
 func v3IndexOf(h historyIndex) (v3KeyIndex, bool) {
 	ki, ok := h.(v3KeyIndex)
-	if !ok || !ki.IsV3() {
+	if !ok || !ki.IsV3() && !ki.IsV4() {
 		return nil, false
 	}
 	return ki, true
@@ -55,13 +57,13 @@ func v3TopUpRange(h v3KeyIndex, group *models.Newsgroup, arts []v3Article, stats
 	}
 	for _, a := range arts {
 		num := max(a.num, 0)
-		if l, ok := findLocation(found[a.messageID], group.ID); ok && (l.ArticleNum == num || num == 0) {
+		if l, ok := findLocation(found[a.messageID], group.ID); ok && (l.ArticleNum == num || num == 0 || h.IsV4()) {
 			stats.HistoryPresent++
 			continue
 		}
 		k, ok := h.KeyOf(a.messageID)
 		if !ok {
-			return fmt.Errorf("history index left v3 mode")
+			return fmt.Errorf("history index left v3 or v4 mode")
 		}
 		if err := h.AddLocationByKey(k, group.ID, num); err != nil {
 			return fmt.Errorf("add location of group %d: %w", group.ID, err)

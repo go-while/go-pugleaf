@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"database/sql"
+	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -42,7 +43,7 @@ func v4CheckAnswers(t *testing.T, fx *v3Fixture) {
 	if got, err := h.LookupGroups("<not-there@t>"); got != nil || err != nil {
 		t.Errorf("unknown id: %v %v", got, err)
 	}
-	if err := runV4Build(context.Background(), fx.dataDir, fx.hd, history.V4MinBucketSize); err == nil || !strings.Contains(err.Error(), "in use") {
+	if err := runV4Build(context.Background(), fx.dataDir, fx.hd, history.V4MinBucketSize, false); err == nil || !strings.Contains(err.Error(), "in use") {
 		t.Errorf("a build while the index is open: %v", err)
 	}
 }
@@ -50,7 +51,7 @@ func v4CheckAnswers(t *testing.T, fx *v3Fixture) {
 func TestV4Build(t *testing.T) {
 	fx := newV3Fixture(t, false)
 	ctx := context.Background()
-	build := func() error { return runV4Build(ctx, fx.dataDir, fx.hd, history.V4MinBucketSize) }
+	build := func() error { return runV4Build(ctx, fx.dataDir, fx.hd, history.V4MinBucketSize, false) }
 	if err := build(); err == nil || !strings.Contains(err.Error(), "-v3-migrate") {
 		t.Fatalf("a v2 directory: %v", err)
 	}
@@ -92,7 +93,14 @@ func TestV4Build(t *testing.T) {
 		t.Fatalf("size after a second build: %v %v", fi, err)
 	}
 
-	// the way back, and a second build over the old files
+	// the way back, and a second build over the old files, with room only when they are removed first
+	defer func(f func(string) (uint64, uint64, error)) { v3MaintDiskFree = f }(v3MaintDiskFree)
+	v3MaintDiskFree = func(string) (uint64, uint64, error) {
+		if _, err := os.Stat(filepath.Join(fx.hd, history.V4FileName(15))); err == nil {
+			return 1 << 20, 1, nil
+		}
+		return 1 << 30, 1, nil
+	}
 	if err := os.Rename(filepath.Join(fx.hd, v4OldVersionFile), filepath.Join(fx.hd, history.V3VersionFile)); err != nil {
 		t.Fatal(err)
 	}
@@ -101,4 +109,108 @@ func TestV4Build(t *testing.T) {
 		t.Fatal(err)
 	}
 	v4CheckAnswers(t, fx)
+}
+
+// v4Convert closes the fixture's v3 index into a v4 one
+func v4Convert(t *testing.T, dataDir, hd string) {
+	t.Helper()
+	if err := runV4Build(context.Background(), dataDir, hd, history.V4MinBucketSize, false); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func v4Open(t *testing.T, hd string) *history.History {
+	t.Helper()
+	history.ENABLE_HISTORY = true
+	cfg := history.DefaultConfig()
+	cfg.HistoryDir = hd
+	cfg.BatchTimeout = 50
+	h, err := history.NewHistory(cfg, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = h.Close() })
+	if !h.IsV4() {
+		t.Fatal("not a v4 index")
+	}
+	return h
+}
+
+func v4Groups(t *testing.T, hd string, want map[string][]int64) {
+	t.Helper()
+	h := v4Open(t, hd)
+	for id, groups := range want {
+		got, err := h.LookupGroups(id)
+		slices.Sort(got)
+		slices.Sort(groups)
+		if err != nil || !reflect.DeepEqual(got, groups) {
+			t.Errorf("%s: groups %#v (%v), want %#v", id, got, err, groups)
+		}
+	}
+	v3mClose(t, h)
+}
+
+func TestV4TopUp(t *testing.T) {
+	db := xrefTestDB(t)
+	a := xrefTestGroup(t, db, "v4m.a", map[int64]string{1: "<a1@t>", 2: "<a2@t>", 3: "<x@t>", 4: "<r@t>", 5: ""})
+	b := xrefTestGroup(t, db, "v4m.b", map[int64]string{7: "<x@t>"})
+	hd := filepath.Join(db.GetDataDir(), "history")
+	h := v3mHistory(t, hd)
+	h.AddArticleAt("<a1@t>", a, 1)
+	h.AddArticleAt("<x@t>", a, 30)
+	h.AddReject("<r@t>")
+	v3mClose(t, h)
+	v4Convert(t, db.GetDataDir(), hd)
+
+	h = v4Open(t, hd)
+	st := runGroups(context.Background(), db, h, db.GetDataDir(), hd, 2, 100000, false, true, false)
+	v3mClose(t, h)
+	if st.Errors != 0 || st.HistoryPresent != 2 || st.HistoryQueued != 3 {
+		t.Fatalf("top-up: %+v", *st)
+	}
+	v4Groups(t, hd, map[string][]int64{"<a1@t>": {a}, "<a2@t>": {a}, "<x@t>": {a, b}, "<r@t>": {a}})
+}
+
+// TestV4TrimAndValidate is TestV3TrimAndValidate on a v4 index of the same content, also after it was doubled: then it
+// holds one key bit less
+func TestV4TrimAndValidate(t *testing.T) {
+	for _, grow := range []bool{false, true} {
+		t.Run(fmt.Sprintf("grown=%v", grow), func(t *testing.T) {
+			fx := newV3TrimFixture(t)
+			v4Convert(t, fx.dataDir, fx.hd)
+			if grow {
+				if err := runV4Build(context.Background(), fx.dataDir, fx.hd, history.V4MinBucketSize, true); err != nil {
+					t.Fatal(err)
+				}
+			}
+			validate := func(want v3TrimStats) {
+				t.Helper()
+				st, err := runV3Trim(context.Background(), fx.opts(true), fx.db, nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				want.Validate, want.V4, want.StartTime, want.EndTime, want.GroupArticles = true, true, st.StartTime, st.EndTime, st.GroupArticles
+				if *st != want {
+					t.Fatalf("validate\n%+v\nwant\n%+v", *st, want)
+				}
+			}
+			validate(v3TrimStats{RowsScanned: 12, LocsScanned: 12, RejRows: 1, GroupsChecked: 4, GroupsSkipped: 2, GroupsMissing: 1,
+				KeptLocs: 2, Found: 5, Stale: 3, GoneGroupLocs: 2, Missing: 3, NotInEntry: 1})
+
+			h := v4Open(t, fx.hd)
+			if _, err := runV3Trim(context.Background(), fx.opts(false), fx.db, h); err == nil || !strings.Contains(err.Error(), "-force") {
+				t.Fatalf("locations of an unknown group: %v", err)
+			}
+			o := fx.opts(false)
+			o.Force = true
+			st, err := runV3Trim(context.Background(), o, fx.db, h)
+			if err != nil || st.Removed != 5 || st.Errors != 0 {
+				t.Fatalf("trim: %+v, %v", *st, err)
+			}
+			v3mClose(t, h)
+			v4Groups(t, fx.hd, map[string][]int64{"<a1@t>": {fx.a}, "<a2@t>": {fx.a}, "<x@t>": {fx.a, fx.b}, "<gone@t>": nil, "<wg@t>": nil,
+				"<c1@t>": {fx.c}, "<cgone@t>": nil, "<d@t>": {fx.d}, "<e@t>": {fx.e}, "<orphan@t>": nil, "<rej@t>": {}, "<b8@t>": nil})
+			validate(v3TrimStats{RowsScanned: 7, LocsScanned: 7, RejRows: 1, GroupsChecked: 4, GroupsSkipped: 2, KeptLocs: 2, Found: 5, Missing: 4})
+		})
+	}
 }

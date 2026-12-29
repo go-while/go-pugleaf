@@ -23,13 +23,12 @@ import (
 )
 
 const (
-	v4MinLog2Buckets = 10  // smallest new index: room for 20 million entries, and for growing
-	v4GrowAbove      = 0.5 // a v4 index less full than this does not grow
-	v4BuildParallel  = 4   // files built at once
+	v4MinLog2Buckets = 10 // smallest new index: room for 20 million entries, and for growing
+	v4BuildParallel  = 4  // files built at once
 	v4OldVersionFile = history.V3VersionFile + ".v3"
 )
 
-func runV4Build(ctx context.Context, dataDir, hd string, bucketSize int) error {
+func runV4Build(ctx context.Context, dataDir, hd string, bucketSize int, force bool) error {
 	if !v3Supported {
 		return errors.New("-v4-build is supported on linux, darwin and freebsd")
 	}
@@ -56,7 +55,7 @@ func runV4Build(ctx context.Context, dataDir, hd string, bucketSize int) error {
 		return fmt.Errorf("%s holds no v3 index: build one first with -v3-migrate (with -v3-migrate-from-groupdbs when there is no v2 index either)", hd)
 	}
 	if ver.IsV4() {
-		return growV4(hd)
+		return history.V4Grow(ctx, hd, force)
 	}
 	if m, err := v3ReadManifest(hd); err != nil {
 		return err
@@ -66,19 +65,6 @@ func runV4Build(ctx context.Context, dataDir, hd string, bucketSize int) error {
 		}
 	}
 	return buildV4(ctx, hd, ver, bucketSize)
-}
-
-func growV4(hd string) error {
-	load, err := history.V4Load(hd)
-	if err != nil {
-		return err
-	}
-	if load < v4GrowAbove {
-		log.Printf("%s the v4 index is about %.0f%% full: nothing to do", v3Log, load*100)
-		return nil
-	}
-	log.Printf("%s the v4 index is about %.0f%% full: doubling its buckets", v3Log, load*100)
-	return history.V4Grow(hd)
 }
 
 func buildV4(ctx context.Context, hd string, ver *history.V3Version, bucketSize int) error {
@@ -102,6 +88,13 @@ func buildV4(ctx context.Context, hd string, ver *history.V3Version, bucketSize 
 		}
 		dbs[f] = db
 	}
+	// files of a build that stopped, or of the v4 index before a way back to v3
+	for f := range dbs {
+		p := filepath.Join(hd, history.V4FileName(f))
+		if err := errors.Join(v3RemoveIfExists(p), v3RemoveIfExists(p+".new")); err != nil {
+			return err
+		}
+	}
 	entries, err := countV3Entries(ctx, dbs[:])
 	if err != nil {
 		return err
@@ -111,7 +104,7 @@ func buildV4(ctx context.Context, hd string, ver *history.V3Version, bucketSize 
 		return err
 	}
 	b = max(b, v4MinLog2Buckets)
-	size := uint64(history.V3NumFiles) * uint64(bucketSize) << b
+	size := uint64(history.V3NumFiles) * uint64(bucketSize) * (1<<b + 1)
 	log.Printf("%s about %d entries: 16 files of 2^%d buckets, %s", v3Log, entries, b, formatBytes(size))
 	if free, _, err := v3MaintDiskFree(hd); err != nil {
 		return err
@@ -203,11 +196,7 @@ func v3ReadRows(ctx context.Context, db *sql.DB, query string, fn func(k int64, 
 }
 
 func buildV4File(ctx context.Context, hd string, f int, db *sql.DB, ver *history.V3Version, bucketSize int, b uint) error {
-	path := filepath.Join(hd, history.V4FileName(f)+".new")
-	if err := v3RemoveIfExists(path); err != nil {
-		return err
-	}
-	w, err := history.NewV4Builder(path, f, bucketSize, b, ver.Salt)
+	w, err := history.NewV4Builder(filepath.Join(hd, history.V4FileName(f)+".new"), f, bucketSize, b, ver.Salt)
 	if err != nil {
 		return err
 	}
@@ -237,10 +226,10 @@ func buildV4File(ctx context.Context, hd string, f int, db *sql.DB, ver *history
 	if err := w.Finish(); err != nil {
 		return err
 	}
-	if got := w.Slots + w.Dropped + w.Merged; got != want {
+	if got := w.Slots + w.Merged; got != want {
 		return fmt.Errorf("wrote %d entries of %d", got, want)
 	}
-	log.Printf("%s %s: %d entries (%d merged, %d rejects without room)", v3Log, history.V4FileName(f), w.Slots, w.Merged, w.Dropped)
+	log.Printf("%s %s: %d entries (%d merged)", v3Log, history.V4FileName(f), w.Slots, w.Merged)
 	return nil
 }
 
