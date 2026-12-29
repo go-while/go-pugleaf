@@ -803,6 +803,144 @@ func TestMboxPipelineUATTooBigStop(t *testing.T) {
 	}
 }
 
+// ppPresenceSink is ppCheckedSink as a presenceSink whose groups store nothing yet; lookup,
+// when set, runs in every lookupPresent call with its message-ids.
+type ppPresenceSink struct {
+	ppCheckedSink
+	lookup func(msgids []string)
+}
+
+func (s ppPresenceSink) beginInput() inputSink { return s }
+
+func (s ppPresenceSink) ensureGroup(string) error { return nil }
+
+func (s ppPresenceSink) lookupPresent(_ string, msgids []string) (map[string]bool, error) {
+	if s.lookup != nil {
+		s.lookup(msgids)
+	}
+	return nil, nil
+}
+
+func (s ppPresenceSink) handlePresent(msgid string, _ *models.Article, group string, _ bool) (bool, bool, error) {
+	return s.take(msgid, nil, group)
+}
+
+// ppHangGuard returns a wait for a channel that fails the test when it takes testWait.
+func ppHangGuard(t *testing.T, what string) func(ch <-chan struct{}) {
+	return func(ch <-chan struct{}) {
+		select {
+		case <-ch:
+		case <-time.After(testWait):
+			t.Errorf("%s: the import did not get there", what)
+		}
+	}
+}
+
+// TestMboxPipelineUATStopBetweenArticles: a stop between two articles of a UAT package, while
+// the sink holds none: with -workers 4 the submitter drops article cut, the first one after
+// the stop, because it sees the stop once the article is parsed, or once its lookup ahead is
+// answered. The reader is past the too-big record after it by then. The counts are those of
+// -workers 1, stopped after the same article: only the too-big records before cut count, the
+// one right before it included, and nothing is parser-skipped (skipped without zstd).
+func TestMboxPipelineUATStopBetweenArticles(t *testing.T) {
+	const n, cut = 80, 26
+	old := uat.MaxMessageSize
+	uat.MaxMessageSize = 2000
+	t.Cleanup(func() {
+		uat.MaxMessageSize = old
+		pipelineHoldJob, pipelineJobParsed = nil, nil
+	})
+	big := map[int]bool{10: true, cut - 1: true, cut + 1: true}
+	const tooBig, seqCut = 2, cut - 2 // before cut; cut's place among the records handed over
+	if ppKindOf(cut-2) != ppStored || ppKindOf(cut) != ppStored {
+		t.Fatal("fixture: the articles around the stop must be stored ones")
+	}
+	var msgs []string
+	stored := 0 // articles stored before cut
+	for i := range n {
+		text := ppText(i, "")
+		if big[i] {
+			text += strings.Repeat(strings.Repeat("x", 59)+"\n", 60)
+		} else if k := ppKindOf(i); i < cut && (k == ppStored || k == ppCross) {
+			stored++
+		}
+		msgs = append(msgs, text)
+	}
+	in := uaWrite(t, t.TempDir(), ppAlpha, msgs)
+
+	for _, tc := range []struct {
+		name     string
+		sink     func(s *ppSink, lookup func([]string)) articleSink
+		inLookup bool // the stop comes while the lookup of cut runs, else while a worker has it
+	}{
+		{"sink", func(s *ppSink, _ func([]string)) articleSink { return s }, false},
+		{"checkedSink", func(s *ppSink, _ func([]string)) articleSink { return ppCheckedSink{s} }, false},
+		{"presenceSink", func(s *ppSink, _ func([]string)) articleSink { return ppPresenceSink{ppCheckedSink{s}, nil} }, false},
+		{"presenceSink in the lookup", func(s *ppSink, l func([]string)) articleSink { return ppPresenceSink{ppCheckedSink{s}, l} }, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var sums [2]string
+			for i, workers := range []int{1, 4} {
+				wait := ppHangGuard(t, fmt.Sprintf("-workers %d", workers))
+				stop := make(chan struct{})
+				handled := make(chan struct{}) // the article before cut is in the sink
+				ahead := make(chan struct{})   // the reader is past the too-big record after cut
+				s := newPPSink()
+				s.onHandle = func(got int) {
+					if got == stored {
+						if workers == 1 {
+							close(stop)
+						}
+						close(handled)
+					}
+				}
+				// the worker keeps cut until the article before it is in the sink, so the
+				// submitter goes from that one straight to waiting for cut
+				pipelineHoldJob = func(seq int) {
+					if seq != seqCut {
+						return
+					}
+					wait(handled)
+					if !tc.inLookup {
+						wait(ahead)
+						close(stop)
+					}
+				}
+				pipelineJobParsed = func(seq int) {
+					if seq == seqCut+1 {
+						close(ahead)
+					}
+				}
+				// cut is parsed only after the lookups before it are done and the batch is not
+				// full: this lookup runs because the submitter waits for the answer
+				lookup := func(msgids []string) {
+					if slices.Contains(msgids, ppID(cut)) {
+						wait(ahead)
+						close(stop)
+					}
+				}
+				opts := &runOptions{zstd: "zstd", tmpDir: t.TempDir(), markDone: true, workers: workers}
+				res := importInputs([]string{in}, opts, tc.sink(s, lookup), stop)
+				ppNoPipelineLeft(t)
+				c := res.Total
+				sums[i] = ppSummary(res)
+				if !res.Stopped || res.MarkedDone != 0 || miExists(in+".done") {
+					t.Errorf("-workers %d: not a stopped input: %s", workers, sums[i])
+				}
+				if c.Read != cut || c.Stored != stored || c.Skipped[skipTooBig] != tooBig || c.ParserSkipped != 0 {
+					t.Errorf("-workers %d: %s, want read=%d stored=%d too-big=%d parser-skipped=0", workers, sums[i], cut, stored, tooBig)
+				}
+				if c.Read != c.Stored+c.Present+c.Rejected+c.Errors+c.skippedTotal() {
+					t.Errorf("-workers %d: counts do not add up: %s", workers, sums[i])
+				}
+			}
+			if sums[0] != sums[1] {
+				t.Errorf("counts differ:\n-workers 1: %s\n-workers 4: %s", sums[0], sums[1])
+			}
+		})
+	}
+}
+
 // TestMboxPipelineUAT: a UAT package gives the same counts and articles with -workers 8 as
 // with -workers 1 (skipped without zstd).
 func TestMboxPipelineUAT(t *testing.T) {
