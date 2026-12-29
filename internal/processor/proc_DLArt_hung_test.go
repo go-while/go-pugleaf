@@ -133,7 +133,7 @@ func waitHungClosed(t *testing.T, f *dlFake, want int64) {
 }
 
 // The stall limit of a run is above everything one item may take: articleTries times pool wait,
-// connect (twice) and the total ARTICLE deadline, the wait for a lost connection and a margin, at
+// connect and the total ARTICLE deadline (twice each), the wait for a lost connection and a margin, at
 // least the floor, saturating; a step configured without a deadline means no limit (0).
 func TestDownloadStallLimit(t *testing.T) {
 	floor := downloadStallFloor
@@ -144,11 +144,11 @@ func TestDownloadStallLimit(t *testing.T) {
 		want time.Duration
 	}{
 		{"nil backend", nil, floor},
-		{"defaults", &nntp.BackendConfig{}, articleTries*(nntp.DefaultPoolWaitTimeout+2*config.DefaultConnectTimeout+defAD) + downloadStallMargin},
+		{"defaults", &nntp.BackendConfig{}, articleTries*(nntp.DefaultPoolWaitTimeout+2*config.DefaultConnectTimeout+2*defAD) + downloadStallMargin},
 		{"configured", &nntp.BackendConfig{ArticleTimeout: 5 * time.Minute, ConnectTimeout: 10 * time.Second, PoolWaitTimeout: 20 * time.Second, ReconnectFor: time.Hour},
-			articleTries*(20*time.Second+20*time.Second+5*time.Minute) + time.Hour + downloadStallMargin},
+			articleTries*(20*time.Second+20*time.Second+10*time.Minute) + time.Hour + downloadStallMargin},
 		{"short deadlines", &nntp.BackendConfig{ArticleTimeout: time.Second, ConnectTimeout: time.Second, PoolWaitTimeout: time.Second}, floor},
-		{"no read timeout: the article budget bounds it", &nntp.BackendConfig{ReadTimeout: -1}, articleTries*(nntp.DefaultPoolWaitTimeout+2*config.DefaultConnectTimeout+defAD) + downloadStallMargin},
+		{"no read timeout: the article budget bounds it", &nntp.BackendConfig{ReadTimeout: -1}, articleTries*(nntp.DefaultPoolWaitTimeout+2*config.DefaultConnectTimeout+2*defAD) + downloadStallMargin},
 		{"no connect deadline", &nntp.BackendConfig{ConnectTimeout: -1}, 0},
 		{"no pool wait deadline", &nntp.BackendConfig{PoolWaitTimeout: -1}, 0},
 		{"no ARTICLE deadline", &nntp.BackendConfig{ArticleTimeout: -1}, 0},

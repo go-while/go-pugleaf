@@ -12,6 +12,7 @@ package processor
 import (
 	"errors"
 	"fmt"
+	"io"
 	"testing"
 	"time"
 
@@ -156,6 +157,49 @@ func TestDLArtManyHungStopsRun(t *testing.T) {
 	}
 	if want := downloadConsecutiveLimit(1); len(rows) != len(failures) || tried != want {
 		t.Errorf("%d rows, %d with an attempt; want %d rows, %d tried", len(rows), tried, len(failures), want)
+	}
+}
+
+// As G, but from some article on the provider goes away at every ARTICLE.
+func TestDLArtGoneProviderStopsRun(t *testing.T) {
+	const high = 40
+	group := dlFakeNewGroup()
+	f := &dlFake{high: high, lostReply: "400 going down", lostIDs: make(map[string]bool)}
+	for n := int64(5); n <= high; n++ {
+		f.lostIDs[dlFakeMsgID(group, n)] = true
+	}
+	e := dlFakeSetup(t, group, f, nil)
+	if err := e.run(1, high); !errors.Is(err, io.EOF) {
+		t.Fatalf("DownloadArticles error %v, want one wrapping io.EOF (the run stops)", err)
+	}
+	e.wantProgress(0)
+	if rows := e.dueRows(); len(rows) != 0 {
+		t.Fatalf("fetch_retries after a stopped run: %v, want none", rows)
+	}
+}
+
+// A provider that was restarted: every idle connection is dead. They do not use up the tries of
+// one article.
+func TestDLArtDeadIdleConnections(t *testing.T) {
+	const conns = articleTries + 1
+	group := dlFakeNewGroup()
+	f := &dlFake{high: 1}
+	e := dlFakeSetup(t, group, f, func(cfg *nntp.BackendConfig) { cfg.MaxConns = conns })
+	var idle [conns]*nntp.BackendConn
+	for i := range idle {
+		c, err := e.pool.Get(nntp.MODE_READER_MV)
+		if err != nil {
+			t.Fatal(err)
+		}
+		idle[i] = c
+	}
+	for _, c := range idle {
+		_ = e.pool.Put(c)
+	}
+	f.deadConns.Store(conns)
+	id := dlFakeMsgID(group, 1)
+	if _, err := FetchBatchItem(e.pool, &BatchItem{MessageID: &id, GroupName: &group, ArticleNum: 1}); err != nil {
+		t.Fatalf("FetchBatchItem: %v", err)
 	}
 }
 
@@ -361,13 +405,16 @@ func TestRetryPassInterruptible(t *testing.T) {
 }
 
 // J: a local failure of the retry pass (the commit barrier) counts no attempt: the rows stay
-// due as they were.
+// due as they were, and the pass ends there.
 func TestRetryLocalFailureCountsNoAttempt(t *testing.T) {
-	const high = 3
+	const high = 2 * fetchRetryBatch
 	group := dlFakeNewGroup()
 	f := &dlFake{high: high}
 	e := dlFakeSetup(t, group, f, nil)
-	failures := map[string]string{dlFakeMsgID(group, 1): "seeded", dlFakeMsgID(group, 2): "seeded"}
+	failures := make(map[string]string)
+	for n := int64(1); n <= high; n++ {
+		failures[dlFakeMsgID(group, n)] = "seeded"
+	}
 	if err := e.pdb.UpdateFetchProgress(dlFakeProvider, group, high, failures); err != nil {
 		t.Fatal(err)
 	}
@@ -376,8 +423,11 @@ func TestRetryLocalFailureCountsNoAttempt(t *testing.T) {
 	downloadWaitCommitted = func(sq *database.SQ3batch, m database.CommitMark, stop <-chan struct{}, d time.Duration) error {
 		return database.ErrBatchWaitTimeout
 	}
-	if err := e.proc.RetryFetchArticles(group, e.pdb, e.stop); err != nil {
-		t.Fatalf("RetryFetchArticles: %v", err)
+	if err := e.proc.RetryFetchArticles(group, e.pdb, e.stop); !errors.Is(err, errRetryLocal) {
+		t.Fatalf("RetryFetchArticles: %v, want errRetryLocal", err)
+	}
+	if n := f.articles.Load(); n != fetchRetryBatch {
+		t.Errorf("%d articles fetched although nothing could be stored, want %d", n, fetchRetryBatch)
 	}
 	rows, err := e.pdb.DueFetchRetries(dlFakeProvider, group, time.Now(), 100)
 	if err != nil || len(rows) != len(failures) {

@@ -134,6 +134,10 @@ type dlFake struct {
 	// greeting as well (single failed connects among working ones).
 	refuseIDs map[int]bool
 
+	// deadConns: the connections up to this one (accept order, from 1) are closed at their next
+	// ARTICLE (a server that was restarted).
+	deadConns atomic.Int64
+
 	// dripIDs: ARTICLE for these message-ids answers 220 and a header block, then one body
 	// line every dripEvery (well below the client's read timeout), never the terminating
 	// dot, until the client closes the connection or the deadline. dripClosed counts the
@@ -258,6 +262,9 @@ func (f *dlFake) handle(c *fakeserver.Conn) {
 		case "XOVER":
 			f.xover(c, group, args)
 		case "ARTICLE":
+			if int64(c.ID()) <= f.deadConns.Load() {
+				return
+			}
 			if !f.article(c, group, args) {
 				authOK = false // the 480 ended this connection's login
 			}

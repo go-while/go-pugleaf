@@ -10,6 +10,7 @@ package processor
 import (
 	"errors"
 	"fmt"
+	"io"
 	"strings"
 	"testing"
 	"time"
@@ -63,13 +64,18 @@ func TestRunHealthLocalCountsNothing(t *testing.T) {
 			t.Fatalf("pool busy %d: %v", i, v)
 		}
 	}
-	if h.completed != 0 || h.timeouts != 0 {
+	if h.completed != 0 || h.broken != 0 {
 		t.Fatalf("local failures counted: %+v", h)
 	}
 }
 
 func TestRunHealthTimeouts(t *testing.T) {
-	timeout := fmt.Errorf("x: %w", nntp.ErrArticleTimeout)
+	t.Run("hangs", func(t *testing.T) { runHealthBroken(t, nntp.ErrArticleTimeout) })
+	t.Run("hangs up", func(t *testing.T) { runHealthBroken(t, io.EOF) })
+}
+
+func runHealthBroken(t *testing.T, broke error) {
+	timeout := fmt.Errorf("x: %w", broke)
 	h := runHealth{limit: 5}
 	for i := 1; i < 5; i++ {
 		if v := h.failed(timeout); v != healthGoOn {
@@ -504,11 +510,15 @@ func TestDLArtRecordModeDrainRefusedIsNoOutcome(t *testing.T) {
 		cfg.ReadTimeout = 10 * testWait
 		cfg.ArticleTimeout = 3 * time.Second
 	})
-	if err := e.run(1, high); err == nil {
-		t.Fatal("record-mode run against a provider that answers nothing returned nil")
+	if err := e.run(1, high); err == nil || !strings.Contains(err.Error(), "record mode") {
+		t.Fatalf("record-mode run against a provider that answers nothing: %v", err)
 	}
 	e.wantProgress(0)
-	for _, r := range e.dueRows() {
+	rows := e.dueRows()
+	if len(rows) == 0 {
+		t.Error("the failures before the silent stop are no retry rows")
+	}
+	for _, r := range rows {
 		if r.MessageID == slowID || r.MessageID == dlFakeMsgID(e.group, 22) {
 			t.Errorf("%s (refused while draining) is a retry row", r.MessageID)
 		}

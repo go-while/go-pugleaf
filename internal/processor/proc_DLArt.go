@@ -75,12 +75,14 @@ func FetchBatchItem(pool *nntp.Pool, item *BatchItem) (*models.Article, error) {
 // meanwhile. Not more: the article itself can be the reason.
 const articleTries = 3
 
-// askListed is Pool.GetListedArticle, asked again on another connection when this one broke.
+// askListed is Pool.GetListedArticle, asked again on another connection when this one broke. The
+// idle ones are closed first: after a restart of the server they are dead as well.
 func askListed(pool *nntp.Pool, id *string, group string, num int64, stop <-chan struct{}) (article *models.Article, err error) {
 	for range articleTries {
 		if article, err = pool.GetListedArticle(id, group, num, true, stop); !connectionBroke(err) {
 			break
 		}
+		pool.CloseIdleConns()
 	}
 	return article, err
 }
@@ -140,11 +142,12 @@ func (it *BatchItem) Skipped() bool {
 var errDownloadLocal = errors.New("local failure")
 
 // runHealth tracks the provider's answers during one DownloadArticles run (runHealth.failed):
-// ARTICLE timeouts in a row since the last real upstream answer, and the answers at all.
+// articles in a row whose connection hung or broke (connectionBroke) since the last real upstream
+// answer, and the answers at all.
 type runHealth struct {
 	limit     int   // downloadConsecutiveLimit of the run
-	record    bool  // record mode: ARTICLE timeouts do not stop the run
-	timeouts  int   // nntp.ErrArticleTimeout items since the last answer
+	record    bool  // record mode: broken connections do not stop the run
+	broken    int   // connectionBroke items since the last answer
 	answers   int64 // upstream ARTICLE answers: an article, or 430/451
 	completed int64 // upstream ARTICLE items done: answers and provider failures
 }
@@ -155,7 +158,7 @@ type healthVerdict int
 const (
 	healthGoOn         healthVerdict = iota // record the item for a retry, go on
 	healthOutage                            // no connection for an article: the provider is down
-	healthHung                              // limit ARTICLE timeouts in a row: it hangs on everything
+	healthHung                              // limit broken connections in a row: it hangs or hangs up on everything
 	healthSilentRecord                      // record mode, no answer after downloadRecordSilentFactor x limit items
 )
 
@@ -169,7 +172,7 @@ const downloadRecordSilentFactor = 4
 
 // answered counts a real upstream ARTICLE answer (an article, or 430/451).
 func (h *runHealth) answered() {
-	h.timeouts = 0
+	h.broken = 0
 	h.answers++
 	h.completed++
 }
@@ -194,9 +197,9 @@ func (h *runHealth) failed(err error) healthVerdict {
 		// the article was never asked for (the pool has waited, BackendConfig.ReconnectFor): the
 		// progress must not pass it
 		return healthOutage
-	case errors.Is(err, nntp.ErrArticleTimeout):
-		h.timeouts++
-		if h.timeouts >= h.limit && !h.record {
+	case connectionBroke(err):
+		h.broken++
+		if h.broken >= h.limit && !h.record {
 			return healthHung
 		}
 	}
@@ -425,9 +428,9 @@ func (proc *Processor) silentAdvance(newsgroup, providerName string, mark databa
 	log.Printf("DownloadArticles: '%s' record mode: provider answered nothing, progress moved past the part with outcomes to %d (%d retries recorded)", newsgroup, checkpoint, len(failures))
 }
 
-// downloadConsecutiveLimit returns how many ARTICLE timeouts (nntp.ErrArticleTimeout) in a row,
-// with no answered ARTICLE (an article, or 430/451) in between, stop a run of parallel
-// concurrent fetchers: max(downloadConsecutiveMin, 2 x parallel + 1). The provider hangs on
+// downloadConsecutiveLimit returns how many articles in a row whose connection hung or broke
+// (connectionBroke), with no answered ARTICLE (an article, or 430/451) in between, stop a run of
+// parallel concurrent fetchers: max(downloadConsecutiveMin, 2 x parallel + 1). The provider hangs on
 // everything then, and the run stops like an expired login: progress kept, nothing recorded.
 // Fewer are recorded for retries (forward rows count no attempt) and the run goes on.
 //
@@ -447,9 +450,9 @@ func downloadConsecutiveLimit(parallel int) int {
 	return k
 }
 
-// downloadStallRunsForRecord: after this many runs stopped at the same range start for
-// consecutive ARTICLE timeouts (database fetch_stalls), the next run of that range is in
-// record mode: timeouts are per-article failures (fetch_retries, with the retry backoff), the
+// downloadStallRunsForRecord: after this many runs stopped at the same range start with
+// healthHung (database fetch_stalls), the next run of that range is in record mode: such
+// articles are per-article failures (fetch_retries, with the retry backoff), the
 // run does not stop for them, completes and moves the progress. So a long run of hung
 // articles inside a good group costs a few stopped runs, not the group's cursor for good.
 const downloadStallRunsForRecord = 3
@@ -469,7 +472,7 @@ func (proc *Processor) downloadRecordMode(progressDB *database.ProgressDB, provi
 	if stops < downloadStallRunsForRecord {
 		return false
 	}
-	log.Printf("DownloadArticles: provider '%s' group '%s' range %d-%d in record mode after %d stopped runs: ARTICLE timeouts are recorded as retries", provider, group, start, end, stops)
+	log.Printf("DownloadArticles: provider '%s' group '%s' range %d-%d in record mode after %d stopped runs: articles without an answer are recorded as retries", provider, group, start, end, stops)
 	return true
 }
 
@@ -495,9 +498,9 @@ const downloadStuckLogEvery = 30 * time.Second
 // The limit is above the longest time one item can take while every step is bounded: the wait
 // for a pool slot (PoolWaitTimeout), a connect (ConnectTimeout per step, counted twice for the
 // greeting and the login), the whole ARTICLE exchange (BackendConfig.ArticleDeadline, which
-// also bounds a reply that drips below the read timeout), all that articleTries times, a lost
-// connection (ReconnectFor) and downloadStallMargin, at least downloadStallFloor; the sum
-// saturates. So an article that hangs or drips ends as a
+// also bounds a reply that drips below the read timeout) by id and by number, all that
+// articleTries times, a lost connection (ReconnectFor) and downloadStallMargin, at least
+// downloadStallFloor; the sum saturates. So an article that hangs or drips ends as a
 // per-article error (nntp.ErrArticleTimeout, recorded in fetch_retries) and the run goes on
 // and writes its progress. With a limit below the read timeout the run was given up first,
 // and every later run fetched the same range again and hung on the same article (seen with
@@ -524,7 +527,7 @@ func downloadStallLimit(b *nntp.BackendConfig) time.Duration {
 	if pw == 0 {
 		pw = nntp.DefaultPoolWaitTimeout
 	}
-	try := satAdd(pw, ct, ct, ad)
+	try := satAdd(pw, ct, ct, ad, ad)
 	limit := satAdd(try, try, try, b.ReconnectFor, downloadStallMargin) // articleTries
 	if limit < downloadStallFloor {
 		limit = downloadStallFloor
@@ -1040,7 +1043,7 @@ func (proc *Processor) DownloadListed(newsgroup string, DLParChan chan struct{},
 	var runStopped error           // set when the provider's login expired, it is down or hangs: stops this group's run
 	// the download workers fetch with up to MaxConns connections at once (cmd/nntp-fetcher)
 	health := runHealth{limit: downloadConsecutiveLimit(proc.Pool.Backend.MaxConns), record: recordMode}
-	var timeoutStop bool // runStopped by consecutive ARTICLE timeouts (counted in fetch_stalls)
+	var timeoutStop bool // runStopped by healthHung (counted in fetch_stalls)
 	var silentStop bool  // runStopped by healthSilentRecord: the part with outcomes is checkpointed
 	var draining bool    // after a silent stop: no new items, the ones in flight finish
 	// drained reports whether every item the (stopped) feeder handed out came back
@@ -1204,8 +1207,8 @@ forProcessing:
 							log.Printf("DownloadArticles: '%s' provider authentication expired, stopping group run: %v", newsgroup, item.Error)
 							break forProcessing
 						}
-						// The provider is down (no connection), hangs on everything (ARTICLE
-						// timeouts) or, in record mode, answers nothing at all: stop the
+						// The provider is down (no connection), hangs or hangs up on everything
+						// (healthHung) or, in record mode, answers nothing at all: stop the
 						// group run once like the 480, keep the progress and record nothing;
 						// the next run fetches the range again (runHealth). Otherwise the
 						// item is recorded for a retry below (no attempt counted) and the
@@ -1224,7 +1227,7 @@ forProcessing:
 							errs++
 							runStopped = item.Error
 							timeoutStop = true
-							log.Printf("DownloadArticles: '%s' %d ARTICLE timeouts in a row, stopping group run: %v", newsgroup, health.timeouts, item.Error)
+							log.Printf("DownloadArticles: '%s' %d articles in a row without an answer, stopping group run: %v", newsgroup, health.broken, item.Error)
 							break forProcessing
 						case healthSilentRecord:
 							// Record mode and nothing answered: do not wait out the range. The
@@ -1320,7 +1323,7 @@ forProcessing:
 			if stops, err := progressDB.RecordFetchStall(providerName, newsgroup, start, time.Now()); err != nil {
 				log.Printf("DownloadArticles: '%s' %v", newsgroup, err)
 			} else {
-				log.Printf("DownloadArticles: '%s' range from %d stopped for ARTICLE timeouts %d time(s) (record mode from %d)", newsgroup, start, stops, downloadStallRunsForRecord)
+				log.Printf("DownloadArticles: '%s' range from %d stopped without an answer %d time(s) (record mode from %d)", newsgroup, start, stops, downloadStallRunsForRecord)
 			}
 		}
 		if silentStop && progressDB != nil {

@@ -746,7 +746,7 @@ func (pool *Pool) waitReconnect(ctx context.Context) bool {
 		return false
 	}
 	select {
-	case <-time.After(min(max(down, reconnectPause), 30*time.Second)):
+	case <-time.After(max(reconnectPause, min(down, 30*time.Second))):
 		return true
 	case <-ctx.Done():
 	case <-pool.done:
@@ -1094,7 +1094,7 @@ func (pool *Pool) ClosePool() error {
 		// meanwhile, before the remaining count is reported.
 		deadline := time.Now().Add(closePoolDrainWait)
 		for {
-			pool.closeIdleConns()
+			pool.CloseIdleConns()
 			pool.mux.RLock()
 			active := pool.activeConns
 			pool.mux.RUnlock()
@@ -1114,10 +1114,10 @@ func (pool *Pool) ClosePool() error {
 	return nil
 }
 
-// closeIdleConns closes every idle connection, synchronously: ForceCloseConn would free the
+// CloseIdleConns closes every idle connection, synchronously: ForceCloseConn would free the
 // slot from a goroutine after ClosePool took its count, and every clean run ended with a
 // "positive count" warning for its idle connections.
-func (pool *Pool) closeIdleConns() {
+func (pool *Pool) CloseIdleConns() {
 	pool.mux.Lock()
 	idle := pool.idle
 	pool.idle = nil
