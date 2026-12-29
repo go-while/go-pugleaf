@@ -319,7 +319,10 @@ rewrite, the target group, building the article and the processor's article-only
 the reader goes on reading and unpacking. One goroutine per input takes the parsed articles in
 file order and does the rest as before: the counts, the group, the duplicate lookup, the history
 reservation and the hand-over to the batch writer. A shutdown signal drops the articles not
-handed over yet (they are not counted as read, and the input is not marked done).
+handed over yet (they are not counted as read, and the input is not marked done). `read`,
+`skipped` and `parser-skipped` of a stopped input end where the hand-over stopped, as with
+`-workers 1`; `near-misses`, the file counts of a spool and the `re-encoded-fields` line of a
+UAT input may include what was read ahead.
 
 The duplicate lookup ("is this Message-ID already in its target group?") does not wait for the
 hand-over goroutine: with `-workers 2` or more the parsed articles are collected per target group

@@ -156,6 +156,8 @@ type parseJob struct {
 	c             *counters // the counters of the input the article belongs to
 	seq           int       // the article's place in the input, from 0
 	tooBigSeen    int       // records the source read past as too big before this article (UAT)
+	readSeen      int       // c.Read and c.ParserSkipped when the article was queued
+	parserSeen    int
 	rawHead, body []string
 	isBinary      bool
 	// opts is a copy of the options when the article was read: the spool walker changes
@@ -217,6 +219,9 @@ type pipeline struct {
 	readerTooBig int
 	cut          bool
 	cutTooBig    int
+	// readSeen and parserSeen are those of the last article the submitter applied: after a cut
+	// they are the input's Read and ParserSkipped (finish)
+	readSeen, parserSeen int
 
 	// the submitter's own state: the jobs it took off the order queue and has not applied
 	// yet, in file order (ahead; 1 job at a time without a presenceSink), and, with one, the
@@ -340,8 +345,8 @@ func flushCounters(sink inputSink) {
 
 // submit queues one article (handleLines). It waits while the queues are full.
 func (p *pipeline) submit(c *counters, rawHead, body []string, isBinary bool, opts *runOptions) {
-	j := &parseJob{c: c, seq: p.submitted, tooBigSeen: p.readerTooBig, rawHead: rawHead, body: body, isBinary: isBinary,
-		opts: *opts, done: make(chan struct{})}
+	j := &parseJob{c: c, seq: p.submitted, tooBigSeen: p.readerTooBig, readSeen: c.Read, parserSeen: c.ParserSkipped,
+		rawHead: rawHead, body: body, isBinary: isBinary, opts: *opts, done: make(chan struct{})}
 	if p.presence != nil {
 		for _, l := range rawHead {
 			j.size += len(l) + 1
@@ -359,8 +364,8 @@ func (p *pipeline) submit(c *counters, rawHead, body []string, isBinary bool, op
 // submitter counts it in its place in the file (and logs logLine), or drops it after the stop
 // like every other article.
 func (p *pipeline) skip(c *counters, reason skipReason, own bool, logLine string) {
-	j := &parseJob{c: c, seq: p.submitted, tooBigSeen: p.readerTooBig, done: make(chan struct{}), prepared: true,
-		parse: articleParse{skip: reason, own: own}, skipLog: logLine}
+	j := &parseJob{c: c, seq: p.submitted, tooBigSeen: p.readerTooBig, readSeen: c.Read, parserSeen: c.ParserSkipped,
+		done: make(chan struct{}), prepared: true, parse: articleParse{skip: reason, own: own}, skipLog: logLine}
 	p.submitted++
 	close(j.done)
 	p.order <- j
@@ -371,8 +376,8 @@ func (p *pipeline) skip(c *counters, reason skipReason, own bool, logLine string
 // in its place in the file (and logs logLine), or drops it after the stop like every other
 // article.
 func (p *pipeline) bodyError(c *counters, logLine string) {
-	j := &parseJob{c: c, seq: p.submitted, tooBigSeen: p.readerTooBig, done: make(chan struct{}), prepared: true,
-		bodyErr: logLine}
+	j := &parseJob{c: c, seq: p.submitted, tooBigSeen: p.readerTooBig, readSeen: c.Read, parserSeen: c.ParserSkipped,
+		done: make(chan struct{}), prepared: true, bodyErr: logLine}
 	p.submitted++
 	close(j.done)
 	p.order <- j
@@ -385,10 +390,11 @@ func (p *pipeline) flush() {
 	<-j.flushed
 }
 
-// finish closes the queues and waits for the workers and the submitter. The jobs the
-// submitter dropped after the stop were never handed to the sink: they are taken off c.Read
-// (as if the reader had stopped before them), and the input counts as stopped
-// (admissionStopped), so it is never marked done.
+// finish closes the queues and waits for the workers and the submitter. After a cut c.Read and
+// c.ParserSkipped go back to what they were at the last article applied, as if the reader had
+// stopped there: the jobs dropped after the stop were never handed to the sink, and the
+// messages the parser stepped over behind them were only read ahead. With dropped jobs the
+// input counts as stopped (admissionStopped), so it is never marked done.
 func (p *pipeline) finish(c *counters) {
 	if p.closed {
 		return
@@ -398,8 +404,10 @@ func (p *pipeline) finish(c *counters) {
 	close(p.order)
 	p.workers.Wait()
 	<-p.finished
+	if p.cut && c != nil {
+		c.Read, c.ParserSkipped = p.readSeen, p.parserSeen
+	}
 	if p.cancelled > 0 && c != nil {
-		c.Read -= p.cancelled
 		c.admissionStopped = true
 		log.Printf("[MBOX-IMPORT] file=%q: %d article(s) read ahead were not handed over after the shutdown signal (not counted as read)",
 			c.File, p.cancelled)
@@ -548,6 +556,7 @@ func (p *pipeline) submitOne(j *parseJob) {
 			}
 		}
 	}
+	p.readSeen, p.parserSeen = j.readSeen, j.parserSeen
 	p.apply(j)
 }
 

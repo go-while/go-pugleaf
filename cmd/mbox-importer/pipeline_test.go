@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	mbox "github.com/go-while/go-lib-mbox2nntp"
 	"github.com/go-while/go-pugleaf/internal/database"
 	"github.com/go-while/go-pugleaf/internal/models"
 	"github.com/go-while/go-pugleaf/internal/processor"
@@ -932,6 +933,57 @@ func TestMboxPipelineUATStopBetweenArticles(t *testing.T) {
 				}
 				if c.Read != c.Stored+c.Present+c.Rejected+c.Errors+c.skippedTotal() {
 					t.Errorf("-workers %d: counts do not add up: %s", workers, sums[i])
+				}
+			}
+			if sums[0] != sums[1] {
+				t.Errorf("counts differ:\n-workers 1: %s\n-workers 4: %s", sums[0], sums[1])
+			}
+		})
+	}
+}
+
+// TestMboxPipelineStopParserSkips: messages the parser steps over (a line over
+// mbox.MaxLineLength in the header or in the body) before and right after the article the
+// stop comes at; with -workers 4 the reader is past all of them by then. Only those before it
+// count, as with -workers 1, for an mbox input and for an mbox file in a spool.
+func TestMboxPipelineStopParserSkips(t *testing.T) {
+	t.Cleanup(func() { pipelineJobParsed = nil })
+	ids := []string{"<ps1@example.invalid>", "<ps2@example.invalid>", "<ps3@example.invalid>"}
+	long := syArticle("<head@example.invalid>", []string{"X-Long: " + strings.Repeat("y", mbox.MaxLineLength)}, "body") +
+		syArticle("<body@example.invalid>", nil, "body\n"+strings.Repeat("z", mbox.MaxLineLength+1)+"\ntail")
+	text := syArticle(ids[0], nil, "first") + long + syArticle(ids[1], nil, "stop here") + long + syArticle(ids[2], nil, "last")
+	root := t.TempDir()
+	spoolWrite(t, root, "SPOOL/SKIPS.MBX", text)
+	for _, tc := range []struct {
+		name string
+		path string
+		opts runOptions
+	}{
+		{"mbox", miWrite(t, t.TempDir(), "skips.mbox", text), runOptions{}},
+		{"spool", root, runOptions{spool: true}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var sums [2]string
+			for i, workers := range []int{1, 4} {
+				wait := ppHangGuard(t, fmt.Sprintf("-workers %d", workers))
+				ahead := make(chan struct{})
+				pipelineJobParsed = func(seq int) {
+					if seq == len(ids)-1 {
+						close(ahead)
+					}
+				}
+				res, got := ppRun(t, []string{tc.path}, tc.opts, workers, true, make(chan struct{}), func(n int, stop chan struct{}) {
+					if n == 2 {
+						if workers > 1 {
+							wait(ahead)
+						}
+						close(stop)
+					}
+				})
+				sums[i] = ppSummary(res)
+				// read: the two stored articles and the one whose body has the long line
+				if c := res.Total; !res.Stopped || len(got) != 2 || c.Stored != 2 || c.Read != 3 || c.ParserSkipped != 2 {
+					t.Errorf("-workers %d: %s, want stopped with stored=2 read=3 parser-skipped=2", workers, sums[i])
 				}
 			}
 			if sums[0] != sums[1] {
