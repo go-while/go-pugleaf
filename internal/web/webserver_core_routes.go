@@ -615,7 +615,7 @@ func configureTrustedProxies(router *Router, addrs string) ([]*net.IPNet, error)
 
 // configureTrustedProxiesWithHeader makes the router take the client IP from exactly one forwarded header,
 // and only when the direct peer is a configured reverse proxy (comma, semicolon or whitespace
-// separated IPs/CIDRs; empty means DefaultReverseProxy). An entry that does not parse is an
+// separated IPs/CIDRs; empty means DefaultReverseProxy, "off" no proxy at all). An entry that does not parse is an
 // error, never skipped: a half-applied list would trust the wrong peers.
 //
 // Trusting more than one header is unsafe: behind a proxy that sets only X-Real-IP and passes the
@@ -646,8 +646,11 @@ func configureTrustedProxiesWithHeader(router *Router, addrs, header string) ([]
 }
 
 // parseTrustedProxyList parses IPs (as /32 or /128) and CIDRs; the first entry that does not
-// parse is returned as an error.
+// parse is returned as an error. The single entry "off" (any case) is a list without networks.
 func parseTrustedProxyList(entries []string) ([]string, []*net.IPNet, error) {
+	if len(entries) == 1 && strings.EqualFold(entries[0], "off") {
+		return entries, nil, nil
+	}
 	list := make([]string, 0, len(entries))
 	nets := make([]*net.IPNet, 0, len(entries))
 	for _, entry := range entries {

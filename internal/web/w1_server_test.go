@@ -160,6 +160,7 @@ func TestW1ServerTrustedProxies(t *testing.T) {
 	engines := map[string]*Router{
 		"":                        newEngine(""),
 		"10.9.9.9; 2001:db8::/32": newEngine("10.9.9.9; 2001:db8::/32"),
+		"off":                     newEngine("off"),
 	}
 
 	tests := []struct {
@@ -185,6 +186,9 @@ func TestW1ServerTrustedProxies(t *testing.T) {
 		{"configured proxy trusted", "10.9.9.9; 2001:db8::/32", "10.9.9.9:1", map[string]string{"X-Forwarded-For": "198.51.100.9", "X-Forwarded-Proto": "https"}, "198.51.100.9", true},
 		{"configured v6 proxy trusted", "10.9.9.9; 2001:db8::/32", "[2001:db8::1]:1", map[string]string{"X-Forwarded-For": "198.51.100.10"}, "198.51.100.10", false},
 		{"default list not used when configured", "10.9.9.9; 2001:db8::/32", "127.0.0.1:1", map[string]string{"X-Forwarded-For": "198.51.100.11", "X-Forwarded-Proto": "https"}, "127.0.0.1", false},
+		{"off: loopback not trusted", "off", "127.0.0.1:1", map[string]string{"X-Forwarded-For": "198.51.100.12", "X-Forwarded-Proto": "https"}, "127.0.0.1", false},
+		{"off: private v4 not trusted", "off", "10.0.0.5:1", map[string]string{"X-Forwarded-For": "198.51.100.12", "X-Forwarded-Proto": "https"}, "10.0.0.5", false},
+		{"off: private v6 not trusted", "off", "[fd00::5]:1", map[string]string{"X-Forwarded-For": "198.51.100.12", "X-Forwarded-Proto": "https"}, "fd00::5", false},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {

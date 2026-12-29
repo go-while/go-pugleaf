@@ -17,6 +17,9 @@ commas). When it is empty the defaults are used:
 127.0.0.0/8   ::1   10.0.0.0/8   172.16.0.0/12   192.168.0.0/16   fc00::/7
 ```
 
+The single value `off` trusts no peer. It is for a server without a proxy in front: behind a proxy that
+ends TLS, the server would take every request as plain HTTP from the proxy's own address.
+
 A proxy that is not covered makes every visitor appear to come from the proxy's own address. An
 entry that is not an IP or CIDR is never skipped: the admin form refuses to save the list, and a bad
 value already in the config table makes the webserver refuse to start, with a log line naming the

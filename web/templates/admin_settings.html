@@ -289,9 +289,9 @@
                             {{if .ReverseProxyAddr}}
                             <code>{{.ReverseProxyAddr}}</code>
                             {{else}}
-                            <span class="pl-muted">Not configured</span>
+                            <span class="pl-muted">Default: loopback and private networks</span>
                             {{end}}
-                            <div class="adm-help">Set the reverse proxy address for proper client IP detection and forwarding</div>
+                            <div class="adm-help">Addresses (IPs or CIDRs) whose forwarded client IP is believed. Empty: loopback and private networks. <code>off</code>: none. Restart the web server after a change.</div>
                         </td>
                         <td>
                             <form action="/admin/settings" method="post" class="adm-inline">
