@@ -23,6 +23,7 @@ type V4Builder struct {
 	bucket uint64   // of cur
 	used   int      // slots in cur
 	spill  []uint64 // locations of cur that go to the next bucket
+	spillN []uint32 // their numbers
 	lastFP uint64   // of the last entry
 	same   []uint64 // the last locations, as long as their fingerprint is lastFP
 	rej    int      // word of the reject with lastFP; 0 = none
@@ -55,28 +56,34 @@ func newV4Builder(path string, h v4Header) (*V4Builder, error) {
 }
 
 // AddLocation stores "key k is in group groupID".
-func (b *V4Builder) AddLocation(k, groupID int64) error {
+func (b *V4Builder) AddLocation(k, groupID int64) error { return b.AddLocationAt(k, groupID, 0) }
+
+// AddLocationAt is AddLocation with the article number.
+func (b *V4Builder) AddLocationAt(k, groupID, num int64) error {
+	if num < 0 || num >= 1<<32 {
+		num = 0
+	}
 	if groupID <= 0 || groupID > V4MaxGroupID {
 		return fmt.Errorf("history v4: group id %d is outside 1..%d", groupID, V4MaxGroupID)
 	}
-	return b.add(k, uint32(groupID), v4Location)
+	return b.add(k, uint32(groupID), v4Location, uint32(num))
 }
 
 // AddReject stores "key k was rejected on day".
 func (b *V4Builder) AddReject(k, day int64) error {
-	return b.add(k, uint32(min(max(day, 0), V4MaxGroupID)), v4Reject)
+	return b.add(k, uint32(min(max(day, 0), V4MaxGroupID)), v4Reject, 0)
 }
 
-func (b *V4Builder) add(k int64, value uint32, code uint8) error {
+func (b *V4Builder) add(k int64, value uint32, code uint8, num uint32) error {
 	bucket, fp := b.h.locate(k)
 	if V3File(k) != b.h.file {
 		return fmt.Errorf("history v4: key %016x does not belong to file %x", uint64(k), b.h.file)
 	}
-	return b.put(bucket, v4Slot(fp, value, code))
+	return b.put(bucket, v4Slot(fp, value, code), num)
 }
 
 // put adds a slot to its home bucket; the buckets must come in ascending order
-func (b *V4Builder) put(bucket uint64, slot uint64) error {
+func (b *V4Builder) put(bucket uint64, slot uint64, num uint32) error {
 	if bucket < b.bucket {
 		return fmt.Errorf("history v4: bucket %d after bucket %d", bucket, b.bucket)
 	}
@@ -100,14 +107,17 @@ func (b *V4Builder) put(bucket uint64, slot uint64) error {
 			slot = max(slot, b.cur.word(b.rej))
 		}
 		b.cur.setWord(b.rej, slot)
+		b.cur.setNum(b.rej, num)
 	case b.used < b.cur.words()-1:
 		b.used++
 		b.cur.setWord(b.used, slot)
+		b.cur.setNum(b.used, num)
 		if reject {
 			b.rej = b.used
 		}
 	case !reject:
 		b.spill = append(b.spill, slot&^3|uint64(v4Spilled))
+		b.spillN = append(b.spillN, num)
 	default: // a reject can not spill: a location makes room
 		i := b.used
 		for i > 0 && v4Code(b.cur.word(i)) != v4Location {
@@ -117,7 +127,9 @@ func (b *V4Builder) put(bucket uint64, slot uint64) error {
 			return ErrV4Full
 		}
 		b.spill = append(b.spill, b.cur.word(i)&^3|uint64(v4Spilled))
+		b.spillN = append(b.spillN, b.cur.num(i))
 		b.cur.setWord(i, slot)
+		b.cur.setNum(i, num)
 		b.rej = i
 	}
 	if !reject {
@@ -144,11 +156,12 @@ func (b *V4Builder) flush() error {
 	if len(b.spill) > b.cur.words()-1 {
 		return ErrV4Full
 	}
-	for _, s := range b.spill {
+	for i, s := range b.spill {
 		b.used++
 		b.cur.setWord(b.used, s)
+		b.cur.setNum(b.used, b.spillN[i])
 	}
-	b.spill = b.spill[:0]
+	b.spill, b.spillN = b.spill[:0], b.spillN[:0]
 	return nil
 }
 
@@ -190,6 +203,7 @@ func (b *V4Builder) wrap() error {
 	}
 	for i := 1; i <= b.used; i++ {
 		first.setWord(n+i, b.cur.word(i))
+		first.setNum(n+i, b.cur.num(i))
 	}
 	b.Slots += uint64(b.used)
 	first.seal()
@@ -325,7 +339,7 @@ func (x *v4Index) copyTable(t *v4Table, b *V4Builder) error {
 		} else if err := x.readForWrite(t, j+1, next); err != nil {
 			return err
 		}
-		var half [2][]uint64
+		var half [2][]v4Entry // slot and number
 		add := func(p v4Bucket, spilled bool) {
 			for i := 1; i <= p.used(); i++ {
 				s := p.word(i)
@@ -334,7 +348,7 @@ func (x *v4Index) copyTable(t *v4Table, b *V4Builder) error {
 						code = v4Location
 					}
 					// the fingerprint moves up by one bit, its top bit becomes the last bit of the bucket number
-					half[s>>63] = append(half[s>>63], v4Slot(s>>24<<1&(1<<v4FPBits-1), v4Value(s), code))
+					half[s>>63] = append(half[s>>63], v4Entry{v4Slot(s>>24<<1&(1<<v4FPBits-1), v4Value(s), code), uint64(p.num(i))})
 				}
 			}
 		}
@@ -344,7 +358,7 @@ func (x *v4Index) copyTable(t *v4Table, b *V4Builder) error {
 		}
 		for bit, slots := range half {
 			for _, s := range slots {
-				if err := b.put(2*j+uint64(bit), s); err != nil {
+				if err := b.put(2*j+uint64(bit), s.pos, uint32(s.value)); err != nil {
 					return err
 				}
 			}

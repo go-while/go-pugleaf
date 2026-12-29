@@ -63,6 +63,7 @@ type v4Op struct {
 	kind  uint8
 	k     int64
 	value uint32
+	num   uint32 // opAdd: article number, 0 = unknown
 }
 
 type v4Index struct {
@@ -315,7 +316,7 @@ func (x *v4Index) replay(entries []v4Entry) error {
 			if f != file || b != bucket {
 				break
 			}
-			if word >= img.words() {
+			if word >= len(img)/8 {
 				return fmt.Errorf("entry for word %d of a bucket", word)
 			}
 			img.setWord(word, entries[i].value)
@@ -403,6 +404,14 @@ func (x *v4Index) read(t *v4Table, bucket uint64, p v4Bucket) error {
 
 // lookup returns the group ids stored for key k; found is also true for a remembered reject
 func (x *v4Index) lookup(k int64) (groups []int64, found bool, err error) {
+	locs, found, err := x.lookupLocs(k)
+	for _, l := range locs {
+		groups = append(groups, l.GroupID)
+	}
+	return groups, found, err
+}
+
+func (x *v4Index) lookupLocs(k int64) (groups []Location, found bool, err error) {
 	t := x.tables[V3File(k)]
 	bucket, fp := t.locate(k)
 	buf := x.bufs.Get().(*v4Bucket)
@@ -419,7 +428,7 @@ func (x *v4Index) lookup(k int64) (groups []int64, found bool, err error) {
 			}
 			switch c := v4Code(s); {
 			case c == code:
-				groups = append(groups, int64(v4Value(s)))
+				groups = append(groups, Location{GroupID: int64(v4Value(s)), ArticleNum: int64(p.num(i))})
 				found = true
 			case c == v4Reject && code == v4Location:
 				found = true
@@ -464,15 +473,25 @@ func (p *v4Page) set(word int, v uint64) {
 }
 
 // append adds a slot; the caller checked that there is room
-func (p *v4Page) append(slot uint64) {
+func (p *v4Page) append(slot uint64, num uint32) {
 	p.used++
 	p.set(p.used, slot)
+	p.setNum(p.used, num)
+}
+
+func (p *v4Page) setNum(i int, num uint32) {
+	if p.img.num(i) != num {
+		p.img.setNum(i, num)
+		p.words[p.img.numWord(i)] = struct{}{}
+	}
 }
 
 // remove empties a slot and moves the last one there, so the used slots stay together
 func (p *v4Page) remove(word int) {
 	p.set(word, p.img.word(p.used))
+	p.setNum(word, p.img.num(p.used))
 	p.set(p.used, 0)
+	p.setNum(p.used, 0)
 	p.used--
 }
 
@@ -547,7 +566,7 @@ func (w *v4Write) apply(op v4Op) error {
 			home.set(rej, slot)
 		case home.full(): // not remembered: the peer can offer it again
 		default:
-			home.append(slot)
+			home.append(slot, 0)
 		}
 	case opRemove:
 		if i := home.find(fp, v4Location, op.value); i != 0 {
@@ -559,12 +578,26 @@ func (w *v4Write) apply(op v4Op) error {
 		}
 	case opAdd:
 		slot := v4Slot(fp, op.value, v4Location)
+		if i := home.find(fp, v4Location, op.value); i != 0 {
+			if op.num != 0 { // a number is authoritative, as in v3
+				home.setNum(i, op.num)
+			}
+			return nil
+		}
+		if next != nil {
+			if i := next.find(fp, v4Spilled, op.value); i != 0 {
+				if op.num != 0 {
+					next.setNum(i, op.num)
+				}
+				return nil
+			}
+		}
 		switch {
-		case home.find(fp, v4Location, op.value) != 0 || next != nil && next.find(fp, v4Spilled, op.value) != 0:
 		case rej != 0:
 			home.set(rej, slot)
+			home.setNum(rej, op.num)
 		case !home.full():
-			home.append(slot)
+			home.append(slot, op.num)
 		default:
 			if next == nil {
 				if next, err = w.page(w.t.next(bucket)); err != nil {
@@ -574,7 +607,7 @@ func (w *v4Write) apply(op v4Op) error {
 			if next.full() {
 				return ErrV4Full
 			}
-			next.append(v4Slot(fp, op.value, v4Spilled))
+			next.append(v4Slot(fp, op.value, v4Spilled), op.num)
 			home.img.setFlags(home.img.flags() | v4FlagSpilled)
 			home.words[0] = struct{}{}
 		}
@@ -658,7 +691,7 @@ func (x *v4Index) commit(writes []*v4Write) error {
 			}
 			p.img.seal()
 			p.words[0] = struct{}{}
-			for word := range p.words {
+			for word := range p.words { // word(word) reads any 8 bytes of the bucket, numbers included
 				entries = append(entries, v4Entry{v4Pos(w.file, p.bucket, word), p.img.word(word)})
 			}
 		}

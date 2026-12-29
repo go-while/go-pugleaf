@@ -177,6 +177,7 @@ func TestV4AgainstModel(t *testing.T) {
 	x := v4TestIndex(t, v4TestDir(t, 1))
 	type entry struct {
 		groups []int64
+		nums   map[int64]int64
 		reject bool
 	}
 	model := make(map[int64]*entry)
@@ -186,7 +187,7 @@ func TestV4AgainstModel(t *testing.T) {
 		var ops []v4Op
 		for range 50 {
 			ops = append(ops, v4Op{kind: []uint8{opAdd, opAdd, opAdd, opReject, opRemove}[r.IntN(5)],
-				k: v4TestKey(1, r.Uint64N(8)/7, 1+r.Uint64N(500)), value: 1 + r.Uint32N(6)})
+				k: v4TestKey(1, r.Uint64N(8)/7, 1+r.Uint64N(500)), value: 1 + r.Uint32N(6), num: r.Uint32N(5) * 0x10203040})
 		}
 		for _, op := range ops { // one by one: a full bucket refuses the op, and the model skips it
 			failed, err := x.write([]v4Op{op})
@@ -199,7 +200,7 @@ func TestV4AgainstModel(t *testing.T) {
 			}
 			e := model[op.k]
 			if e == nil {
-				e = &entry{}
+				e = &entry{nums: map[int64]int64{}}
 				model[op.k] = e
 			}
 			g := int64(op.value)
@@ -208,6 +209,9 @@ func TestV4AgainstModel(t *testing.T) {
 				e.reject = false
 				if !slices.Contains(e.groups, g) {
 					e.groups = append(e.groups, g)
+					e.nums[g] = int64(op.num)
+				} else if op.num != 0 {
+					e.nums[g] = int64(op.num)
 				}
 			case opRemove:
 				e.groups = slices.DeleteFunc(e.groups, func(v int64) bool { return v == g })
@@ -224,6 +228,12 @@ func TestV4AgainstModel(t *testing.T) {
 		slices.Sort(e.groups)
 		if err != nil || !slices.Equal(groups, e.groups) || found != (e.reject || len(e.groups) > 0) {
 			t.Fatalf("key %x: %v %v %v, want %+v", k, groups, found, err, e)
+		}
+		locs, _, _ := x.lookupLocs(k)
+		for _, l := range locs {
+			if l.ArticleNum != e.nums[l.GroupID] {
+				t.Fatalf("key %x: number %d in group %d, want %d", k, l.ArticleNum, l.GroupID, e.nums[l.GroupID])
+			}
 		}
 	}
 	if st := v4TestVerify(t, x); st.Spilled == 0 || full == 0 {
@@ -262,10 +272,17 @@ func TestV4StoppedWrite(t *testing.T) {
 				dir := v4TestDir(t, 2)
 				x := v4TestIndex(t, dir)
 				other := v4TestIndex(t, dir)
-				v4TestWrite(t, x, v4TestOps(opAdd, 1, old...)...)
+				numbered := func(value uint32, keys []int64) []v4Op {
+					ops := v4TestOps(opAdd, value, keys...)
+					for i := range ops {
+						ops[i].num = value<<20 + uint32(i)
+					}
+					return ops
+				}
+				v4TestWrite(t, x, numbered(1, old)...)
 				x.lastCkpt = time.Time{} // the write ends with a checkpoint
 				v4TestStopAt(x, step.name, step.nth)
-				_, _ = x.write(append(v4TestOps(opAdd, 2, added...), v4TestOps(opRemove, 1, old[:50]...)...))
+				_, _ = x.write(append(numbered(2, added), v4TestOps(opRemove, 1, old[:50]...)...))
 				x.testStop = nil
 				switch next {
 				case "new process":
@@ -281,10 +298,16 @@ func TestV4StoppedWrite(t *testing.T) {
 					if got := len(v4TestGroups(t, x, k)) > 0; got != (i >= 50) {
 						t.Fatalf("old entry %d: found %v", i, got)
 					}
+					if locs, _, _ := x.lookupLocs(k); i >= 50 && locs[0].ArticleNum != int64(1<<20+i) {
+						t.Fatalf("old entry %d: %v", i, locs)
+					}
 				}
 				for i, k := range added {
 					if got := v4TestGroups(t, x, k); !slices.Equal(got, []int64{2}) {
 						t.Fatalf("new entry %d: %v", i, got)
+					}
+					if locs, _, _ := x.lookupLocs(k); locs[0].ArticleNum != int64(2<<20+i) {
+						t.Fatalf("new entry %d: %v", i, locs)
 					}
 				}
 				if st := v4TestVerify(t, x); st.Slots != 300+250+1 {

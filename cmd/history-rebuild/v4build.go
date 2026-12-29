@@ -213,7 +213,7 @@ func buildV4File(ctx context.Context, hd string, f int, db *sql.DB, ver *history
 			}
 			want += uint64(len(locs))
 			for _, l := range locs {
-				if err := w.AddLocation(k, l.GroupID); err != nil {
+				if err := w.AddLocationAt(k, l.GroupID, l.ArticleNum); err != nil {
 					return err
 				}
 			}
@@ -241,7 +241,7 @@ func analyzeV4(hd string) (bool, error) {
 	}
 	perBucket := float64(st.Slots) / float64(st.Buckets)
 	fmt.Printf("  Buckets:        %d of %d bytes, %.1f%% full (build again above %.0f%%)\n", st.Buckets, st.BucketSize,
-		100*perBucket/float64(st.BucketSize/8-1), history.V4WarnLoad*100)
+		100*perBucket/float64(history.V4Slots(st.BucketSize)), history.V4WarnLoad*100)
 	fmt.Printf("  Locations:      %d (%d in the bucket after their own)\n", st.Locations, st.Spilled)
 	fmt.Printf("  Rejects:        %d\n", st.Rejects)
 	fmt.Printf("  False known:    about %.2f of a billion new message-ids\n", perBucket/float64(uint64(1)<<st.MinFPBits)*1e9)

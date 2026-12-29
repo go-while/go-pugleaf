@@ -48,30 +48,29 @@ func (h *History) IsV4() bool { return h != nil && h.enabled && h.v4 != nil }
 
 // v4Lookup returns the group ids of messageID: nil when it is not known, empty for a remembered reject
 func (h *History) v4Lookup(messageID string) (groups []int64, found bool, err error) {
-	h.stats.lookups.Add(1)
-	groups, found, err = h.v4.lookup(V3Key(h.v4.salt[:], messageID))
-	if err != nil {
-		return nil, false, h.v3ReadErr("lookup", err)
+	locs, err := h.v4LookupLocations(messageID)
+	if locs == nil {
+		return nil, false, err
 	}
-	if found {
-		h.stats.duplicates.Add(1)
-		if groups == nil {
-			groups = []int64{}
-		}
+	groups = make([]int64, 0, len(locs))
+	for _, l := range locs {
+		groups = append(groups, l.GroupID)
 	}
-	return groups, found, nil
+	return groups, true, nil
 }
 
-// v4LookupLocations: the index holds no article numbers, so they are 0 (unknown)
 func (h *History) v4LookupLocations(messageID string) ([]Location, error) {
-	groups, found, err := h.v4Lookup(messageID)
-	if !found {
-		return nil, err
+	h.stats.lookups.Add(1)
+	locs, found, err := h.v4.lookupLocs(V3Key(h.v4.salt[:], messageID))
+	switch {
+	case err != nil:
+		return nil, h.v3ReadErr("lookup", err)
+	case !found:
+		return nil, nil
+	case locs == nil:
+		locs = []Location{}
 	}
-	locs := make([]Location, 0, len(groups))
-	for _, g := range groups {
-		locs = append(locs, Location{GroupID: g})
-	}
+	h.stats.duplicates.Add(1)
 	return locs, nil
 }
 
@@ -112,6 +111,9 @@ func (h *History) flushV4(batch []historyOp) {
 			o.kind = opRemove
 		default:
 			o.k = V3Key(h.v4.salt[:], op.messageID)
+		}
+		if op.articleNum > 0 && op.articleNum < 1<<32 {
+			o.num = uint32(op.articleNum)
 		}
 		if op.op == opReject {
 			o.value = today

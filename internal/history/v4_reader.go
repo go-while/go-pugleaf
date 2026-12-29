@@ -42,7 +42,7 @@ func (r *V4Reader) Entries() int64 {
 	}
 	slots := int64(0)
 	for _, t := range r.x.tables {
-		slots += int64(t.buckets()) * int64(r.x.bsize/8-1)
+		slots += int64(t.buckets()) * int64(V4Slots(r.x.bsize))
 	}
 	return int64(load * float64(slots))
 }

@@ -20,10 +20,12 @@ import (
 	"fmt"
 	"hash/crc32"
 	"math/bits"
+	"os"
+	"strconv"
 )
 
 const (
-	V4FormatVersion     = 1
+	V4FormatVersion     = 2 // test variant: 1 plus a 32-bit article number per slot
 	V4VersionLine       = "pugleaf-history v4"
 	V4DefaultBucketSize = 16 << 10 // on ZFS the recordsize of the history dataset must match
 	V4MinBucketSize     = 4 << 10
@@ -31,7 +33,6 @@ const (
 	V4JournalFile       = "hist4.jnl"
 	V4MaxGroupID        = 1<<v4ValueBits - 1 // a slot holds no larger group id
 	V4MaxLog2Buckets    = 20                 // 4 file bits + 20 + 40 fingerprint bits = the 64 bits of the key
-	V4BuildLoad         = 0.6                // a build fills the buckets to at most this
 	V4WarnLoad          = 0.85               // every open warns above this
 
 	v4FPBits    = 40
@@ -57,6 +58,14 @@ var (
 	ErrV4Full   = errors.New("history v4: home bucket and next bucket full (run history-rebuild -v4-build to double the buckets)")
 	errV4Header = errors.New("history v4: invalid table header")
 )
+
+// V4BuildLoad: a build fills the buckets to at most this. V4_TEST_LOAD changes it for the measurements.
+var V4BuildLoad = func() float64 {
+	if l, err := strconv.ParseFloat(os.Getenv("V4_TEST_LOAD"), 64); err == nil {
+		return l
+	}
+	return 0.6
+}()
 
 var v4CRC = crc32.MakeTable(crc32.Castagnoli)
 
@@ -101,8 +110,19 @@ func (p v4Bucket) setWord(i int, v uint64) { binary.LittleEndian.PutUint64(p[i*8
 func (p v4Bucket) flags() uint32           { return binary.LittleEndian.Uint32(p[4:]) }
 func (p v4Bucket) setFlags(f uint32)       { binary.LittleEndian.PutUint32(p[4:], f) }
 
-// words is the number of words; the slots are words 1..words()-1
-func (p v4Bucket) words() int { return len(p) / 8 }
+// words is the number of slots plus 1; the slots are words 1..words()-1. Behind them come the article numbers, 4 bytes
+// each in the same order.
+func (p v4Bucket) words() int { return V4Slots(len(p)) + 1 }
+
+// V4Slots is the number of slots of a bucket: 8 bytes of checksum and flags, then 12 bytes per slot
+func V4Slots(bucketSize int) int { return (bucketSize - 8) / 12 }
+
+// num and setNum are the article number of slot i; 0 = unknown
+func (p v4Bucket) num(i int) uint32       { return binary.LittleEndian.Uint32(p[p.words()*8+(i-1)*4:]) }
+func (p v4Bucket) setNum(i int, n uint32) { binary.LittleEndian.PutUint32(p[p.words()*8+(i-1)*4:], n) }
+
+// numWord is the 8-byte word that holds num(i), for the journal
+func (p v4Bucket) numWord(i int) int { return p.words() + (i-1)/2 }
 
 // used is the number of used slots (they are words 1..used)
 func (p v4Bucket) used() int {
@@ -127,7 +147,7 @@ func (p v4Bucket) valid() bool {
 }
 
 func (p v4Bucket) zero() bool {
-	for i := 0; i < p.words(); i++ {
+	for i := 0; i < len(p)/8; i++ {
 		if p.word(i) != 0 {
 			return false
 		}
@@ -182,7 +202,7 @@ func v4DecodeHeader(p []byte) (h v4Header, err error) {
 // V4Log2Buckets is the smallest b so that 2^b buckets hold slots at V4BuildLoad. At least 1: a full bucket needs
 // another one to spill into.
 func V4Log2Buckets(slots int64, bucketSize int) (uint, error) {
-	need := uint64(float64(slots)/V4BuildLoad/float64(bucketSize/8-1)) + 1
+	need := uint64(float64(slots)/V4BuildLoad/float64(V4Slots(bucketSize))) + 1
 	b := max(uint(bits.Len64(need-1)), 1)
 	if b > V4MaxLog2Buckets {
 		return 0, fmt.Errorf("history v4: %d entries per file need more than 2^%d buckets of %d bytes", slots, V4MaxLog2Buckets, bucketSize)
