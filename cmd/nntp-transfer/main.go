@@ -1612,12 +1612,12 @@ func transferNewsgroup(db *database.Database, ng *models.Newsgroup, batchCheck i
 		}
 
 		if dryRun && debugCapture {
-			log.Printf("Newsgroup: '%s' | DRY RUN with debug capture: Capturing %d articles (processed %d) BROKEN TODO NEED FIX!", ng.Name, len(messageIDs), processed)
+			log.Printf("Newsgroup: '%s' | DRY RUN with debug capture: Capturing %d articles (processed %d)", ng.Name, len(messageIDs), processed)
 			debugMutex.Lock()
-			// TODO: broken debug catpure code fetch articles here
 			debugArticles[ng.Name] = append(debugArticles[ng.Name], messageIDs...)
 			debugMutex.Unlock()
-			return nil
+			processed += int64(len(messageIDs))
+			continue
 		}
 
 		//log.Printf("Newsgroup: '%s' | Loaded %d mids | took: %v", ng.Name, len(messageIDs), time.Since(start))
@@ -1690,8 +1690,8 @@ func transferNewsgroup(db *database.Database, ng *models.Newsgroup, batchCheck i
 
 	//log.Printf("Newsgroup: '%s' | Final requeue processing completed, closing ttResponses channel...", ng.Name)
 
-	// A progress row is authoritative only after a complete source scan.
-	checkpointReady = sourceErr == nil
+	// A progress row is authoritative only after a complete source scan. A dry run sent nothing.
+	checkpointReady = sourceErr == nil && !dryRun
 	closeCollector()
 
 	//log.Printf("Newsgroup: '%s' | ttResponses channel closed, waiting for collector to finish...", ng.Name)
