@@ -209,7 +209,6 @@
                                             <label class="form-label" for="p{{.ID}}-proxytype">Proxy Type</label>
                                             <select class="form-select form-select-sm" id="p{{.ID}}-proxytype" name="proxy_type">
                                                 <option value="socks5" {{if or (eq .ProxyType "socks5") (eq .ProxyType "tor") (eq .ProxyType "direct")}}selected{{end}}>SOCKS5 (including Tor)</option>
-                                                <option value="socks4" {{if eq .ProxyType "socks4"}}selected{{end}}>SOCKS4</option>
                                             </select>
                                         </div>
                                         <div>
@@ -390,7 +389,6 @@
                       <label for="provider_proxy_type" class="form-label">Proxy Type</label>
                       <select class="form-select form-select-sm" id="provider_proxy_type" name="proxy_type">
                           <option value="socks5">SOCKS5 (including Tor)</option>
-                          <option value="socks4">SOCKS4</option>
                       </select>
                   </div>
                   <div>

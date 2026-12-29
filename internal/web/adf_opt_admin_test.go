@@ -271,6 +271,16 @@ func TestAdfOptProviderUpdate(t *testing.T) {
 	if got.Compress {
 		t.Errorf("after an update without the compress field: compress=%v, want false", got.Compress)
 	}
+
+	// SOCKS4 is not supported: refused, nothing changed.
+	_, success, failure = adfOptPost(t, cookie, "/admin/providers/update",
+		url.Values{"id": {id}, "host": {"new.test.invalid"}, "proxy_enabled": {"on"}, "proxy_type": {"socks4"}, "proxy_host": {"127.0.0.1"}, "proxy_port": {"1080"}})
+	if success != "" || !strings.Contains(failure, "Must be socks5") {
+		t.Errorf("update with a socks4 proxy: success=%q error=%q, want 'Must be socks5'", success, failure)
+	}
+	if got, err := db.GetProviderByID(p.ID); err != nil || got == nil || got.ProxyEnabled {
+		t.Errorf("after the refused socks4 update: %+v, %v; want no proxy", got, err)
+	}
 }
 
 // TestAdfOptNewsgroupCreateValidation (A-web-16): invalid names are refused, an existing

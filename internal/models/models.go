@@ -42,7 +42,7 @@ type Provider struct {
 	Routing string `json:"routing" db:"routing"`
 	// Proxy configuration fields
 	ProxyEnabled  bool      `json:"proxy_enabled" db:"proxy_enabled"`   // Whether to use proxy for this provider
-	ProxyType     string    `json:"proxy_type" db:"proxy_type"`         // Proxy type: socks4, socks5
+	ProxyType     string    `json:"proxy_type" db:"proxy_type"`         // Proxy type: socks5
 	ProxyHost     string    `json:"proxy_host" db:"proxy_host"`         // Proxy server hostname/IP
 	ProxyPort     int       `json:"proxy_port" db:"proxy_port"`         // Proxy server port
 	ProxyUsername string    `json:"proxy_username" db:"proxy_username"` // Proxy authentication username

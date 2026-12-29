@@ -50,7 +50,6 @@ func showUsageExamples() {
 	fmt.Println()
 	fmt.Println("Proxy Configuration:")
 	fmt.Println("  ./nntp-transfer -host news.server.local -socks5 127.0.0.1:9050 -group alt.test")
-	fmt.Println("  ./nntp-transfer -host news.server.local -socks4 proxy.example.com:1080 -group alt.test")
 	fmt.Println("  ./nntp-transfer -host news.server.local -socks5 proxy.example.com:1080 -proxy-username user -proxy-password pass -group alt.test")
 	fmt.Println()
 	fmt.Println("Performance Tuning:")
@@ -181,7 +180,6 @@ func main() {
 		timeout  = flag.Int("timeout", 30, "Connection timeout in seconds")
 
 		// Proxy configuration
-		proxySocks4   = flag.String("socks4", "", "SOCKS4 proxy address (host:port)")
 		proxySocks5   = flag.String("socks5", "", "SOCKS5 proxy address (host:port)")
 		proxyUsername = flag.String("proxy-username", "", "Proxy authentication username")
 		proxyPassword = flag.String("proxy-password", "", "Proxy authentication password")
@@ -310,17 +308,6 @@ func main() {
 
 	// Parse and validate proxy configuration
 	var proxyConfig *ProxyConfig
-	if *proxySocks4 != "" && *proxySocks5 != "" {
-		log.Fatalf("Cannot specify both SOCKS4 and SOCKS5 proxy")
-	}
-	if *proxySocks4 != "" {
-		config, err := parseProxyConfig(*proxySocks4, "socks4", *proxyUsername, *proxyPassword)
-		if err != nil {
-			log.Fatalf("Invalid SOCKS4 proxy configuration: %v", err)
-		}
-		proxyConfig = config
-		log.Printf("Using SOCKS4 proxy: %s:%d", proxyConfig.Host, proxyConfig.Port)
-	}
 	if *proxySocks5 != "" {
 		config, err := parseProxyConfig(*proxySocks5, "socks5", *proxyUsername, *proxyPassword)
 		if err != nil {
@@ -718,7 +705,7 @@ func endOfDay(parsed time.Time, dateStr string) time.Time {
 // ProxyConfig holds proxy configuration parsed from command line flags
 type ProxyConfig struct {
 	Enabled  bool
-	Type     string // "socks4" or "socks5"
+	Type     string // "socks5"
 	Host     string
 	Port     int
 	Username string

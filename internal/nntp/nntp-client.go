@@ -224,7 +224,7 @@ type BackendConfig struct {
 	MaxListResponseBytes int64
 	// Proxy configuration fields
 	ProxyEnabled  bool   // whether to use proxy for connections
-	ProxyType     string // proxy type: socks4, socks5
+	ProxyType     string // proxy type: socks5
 	ProxyHost     string // proxy server hostname/IP
 	ProxyPort     int    // proxy server port
 	ProxyUsername string // proxy authentication username

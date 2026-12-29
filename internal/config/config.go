@@ -205,7 +205,7 @@ type Provider struct {
 	Compress   bool   `json:"compress"`         // Send COMPRESS DEFLATE (RFC 8054) after login; a refusal is logged once and the connection stays plain
 	// Proxy configuration fields
 	ProxyEnabled  bool   `json:"proxy_enabled"`  // Whether to use proxy for this provider
-	ProxyType     string `json:"proxy_type"`     // Proxy type: socks4, socks5
+	ProxyType     string `json:"proxy_type"`     // Proxy type: socks5
 	ProxyHost     string `json:"proxy_host"`     // Proxy server hostname/IP
 	ProxyPort     int    `json:"proxy_port"`     // Proxy server port
 	ProxyUsername string `json:"proxy_username"` // Proxy authentication username
