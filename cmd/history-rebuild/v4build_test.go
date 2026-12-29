@@ -150,6 +150,40 @@ func v4Groups(t *testing.T, hd string, want map[string][]int64) {
 	v3mClose(t, h)
 }
 
+// TestV4TrimMovedLocation: a location that was read twice, because it moved between two buckets, is one location
+func TestV4TrimMovedLocation(t *testing.T) {
+	st := &v3TrimStats{}
+	tr := &v3Trim{o: &v3TrimOptions{}, st: st, isV4: true}
+	p := newV3PeekIter(&v3MemIter{recs: []v3TrimRec{{gid: 1, k: 5}, {gid: 1, k: 5}, {gid: 1, k: 6}, {gid: 2, k: 6}}})
+	if err := tr.merge("g", &v3GroupIter{p: p, gid: 1}, &v3MemIter{recs: []v3TrimRec{{gid: 1, k: 5, num: 1}, {gid: 1, k: 6, num: 2}}}); err != nil {
+		t.Fatal(err)
+	}
+	if st.Found != 2 || st.Stale != 0 || !p.ok || p.cur.gid != 2 {
+		t.Fatalf("%+v", *st)
+	}
+}
+
+// TestV4TrimEstimate: a bucket that can not be read must not make the index look empty
+func TestV4TrimEstimate(t *testing.T) {
+	hd := t.TempDir()
+	v3mClose(t, v3mHistory(t, hd))
+	v4Convert(t, "", hd)
+	if _, spill, _ := v3TrimSpillEstimate(hd); spill != 0 {
+		t.Fatalf("empty index: %d", spill)
+	}
+	f, err := os.OpenFile(filepath.Join(hd, history.V4FileName(15)), os.O_RDWR, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	if _, err := f.WriteAt([]byte{1}, history.V4MinBucketSize+100); err != nil {
+		t.Fatal(err)
+	}
+	if _, spill, _ := v3TrimSpillEstimate(hd); spill < 1<<20 {
+		t.Fatalf("unreadable bucket: %d", spill)
+	}
+}
+
 func TestV4TopUp(t *testing.T) {
 	db := xrefTestDB(t)
 	a := xrefTestGroup(t, db, "v4m.a", map[int64]string{1: "<a1@t>", 2: "<a2@t>", 3: "<x@t>", 4: "<r@t>", 5: ""})

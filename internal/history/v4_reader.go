@@ -34,20 +34,24 @@ func (r *V4Reader) KeyMask(file int) int64 {
 	return -1 << (60 - t.b - t.fpBits)
 }
 
-// Entries estimates the number of entries.
-func (r *V4Reader) Entries() (int64, error) {
+// Entries estimates the number of entries. When the sample can not be read it is what fits into the index.
+func (r *V4Reader) Entries() int64 {
 	load, err := r.x.load()
+	if err != nil {
+		load = 1
+	}
 	slots := int64(0)
 	for _, t := range r.x.tables {
 		slots += int64(t.buckets()) * int64(r.x.bsize/8-1)
 	}
-	return int64(load * float64(slots)), err
+	return int64(load * float64(slots))
 }
 
 // Lookup returns the groups of key k; found is also true for a remembered reject.
 func (r *V4Reader) Lookup(k int64) (groups []int64, found bool, err error) { return r.x.lookup(k) }
 
-// Locations calls fn for every location of file, in no order, and returns the number of rejects.
+// Locations calls fn for every location of file, in no order, and returns the number of rejects. A location that another
+// process moves between two buckets meanwhile can come twice.
 func (r *V4Reader) Locations(file int, fn func(k, groupID int64) error) (rejects int64, err error) {
 	t := r.x.tables[file]
 	p := make(v4Bucket, r.x.bsize)

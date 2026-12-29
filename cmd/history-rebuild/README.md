@@ -75,14 +75,16 @@ chars 2-3 select the table. `-useshorthashlen` is still accepted but has no effe
 <data>/history/VERSION.v3, hist3_X.sqlite3              the v3 index it was built from (until you delete it)
 ```
 
-An own file format: about 9 bytes per message-id instead of 21 (v3) or 38 (v2). The keys and the salt
-are those of v3. What is different:
+An own file format: about 9 bytes per message-id instead of 21 (v3) or 38 (v2), measured with 100 million ids on
+ZFS with compression. The buckets are half empty after a build, so without compression the files take 16 to 30
+bytes per id. The keys and the salt are those of v3. What is different:
 
 - **No article numbers.** The index knows the groups of a message-id, not its number in them.
-- **A new message-id is taken for a known one** about once in a billion (v3: once in 15 billion).
+- **A new message-id is taken for a known one** about once in a billion (v3: once in 15 billion). Every doubling
+  (below) that fills up again doubles this; `-analyze-only` prints it.
 - **The size is fixed** when the index is built. Every start logs how full it is and warns above 85%; then
-  run `-v4-build` again. When a bucket and the next one are full, new entries are refused: they are
-  counted as errors and logged.
+  run `-v4-build` again. When a bucket and the next one are full, new locations are refused, counted as
+  errors and logged. A new reject is already left out when its own bucket is full.
 - **On ZFS set `recordsize=16K`** on the history dataset before the build. With larger records every
   lookup unpacks a whole record. The build warns when it does not match.
 - Not on Windows, and not on a network filesystem: v4 needs file locks (flock) that all processes see.
@@ -101,10 +103,11 @@ use and you run it again.
 
 **Growing:** `-v4-build` on a v4 index that is at least half full doubles the buckets of every file (`-force`:
 also when it is emptier). Rejects and "seen" entries stay. When it stops half-way, the index works and the next
-run does the other files.
+run does the other files. An index can be doubled 8 times.
 
-**Back to v3:** stop everything, `mv VERSION.v3 VERSION`, then run `history-rebuild -restart` to add what came
-in meanwhile (rejects of that time are lost). To stay with v4, delete `hist3_*` and `VERSION.v3`.
+**Back to v3:** stop everything, `mv VERSION.v3 VERSION` in `<data>/history`, then run
+`history-rebuild -data /path/to/data -restart` to add what came in meanwhile. Rejects of that time, and ids that came
+and expired in it, are lost. To stay with v4, delete `hist3_*` and `VERSION.v3`.
 
 **Damage:** every bucket has a checksum. Lookups in a damaged bucket fail with an error, the others work, and
 `-analyze-only` exits 1. Build a new index: go back to v3 as above, then `-v4-build`; without the v3 files

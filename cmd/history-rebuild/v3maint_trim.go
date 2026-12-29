@@ -356,7 +356,7 @@ func (t *v3Trim) checkSpace() error {
 var v3TrimSpillEstimate = func(hd string) (bytes, spill int64, need uint64) {
 	if ver, err := readIndexVersion(hd); err == nil && ver != nil && ver.IsV4() {
 		if r, err := history.OpenV4Reader(hd); err == nil { // an error comes again when the index is read
-			n, _ := r.Entries()
+			n := r.Entries()
 			_ = r.Close()
 			bytes, spill = n*v3TrimBytesPerLoc, n*v3TrimRecSize
 		}
@@ -677,6 +677,9 @@ func (g *v3GroupIter) next() (v3TrimRec, bool, error) {
 	}
 	r := g.p.cur
 	g.p.advance()
+	for g.p.ok && g.p.cur.gid == r.gid && g.p.cur.k == r.k { // V4Reader.Locations can give one twice
+		g.p.advance()
+	}
 	return r, true, g.p.err
 }
 

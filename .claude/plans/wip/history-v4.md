@@ -79,5 +79,10 @@ Every slice: full test list on a test host, then one frozen commit to history-v4
 - Slice 4 (2026-12-29): top-up, -trim and -validate-only on v4 through the v3 code, with V4Reader and a mask for the key bits v4
   does not hold; README. expire-news needed no change. End-to-end run with the real programs: validate, trim, import again,
   two importers and a top-up at the same time.
+  Review round 1 (slice4-round1.md there): slice 2 closed; D1 (a location that moves during a live check was counted twice) and
+  D2 (an unreadable sample made the space estimate zero) fixed, README corrected: 9 bytes per id need compression.
+- 100 million ids with this code (CT 100, busy host): 9.4 bytes per id on ZFS (128K records), 8 s to write the tables, nothing
+  lost after a kill. Inserts in turns with the prototype, 5 s each: 10,300 per second, prototype 12,000, with the buckets
+  written in ascending order (now in) 14,200; the rates of one version differ by a factor of two from run to run.
 - 16 bugs put back on purpose, one for every repair path, are all caught by the tests.
 - Open: slice 3 (waits for answer 1), slice 5 (waits for the disks of arc1-ca, after the fetches, about 2 January).

@@ -31,6 +31,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -708,7 +709,8 @@ func (x *v4Index) commit(writes []*v4Write) error {
 }
 
 func (w *v4Write) writeTable() error {
-	for _, p := range w.pages {
+	for _, b := range slices.Sorted(maps.Keys(w.pages)) { // in file order: cheaper for the disk
+		p := w.pages[b]
 		if _, err := w.t.f.WriteAt(p.img, w.x.offset(p.bucket)); err != nil {
 			return err
 		}
