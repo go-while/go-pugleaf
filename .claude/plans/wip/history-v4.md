@@ -31,7 +31,7 @@ inserts 5.4x v3, ~10 MB of process memory.
    replaced by a rename and is valid alone, so a stopped run is just run again. Each doubling costs one fingerprint bit
    (FPBits in the header, lookups mask it). Rejects and remembered ids survive.
 6. **Fixed file headers.** The used-slot count leaves the header, so a flush journals and writes only buckets, and there is
-   no header to tear. The load is estimated from a sample of buckets at open; -v4-verify counts exactly.
+   no header to tear. The load is estimated from a sample of buckets at open; -analyze-only counts exactly.
 7. **Recovery** (after the review of the prototype's protocol, findings F1-F6 in
    /claude/projects/go-pugleaf/reviews/history-v4-2026-12-29/protocol.md):
    - F1: the journal position moves only past a batch that is in the tables. After any error the next catch-up repairs it.
@@ -47,7 +47,7 @@ inserts 5.4x v3, ~10 MB of process memory.
 | # | Slice | Content | Code | Tests |
 |---|---|---|---|---|
 | 1 | backend | format, open/recover, lookups, writer, checkpoint, reject prune, verify, table builder, dispatch in history.go | 1,600 | 700 |
-| 2 | build | -v4-build from v3, growing, -v4-verify, recordsize warning | 350 | 300 |
+| 2 | build | -v4-build from v3, growing, -analyze-only, recordsize warning | 350 | 300 |
 | 3 | numbers | article numbers from the group databases for -xref full, with a limit per article (after the user's answer) | 150 | 150 |
 | 4 | maintenance | top-up, -trim, -validate, -analyze on v4; expire-news -trim-history; README | 300 | 300 |
 | 5 | measure | recordsize 16K, buckets of 16 KiB against 4 KiB, on HDDs; the benchmark tool does not land | - | - |
@@ -66,5 +66,10 @@ Every slice: full test list on a test host, then one frozen commit to history-v4
 1. No article numbers in v4? Recommended: yes. 2. recordsize=16K required? Yes. 3. First version without Windows? Yes.
 
 ## Progress
-- Slice 1 (2026-12-29): done, in review. 1,473 lines of v4 code, 111 changed in shared files, 694 of tests. Full tests of
-  internal/history, cmd/history-rebuild and cmd/expire-news green with -race on CT 100; 8 bugs put back on purpose are all caught.
+- Slice 1 (2026-12-29): 7fb4dc07. Review round 1 (/claude/projects/go-pugleaf/reviews/history-v4-2026-12-29/slice1-round1.md): 5 findings,
+  all right, all fixed: B1 a failed checkpoint is seen by processes that are already open; B2 sequence and end of the
+  journal move together; B3 a lookup that needs two buckets takes the write lock; B4 the builder merges keys that are one key
+  in v4; B5 batch lookups count an id once. The reviewer's 10 tests pass on the fix.
+- Slice 2 (2026-12-29): -v4-build (from v3, or doubling), -analyze-only on v4 as the check. An end-to-end run with the
+  real programs passed: import into v3, build, import into v4, damage found, back to v3 and top-up.
+- 13 bugs put back on purpose, one for every repair path, are all caught by the tests.

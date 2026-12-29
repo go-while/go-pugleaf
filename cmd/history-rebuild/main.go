@@ -101,6 +101,7 @@ func main() {
 		v3Mem            = flag.String("mem", "1G", "-v3-migrate, -v3-rebuild, and -trim/-validate-only on a v3 index: memory budget for sorting (e.g. 512M, 1G)")
 		trimForce        = flag.Bool("force", false, "-trim on a v3 index: remove the locations of group ids missing from the main DB even when there are any (without it such a run refuses, as a wrong or older main DB looks the same); -v3-rebuild -new-salt: build even when group DBs of groups with articles are missing (their locations are lost; without it the run refuses, as an unmounted group DB dataset looks the same)")
 		v3FromGroupDBs   = flag.Bool("v3-migrate-from-groupdbs", false, "-v3-migrate without v2 files: build the index from the group DBs alone (rejects and expired-not-trimmed ids are lost); refused otherwise, as an empty history directory may be an unmounted dataset")
+		v4Build          = flag.Bool("v4-build", false, "Build the v4 history index from the v3 index, or double the buckets of a v4 index that is getting full (offline: stop every go-pugleaf process first)")
 	)
 	flag.Parse()
 	flag.Visit(func(f *flag.Flag) {
@@ -111,13 +112,13 @@ func main() {
 	})
 
 	modes := 0
-	for _, m := range []bool{*validateOnly, *analyzeOnly, *trim, *convertPageSize, *v3Migrate, *v3Rebuild} {
+	for _, m := range []bool{*validateOnly, *analyzeOnly, *trim, *convertPageSize, *v3Migrate, *v3Rebuild, *v4Build} {
 		if m {
 			modes++
 		}
 	}
 	if modes > 1 {
-		log.Fatalf("Only one of -validate-only, -analyze-only, -trim, -convert-pagesize, -v3-migrate, -v3-rebuild can be used")
+		log.Fatalf("Only one of -validate-only, -analyze-only, -trim, -convert-pagesize, -v3-migrate, -v3-rebuild, -v4-build can be used")
 	}
 	if *v3NewSalt && !*v3Rebuild {
 		log.Fatalf("-new-salt is only used with -v3-rebuild")
@@ -160,9 +161,31 @@ func main() {
 
 	// mode detection: VERSION present = v3 (every mode works on the hist3 files), else v2. A
 	// VERSION that cannot be read is fatal: it must never be taken for a v2 directory.
-	ver, err := v3ReadVersion(historyDir)
+	ver, err := readIndexVersion(historyDir)
 	if err != nil {
 		log.Fatalf("History directory %s: %v", historyDir, err)
+	}
+	if *v4Build {
+		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+		err := runV4Build(ctx, *dataDir, historyDir, history.V4DefaultBucketSize)
+		stop()
+		if err != nil {
+			log.Fatalf("-v4-build: %v", err)
+		}
+		return
+	}
+	if ver != nil && ver.IsV4() {
+		if !*analyzeOnly {
+			log.Fatalf("History directory %s holds a v4 index: only -analyze-only and -v4-build work on it", historyDir)
+		}
+		ok, err := analyzeV4(historyDir)
+		if err != nil {
+			log.Fatalf("Failed to analyze history: %v", err)
+		}
+		if !ok {
+			os.Exit(1)
+		}
+		return
 	}
 	isV3 := ver != nil
 	if *v3Rebuild && !isV3 && !history.DirExists(historyDir) {
