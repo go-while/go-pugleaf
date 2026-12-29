@@ -2,8 +2,8 @@ package processor
 
 // No connection to the provider is not an article failure (arc1-ca, provider gmane: 47,637
 // fetch_retries rows "failed to get connection: failed to create connection: ...", the
-// progress moved past every range). And retries are fetched as one set behind one commit
-// barrier instead of one batch-writer batch per article.
+// progress moved past every range). And every due retry is fetched in one pass, fetchRetryBatch
+// of them behind one commit barrier instead of one batch-writer batch per article.
 //
 // No wall-clock assertion: testWait (PUGLEAF_TEST_DEADLINE) is only a hang guard.
 
@@ -80,12 +80,13 @@ func TestDLArtNoConnectionStopsRun(t *testing.T) {
 	}
 }
 
-// The due retries of a group are fetched as one set: one commit barrier, one batch-writer
-// batch with all of them, then every row finished by its outcome (stored: deleted; 430:
-// deleted).
+// All due retries of a group are tried in one pass, fetchRetryBatch at a time: one commit barrier
+// and one batch-writer batch for each set, then every row finished by its outcome (stored:
+// deleted; 430: deleted).
 func TestDLArtRetriesBatched(t *testing.T) {
-	const high = 10
-	const retried = 5
+	const high = 50
+	const retried = 40
+	const batches = (retried + 1 + fetchRetryBatch - 1) / fetchRetryBatch
 	group := dlFakeNewGroup()
 	f := &dlFake{high: high}
 	e := dlFakeSetup(t, group, f, nil)
@@ -112,8 +113,8 @@ func TestDLArtRetriesBatched(t *testing.T) {
 	if err := e.proc.RetryFetchArticles(group, e.pdb, e.stop); err != nil {
 		t.Fatalf("RetryFetchArticles: %v", err)
 	}
-	if n := barriers.Load(); n != 1 {
-		t.Errorf("%d commit barriers for %d retries, want 1", n, retried)
+	if n := barriers.Load(); n != batches {
+		t.Errorf("%d commit barriers for %d retries, want %d", n, retried, batches)
 	}
 	e.wantStoredRange(1, retried)
 	due, err := e.pdb.DueFetchRetries(dlFakeProvider, group, time.Now().Add(48*time.Hour), 100)
@@ -125,10 +126,7 @@ func TestDLArtRetriesBatched(t *testing.T) {
 	}
 	// the batch writer logs one line per batch it writes for the group
 	out := logs.String()
-	if n := strings.Count(out, fmt.Sprintf("ng: '%s' with ", group)); n != 1 {
-		t.Errorf("%d batches written for the group, want 1\n%s", n, out)
-	}
-	if n := strings.Count(out, fmt.Sprintf("ng: '%s' with %d articles", group, retried)); n != 1 {
-		t.Errorf("no single batch of %d articles for the group\n%s", retried, out)
+	if n := strings.Count(out, fmt.Sprintf("ng: '%s' with ", group)); n != batches {
+		t.Errorf("%d batches written for the group, want %d\n%s", n, batches, out)
 	}
 }

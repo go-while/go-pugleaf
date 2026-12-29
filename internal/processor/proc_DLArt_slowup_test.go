@@ -1,8 +1,7 @@
 package processor
 
 // Slow and broken upstreams (review council round 0 on fetcher-hung-article): pool back-pressure
-// is not an outage, a single failed connect does not stop a run, many hung articles in a row
-// do, a reply that drips below the read timeout ends at the total ARTICLE deadline, a run that
+// is not an outage, a failed connect loses no article, many hung articles in a row stop the run, a reply that drips below the read timeout ends at the total ARTICLE deadline, a run that
 // returns closes the connections still in flight for it, and the retry pass is interruptible
 // and counts no attempt for local failures.
 //
@@ -12,6 +11,7 @@ package processor
 
 import (
 	"errors"
+	"fmt"
 	"testing"
 	"time"
 
@@ -43,8 +43,7 @@ func waitCount(t *testing.T, what string, get func() int64, want int64) {
 
 // A: all slots busy is local back-pressure. One slot is held by another pool user for the
 // whole run and the other one hangs on an article for longer than PoolWaitTimeout, so the
-// second worker's pool waits time out. Those items are retries without an attempt and the
-// run completes.
+// second worker's pool waits time out. It goes on waiting: only the hung article is a retry.
 func TestDLArtPoolBusyIsNotAnOutage(t *testing.T) {
 	const high = 20
 	group := dlFakeNewGroup()
@@ -68,48 +67,45 @@ func TestDLArtPoolBusyIsNotAnOutage(t *testing.T) {
 	e.wantProgress(high)
 	rows := e.dueRows()
 	got := e.stored()
-	if len(got)+len(rows) != high {
-		t.Errorf("%d stored + %d retries, want %d together", len(got), len(rows), high)
-	}
-	sawHung := false
-	for _, r := range rows {
-		if r.Attempts != 0 {
-			t.Errorf("retry %s has %d attempts, want 0", r.MessageID, r.Attempts)
-		}
-		if got[r.MessageID] != 0 {
-			t.Errorf("retry %s is stored too", r.MessageID)
-		}
-		sawHung = sawHung || r.MessageID == hungID
-	}
-	if !sawHung {
-		t.Errorf("hung article %s not in fetch_retries (%v)", hungID, rows)
+	if len(got) != high-1 || len(rows) != 1 || rows[0].MessageID != hungID || rows[0].Attempts != 0 {
+		t.Errorf("%d stored, retries %v; want %d and only the hung %s without an attempt", len(got), rows, high-1, hungID)
 	}
 }
 
-// B: one refused connect among working ones is a retry without an attempt; the run
-// completes and its progress moves. (K refused in a row stop the run:
-// TestDLArtNoConnectionStopsRun.)
-func TestDLArtSingleRefusedConnectContinues(t *testing.T) {
+// B: a refused connect loses no article and puts none on the retry list. With ReconnectFor the
+// pool connects again and the run completes; without it the run stops there, the progress
+// stays and the next run goes on.
+func TestDLArtRefusedConnectLosesNothing(t *testing.T) {
 	const high = 20
-	group := dlFakeNewGroup()
-	f := &dlFake{high: high, refuseIDs: map[int]bool{3: true}} // conn 1: XHDR, then one dial per ARTICLE
-	e := dlFakeSetup(t, group, f, func(cfg *nntp.BackendConfig) {
-		cfg.IdleExpire = time.Nanosecond // no pooled connection is reused: every ARTICLE dials
-		cfg.ConnectTimeout = 5 * time.Second
-	})
-	if err := e.run(1, high); err != nil {
-		t.Fatalf("DownloadArticles stopped on a single failed connect: %v", err)
-	}
-	if f.refused.Load() != 1 {
-		t.Fatalf("%d connections refused, want 1: the test did not reach the fault", f.refused.Load())
-	}
-	e.wantProgress(high)
-	rows := e.dueRows()
-	if len(rows) != 1 || rows[0].Attempts != 0 {
-		t.Fatalf("fetch_retries = %v, want one row with 0 attempts", rows)
-	}
-	if got := e.stored(); len(got) != high-1 || got[rows[0].MessageID] != 0 {
-		t.Errorf("%d stored (retry %s stored %d times), want %d and not the retry", len(got), rows[0].MessageID, got[rows[0].MessageID], high-1)
+	for _, wait := range []time.Duration{time.Hour, 0} {
+		t.Run(fmt.Sprint("ReconnectFor ", wait), func(t *testing.T) {
+			group := dlFakeNewGroup()
+			f := &dlFake{high: high, refuseIDs: map[int]bool{3: true}} // conn 1: XHDR, then one dial per ARTICLE
+			e := dlFakeSetup(t, group, f, func(cfg *nntp.BackendConfig) {
+				cfg.IdleExpire = time.Nanosecond // no pooled connection is reused: every ARTICLE dials
+				cfg.ConnectTimeout = 5 * time.Second
+				cfg.ReconnectFor = wait
+			})
+			err := e.run(1, high)
+			if f.refused.Load() != 1 {
+				t.Fatalf("%d connections refused, want 1: the test did not reach the fault", f.refused.Load())
+			}
+			if wait == 0 {
+				if !errors.Is(err, nntp.ErrNoConnection) {
+					t.Fatalf("DownloadArticles error %v, want one wrapping nntp.ErrNoConnection", err)
+				}
+				e.wantProgress(0)
+				err = e.run(1, high)
+			}
+			if err != nil {
+				t.Fatalf("DownloadArticles: %v", err)
+			}
+			e.wantProgress(high)
+			e.wantStoredRange(1, high)
+			if rows := e.dueRows(); len(rows) != 0 {
+				t.Errorf("fetch_retries = %v, want none", rows)
+			}
+		})
 	}
 }
 

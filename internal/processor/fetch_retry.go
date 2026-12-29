@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"slices"
 	"time"
 
 	"github.com/go-while/go-pugleaf/internal/common"
@@ -12,6 +13,7 @@ import (
 	"github.com/go-while/go-pugleaf/internal/nntp"
 )
 
+// fetchRetryBatch is how many retries are fetched and then stored together (retryFetchBatch).
 const fetchRetryBatch = 16
 
 // retryOutcome is what one due retry came to before its row is finished.
@@ -28,10 +30,32 @@ type retryOutcome struct {
 // it counts no attempt.
 var errRetryLocal = errors.New("local failure")
 
-// RetryFetchArticles services a small batch of due Message-IDs even when the
-// group's forward cursor is already caught up.
+// RetryFetchArticles tries every due Message-ID of the group once, even when the group's
+// forward cursor is already caught up, fetchRetryBatch at a time (retryFetchBatch). An error of
+// one batch ends the pass: the rest stays due.
+func (proc *Processor) RetryFetchArticles(group string, progress *database.ProgressDB, stop <-chan struct{}) error {
+	provider := proc.Pool.Backend.Provider.Name
+	due, err := progress.DueFetchRetries(provider, group, time.Now(), -1) // no LIMIT
+	if err != nil || len(due) == 0 {
+		return err
+	}
+	groupDB, err := proc.DB.GetGroupDB(group)
+	if err != nil {
+		return err
+	}
+	defer groupDB.Return()
+	log.Printf("[FETCHER] %s/%s: trying %d waiting article(s) again", provider, group, len(due))
+	for batch := range slices.Chunk(due, fetchRetryBatch) {
+		if err := proc.retryFetchBatch(groupDB, provider, group, batch, progress, stop); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// retryFetchBatch tries the retries due once.
 //
-// The due articles (at most fetchRetryBatch) are fetched first, then handed to the batch
+// The due articles are fetched first, then handed to the batch
 // writer together and settled by one commit barrier, so the batch writer writes them in one
 // batch instead of one batch per article. Only then is each row finished: a stored article
 // deletes its row (never before it is committed), a failed one counts an attempt and waits
@@ -50,18 +74,7 @@ var errRetryLocal = errors.New("local failure")
 // common.ErrIntakeTemporary, or the commit barrier) counts no attempt either: the row stays
 // due. stop (closed on shutdown) also closes the connection of a running ARTICLE or of one
 // being set up, so the pass returns at once.
-func (proc *Processor) RetryFetchArticles(group string, progress *database.ProgressDB, stop <-chan struct{}) error {
-	provider := proc.Pool.Backend.Provider.Name
-	due, err := progress.DueFetchRetries(provider, group, time.Now(), fetchRetryBatch)
-	if err != nil || len(due) == 0 {
-		return err
-	}
-	groupDB, err := proc.DB.GetGroupDB(group)
-	if err != nil {
-		return err
-	}
-	defer groupDB.Return()
-
+func (proc *Processor) retryFetchBatch(groupDB *database.GroupDB, provider, group string, due []database.FetchRetry, progress *database.ProgressDB, stop <-chan struct{}) error {
 	// 1. fetch every due article; intake comes after, for all of them at once
 	outcomes := make([]retryOutcome, 0, len(due))
 	var stopErr error  // the rest is not tried

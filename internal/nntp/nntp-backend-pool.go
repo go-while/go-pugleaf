@@ -13,6 +13,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/go-while/go-pugleaf/internal/common"
 	"github.com/go-while/go-pugleaf/internal/models"
 )
 
@@ -41,6 +42,10 @@ type Pool struct {
 	// done is closed by ClosePool: it wakes every GetContext waiting for a connection. nil in
 	// a Pool not made by NewPool.
 	done chan struct{}
+
+	// downSince is when connecting failed for the first time since a connection worked; zero:
+	// it works (waitReconnect). Guarded by mux.
+	downSince time.Time
 
 	// Statistics
 	totalCreated int64
@@ -625,8 +630,8 @@ func (pool *Pool) removeWaiterLocked(w *poolWaiter) bool {
 // one. Idle connections are taken directly only while no waiter is queued, so a newcomer never
 // takes a returned connection past a waiter; a newcomer may still create a connection in a
 // free slot while waiters are queued (they are woken for that slot too and the first to lock
-// takes it). When creating a connection fails, it falls back once to an idle connection of
-// another group before it returns the error.
+// takes it). When creating a connection fails, it falls back to an idle connection of another
+// group, else it waits and starts over (waitReconnect) before it returns the error.
 func (pool *Pool) getContext(ctx context.Context, wantMode int, group string) (*BackendConn, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -637,7 +642,6 @@ func (pool *Pool) getContext(ctx context.Context, wantMode int, group string) (*
 	// preferNew: the idle connection taken last had to be closed (mode, expiry): create a
 	// new one in its slot before taking another idle one, as the channel pool did
 	preferNew := false
-	fellBack := false // the fallback to another group's idle connection after a failed create
 	for {
 		pool.mux.Lock()
 		if pool.closed {
@@ -666,26 +670,28 @@ func (pool *Pool) getContext(ctx context.Context, wantMode int, group string) (*
 
 		if create {
 			c, err := pool.newConn(ctx, wantMode)
-			if err == nil || fellBack || ctx.Err() != nil {
+			if err == nil || ctx.Err() != nil {
 				return c, err
 			}
 			// a provider that refuses another connection: an idle one of another group
 			// serves the command (its GROUP switches it) instead of failing it
-			fellBack = true
 			pool.mux.Lock()
 			if !pool.closed && len(pool.waiters) == 0 {
 				pconn = pool.takeIdleLocked(group, true)
 			}
 			pool.mux.Unlock()
-			if pconn == nil {
+			if pconn != nil {
+				if ok, perr := pool.prepareIdle(ctx, pconn, wantMode); ok {
+					return pconn, nil
+				} else if perr != nil {
+					return nil, perr
+				}
+			}
+			if !pool.waitReconnect(ctx) {
 				return nil, err
 			}
-			if ok, perr := pool.prepareIdle(ctx, pconn, wantMode); ok {
-				return pconn, nil
-			} else if perr != nil {
-				return nil, perr
-			}
-			return nil, err
+			deadline = time.Now().Add(wait)
+			continue
 		}
 		if pconn != nil {
 			ok, err := pool.prepareIdle(ctx, pconn, wantMode)
@@ -715,6 +721,33 @@ func (pool *Pool) getContext(ctx context.Context, wantMode int, group string) (*
 		}
 		// else a slot was freed: look again
 	}
+}
+
+// reconnectPause is the first pause of waitReconnect. A var for the tests.
+var reconnectPause = time.Second
+
+// waitReconnect waits before another try to connect; false: give up. The time counts for the
+// whole pool from the first failure since a connection worked (downSince), so an outage costs
+// Backend.ReconnectFor once, not once per article or group. The pauses double up to 30 s. A
+// provider that never answered is not waited for.
+func (pool *Pool) waitReconnect(ctx context.Context) bool {
+	pool.mux.Lock()
+	if pool.downSince.IsZero() {
+		pool.downSince = time.Now()
+	}
+	down, answered := time.Since(pool.downSince), pool.totalCreated > 0
+	pool.mux.Unlock()
+	if !answered || down >= pool.Backend.ReconnectFor {
+		return false
+	}
+	select {
+	case <-time.After(min(max(down, reconnectPause), 30*time.Second)):
+		return true
+	case <-ctx.Done():
+	case <-pool.done:
+	case <-common.ShutdownChan:
+	}
+	return false
 }
 
 // waitQueued waits as the queued waiter w until Put hands it a connection (returned), a slot
@@ -871,6 +904,9 @@ func (pool *Pool) newConn(ctx context.Context, wantMode int) (*BackendConn, erro
 		return nil, err
 	}
 	pconn.UpdateLastUsed() // Mark as used since we're handing it out
+	pool.mux.Lock()
+	pool.downSince = time.Time{}
+	pool.mux.Unlock()
 	return pconn, nil
 }
 
@@ -951,6 +987,7 @@ func (pool *Pool) Put(conn *BackendConn) error {
 		pool.closeConn(conn, true)
 		return nil
 	}
+	pool.downSince = time.Time{} // it works
 	if w := pool.takeWaiterLocked(group); w != nil {
 		w.ch <- conn // buffered, never blocks: handed straight to the waiter, as the channel did
 		pool.mux.Unlock()
