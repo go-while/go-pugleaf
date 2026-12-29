@@ -76,13 +76,15 @@ func FetchBatchItem(pool *nntp.Pool, item *BatchItem) (*models.Article, error) {
 const articleTries = 3
 
 // askListed is Pool.GetListedArticle, asked again on another connection when this one broke. The
-// idle ones are closed first: after a restart of the server they are dead as well.
+// idle ones are closed before the last try: after a restart of the server they are dead as well.
 func askListed(pool *nntp.Pool, id *string, group string, num int64, stop <-chan struct{}) (article *models.Article, err error) {
-	for range articleTries {
+	for try := range articleTries {
+		if try == articleTries-1 {
+			pool.CloseIdleConns()
+		}
 		if article, err = pool.GetListedArticle(id, group, num, true, stop); !connectionBroke(err) {
 			break
 		}
-		pool.CloseIdleConns()
 	}
 	return article, err
 }
@@ -500,7 +502,8 @@ const downloadStuckLogEvery = 30 * time.Second
 // greeting and the login), the whole ARTICLE exchange (BackendConfig.ArticleDeadline, which
 // also bounds a reply that drips below the read timeout) by id and by number, all that
 // articleTries times, a lost connection (ReconnectFor) and downloadStallMargin, at least
-// downloadStallFloor; the sum saturates. So an article that hangs or drips ends as a
+// downloadStallFloor; the sum saturates. (Not counted: a one-line reply, e.g. to GROUP, that
+// drips for many minutes as well.) So an article that hangs or drips ends as a
 // per-article error (nntp.ErrArticleTimeout, recorded in fetch_retries) and the run goes on
 // and writes its progress. With a limit below the read timeout the run was given up first,
 // and every later run fetched the same range again and hung on the same article (seen with

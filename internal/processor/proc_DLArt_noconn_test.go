@@ -126,7 +126,7 @@ func TestDLArtRetriesBatched(t *testing.T) {
 	}
 	// the batch writer logs one line per batch it writes for the group; its own flush can split one
 	out := logs.String()
-	if n := strings.Count(out, fmt.Sprintf("ng: '%s' with ", group)); n > 2*batches {
+	if n := strings.Count(out, fmt.Sprintf("ng: '%s' with ", group)); n == 0 || n > retried/2 {
 		t.Errorf("%d batches written for the group, want about %d\n%s", n, batches, out)
 	}
 }

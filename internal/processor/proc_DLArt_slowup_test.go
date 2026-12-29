@@ -176,6 +176,10 @@ func TestDLArtGoneProviderStopsRun(t *testing.T) {
 	if rows := e.dueRows(); len(rows) != 0 {
 		t.Fatalf("fetch_retries after a stopped run: %v, want none", rows)
 	}
+	// counted, so that a range that breaks every run ends in record mode
+	if n, err := e.pdb.FetchStalls(dlFakeProvider, group, 1); err != nil || n != 1 {
+		t.Fatalf("fetch_stalls after a stopped run: %d, %v (want 1)", n, err)
+	}
 }
 
 // A provider that was restarted: every idle connection is dead. They do not use up the tries of
