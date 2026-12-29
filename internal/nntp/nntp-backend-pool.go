@@ -93,6 +93,10 @@ var ErrNewsgroupNotFound = fmt.Errorf("newsgroup not found")
 var ErrArticleNotFound = fmt.Errorf("article not found")
 var ErrArticleRemoved = fmt.Errorf("article removed (DMCA)")
 
+// errIDRefused: ARTICLE <message-id> got a 501 (INN: "Syntax error in Message-ID"). The server
+// may still list the article and have it under its number.
+var errIDRefused = errors.New("message-id refused by the server")
+
 // ErrNoConnection is wrapped by Pool.GetArticle when it had no connection to send ARTICLE on
 // because the pool is closed or a connection could not be created (dial, DNS, refused, TLS,
 // greeting, AUTHINFO, MODE READER, EOF at connect). No ARTICLE was sent, so it says nothing
@@ -397,7 +401,8 @@ func (pool *Pool) GetArticleStop(messageID *string, bulkmode bool, stop <-chan s
 // GetListedArticle is GetArticleStop for an article the server listed as number num of group
 // (0: not known). When it answers 430 to the message-id, the same connection asks for the
 // number: an INN that lost old ids from its history still has the articles (all of
-// news.digitalmars.com before July 2006). With an empty message-id only the number is asked for.
+// news.digitalmars.com before July 2006). The same for a 501 (errIDRefused). With an empty
+// message-id only the number is asked for.
 func (pool *Pool) GetListedArticle(messageID *string, group string, num int64, bulkmode bool, stop <-chan struct{}) (*models.Article, error) {
 	pool.mux.RLock()
 	if pool.closed {
@@ -453,7 +458,7 @@ func (pool *Pool) GetListedArticle(messageID *string, group string, num int64, b
 	if *messageID != "" {
 		article, err = client.GetArticle(messageID, bulkmode)
 	}
-	if err == ErrArticleNotFound && num > 0 {
+	if (err == ErrArticleNotFound || errors.Is(err, errIDRefused)) && num > 0 {
 		article, err = client.articleByNumber(messageID, group, num, bulkmode)
 	}
 	close(done)

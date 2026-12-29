@@ -197,6 +197,8 @@ func (c *BackendConn) articleLocked(arg string, messageID *string, bulkmode bool
 			return nil, ErrArticleRemoved
 		case AuthRequired:
 			return nil, authRequiredErr("ARTICLE "+*messageID, code, message)
+		case 501:
+			return nil, fmt.Errorf("unexpected ARTICLE '%s' code=%d message='%s': %w", *messageID, code, message, errIDRefused)
 		default:
 			return nil, fmt.Errorf("unexpected ARTICLE '%s' code=%d message='%s' err='%v'", *messageID, code, message, err)
 		}

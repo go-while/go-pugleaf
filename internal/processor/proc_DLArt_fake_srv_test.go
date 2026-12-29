@@ -16,6 +16,7 @@ package processor
 // The server never contacts any host: fakeserver listens on 127.0.0.1:0.
 
 import (
+	"cmp"
 	"fmt"
 	"strconv"
 	"strings"
@@ -174,6 +175,8 @@ type dlFake struct {
 	// article (an INN whose history lost the id); false: 423, the article is gone.
 	lostIDs map[string]bool
 
+	// lostReply is the answer to ARTICLE <id> for lostIDs; "": 430.
+	lostReply string
 	// byNumber: ARTICLE <number> gets the article of every number (without it only lostIDs).
 	byNumber bool
 
@@ -448,7 +451,7 @@ func (f *dlFake) article(c *fakeserver.Conn, group string, args []string) bool {
 		_ = c.WriteLines("423 no article with that number")
 		return true
 	case !byNumber && lost:
-		_ = c.WriteLines("430 no such article")
+		_ = c.WriteLines(cmp.Or(f.lostReply, "430 no such article"))
 		return true
 	}
 	if f.dripIDs[id] {
