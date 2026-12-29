@@ -16,6 +16,7 @@ package processor
 // The server never contacts any host: fakeserver listens on 127.0.0.1:0.
 
 import (
+	"cmp"
 	"fmt"
 	"strconv"
 	"strings"
@@ -133,6 +134,10 @@ type dlFake struct {
 	// greeting as well (single failed connects among working ones).
 	refuseIDs map[int]bool
 
+	// deadConns: the connections up to this one (accept order, from 1) are closed at their next
+	// ARTICLE (a server that was restarted).
+	deadConns atomic.Int64
+
 	// dripIDs: ARTICLE for these message-ids answers 220 and a header block, then one body
 	// line every dripEvery (well below the client's read timeout), never the terminating
 	// dot, until the client closes the connection or the deadline. dripClosed counts the
@@ -174,6 +179,8 @@ type dlFake struct {
 	// article (an INN whose history lost the id); false: 423, the article is gone.
 	lostIDs map[string]bool
 
+	// lostReply is the answer to ARTICLE <id> for lostIDs; "": 430.
+	lostReply string
 	// byNumber: ARTICLE <number> gets the article of every number (without it only lostIDs).
 	byNumber bool
 
@@ -255,6 +262,9 @@ func (f *dlFake) handle(c *fakeserver.Conn) {
 		case "XOVER":
 			f.xover(c, group, args)
 		case "ARTICLE":
+			if int64(c.ID()) <= f.deadConns.Load() {
+				return
+			}
 			if !f.article(c, group, args) {
 				authOK = false // the 480 ended this connection's login
 			}
@@ -448,7 +458,7 @@ func (f *dlFake) article(c *fakeserver.Conn, group string, args []string) bool {
 		_ = c.WriteLines("423 no article with that number")
 		return true
 	case !byNumber && lost:
-		_ = c.WriteLines("430 no such article")
+		_ = c.WriteLines(cmp.Or(f.lostReply, "430 no such article"))
 		return true
 	}
 	if f.dripIDs[id] {

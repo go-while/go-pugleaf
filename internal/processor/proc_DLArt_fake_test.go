@@ -320,11 +320,17 @@ func TestDLArtFakeLaggingFrontend(t *testing.T) {
 
 // The provider lists articles it does not find by message-id (news.digitalmars.com: an INN
 // whose history lost them): they are fetched by number, also the one that fails at first and
-// comes with the retry pass. One is gone there too.
+// comes with the retry pass. One is gone there too. The same when it refuses the message-id
+// with a 501 (gmane: quoted ids).
 func TestDLArtFakeListedByNumberOnly(t *testing.T) {
+	t.Run("430", func(t *testing.T) { listedByNumberOnly(t, "") })
+	t.Run("501", func(t *testing.T) { listedByNumberOnly(t, "501 Syntax error in Message-ID") })
+}
+
+func listedByNumberOnly(t *testing.T, lostReply string) {
 	const high, gone, late = 30, 5, 7
 	group := dlFakeNewGroup()
-	f := &dlFake{high: high, lostIDs: make(map[string]bool), failIDs: map[string]bool{dlFakeMsgID(group, late): true}}
+	f := &dlFake{high: high, lostReply: lostReply, lostIDs: make(map[string]bool), failIDs: map[string]bool{dlFakeMsgID(group, late): true}}
 	for n := int64(1); n <= 10; n++ {
 		f.lostIDs[dlFakeMsgID(group, n)] = n != gone
 	}

@@ -214,8 +214,11 @@ type BackendConfig struct {
 	// PoolWaitTimeout bounds Pool.Get's wait for a free slot; 0 = DefaultPoolWaitTimeout, <0 = wait for ctx only
 	// (Pool.Get uses context.Background(), so a negative value can block it forever: use GetContext then).
 	PoolWaitTimeout time.Duration
-	MaxConns        int              // maximum number of connections to this backend
-	Provider        *config.Provider // link to provider config
+	// ReconnectFor is how long Pool.Get goes on trying when a provider that has answered before takes
+	// no new connection (Pool.waitReconnect); 0 = one try.
+	ReconnectFor time.Duration
+	MaxConns     int              // maximum number of connections to this backend
+	Provider     *config.Provider // link to provider config
 	// MaxResponseLineBytes caps one response line; 0 = DefaultClientMaxLineBytes, <0 = unlimited.
 	MaxResponseLineBytes int
 	// MaxArticleResponseBytes caps one ARTICLE/HEAD/BODY response; 0 = DefaultClientMaxArticleBytes, <0 = unlimited.

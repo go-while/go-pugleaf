@@ -64,8 +64,8 @@ func TestDLArtHungArticleIsPerArticleError(t *testing.T) {
 			t.Errorf("article %d (%s) stored %d times, want %d", n, id, got[id], want)
 		}
 	}
-	if n := f.articles.Load(); n != high {
-		t.Errorf("%d ARTICLE commands, want %d (each hung article asked for once)", n, high)
+	if n, want := f.articles.Load(), int64(high+(articleTries-1)*len(hung)); n != want {
+		t.Errorf("%d ARTICLE commands, want %d (each hung article asked for %d times)", n, want, articleTries)
 	}
 
 	// the hung articles are retries of the next run, nothing else
@@ -91,7 +91,7 @@ func TestDLArtHungArticleIsPerArticleError(t *testing.T) {
 	}
 
 	// the timed-out connections were closed by the client and never used again
-	waitHungClosed(t, f, int64(len(hung)))
+	waitHungClosed(t, f, articleTries*int64(len(hung)))
 	if n := f.hungReused.Load(); n != 0 {
 		t.Errorf("%d commands sent on a connection whose reply never ended, want 0", n)
 	}
@@ -113,7 +113,7 @@ func TestDLArtHungArticleIsPerArticleError(t *testing.T) {
 			t.Errorf("retry %s has %d attempts after one failed try, want 1", r.MessageID, r.Attempts)
 		}
 	}
-	waitHungClosed(t, f, 2*int64(len(hung)))
+	waitHungClosed(t, f, 2*articleTries*int64(len(hung)))
 	if n := f.hungReused.Load(); n != 0 {
 		t.Errorf("%d commands sent on a connection whose reply never ended, want 0", n)
 	}
@@ -132,9 +132,9 @@ func waitHungClosed(t *testing.T, f *dlFake, want int64) {
 	}
 }
 
-// The stall limit of a run is above everything one item may take: pool wait, connect (twice)
-// and the total ARTICLE deadline plus a margin, at least the floor, saturating; a step
-// configured without a deadline means no limit (0).
+// The stall limit of a run is above everything one item may take: articleTries times pool wait,
+// connect and the total ARTICLE deadline (twice each), the wait for a lost connection and a margin, at
+// least the floor, saturating; a step configured without a deadline means no limit (0).
 func TestDownloadStallLimit(t *testing.T) {
 	floor := downloadStallFloor
 	defAD := (&nntp.BackendConfig{}).ArticleDeadline()
@@ -144,10 +144,11 @@ func TestDownloadStallLimit(t *testing.T) {
 		want time.Duration
 	}{
 		{"nil backend", nil, floor},
-		{"defaults", &nntp.BackendConfig{}, nntp.DefaultPoolWaitTimeout + 2*config.DefaultConnectTimeout + defAD + downloadStallMargin},
-		{"configured", &nntp.BackendConfig{ArticleTimeout: 5 * time.Minute, ConnectTimeout: 10 * time.Second, PoolWaitTimeout: 20 * time.Second}, 20*time.Second + 20*time.Second + 5*time.Minute + downloadStallMargin},
+		{"defaults", &nntp.BackendConfig{}, articleTries*(nntp.DefaultPoolWaitTimeout+2*config.DefaultConnectTimeout+2*defAD) + downloadStallMargin},
+		{"configured", &nntp.BackendConfig{ArticleTimeout: 5 * time.Minute, ConnectTimeout: 10 * time.Second, PoolWaitTimeout: 20 * time.Second, ReconnectFor: time.Hour},
+			articleTries*(20*time.Second+20*time.Second+10*time.Minute) + time.Hour + downloadStallMargin},
 		{"short deadlines", &nntp.BackendConfig{ArticleTimeout: time.Second, ConnectTimeout: time.Second, PoolWaitTimeout: time.Second}, floor},
-		{"no read timeout: the article budget bounds it", &nntp.BackendConfig{ReadTimeout: -1}, nntp.DefaultPoolWaitTimeout + 2*config.DefaultConnectTimeout + defAD + downloadStallMargin},
+		{"no read timeout: the article budget bounds it", &nntp.BackendConfig{ReadTimeout: -1}, articleTries*(nntp.DefaultPoolWaitTimeout+2*config.DefaultConnectTimeout+2*defAD) + downloadStallMargin},
 		{"no connect deadline", &nntp.BackendConfig{ConnectTimeout: -1}, 0},
 		{"no pool wait deadline", &nntp.BackendConfig{PoolWaitTimeout: -1}, 0},
 		{"no ARTICLE deadline", &nntp.BackendConfig{ArticleTimeout: -1}, 0},
