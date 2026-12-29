@@ -14,7 +14,6 @@ import (
 type ProxyType string
 
 const (
-	ProxyTypeSOCKS4 ProxyType = "socks4"
 	ProxyTypeSOCKS5 ProxyType = "socks5"
 )
 
@@ -43,8 +42,6 @@ func (pd *ProxyDialer) DialContext(ctx context.Context, network, address string)
 	}
 
 	switch ProxyType(pd.config.ProxyType) {
-	case ProxyTypeSOCKS4:
-		return pd.dialSOCKS4(ctx, network, address)
 	case ProxyTypeSOCKS5:
 		return pd.dialSOCKS5(ctx, network, address)
 	default:
@@ -102,29 +99,6 @@ func (pd *ProxyDialer) socksContext(parent context.Context) (context.Context, co
 		return context.WithTimeout(parent, pd.config.ConnectTimeout)
 	}
 	return context.WithCancel(parent)
-}
-
-// dialSOCKS4 establishes a connection through a SOCKS4 proxy
-// Note: golang.org/x/net/proxy doesn't have native SOCKS4 support, so we use SOCKS5 without auth
-func (pd *ProxyDialer) dialSOCKS4(parent context.Context, network, address string) (net.Conn, error) {
-	proxyAddr := net.JoinHostPort(pd.config.ProxyHost, fmt.Sprintf("%d", pd.config.ProxyPort))
-
-	// SOCKS4 doesn't support authentication, so we use SOCKS5 without auth
-	// Most SOCKS4 proxies also support SOCKS5 without authentication (said AI)
-	dialer, err := proxy.SOCKS5("tcp", proxyAddr, nil, &net.Dialer{
-		Timeout: pd.config.ConnectTimeout,
-	})
-	if err != nil {
-		return nil, fmt.Errorf("failed to create SOCKS4/5 proxy dialer: %w", err)
-	}
-
-	// The SOCKS negotiation is bounded by ConnectTimeout too (none when <= 0).
-	if cd, ok := dialer.(proxy.ContextDialer); ok {
-		ctx, cancel := pd.socksContext(parent)
-		defer cancel()
-		return cd.DialContext(ctx, network, address)
-	}
-	return dialer.Dial(network, address)
 }
 
 // dialSOCKS5 establishes a connection through a SOCKS5 proxy (including Tor)

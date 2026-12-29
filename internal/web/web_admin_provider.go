@@ -133,8 +133,8 @@ func (s *WebServer) adminCreateProvider(c *Context) {
 	// Validate proxy configuration if enabled
 	if proxyEnabled {
 		// Validate proxy type
-		if proxyType != "socks4" && proxyType != "socks5" {
-			session.SetError("Invalid proxy type. Must be socks4 or socks5")
+		if proxyType != "socks5" {
+			session.SetError("Invalid proxy type. Must be socks5")
 			c.Redirect(http.StatusSeeOther, "/admin?tab=providers")
 			return
 		}
@@ -450,8 +450,8 @@ func (s *WebServer) adminUpdateProvider(c *Context) {
 	// Validate proxy configuration if enabled
 	if provider.ProxyEnabled {
 		// Validate proxy type
-		if proxyType != "socks4" && proxyType != "socks5" {
-			session.SetError("Invalid proxy type. Must be socks4 or socks5")
+		if proxyType != "socks5" {
+			session.SetError("Invalid proxy type. Must be socks5")
 			c.Redirect(http.StatusSeeOther, "/admin?tab=providers")
 			return
 		}

@@ -151,6 +151,21 @@ func TestMxpServerReverseProxyInput(t *testing.T) {
 			t.Errorf("stored %s = %q after rejected value %q, want it unchanged", config.CFG_KEY_REVERSEPROXY, v, bad)
 		}
 	}
+	for _, off := range []string{"off", "OFF"} {
+		if rec := post(off); rec.Code != http.StatusSeeOther {
+			t.Errorf("POST %q: status %d, want 303", off, rec.Code)
+		}
+		if v := stored(); v != off {
+			t.Errorf("stored %s = %q after saving %q", config.CFG_KEY_REVERSEPROXY, v, off)
+		}
+		if nets, err := configureTrustedProxies(NewRouter(), off); err != nil || len(nets) != 0 {
+			t.Errorf("configureTrustedProxies(%q) = %v, %v; want no nets, nil", off, nets, err)
+		}
+	}
+	post("off, 127.0.0.1")
+	if v := stored(); v != "OFF" {
+		t.Errorf("stored %s = %q after rejected value \"off, 127.0.0.1\", want it unchanged", config.CFG_KEY_REVERSEPROXY, v)
+	}
 	if rec := post(""); rec.Code != http.StatusSeeOther {
 		t.Errorf("POST empty proxy list: status %d, want 303", rec.Code)
 	}

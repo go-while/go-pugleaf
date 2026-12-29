@@ -146,7 +146,7 @@ func (s *WebServer) adminUpdateSettings(c *Context) {
 			Processor: nil, // Uses config key directly
 			SuccessMsg: func(value string) string {
 				if value == "" {
-					return "Reverse proxy address cleared (reverse proxy disabled)"
+					return "Ok. Reboot webserver now! Reverse proxy address reset to the default (loopback and private networks)"
 				}
 				return "Ok. Reboot webserver now! Reverse proxy address set to: " + value
 			},
@@ -483,10 +483,10 @@ func (s *WebServer) validatePeerDateHours(value string) error {
 }
 
 // validateReverseProxyList refuses a trusted-proxy list with any entry that is not an IP or
-// CIDR (the value is already normalized). Empty means the default private ranges.
+// CIDR (the value is already normalized). Empty means the default private ranges, "off" none.
 func (s *WebServer) validateReverseProxyList(value string) error {
 	if _, _, err := parseTrustedProxyList(splitProxyList(value)); err != nil {
-		return fmt.Errorf("Reverse proxy list not saved: %v (use comma-separated IPs or CIDRs)", err)
+		return fmt.Errorf("Reverse proxy list not saved: %v (use comma-separated IPs or CIDRs, or only off)", err)
 	}
 	return nil
 }

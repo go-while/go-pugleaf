@@ -50,7 +50,6 @@ func showUsageExamples() {
 	fmt.Println()
 	fmt.Println("Proxy Configuration:")
 	fmt.Println("  ./nntp-transfer -host news.server.local -socks5 127.0.0.1:9050 -group alt.test")
-	fmt.Println("  ./nntp-transfer -host news.server.local -socks4 proxy.example.com:1080 -group alt.test")
 	fmt.Println("  ./nntp-transfer -host news.server.local -socks5 proxy.example.com:1080 -proxy-username user -proxy-password pass -group alt.test")
 	fmt.Println()
 	fmt.Println("Performance Tuning:")
@@ -181,7 +180,6 @@ func main() {
 		timeout  = flag.Int("timeout", 30, "Connection timeout in seconds")
 
 		// Proxy configuration
-		proxySocks4   = flag.String("socks4", "", "SOCKS4 proxy address (host:port)")
 		proxySocks5   = flag.String("socks5", "", "SOCKS5 proxy address (host:port)")
 		proxyUsername = flag.String("proxy-username", "", "Proxy authentication username")
 		proxyPassword = flag.String("proxy-password", "", "Proxy authentication password")
@@ -209,7 +207,7 @@ func main() {
 		// header filtering
 		ignoreGoogleHeaders = flag.Bool("ignore-google-headers", true, "Ignores specific header: 'X-Google-*'")
 		RewriteDates        = flag.Bool("rewrite-dates", false, "Rewrite invalid date headers (e.g. utzoo articles) needs '-dry-run -date-beg 1969-01-01 -date-end 1979-01-01' to see results")
-		debugCapture        = flag.Bool("debug-capture", false, "Capture debug information. use with -dry-run -date-beg 1979-01-01 -date-end 1983-01-01 to see results")
+		debugCapture        = flag.Bool("debug-capture", false, "Capture debug information of every selected article (keeps their Message-IDs in memory). use with -dry-run -date-beg 1979-01-01 -date-end 1983-01-01 to see results")
 		dataDir             = flag.String("data", "./data", "Directory to store database files")
 
 		// History configuration
@@ -310,17 +308,6 @@ func main() {
 
 	// Parse and validate proxy configuration
 	var proxyConfig *ProxyConfig
-	if *proxySocks4 != "" && *proxySocks5 != "" {
-		log.Fatalf("Cannot specify both SOCKS4 and SOCKS5 proxy")
-	}
-	if *proxySocks4 != "" {
-		config, err := parseProxyConfig(*proxySocks4, "socks4", *proxyUsername, *proxyPassword)
-		if err != nil {
-			log.Fatalf("Invalid SOCKS4 proxy configuration: %v", err)
-		}
-		proxyConfig = config
-		log.Printf("Using SOCKS4 proxy: %s:%d", proxyConfig.Host, proxyConfig.Port)
-	}
 	if *proxySocks5 != "" {
 		config, err := parseProxyConfig(*proxySocks5, "socks5", *proxyUsername, *proxyPassword)
 		if err != nil {
@@ -529,6 +516,9 @@ func main() {
 		debugMutex.Lock()
 		defer debugMutex.Unlock()
 		for newsgroup, messageIDs := range debugArticles {
+			if common.WantShutdown() {
+				break
+			}
 			fmt.Printf("Debug capture - Newsgroup: %s, Articles: %d\n", newsgroup, len(messageIDs))
 
 			// Get group database for updates if needed
@@ -539,6 +529,9 @@ func main() {
 			}
 
 			for _, messageId := range messageIDs {
+				if common.WantShutdown() {
+					break
+				}
 				article, err := db.GetArticleByMessageID(groupDB, *messageId)
 				if err != nil {
 					fmt.Printf("! Error getting article '%s': %v\n", *messageId, err)
@@ -718,7 +711,7 @@ func endOfDay(parsed time.Time, dateStr string) time.Time {
 // ProxyConfig holds proxy configuration parsed from command line flags
 type ProxyConfig struct {
 	Enabled  bool
-	Type     string // "socks4" or "socks5"
+	Type     string // "socks5"
 	Host     string
 	Port     int
 	Username string
@@ -1625,12 +1618,12 @@ func transferNewsgroup(db *database.Database, ng *models.Newsgroup, batchCheck i
 		}
 
 		if dryRun && debugCapture {
-			log.Printf("Newsgroup: '%s' | DRY RUN with debug capture: Capturing %d articles (processed %d) BROKEN TODO NEED FIX!", ng.Name, len(messageIDs), processed)
+			log.Printf("Newsgroup: '%s' | DRY RUN with debug capture: Capturing %d articles (processed %d)", ng.Name, len(messageIDs), processed)
 			debugMutex.Lock()
-			// TODO: broken debug catpure code fetch articles here
 			debugArticles[ng.Name] = append(debugArticles[ng.Name], messageIDs...)
 			debugMutex.Unlock()
-			return nil
+			processed += int64(len(messageIDs))
+			continue
 		}
 
 		//log.Printf("Newsgroup: '%s' | Loaded %d mids | took: %v", ng.Name, len(messageIDs), time.Since(start))
@@ -1703,8 +1696,8 @@ func transferNewsgroup(db *database.Database, ng *models.Newsgroup, batchCheck i
 
 	//log.Printf("Newsgroup: '%s' | Final requeue processing completed, closing ttResponses channel...", ng.Name)
 
-	// A progress row is authoritative only after a complete source scan.
-	checkpointReady = sourceErr == nil
+	// A progress row is authoritative only after a complete source scan. A dry run sent nothing.
+	checkpointReady = sourceErr == nil && !dryRun
 	closeCollector()
 
 	//log.Printf("Newsgroup: '%s' | ttResponses channel closed, waiting for collector to finish...", ng.Name)
