@@ -62,7 +62,36 @@ func FetchBatchItem(pool *nntp.Pool, item *BatchItem) (*models.Article, error) {
 	if item.Skipped() {
 		return nil, nntp.ErrArticleStopped
 	}
-	return pool.GetListedArticle(item.MessageID, *item.GroupName, item.ArticleNum, true, item.Stop)
+	return fetchListed(pool, item.MessageID, *item.GroupName, item.ArticleNum, item.Stop)
+}
+
+// fetchListed fetches the article a provider lists as id, number num of group. When the answer
+// carries another message-id, the number decides: nntp.perl.org and news.php.net list some
+// articles under an id of their own ("<group-number@host>"). The same article there is the
+// listed one and comes back under the id it carries; any other answer keeps the listed id, and
+// the caller drops it (sameMessageID).
+func fetchListed(pool *nntp.Pool, id *string, group string, num int64, stop <-chan struct{}) (*models.Article, error) {
+	article, err := pool.GetListedArticle(id, group, num, true, stop)
+	if err != nil || num <= 0 {
+		return article, err
+	}
+	carried := fetchedMsgIDHeader(article.HeadersJSON)
+	if sameMessageID(carried, *id) || !common.ValidMessageID(carried) {
+		return article, nil
+	}
+	var none string
+	byNumber, err := pool.GetListedArticle(&none, group, num, true, stop)
+	if errors.Is(err, nntp.ErrArticleNotFound) {
+		return article, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	byNumber.MessageID = *id
+	if fetchedMsgIDHeader(byNumber.HeadersJSON) == carried {
+		byNumber.MessageID = carried
+	}
+	return byNumber, nil
 }
 
 // Skipped reports whether the item's run drains and the item must not be fetched (Skip).
@@ -602,6 +631,10 @@ func collectListing(xhdrChan <-chan nntp.HeaderLine, runDone <-chan struct{}, ma
 			if common.WantShutdown() {
 				log.Printf("[FETCHER] DownloadArticles: shutdown while collecting the listing: stopping")
 				return nil, false, false
+			}
+			// "<id> (added by postmaster@...)": the id is what counts, as in sameMessageID
+			if id, _, more := strings.Cut(hdr.Value, "> "); more {
+				hdr.Value = id + ">"
 			}
 			lines = append(lines, hdr)
 		case <-runDone:
@@ -1213,6 +1246,9 @@ forProcessing:
 					}
 					errs++
 				} else {
+					if item.Article.MessageID != *item.MessageID {
+						resetLateMsgID(item.MessageID) // fetchListed: stored under the id it carries
+					}
 					//log.Printf("DownloadArticles --> proc.ProcessArticle '%s' in group '%s'", *item.MessageID, newsgroup)
 					response, err := proc.ProcessArticle(item.Article, newsgroup, bulkmode)
 					if err != nil {

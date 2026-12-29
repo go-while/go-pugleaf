@@ -19,6 +19,7 @@ type retryOutcome struct {
 	retry   database.FetchRetry
 	reason  string          // failure text (attempt+1); "" and not queued: the row is done
 	article *models.Article // fetched, not yet handed to intake
+	id      string          // the message-id it is stored under (fetchListed)
 	queued  bool            // handed to the batch writer: settled by the barrier, then looked up
 	local   bool            // a local failure (lookup, commit barrier): the row stays as it is
 }
@@ -106,6 +107,7 @@ func (proc *Processor) RetryFetchArticles(group string, progress *database.Progr
 		if o.article == nil {
 			continue
 		}
+		o.id = o.article.MessageID
 		_, err := proc.ProcessArticle(o.article, group, true)
 		o.article = nil
 		switch {
@@ -140,7 +142,7 @@ func (proc *Processor) RetryFetchArticles(group string, progress *database.Progr
 				log.Printf("[FETCHER] %s/%s retry of %s not committed, tried again next run: %v", provider, group, o.retry.MessageID, werr)
 				continue
 			}
-			stored, err := groupDB.LookupMsgIdInArticlesDB(o.retry.MessageID)
+			stored, err := groupDB.LookupMsgIdInArticlesDB(o.id)
 			switch {
 			case err != nil:
 				o.local = true
@@ -195,17 +197,17 @@ func (proc *Processor) fetchRetryArticle(groupDB *database.GroupDB, group string
 	if stored {
 		return nil, false, nil // no upstream contact
 	}
-	article, err = proc.Pool.GetListedArticle(&id, group, retry.Num, true, stop)
+	article, err = fetchListed(proc.Pool, &id, group, retry.Num, stop)
 	if errors.Is(err, nntp.ErrArticleNotFound) || errors.Is(err, nntp.ErrArticleRemoved) {
 		return nil, true, nil
 	}
 	if err != nil {
 		return nil, false, err
 	}
-	if article == nil || article.MessageID != id {
+	if article == nil {
 		return nil, true, fmt.Errorf("upstream did not return article %s", id)
 	}
-	if mid := fetchedMsgIDHeader(article.HeadersJSON); mid != "" && !sameMessageID(mid, id) {
+	if mid := fetchedMsgIDHeader(article.HeadersJSON); mid != "" && !sameMessageID(mid, article.MessageID) {
 		return nil, true, fmt.Errorf("upstream returned Message-ID %s for %s", mid, id)
 	}
 	return article, true, nil

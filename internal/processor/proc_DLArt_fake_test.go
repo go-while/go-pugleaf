@@ -398,8 +398,58 @@ func TestDLArtFakeOverviewOutOfStep(t *testing.T) {
 		}
 	})
 
+	// 3b2: as 3b, but the number holds the same article: the provider lists it under an id of
+	// its own (nntp.perl.org, news.php.net). It is stored under the id it carries, a second
+	// copy (two numbers carry one id here) only once.
+	t.Run("listed under another id", func(t *testing.T) {
+		const high = 20
+		group := dlFakeNewGroup()
+		carried := func(n int64) string { return fmt.Sprintf("<carried-%d.%s@other.invalid>", n/2, group) }
+		f := &dlFake{
+			high:     high,
+			byNumber: true,
+			articleHeaders: func(n int64, headers []string) []string {
+				for i, h := range headers {
+					if strings.HasPrefix(h, "Message-ID:") {
+						headers[i] = "Message-ID: " + carried(n)
+					}
+				}
+				return headers
+			},
+		}
+		e := dlFakeSetup(t, group, f, nil)
+		logs := postCommitCaptureLog(t)
+		// article 1 comes with the retry pass, the others with the run
+		if err := e.pdb.UpdateFetchProgress(dlFakeProvider, group, 1, map[string]string{dlFakeMsgID(group, 1): database.NumberedReason(1, "seeded")}); err != nil {
+			t.Fatal(err)
+		}
+		if err := e.proc.RetryFetchArticles(group, e.pdb, e.stop); err != nil {
+			t.Fatalf("RetryFetchArticles: %v", err)
+		}
+		if left, err := e.pdb.DueFetchRetries(dlFakeProvider, group, time.Now().Add(1000*time.Hour), 16); err != nil || len(left) != 0 {
+			t.Errorf("retry rows left: %v, %v", left, err)
+		}
+		if err := e.run(2, high); err != nil {
+			t.Fatalf("DownloadArticles: %v", err)
+		}
+		got := e.stored()
+		for n := int64(1); n <= high; n++ {
+			if got[carried(n)] != 1 {
+				t.Errorf("article %d: %s stored %d times, want once", n, carried(n), got[carried(n)])
+			}
+		}
+		if len(got) != high/2+1 {
+			t.Errorf("%d articles stored, want %d: %v", len(got), high/2+1, got)
+		}
+		e.wantProgress(high)
+		if strings.Contains(logs.String(), "provider out of step") {
+			t.Errorf("logged as out of step\n%s", logs.String())
+		}
+	})
+
 	// 3c: the Message-ID header holds more than the id, or the id without its brackets, as in
 	// old mails. That is the article asked for: it is stored, with the bare id as its header.
+	// The listing may hold the remark, too.
 	t.Run("more than the id in the message-id header", func(t *testing.T) {
 		forms := []func(id string) string{
 			func(id string) string { return id + " (sfid-20080312_101112_123456_ABCDEF01)" },
@@ -414,6 +464,12 @@ func TestDLArtFakeOverviewOutOfStep(t *testing.T) {
 		group := dlFakeNewGroup()
 		f := &dlFake{
 			high: high,
+			xhdrID: func(conn int, g string, n int64, id string) string {
+				if n == high {
+					id += " (added by postmaster@example.invalid)"
+				}
+				return id
+			},
 			articleHeaders: func(n int64, headers []string) []string {
 				var out []string
 				for _, h := range headers {

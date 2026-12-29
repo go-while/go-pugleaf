@@ -174,6 +174,9 @@ type dlFake struct {
 	// article (an INN whose history lost the id); false: 423, the article is gone.
 	lostIDs map[string]bool
 
+	// byNumber: ARTICLE <number> gets the article of every number (without it only lostIDs).
+	byNumber bool
+
 	articles atomic.Int64 // ARTICLE <message-id> commands over all connections
 	sent480  atomic.Int64 // 480 replies written to ARTICLE
 }
@@ -414,8 +417,8 @@ func dlFakeRange(s string) (int64, int64, bool) {
 	return from, to, true
 }
 
-// article answers "ARTICLE <message-id>", and "ARTICLE <number>" for lostIDs (423 for every
-// other number). It returns false when it wrote a 480 (the connection's login ended).
+// article answers "ARTICLE <message-id>", and "ARTICLE <number>" for lostIDs or byNumber (423
+// for every other number). It returns false when it wrote a 480 (the connection's login ended).
 func (f *dlFake) article(c *fakeserver.Conn, group string, args []string) bool {
 	if len(args) != 1 {
 		_ = c.WriteLines("501 syntax error")
@@ -441,7 +444,7 @@ func (f *dlFake) article(c *fakeserver.Conn, group string, args []string) bool {
 	}
 	served, lost := f.lostIDs[id]
 	switch {
-	case byNumber && !served:
+	case byNumber && !served && !f.byNumber:
 		_ = c.WriteLines("423 no article with that number")
 		return true
 	case !byNumber && lost:

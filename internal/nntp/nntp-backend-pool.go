@@ -392,7 +392,7 @@ func (pool *Pool) GetArticleStop(messageID *string, bulkmode bool, stop <-chan s
 // GetListedArticle is GetArticleStop for an article the server listed as number num of group
 // (0: not known). When it answers 430 to the message-id, the same connection asks for the
 // number: an INN that lost old ids from its history still has the articles (all of
-// news.digitalmars.com before July 2006).
+// news.digitalmars.com before July 2006). With an empty message-id only the number is asked for.
 func (pool *Pool) GetListedArticle(messageID *string, group string, num int64, bulkmode bool, stop <-chan struct{}) (*models.Article, error) {
 	pool.mux.RLock()
 	if pool.closed {
@@ -443,7 +443,11 @@ func (pool *Pool) GetListedArticle(messageID *string, group string, num int64, b
 			}
 		}()
 	}
-	article, err := client.GetArticle(messageID, bulkmode)
+	var article *models.Article
+	err = ErrArticleNotFound
+	if *messageID != "" {
+		article, err = client.GetArticle(messageID, bulkmode)
+	}
 	if err == ErrArticleNotFound && num > 0 {
 		article, err = client.articleByNumber(messageID, group, num, bulkmode)
 	}
