@@ -49,16 +49,16 @@ environment fault): notes need no fix.
 | # | Item | Status | Commit / reason |
 |---|---|---|---|
 | 25 | Established NNTP peers re-checked against changed policy | left (note) | Hardening: a changed peer applies to new sessions; Codex's version is ~150 lines in nntp-peers / cliconns. |
-| 26 | Transfer SOCKS4 / SOCKS4a | left (note) | `-socks4` (and a provider proxy of type socks4) dials SOCKS5 without auth; a SOCKS4-only proxy fails at connect with a visible error, no data harm. Fix (a SOCKS4a dialer, ~40 lines) or refuse socks4: user decision. |
+| 26 | Transfer SOCKS4 / SOCKS4a | done 2026-12-29 | ce6849a5, dc0c4572: socks4 is refused by name before any connection, `-socks4` is gone, the provider forms take socks5 only. Before, it spoke SOCKS5 without a login. No SOCKS4 dialer. |
 | 27 | Transfer chunks SQLite ID lookups | ported | c69c3d1e (`GetArticlesByIDs` in chunks of `sqliteMaxVariables`, date order restored; before: `-batch-check` > 32766 failed every such batch). |
-| 28 | Transfer captures all debug batches | left (note) | Debug option the code marks "BROKEN TODO NEED FIX"; with `-max-threads` > 1 its unlocked map write can crash a dry run (default 1 thread). Fix or retire: user decision. |
+| 28 | Transfer captures all debug batches | done 2026-12-29 | f979e089, dc0c4572: every batch of a group is captured (only the first was), a dry run writes no progress row, the output stops on a signal. The map lock was restored earlier (add04494). |
 | 29 | Transfer validates named TAKETHIS replies | left (note) | Replies are matched by command order (CmdID); counters and cache use the expected id; a mismatching name comes only from a broken peer. |
 | 30 | Web logout and renewal match the session token | left (note) | One session per user; the window is inside one logout request; worst case the user's other login is logged out. |
 | 31 | Maintenance logs use a snapshot | left (note) | The final log line reads `j.started` and the counters after unlocking (a race with a job started in that instant); harm is one wrong log line. 4-line fix if wanted. |
 | 32 | AI model post keys visibly immutable | ported | 51266768 (edit field read-only; `UpdateAIModel` never wrote the key). |
 | 33 | One-time credential pages send `Cache-Control: no-store` | left (note) | Hardening. |
 | 34 | AI chat history and outbound byte limits | left (note) | Hardening. |
-| 35 | `ReverseProxyAddr=off` disables forwarded-header trust | left (note) | Hardening; a new setting value is a user decision. |
+| 35 | `ReverseProxyAddr=off` disables forwarded-header trust | done 2026-12-29 | 01ffbf9f: the single value `off` trusts no peer; empty keeps the default networks, and the admin page no longer calls that "disabled". |
 
 ## From the council plan
 
