@@ -467,6 +467,16 @@ func (q *TransitMemory) Drain() {
 	q.mu.Lock()
 	q.draining.Store(true)
 	q.mu.Unlock()
+	// Pending retries can outlive the drain deadline. Only a sender
+	// already using the pipe needs it to finish its transfer.
+	for i := range q.shards {
+		s := &q.shards[i]
+		s.mu.Lock()
+		for _, a := range s.articles {
+			a.article.TransitBody.DiscardPipe()
+		}
+		s.mu.Unlock()
+	}
 }
 
 // A worker borrows rows from one peer at a time. A slow socket must never
@@ -614,7 +624,9 @@ func (q *TransitMemory) forget(a *transitArticle) {
 	s.mu.Unlock()
 	// Also covers the last unclaimed delivery removed by DropPeer.
 	// Claimed removals and snapshots can still have readers.
-	if !a.escaped {
+	if a.escaped {
+		a.article.TransitBody.DiscardPipe()
+	} else {
 		a.article.TransitBody.Recycle()
 	}
 }
