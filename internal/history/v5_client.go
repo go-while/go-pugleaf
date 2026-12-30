@@ -179,11 +179,11 @@ func (c *remoteIndex) identify(ctx context.Context, wait bool) (*IndexInfo, erro
 		if err := readJSON(r, &info); err != nil {
 			return err
 		}
-		if len(info.Salt) != V3SaltSize || info.ID != fmt.Sprintf("%016x", v4SaltID([V3SaltSize]byte(info.Salt))) {
+		if info.Entries < 0 || info.Entries > int64(V3NumFiles)*1<<V4MaxLog2Buckets*int64(V4Slots(V4MaxBucketSize)) || info.Load < 0 || info.Load > 1 || len(info.Salt) != V3SaltSize || info.ID != fmt.Sprintf("%016x", v4SaltID([V3SaltSize]byte(info.Salt))) {
 			return errProtocol
 		}
 		for _, mask := range info.Masks {
-			if mask >= 0 {
+			if mask >= 0 || (-mask)&(-mask-1) != 0 || mask < -1<<27 {
 				return errProtocol
 			}
 		}

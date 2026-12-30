@@ -1035,12 +1035,11 @@ func (proc *Processor) DownloadListed(newsgroup string, DLParChan chan struct{},
 			item.ArticleNum = hdr.ArticleNum
 			return item
 		}
-		queued, complete, lerr := feedDownloadRun(xhdrChan, feedStop, feederStopped, groupBatch.ReturnQ, Batch.GetQ, func() int {
-			if remoteReuse {
-				return min(1000, int(MaxBatchSize))
-			}
-			return int(MaxBatchSize)
-		}(), lookup, prepare, &handed)
+		chunk := int(MaxBatchSize)
+		if remoteReuse {
+			chunk = min(chunk, 1000)
+		}
+		queued, complete, lerr := feedDownloadRun(xhdrChan, feedStop, feederStopped, groupBatch.ReturnQ, Batch.GetQ, chunk, lookup, prepare, &handed)
 		if lerr != nil {
 			// the items of the failed chunk were not queued: the run returns the error
 			// (buffered, sent once; nobody reads it after the run returned)

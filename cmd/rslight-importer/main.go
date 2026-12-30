@@ -153,6 +153,8 @@ func run() int {
 	// after that goes through shutdown()
 	stop, releaseSignals := stopOnSignal()
 	defer releaseSignals()
+	processor.HistoryStop = stop
+	defer func() { processor.HistoryStop = nil }()
 
 	opts := importOptions{
 		stop:            stop,

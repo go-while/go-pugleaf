@@ -145,6 +145,9 @@ func NewBatchQueue() *BatchQueue {
 // HistoryInteractive is set at startup by web and nntp-server.
 var HistoryInteractive bool
 
+// Importers with their own signal handlers provide their stop channel at startup.
+var HistoryStop <-chan struct{}
+
 // HistoryConfigFor returns the history configuration NewProcessorE opens the history index
 // with: <dataDir>/history, the hardcoded values, HistoryPageCacheMB / HistoryMmapMB /
 // HistoryAllowInit as they are at the call, and groupDBs as the group database check of an
@@ -200,7 +203,10 @@ func NewProcessorE(db *database.Database, nntpPool *nntp.Pool, useShortHashLen i
 			return nil, fmt.Errorf("read history settings: %w", err)
 		}
 		cfg.Remote.Fast = HistoryInteractive
-		cfg.Remote.Stop = common.ShutdownChan
+		cfg.Remote.Stop = HistoryStop
+		if cfg.Remote.Stop == nil {
+			cfg.Remote.Stop = common.ShutdownChan
+		}
 	}
 	hist, err := history.NewHistory(cfg, db.WG)
 	if err != nil {

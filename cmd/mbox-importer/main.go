@@ -405,6 +405,8 @@ func runWith(args []string, stopChan <-chan struct{}) (code int) {
 		log.Printf("[MBOX-IMPORT] %v", err)
 		return 1
 	}
+	processor.HistoryStop = stop
+	defer func() { processor.HistoryStop = nil }()
 	proc, err = newProcessor(db, hashLen)
 	if err != nil {
 		log.Printf("[MBOX-IMPORT] failed to create the processor: %v", err)
