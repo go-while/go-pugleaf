@@ -76,6 +76,21 @@ type historyIndex interface {
 	GetStats() history.HistoryStats
 }
 
+// Standalone build hosts can have only the index. On a client select remote mode
+// before inspecting VERSION, migration markers or local database files.
+func rebuildRemote(dataDir string) (history.RemoteConfig, error) {
+	path := filepath.Join(dataDir, "cfg", "pugleaf.sq3")
+	if _, err := os.Stat(path); errors.Is(err, os.ErrNotExist) {
+		return history.RemoteConfig{}, nil
+	}
+	db, err := v3OpenRO(path)
+	if err != nil {
+		return history.RemoteConfig{}, err
+	}
+	defer db.Close()
+	return database.HistoryRemote(db)
+}
+
 func main() {
 	config.AppVersion = appVersion
 	log.Printf("Starting go-pugleaf History Rebuild Tool (version %s)", config.AppVersion)
@@ -161,7 +176,18 @@ func main() {
 
 	// mode detection: VERSION present = v3 (every mode works on the hist3 files), else v2. A
 	// VERSION that cannot be read is fatal: it must never be taken for a v2 directory.
-	ver, err := readIndexVersion(historyDir)
+	remote, err := rebuildRemote(*dataDir)
+	if err != nil {
+		log.Fatalf("history settings: %v", err)
+	}
+	network := remote.Address != ""
+	if network && (*v4Build || *analyzeOnly || *v3Migrate || *v3Rebuild || *convertPageSize || *historyInit) {
+		log.Fatal("local history operation refused with HistoryServer configured; use the history host")
+	}
+	var ver *history.V3Version
+	if !network {
+		ver, err = readIndexVersion(historyDir)
+	}
 	if err != nil {
 		log.Fatalf("History directory %s: %v", historyDir, err)
 	}
@@ -188,7 +214,7 @@ func main() {
 		}
 		return
 	}
-	isV3 := ver != nil // v3 or v4: every mode below works on keys
+	isV3 := network || ver != nil // v3 or v4: every mode below works on keys
 	if *v3Rebuild && !isV3 && !history.DirExists(historyDir) {
 		log.Fatalf("History directory %s does not exist, nothing to rebuild with -v3-rebuild", historyDir)
 	}
@@ -198,6 +224,8 @@ func main() {
 	fmt.Printf("  Data dir:       %s\n", *dataDir)
 	fmt.Printf("  History dir:    %s\n", historyDir)
 	switch {
+	case network:
+		fmt.Println("  Index:          v5 (remote)")
 	case isV4:
 		fmt.Printf("  Index:          v4 (VERSION)\n")
 	case isV3:
@@ -309,7 +337,7 @@ func main() {
 		return
 	}
 
-	if (*validateOnly || *trim) && !history.DirExists(historyDir) {
+	if !network && (*validateOnly || *trim) && !history.DirExists(historyDir) {
 		log.Fatalf("History directory %s does not exist, nothing to validate/trim", historyDir)
 	}
 	// -trim and -validate-only never create an index: without VERSION they need the v2 files
@@ -326,7 +354,7 @@ func main() {
 		}
 		return
 	}
-	if isV3 {
+	if isV3 && !network {
 		if err := v3CheckNoJob(historyDir); err != nil {
 			log.Fatal(err)
 		}
@@ -358,7 +386,13 @@ func main() {
 	history.ENABLE_HISTORY = true
 	hcfg := history.DefaultConfig()
 	hcfg.HistoryDir = historyDir
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
 	switch {
+	case network:
+		remote.RejectDays = db.HistoryRejectDays()
+		remote.Stop = ctx.Done()
+		hcfg.Remote = remote
 	case isV3:
 		hcfg.Format = keyIndexFormat(historyDir)
 	case *validateOnly || *trim:
@@ -374,16 +408,6 @@ func main() {
 		shutdownDatabase(db)
 		os.Exit(1)
 	}
-
-	// Ctrl+C: stop after the current range/chunk, then flush and shut down
-	sigChan := make(chan os.Signal, 1)
-	signal.Notify(sigChan, os.Interrupt, syscall.SIGTERM)
-	ctx, cancel := context.WithCancel(context.Background())
-	go func() {
-		<-sigChan
-		log.Printf("[HISTORY-REBUILD]: Received shutdown signal, stopping after the current range...")
-		cancel()
-	}()
 
 	var errCount int64
 	var trimStats *TrimStats
@@ -454,6 +478,20 @@ func runGroups(ctx context.Context, db *database.Database, h historyIndex, dataD
 	sort.Slice(groups, func(i, j int) bool { return groups[i].Name < groups[j].Name })
 	stats.GroupsTotal = int64(len(groups))
 
+	if real, ok := h.(*history.History); ok && real.IsRemote() {
+		reader, err := real.RemoteReader(ctx)
+		if err != nil {
+			log.Printf("history id: %v", err)
+			stats.Errors++
+			return stats
+		}
+		historyDir = filepath.Join(dataDir, "cfg", "history-"+reader.ID)
+		if err := os.MkdirAll(historyDir, 0700); err != nil {
+			log.Printf("progress directory: %v", err)
+			stats.Errors++
+			return stats
+		}
+	}
 	lastDone := ""
 	if !validateOnly {
 		if restart {

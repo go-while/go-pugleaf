@@ -439,6 +439,9 @@ func (proc *Processor) XrefLocationsBatch(messageIDs []string) (map[string][]nnt
 	}
 	found, err := proc.History.LookupLocationsBatch(messageIDs)
 	if err != nil {
+		if proc.History.IsRemote() {
+			return map[string][]nntp.XrefLocation{}, nil
+		}
 		return nil, fmt.Errorf("history batch lookup for %d message-ids failed: %w", len(messageIDs), err)
 	}
 	if found == nil {

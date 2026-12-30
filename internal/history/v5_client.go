@@ -331,3 +331,90 @@ func (h *History) RemoveRemote(batch []Removal) error {
 	h.stats.errors.Add(int64(n))
 	return err
 }
+
+// RemoteReader borrows an open History for maintenance. Close the History after draining removals.
+type RemoteReader struct {
+	c   *remoteIndex
+	ctx context.Context
+	IndexInfo
+}
+
+func (h *History) RemoteReader(ctx context.Context) (*RemoteReader, error) {
+	if !h.IsRemote() {
+		return nil, nil
+	}
+	i, err := h.remote.identify(ctx, !h.remote.cfg.Fast)
+	if err != nil {
+		return nil, err
+	}
+	return &RemoteReader{h.remote, ctx, *i}, nil
+}
+
+func (r *RemoteReader) Close() error        { return nil }
+func (r *RemoteReader) KeyMask(f int) int64 { return r.Masks[f] }
+func (r *RemoteReader) LookupLocations(k int64) ([]Location, bool, error) {
+	out, err := r.c.lookup(r.ctx, []int64{k})
+	if err != nil {
+		return nil, false, err
+	}
+	return out[0], out[0] != nil, nil
+}
+
+// A file can take minutes. Limit idle time, and require a trailer even for an empty file.
+func (r *RemoteReader) Locations(f int, fn func(k, gid, num int64) error) (int64, error) {
+	ctx, cancel := context.WithCancel(r.ctx)
+	defer cancel()
+	idle := time.AfterFunc(30*time.Second, cancel)
+	defer idle.Stop()
+	res, err := r.c.request(ctx, r.ID+"/entries/"+strconv.Itoa(f), nil)
+	if err != nil {
+		return 0, err
+	}
+	defer res.Body.Close()
+	if res.StatusCode != 200 {
+		return 0, fmt.Errorf("read history file %d: HTTP %d", f, res.StatusCode)
+	}
+	var rejects int64
+	br := bufio.NewReaderSize(res.Body, 64<<10)
+	var b [recordBytes]byte
+	for {
+		if br.Buffered() < len(b) {
+			idle.Reset(30 * time.Second)
+		}
+		_, err := io.ReadFull(br, b[:])
+		if err == io.EOF && res.Trailer.Get(complete) == "1" {
+			return rejects, nil
+		}
+		if err != nil {
+			return 0, fmt.Errorf("incomplete history file %d: %w", f, err)
+		}
+		o, err := decodeOp(b[:])
+		if err != nil || o.kind == opRemove || V3File(o.k) != f || o.k&r.Masks[f] != o.k {
+			return 0, errProtocol
+		}
+		if o.kind == opReject {
+			rejects++
+			continue
+		}
+		if err := fn(o.k, int64(o.value), int64(o.num)); err != nil {
+			return 0, err
+		}
+	}
+}
+
+// LookupListing cancels retries when the feeder stops queuing this range.
+func (h *History) LookupListing(ids []string, stop <-chan struct{}) (map[string][]Location, error) {
+	if !h.IsRemote() {
+		return h.LookupLocationsBatch(ids)
+	}
+	ctx, cancel := context.WithCancel(h.remote.ctx)
+	defer cancel()
+	go func() {
+		select {
+		case <-stop:
+			cancel()
+		case <-ctx.Done():
+		}
+	}()
+	return h.remoteBatch(ctx, ids)
+}
