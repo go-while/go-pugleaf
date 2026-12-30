@@ -513,4 +513,4 @@ Format 2 stores a 32-bit article number per location (zero means unknown)
 and supports group IDs through 4194303. A format 1 prototype requires a
 fresh build from v3. Check `-validate-only` for missing or incorrect numbers,
 then run the default rebuild to fill them in. Inspect stale entries with
-`-trim -dry-run` before removing them.
+`-validate-only` before removing them.

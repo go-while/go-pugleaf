@@ -75,7 +75,8 @@ type History struct {
 	v3 *v3Index
 
 	// v4 index (v4_index.go); nil = v2 or v3 mode. Set once by NewHistory.
-	v4 *v4Index
+	v4     *v4Index
+	remote *remoteIndex
 
 	// One write connection per database file with its prepared statements, kept across
 	// flushes (see dbWriter). Used only by executeDBTransaction (v3: v3ExecFile), which runs one
@@ -156,12 +157,13 @@ type HistoryStats struct {
 
 // HistoryConfig holds configuration for the history system
 type HistoryConfig struct {
-	HistoryDir      string `yaml:"history_dir" json:"history_dir"`
-	CacheExpires    int64  `yaml:"cache_expires" json:"cache_expires"`
-	CachePurge      int64  `yaml:"cache_purge" json:"cache_purge"`
-	ShardMode       int    `yaml:"shard_mode" json:"shard_mode"`
-	MaxConnections  int    `yaml:"max_connections" json:"max_connections"`
-	UseShortHashLen int    `yaml:"use_short_hash_len" json:"use_short_hash_len"` // legacy, unused by the message_id schema
+	Remote          RemoteConfig `json:"-" yaml:"-"`
+	HistoryDir      string       `yaml:"history_dir" json:"history_dir"`
+	CacheExpires    int64        `yaml:"cache_expires" json:"cache_expires"`
+	CachePurge      int64        `yaml:"cache_purge" json:"cache_purge"`
+	ShardMode       int          `yaml:"shard_mode" json:"shard_mode"`
+	MaxConnections  int          `yaml:"max_connections" json:"max_connections"`
+	UseShortHashLen int          `yaml:"use_short_hash_len" json:"use_short_hash_len"` // legacy, unused by the message_id schema
 
 	// Batching configuration for high-throughput writes
 	BatchSize    int   `yaml:"batch_size" json:"batch_size"`       // Number of ops per flush (default DefaultBatchSize)

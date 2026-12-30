@@ -119,7 +119,10 @@ func v4TestGroups(t *testing.T, x *v4Index, k int64) []int64 {
 
 func TestV4Rules(t *testing.T) {
 	dir := v4TestDir(t, 2)
-	h := v4TestOpen(t, dir)
+	checkHistoryRules(t, func() *History { return v4TestOpen(t, dir) })
+}
+func checkHistoryRules(t *testing.T, open func() *History) {
+	h := open()
 	h.AddArticleAt("<a@x>", 11, 5)
 	h.AddArticleAt("<a@x>", 12, 6)
 	h.AddArticleAt("<a@x>", 11, 5)
@@ -166,10 +169,10 @@ func TestV4Rules(t *testing.T) {
 	if st := h.GetStats(); st.TotalCommitted != 13 || st.Errors != 1 {
 		t.Errorf("a group id over the limit must fail: %+v", st)
 	}
-	if err := h.Close(); err != nil {
-		t.Fatal(err)
+	if err := h.Close(); (err != nil) != h.IsRemote() {
+		t.Fatalf("close after refused group: %v", err)
 	}
-	check(v4TestOpen(t, dir))
+	check(open())
 }
 
 // TestV4AgainstModel runs random writes on two tiny buckets, so that locations spill and buckets fill up
@@ -189,7 +192,11 @@ func TestV4AgainstModel(t *testing.T) {
 			ops = append(ops, v4Op{kind: []uint8{opAdd, opAdd, opAdd, opReject, opRemove}[r.IntN(5)],
 				k: v4TestKey(1, r.Uint64N(8)/7, 1+r.Uint64N(500)), value: 1 + r.Uint32N(6), num: r.Uint32N(5) * 0x10203040})
 		}
-		for _, op := range ops { // one by one: a full bucket refuses the op, and the model skips it
+		for _, op := range ops { // one by one: apply random removes without a number
+			if op.kind == opRemove {
+				op.num = 0
+			}
+			//  a full bucket refuses the op, and the model skips it
 			failed, err := x.write([]v4Op{op})
 			if failed != 0 {
 				if !errors.Is(err, ErrV4Full) {

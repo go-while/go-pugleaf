@@ -44,7 +44,7 @@ func (h *History) openV4(dir string) error {
 }
 
 // IsV4 reports whether the index runs in v4 mode.
-func (h *History) IsV4() bool { return h != nil && h.enabled && h.v4 != nil }
+func (h *History) IsV4() bool { return h != nil && h.enabled && (h.v4 != nil || h.IsRemote()) }
 
 // v4Lookup returns the group ids of messageID: nil when it is not known, empty for a remembered reject
 func (h *History) v4Lookup(messageID string) (groups []int64, found bool, err error) {
@@ -60,6 +60,10 @@ func (h *History) v4Lookup(messageID string) (groups []int64, found bool, err er
 }
 
 func (h *History) v4LookupLocations(messageID string) ([]Location, error) {
+	if h.IsRemote() {
+		m, err := h.remoteBatch(h.remote.ctx, []string{messageID})
+		return m[messageID], err
+	}
 	h.stats.lookups.Add(1)
 	locs, found, err := h.v4.lookupLocs(V3Key(h.v4.salt[:], messageID))
 	switch {
@@ -75,6 +79,9 @@ func (h *History) v4LookupLocations(messageID string) ([]Location, error) {
 }
 
 func (h *History) v4LookupLocationsBatch(messageIDs []string) (map[string][]Location, error) {
+	if h.IsRemote() {
+		return h.remoteBatch(h.remote.ctx, messageIDs)
+	}
 	out := make(map[string][]Location)
 	done := make(map[string]bool, len(messageIDs))
 	for _, id := range messageIDs {
@@ -102,6 +109,17 @@ func (h *History) flushV4(batch []historyOp) {
 	failed := 0
 	var err error
 	today := uint32(unixDay(h.now()))
+	var salt []byte
+	if h.IsRemote() {
+		info, e := h.remote.identify(h.remote.ctx, true)
+		if e != nil {
+			h.failedBatch(len(batch), len(batch), e)
+			return
+		}
+		salt = info.Salt
+	} else {
+		salt = h.v4.salt[:]
+	}
 	for _, op := range batch {
 		o := v4Op{kind: op.op, k: op.key, value: uint32(op.groupID)}
 		switch op.op {
@@ -110,7 +128,7 @@ func (h *History) flushV4(batch []historyOp) {
 		case opRemoveKey:
 			o.kind = opRemove
 		default:
-			o.k = V3Key(h.v4.salt[:], op.messageID)
+			o.k = V3Key(salt, op.messageID)
 		}
 		if op.articleNum < 0 || op.articleNum >= 1<<32 {
 			failed++
@@ -129,15 +147,30 @@ func (h *History) flushV4(batch []historyOp) {
 		}
 		ops = append(ops, o)
 	}
-	n, werr := h.v4.write(ops)
+	var n int
+	var werr error
+	if h.IsRemote() {
+		if len(ops) > 0 {
+			n, werr = h.remote.write(h.remote.ctx, ops, true)
+		}
+	} else {
+		n, werr = h.v4.write(ops)
+	}
 	failed += n
 	if werr != nil {
 		err = werr
 	}
-	h.stats.committed.Add(int64(len(batch) - failed))
+	h.failedBatch(len(batch), failed, err)
+}
+func (h *History) failedBatch(total, failed int, err error) {
+	h.stats.committed.Add(int64(total - failed))
 	if failed > 0 {
-		log.Printf("[HISTORY] ERROR: v4: %d of %d ops failed: %v", failed, len(batch), err)
+		log.Printf("[HISTORY] ERROR: v4: %d of %d ops failed: %v", failed, total, err)
 		h.stats.errors.Add(int64(failed))
-		h.recordAdmissionError(fmt.Errorf("write history: %w", err))
+		if h.IsRemote() {
+			h.admissionErr.CompareAndSwap(nil, &err)
+		} else {
+			h.recordAdmissionError(fmt.Errorf("write history: %w", err))
+		}
 	}
 }

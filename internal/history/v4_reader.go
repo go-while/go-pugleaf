@@ -55,27 +55,38 @@ func (r *V4Reader) LookupLocations(k int64) ([]Location, bool, error) { return r
 // Locations calls fn for every location of file, in no order, and returns the number of rejects. A location that another
 // process moves between two buckets meanwhile can come twice.
 func (r *V4Reader) Locations(file int, fn func(k, groupID, num int64) error) (rejects int64, err error) {
+	err = r.walk(file, func(o v4Op) error {
+		if o.kind == opReject {
+			rejects++
+			return nil
+		}
+		return fn(o.k, int64(o.value), int64(o.num))
+	})
+	return
+}
+
+func (r *V4Reader) walk(file int, fn func(v4Op) error) error {
 	t := r.x.tables[file]
 	p := make(v4Bucket, r.x.bsize)
 	for b := uint64(0); b < t.buckets(); b++ {
 		if err := r.x.read(t, b, p); err != nil {
-			return rejects, err
+			return err
 		}
-		for i := 1; i <= p.used(); i++ {
+		for i, n := 1, p.used(); i <= n; i++ {
+			kind := opAdd
 			s, home := p.word(i), b
 			switch v4Code(s) {
 			case v4Reject:
-				rejects++
-				continue
+				kind = opReject
 			case v4Spilled:
 				home = (b - 1) & (t.buckets() - 1)
 			}
-			if err := fn(t.key(file, home, s>>24), int64(v4Value(s)), int64(p.num(i))); err != nil {
-				return rejects, err
+			if err := fn(v4Op{kind: kind, k: t.key(file, home, s>>24), value: v4Value(s), num: p.num(i)}); err != nil {
+				return err
 			}
 		}
 	}
-	return rejects, nil
+	return nil
 }
 
 // V4Verify checks every bucket of the index in dir. Writes of other processes wait while a file is read.

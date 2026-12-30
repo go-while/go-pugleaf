@@ -211,18 +211,34 @@ func NewHistory(cfg *HistoryConfig, mainWG *sync.WaitGroup) (*History, error) {
 		return h, nil
 	}
 
-	// Create history directory
-	if !dirExists(cfg.HistoryDir) {
-		if !mkdir(cfg.HistoryDir) {
-			return nil, fmt.Errorf("failed to create history directory: %s", cfg.HistoryDir)
+	if cfg.Remote.Address != "" {
+		cfg.BatchSize = min(cfg.BatchSize, maxRecords)
+		var err error
+		h.remote, err = newRemote(cfg.Remote, &h.pending)
+		if err != nil {
+			return nil, err
 		}
-	}
+		if !cfg.Remote.Fast {
+			if _, err = h.remote.identify(h.remote.ctx, true); err != nil {
+				h.remote.cancel()
+				h.remote.client.CloseIdleConnections()
+				return nil, err
+			}
+		}
+	} else {
+		// Create history directory
+		if !dirExists(cfg.HistoryDir) {
+			if !mkdir(cfg.HistoryDir) {
+				return nil, fmt.Errorf("failed to create history directory: %s", cfg.HistoryDir)
+			}
+		}
 
-	// Initialize database backend: v2 or v3 by the directory (v3_open.go)
-	if err := h.openIndex(); err != nil {
-		return nil, fmt.Errorf("failed to initialize database: %w", err)
-	}
+		// Initialize database backend: v2 or v3 by the directory (v3_open.go)
+		if err := h.openIndex(); err != nil {
+			return nil, fmt.Errorf("failed to initialize database: %w", err)
+		}
 
+	}
 	h.opChan = make(chan historyOp, cfg.BatchSize*2)
 	h.mainWG = mainWG
 	h.writerAlive = true
@@ -232,6 +248,9 @@ func NewHistory(cfg *HistoryConfig, mainWG *sync.WaitGroup) (*History, error) {
 	go h.writerWorker() // mainWG.Done() when finished
 	// the reject prune runs outside the writer goroutine so a cycle never delays a flush
 	// (plan nntp-peering); Close waits for it
+	if h.IsRemote() {
+		return h, nil
+	}
 	h.pruneDone = make(chan struct{})
 	go h.pruneWorker()
 	return h, nil
@@ -324,7 +343,7 @@ func (h *History) Exists(messageID string) (bool, error) {
 	if h.v3 != nil {
 		return h.v3Exists(messageID)
 	}
-	if h.v4 != nil {
+	if h.IsV4() {
 		_, found, err := h.v4Lookup(messageID)
 		return found, err
 	}
@@ -358,7 +377,7 @@ func (h *History) LookupGroups(messageID string) ([]int64, error) {
 	if h.v3 != nil {
 		return h.v3LookupGroups(messageID)
 	}
-	if h.v4 != nil {
+	if h.IsV4() {
 		groups, _, err := h.v4Lookup(messageID)
 		return groups, err
 	}
@@ -393,7 +412,7 @@ func (h *History) LookupLocations(messageID string) ([]Location, error) {
 	if h.v3 != nil {
 		return h.v3LookupLocations(messageID)
 	}
-	if h.v4 != nil {
+	if h.IsV4() {
 		return h.v4LookupLocations(messageID)
 	}
 	db, tableName, err := h.readDB(messageID)
@@ -448,7 +467,7 @@ func (h *History) LookupLocationsBatch(messageIDs []string) (map[string][]Locati
 	if h.v3 != nil {
 		return h.v3LookupLocationsBatch(messageIDs)
 	}
-	if h.v4 != nil {
+	if h.IsV4() {
 		return h.v4LookupLocationsBatch(messageIDs)
 	}
 	groups := make(map[historyShardTable][]string)
@@ -653,6 +672,7 @@ func (h *History) Close() error {
 	}
 	var err error
 	h.closeOnce.Do(func() {
+		h.BeginShutdown()
 		h.closed.Store(true)
 		close(h.closeChan)
 		if !h.enabled {
@@ -670,6 +690,10 @@ func (h *History) Close() error {
 		closeV3Stmts(h.v3)
 		if h.db != nil {
 			err = h.db.Close()
+		}
+		if h.IsRemote() {
+			h.remote.cancel()
+			h.remote.client.CloseIdleConnections()
 		}
 		if h.v4 != nil {
 			err = h.v4.close()
@@ -769,7 +793,7 @@ func (h *History) flushBatch(batch []historyOp) {
 	switch {
 	case h.v3 != nil:
 		h.flushV3(batch)
-	case h.v4 != nil:
+	case h.IsV4():
 		h.flushV4(batch)
 	default:
 		h.flushV2(batch)

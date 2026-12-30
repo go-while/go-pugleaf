@@ -275,6 +275,7 @@ func (proc *Processor) GetHistoryStats() history.HistoryStats {
 func (proc *Processor) Close() error {
 	log.Printf("Shutting down processor...")
 
+	proc.History.BeginShutdown()
 	// Wait for all batch processing to complete before closing
 	proc.WaitForBatchCompletion()
 

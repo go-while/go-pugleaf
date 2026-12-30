@@ -1,0 +1,17 @@
+[Unit]
+Description=Pugleaf network history
+After=network.target
+
+[Service]
+User=pugleaf
+Group=pugleaf
+ExecStart=/usr/local/bin/history-server -data /var/lib/pugleaf -password-file /etc/pugleaf/history.password
+Restart=on-failure
+TimeoutStopSec=75
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ReadWritePaths=/var/lib/pugleaf/history
+
+[Install]
+WantedBy=multi-user.target

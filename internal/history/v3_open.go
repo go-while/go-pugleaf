@@ -91,6 +91,13 @@ func (h *History) IsV3() bool {
 
 // KeyOf returns the v3 key of messageID (salted, see V3Key), which v4 uses, too; ok is false in v2 mode.
 func (h *History) KeyOf(messageID string) (k int64, ok bool) {
+	if h.IsRemote() {
+		i, err := h.remote.identify(h.remote.ctx, !h.remote.cfg.Fast)
+		if err != nil {
+			return 0, false
+		}
+		return V3Key(i.Salt, messageID), true
+	}
 	if h != nil && h.enabled && h.v4 != nil {
 		return V3Key(h.v4.salt[:], messageID), true
 	}

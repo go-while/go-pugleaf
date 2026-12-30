@@ -487,6 +487,12 @@ func (p *v4Page) setNum(i int, num uint32) {
 }
 
 // remove empties a slot and moves the last one there, so the used slots stay together
+func (p *v4Page) removeNumber(word int, num uint32) {
+	if n := p.img.num(word); num == 0 || n == 0 || n == num {
+		p.remove(word)
+	}
+}
+
 func (p *v4Page) remove(word int) {
 	p.set(word, p.img.word(p.used))
 	p.setNum(word, p.img.num(p.used))
@@ -570,10 +576,10 @@ func (w *v4Write) apply(op v4Op) error {
 		}
 	case opRemove:
 		if i := home.find(fp, v4Location, op.value); i != 0 {
-			home.remove(i)
+			home.removeNumber(i, op.num)
 		} else if next != nil {
 			if i := next.find(fp, v4Spilled, op.value); i != 0 {
-				next.remove(i)
+				next.removeNumber(i, op.num)
 			}
 		}
 	case opAdd:
