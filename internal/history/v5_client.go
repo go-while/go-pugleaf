@@ -351,19 +351,22 @@ func (c *remoteIndex) write(ctx context.Context, ops []v4Op, wait bool) (int, er
 	return 0, nil
 }
 
-// RemoveRemote runs once, under expire-news' group lock. Its pending table owns retries.
 type Removal struct {
 	MessageID           string
 	GroupID, ArticleNum int64
 }
 
+// ErrRemoteRemoval distinguishes server failures from invalid local pending rows.
+var ErrRemoteRemoval = errors.New("history server removal failed")
+
+// RemoveRemote runs once, under expire-news' group lock. Its pending table owns retries.
 func (h *History) RemoveRemote(batch []Removal) error {
 	c := h.remote
 	ctx, cancel := context.WithTimeout(c.ctx, 10*time.Second)
 	defer cancel()
 	i, err := c.identify(ctx, false)
 	if err != nil {
-		return err
+		return fmt.Errorf("%w: %w", ErrRemoteRemoval, err)
 	}
 	ops := make([]v4Op, len(batch))
 	for j, r := range batch {
@@ -376,7 +379,10 @@ func (h *History) RemoveRemote(batch []Removal) error {
 	h.stats.removes.Add(int64(len(batch)))
 	h.stats.committed.Add(int64(len(batch) - n))
 	h.stats.errors.Add(int64(n))
-	return err
+	if err != nil {
+		return fmt.Errorf("%w: %w", ErrRemoteRemoval, err)
+	}
+	return nil
 }
 
 // RemoteReader borrows an open History for maintenance. Close the History after draining removals.

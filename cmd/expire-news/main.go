@@ -239,6 +239,7 @@ func main() {
 	missingGroups := 0
 	errorCount := 0
 	interrupted := false
+	skipTrims := false
 
 groupLoop:
 	for i, ng := range newsgroups {
@@ -271,11 +272,16 @@ groupLoop:
 				errorCount++
 				continue
 			}
-			if err := trimGroupHistory(db, ng.Name, hist, stopChan); err != nil {
-				log.Printf("Error trimming history for %s: %v", ng.Name, err)
-				errorCount++
-				if hist.IsRemote() {
-					break
+			// Keep scheduling new removals even when the server is down.
+			if !skipTrims {
+				if err := trimGroupHistory(db, ng.Name, hist, stopChan); err != nil {
+					errorCount++
+					if errors.Is(err, history.ErrRemoteRemoval) {
+						skipTrims = true
+						log.Printf("Skipping remaining history trims after failure for %s: %v", ng.Name, err)
+					} else {
+						log.Printf("Error trimming history for %s: %v", ng.Name, err)
+					}
 				}
 			}
 		}
