@@ -81,6 +81,9 @@ func (h *History) BeginShutdown() {
 }
 func (h *History) IsRemote() bool { return h != nil && h.remote != nil }
 func (h *History) RemoteState() string {
+	if !h.Enabled() {
+		return "disabled"
+	}
 	if !h.IsRemote() {
 		return "local"
 	}
@@ -290,7 +293,7 @@ func (c *remoteIndex) write(ctx context.Context, ops []v4Op, wait bool) (int, er
 		if err := readJSON(r, &reply); err != nil {
 			return err
 		}
-		if reply == nil || reply.Failed < 0 || reply.Failed > len(ops) || (reply.Failed == 0) != (reply.Reason == "") {
+		if reply == nil || reply.Received != len(ops) || reply.Failed < 0 || reply.Failed > len(ops) || (reply.Failed == 0) != (reply.Reason == "") {
 			return errProtocol
 		}
 		return nil

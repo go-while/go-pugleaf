@@ -192,11 +192,7 @@ func TestV4AgainstModel(t *testing.T) {
 			ops = append(ops, v4Op{kind: []uint8{opAdd, opAdd, opAdd, opReject, opRemove}[r.IntN(5)],
 				k: v4TestKey(1, r.Uint64N(8)/7, 1+r.Uint64N(500)), value: 1 + r.Uint32N(6), num: r.Uint32N(5) * 0x10203040})
 		}
-		for _, op := range ops { // one by one: apply random removes without a number
-			if op.kind == opRemove {
-				op.num = 0
-			}
-			//  a full bucket refuses the op, and the model skips it
+		for _, op := range ops { // a full bucket refuses the op, and the model skips it
 			failed, err := x.write([]v4Op{op})
 			if failed != 0 {
 				if !errors.Is(err, ErrV4Full) {
@@ -221,7 +217,9 @@ func TestV4AgainstModel(t *testing.T) {
 					e.nums[g] = int64(op.num)
 				}
 			case opRemove:
-				e.groups = slices.DeleteFunc(e.groups, func(v int64) bool { return v == g })
+				if n := e.nums[g]; n == 0 || op.num == 0 || int64(op.num) == n {
+					e.groups = slices.DeleteFunc(e.groups, func(v int64) bool { return v == g })
+				}
 			case opReject:
 				if _, found, _ := x.lookup(op.k); found { // not remembered when the home bucket is full
 					e.reject = len(e.groups) == 0

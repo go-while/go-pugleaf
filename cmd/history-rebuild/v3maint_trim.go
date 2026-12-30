@@ -1103,7 +1103,7 @@ func v3TrimMain(dataDir, historyDir, tmpDir, memStr string, validate, verbose, f
 			return 1
 		}
 	} else {
-		historyDir = filepath.Join(dataDir, "cfg", "remote-history")
+		historyDir = filepath.Join(dataDir, "cfg")
 	}
 	// -trim needs the unmounted-dataset protection of checkTrimPaths (non-empty catalog and
 	// group DB directory); -validate-only is read-only: it needs the main DB file only and

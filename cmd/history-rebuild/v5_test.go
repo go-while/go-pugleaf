@@ -72,7 +72,7 @@ func TestV5Rebuild25Groups(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	opts := &v3TrimOptions{DataDir: root, HistoryDir: filepath.Join(root, "cfg", "remote-history"), TmpDir: t.TempDir(), MemBytes: 1 << 20, Remote: rd, Validate: true}
+	opts := &v3TrimOptions{DataDir: root, HistoryDir: filepath.Join(root, "cfg"), TmpDir: t.TempDir(), MemBytes: 1 << 20, Remote: rd, Validate: true}
 	s, err := runV3Trim(ctx, opts, db, nil)
 	if err != nil || s.Found != 100 || s.WrongNumber+s.Missing+s.NoNumber != 0 || s.Stale != 1 || s.RejRows != 1 || s.GroupsNoFile != 1 {
 		t.Fatalf("validate: %+v %v", s, err)

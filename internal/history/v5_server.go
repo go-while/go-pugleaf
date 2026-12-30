@@ -41,8 +41,9 @@ type IndexInfo struct {
 	Masks       [V3NumFiles]int64
 }
 type writeReply struct {
-	Failed int
-	Reason string
+	Received int
+	Failed   int
+	Reason   string
 }
 
 func (o v4Op) encode(b []byte) {
@@ -94,6 +95,8 @@ func (s *HistoryServer) Close() error { return s.h.Close() }
 
 func (s *HistoryServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
+	controller := http.NewResponseController(w)
+	controller.SetWriteDeadline(time.Now().Add(30 * time.Second))
 	if r.TLS == nil && !privatePeer(r.RemoteAddr) {
 		http.Error(w, "TLS required", 403)
 		return
@@ -142,6 +145,9 @@ func (s *HistoryServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		bw := bufio.NewWriterSize(w, 64<<10)
 		var rec [recordBytes]byte
 		err = rd.walk(f, func(o v4Op) error {
+			if bw.Available() < recordBytes {
+				controller.SetWriteDeadline(time.Now().Add(30 * time.Second))
+			}
 			o.encode(rec[:])
 			if _, err := bw.Write(rec[:]); err != nil {
 				return err
@@ -222,7 +228,7 @@ func (s *HistoryServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	n, err := rd.x.write(ops)
-	reply := writeReply{Failed: n}
+	reply := writeReply{Received: len(ops), Failed: n}
 	if err != nil {
 		reply.Reason = err.Error()
 	}

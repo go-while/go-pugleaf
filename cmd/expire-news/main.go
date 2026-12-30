@@ -274,6 +274,9 @@ groupLoop:
 			if err := trimGroupHistory(db, ng.Name, hist, stopChan); err != nil {
 				log.Printf("Error trimming history for %s: %v", ng.Name, err)
 				errorCount++
+				if hist.IsRemote() {
+					break
+				}
 			}
 		}
 		if !ng.Active {
