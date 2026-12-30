@@ -41,6 +41,15 @@ var v3MaintDiskFree = v3DiskFree
 // or empty directory). Every other error is fatal for the caller: a VERSION this process cannot
 // read must never be taken for a v2 directory. The salt is never part of an error.
 func v3ReadVersion(hd string) (*history.V3Version, error) {
+	v, err := readIndexVersion(hd)
+	if err == nil && v != nil && v.IsV4() {
+		return nil, fmt.Errorf("%s holds a v4 index, not v3", hd)
+	}
+	return v, err
+}
+
+// readIndexVersion is v3ReadVersion for v3 and v4 directories
+func readIndexVersion(hd string) (*history.V3Version, error) {
 	path := filepath.Join(hd, history.V3VersionFile)
 	data, err := os.ReadFile(path)
 	if errors.Is(err, os.ErrNotExist) {
@@ -49,11 +58,19 @@ func v3ReadVersion(hd string) (*history.V3Version, error) {
 	if err != nil {
 		return nil, fmt.Errorf("read %s: %w", path, err)
 	}
-	v, err := history.V3ParseVersionFile(string(data))
+	v, err := history.ParseVersionFile(string(data))
 	if err != nil {
 		return nil, history.V3SafeErr(path, err)
 	}
 	return &v, nil
+}
+
+// keyIndexFormat is the config format to open an existing v3 or v4 index with: v3 can be asked for, v4 opens by its VERSION
+func keyIndexFormat(hd string) int {
+	if ver, err := readIndexVersion(hd); err == nil && ver != nil && ver.IsV4() {
+		return history.HistoryFormatAuto
+	}
+	return history.HistoryFormatV3
 }
 
 // v3ReadManifest reads MANIFEST: nil, nil when it does not exist

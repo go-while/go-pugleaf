@@ -10,7 +10,7 @@ package history
 // first one. A reject older than the HistoryRejectDays config key is pruned, by
 // `expire-news -trim-history` (PruneRejects) and by the prune goroutine of this package
 // (SetRejectDaysFunc + pruneWorker). In v3 mode the rejects live in the rej table of each file
-// (v3_rejects.go); the schedule, the lock and the worker are the same.
+// (v3_rejects.go), in v4 mode in slots (v4Index.prune); the schedule, the lock and the worker are the same.
 
 import (
 	"database/sql"
@@ -223,7 +223,7 @@ func (h *History) PruneRejects(days int, stop <-chan struct{}) (int64, error) {
 // sqlCreateRejectIndex). stop (may be nil) and Close end the walk between batches, with the
 // rows deleted so far.
 func (h *History) PruneRejectsBefore(day int64, stop <-chan struct{}) (int64, error) {
-	if h == nil || !h.enabled || h.db == nil {
+	if h == nil || !h.enabled || h.db == nil && h.v4 == nil {
 		return 0, nil
 	}
 	if h.dbClosed.Load() {
@@ -242,7 +242,7 @@ func (h *History) PruneRejectsBefore(day int64, stop <-chan struct{}) (int64, er
 	}
 	var total int64
 	for dbIndex := 0; dbIndex < historyNumDBs; dbIndex++ {
-		for table := 0; table < h.pruneTables(); table++ {
+		for table := 0; table < h.pruneTables(dbIndex); table++ {
 			for first := true; ; first = false {
 				if stopped() {
 					return total, nil
@@ -261,18 +261,26 @@ func (h *History) PruneRejectsBefore(day int64, stop <-chan struct{}) (int64, er
 	return total, nil
 }
 
-// pruneTables is the number of reject tables per file: 256 in v2, the one rej table in v3
-func (h *History) pruneTables() int {
+// pruneTables is the number of reject tables of a file: 256 in v2, the one rej table in v3, portions of buckets in v4
+func (h *History) pruneTables(dbIndex int) int {
 	if h.v3 != nil {
 		return 1
+	}
+	if h.v4 != nil {
+		return h.v4.prunePortions(dbIndex)
 	}
 	return historyTablesPerDB
 }
 
-// prunePortion deletes one portion of expired rejects of table (v2) or of the file (v3)
+// prunePortion deletes one portion of expired rejects of table (v2), of the file (v3) or of a portion (v4)
 func (h *History) prunePortion(dbIndex, table int, day int64, ensureIndex bool) (deleted int64, more bool, err error) {
 	if h.v3 != nil {
 		return h.v3PruneFile(dbIndex, day)
+	}
+	if h.v4 != nil {
+		deleted, err = h.v4.prune(dbIndex, table, day)
+		h.stats.pruned.Add(deleted)
+		return deleted, false, err
 	}
 	return h.pruneRejectTable(dbIndex, rejectTableName(table), day, ensureIndex)
 }
@@ -433,7 +441,7 @@ func (h *History) pruneWorker() {
 // rejects from the current tables and remembers where to continue. The budget and the shutdown
 // flags are checked before every table and every batch.
 func (h *History) pruneRejectStep() {
-	if h.db == nil || h.closed.Load() || h.dbClosed.Load() {
+	if h.db == nil && h.v4 == nil || h.closed.Load() || h.dbClosed.Load() {
 		h.prune.active = false
 		return
 	}
@@ -530,7 +538,7 @@ func (h *History) ensurePruneLock(now time.Time) bool {
 func (h *History) pruneRejectAdvance() {
 	h.prune.indexDone = false
 	h.prune.table++
-	if h.prune.table < h.pruneTables() {
+	if h.prune.table < h.pruneTables(h.prune.dbIndex) {
 		return
 	}
 	h.prune.table = 0

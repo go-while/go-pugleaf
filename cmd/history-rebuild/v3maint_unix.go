@@ -16,6 +16,15 @@ func v3NoFileLimit() uint64 {
 	return uint64(rl.Cur)
 }
 
+// v4RecordSize is the block size of a file as the filesystem reports it; on ZFS the recordsize it was written with
+func v4RecordSize(path string) int64 {
+	var st syscall.Stat_t
+	if err := syscall.Stat(path, &st); err != nil {
+		return 0
+	}
+	return int64(st.Blksize)
+}
+
 // v3OpenFDs counts the open descriptors of this process (/proc/self/fd, else /dev/fd; -1 when
 // neither can be read). The directory read itself holds one more for a moment.
 func v3OpenFDs() int {
