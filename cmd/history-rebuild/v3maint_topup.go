@@ -5,8 +5,7 @@ package main
 // and, per article_num range, looks the message-ids up in one batch and sends a key-level add
 // through the writer for every location the index lacks: the group is missing, or it holds
 // another or no article number (a numbered add is authoritative). Locations already present with
-// their number are not written again. Live: the services may keep running. A v4 index holds no numbers: there an add
-// is sent when the group is missing.
+// their number are not written again. Live: the services may keep running.
 
 import (
 	"fmt"
@@ -57,7 +56,7 @@ func v3TopUpRange(h v3KeyIndex, group *models.Newsgroup, arts []v3Article, stats
 	}
 	for _, a := range arts {
 		num := max(a.num, 0)
-		if l, ok := findLocation(found[a.messageID], group.ID); ok && (l.ArticleNum == num || num == 0 || h.IsV4()) {
+		if l, ok := findLocation(found[a.messageID], group.ID); ok && (l.ArticleNum == num || num == 0) {
 			stats.HistoryPresent++
 			continue
 		}

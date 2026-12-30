@@ -43,7 +43,7 @@ func (h *History) openV4(dir string) error {
 	return nil
 }
 
-// IsV4 reports whether the index runs in v4 mode. A v4 index holds no article numbers.
+// IsV4 reports whether the index runs in v4 mode.
 func (h *History) IsV4() bool { return h != nil && h.enabled && h.v4 != nil }
 
 // v4Lookup returns the group ids of messageID: nil when it is not known, empty for a remembered reject
@@ -112,7 +112,12 @@ func (h *History) flushV4(batch []historyOp) {
 		default:
 			o.k = V3Key(h.v4.salt[:], op.messageID)
 		}
-		if op.articleNum > 0 && op.articleNum < 1<<32 {
+		if op.articleNum < 0 || op.articleNum >= 1<<32 {
+			failed++
+			err = fmt.Errorf("v4 article number %d outside uint32", op.articleNum)
+			continue
+		}
+		if op.articleNum > 0 {
 			o.num = uint32(op.articleNum)
 		}
 		if op.op == opReject {

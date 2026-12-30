@@ -199,7 +199,7 @@ func TestV4TopUp(t *testing.T) {
 	h = v4Open(t, hd)
 	st := runGroups(context.Background(), db, h, db.GetDataDir(), hd, 2, 100000, false, true, false)
 	v3mClose(t, h)
-	if st.Errors != 0 || st.HistoryPresent != 2 || st.HistoryQueued != 3 {
+	if st.Errors != 0 || st.HistoryPresent != 1 || st.HistoryQueued != 4 {
 		t.Fatalf("top-up: %+v", *st)
 	}
 	v4Groups(t, hd, map[string][]int64{"<a1@t>": {a}, "<a2@t>": {a}, "<x@t>": {a, b}, "<r@t>": {a}})
@@ -229,7 +229,7 @@ func TestV4TrimAndValidate(t *testing.T) {
 				}
 			}
 			validate(v3TrimStats{RowsScanned: 12, LocsScanned: 12, RejRows: 1, GroupsChecked: 4, GroupsSkipped: 2, GroupsMissing: 1,
-				KeptLocs: 2, Found: 5, Stale: 3, GoneGroupLocs: 2, Missing: 3, NotInEntry: 1})
+				KeptLocs: 2, Found: 5, NoNumber: 1, WrongNumber: 1, Stale: 3, GoneGroupLocs: 2, Missing: 3, NotInEntry: 1})
 
 			h := v4Open(t, fx.hd)
 			if _, err := runV3Trim(context.Background(), fx.opts(false), fx.db, h); err == nil || !strings.Contains(err.Error(), "-force") {
@@ -244,7 +244,7 @@ func TestV4TrimAndValidate(t *testing.T) {
 			v3mClose(t, h)
 			v4Groups(t, fx.hd, map[string][]int64{"<a1@t>": {fx.a}, "<a2@t>": {fx.a}, "<x@t>": {fx.a, fx.b}, "<gone@t>": nil, "<wg@t>": nil,
 				"<c1@t>": {fx.c}, "<cgone@t>": nil, "<d@t>": {fx.d}, "<e@t>": {fx.e}, "<orphan@t>": nil, "<rej@t>": {}, "<b8@t>": nil})
-			validate(v3TrimStats{RowsScanned: 7, LocsScanned: 7, RejRows: 1, GroupsChecked: 4, GroupsSkipped: 2, KeptLocs: 2, Found: 5, Missing: 4})
+			validate(v3TrimStats{RowsScanned: 7, LocsScanned: 7, RejRows: 1, GroupsChecked: 4, GroupsSkipped: 2, KeptLocs: 2, Found: 5, NoNumber: 1, WrongNumber: 1, Missing: 4})
 		})
 	}
 }

@@ -1,6 +1,6 @@
 package history
 
-// History index v4 format (plan .claude/plans/wip/history-v4.md): an own file format with 8 bytes per entry.
+// History index v4 format (plan .claude/plans/wip/history-v4.md): an own file format with 12 bytes per entry.
 //
 // 16 table files hist4_X.dat (X = top 4 key bits) and one journal hist4.jnl in the history directory; VERSION
 // names the format. The key is V3Key, the first 64 bits of the salted MD5. A table file is a header bucket and 2^b
@@ -8,8 +8,8 @@ package history
 // used ones first. A slot holds 40 key bits (fingerprint), 22 bits of value (group id or reject day) and a 2-bit
 // code. The 4 key bits before the fingerprint pick the file, the next b the home bucket, so the position carries
 // them. When the home bucket is full a location goes to the next bucket (code v4Spilled, the home gets
-// v4FlagSpilled); when that is full too the write fails (ErrV4Full: the index needs more buckets). No message-id
-// and no article number is stored.
+// v4FlagSpilled); when that is full too the write fails (ErrV4Full: the index needs more buckets). A separate array holds one 32-bit
+// article number per slot, zero if unknown.
 //
 // This file holds the format; it does no I/O.
 
@@ -20,12 +20,10 @@ import (
 	"fmt"
 	"hash/crc32"
 	"math/bits"
-	"os"
-	"strconv"
 )
 
 const (
-	V4FormatVersion     = 2 // test variant: 1 plus a 32-bit article number per slot
+	V4FormatVersion     = 2 // format 1 plus a 32-bit article number per slot
 	V4VersionLine       = "pugleaf-history v4"
 	V4DefaultBucketSize = 16 << 10 // on ZFS the recordsize of the history dataset must match
 	V4MinBucketSize     = 4 << 10
@@ -59,13 +57,8 @@ var (
 	errV4Header = errors.New("history v4: invalid table header")
 )
 
-// V4BuildLoad: a build fills the buckets to at most this. V4_TEST_LOAD changes it for the measurements.
-var V4BuildLoad = func() float64 {
-	if l, err := strconv.ParseFloat(os.Getenv("V4_TEST_LOAD"), 64); err == nil {
-		return l
-	}
-	return 0.6
-}()
+// V4BuildLoad leaves room for new articles and unevenly filled buckets.
+const V4BuildLoad = 0.65
 
 var v4CRC = crc32.MakeTable(crc32.Castagnoli)
 

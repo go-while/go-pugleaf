@@ -503,3 +503,14 @@ This project is inspired by the work of Thomas "Retro Guy" Miller and the origin
 
 -- the pugleaf.net development team --
 
+
+### Numbered history index (v4)
+
+Stop all users of the index and back up the history directory before running
+`history-rebuild -data DATA -v4-build` on a v3 index. Run it again to grow
+a full v4 index. The default 16 KiB buckets target less than 65% occupancy.
+Format 2 stores a 32-bit article number per location (zero means unknown)
+and supports group IDs through 4194303. A format 1 prototype requires a
+fresh build from v3. Check `-validate-only` for missing or incorrect numbers,
+then run the default rebuild to fill them in. Inspect stale entries with
+`-trim -dry-run` before removing them.

@@ -61,7 +61,7 @@ func (b *V4Builder) AddLocation(k, groupID int64) error { return b.AddLocationAt
 // AddLocationAt is AddLocation with the article number.
 func (b *V4Builder) AddLocationAt(k, groupID, num int64) error {
 	if num < 0 || num >= 1<<32 {
-		num = 0
+		return fmt.Errorf("v4 article number %d outside uint32", num)
 	}
 	if groupID <= 0 || groupID > V4MaxGroupID {
 		return fmt.Errorf("history v4: group id %d is outside 1..%d", groupID, V4MaxGroupID)

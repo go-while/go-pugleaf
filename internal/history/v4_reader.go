@@ -50,9 +50,11 @@ func (r *V4Reader) Entries() int64 {
 // Lookup returns the groups of key k; found is also true for a remembered reject.
 func (r *V4Reader) Lookup(k int64) (groups []int64, found bool, err error) { return r.x.lookup(k) }
 
+func (r *V4Reader) LookupLocations(k int64) ([]Location, bool, error) { return r.x.lookupLocs(k) }
+
 // Locations calls fn for every location of file, in no order, and returns the number of rejects. A location that another
 // process moves between two buckets meanwhile can come twice.
-func (r *V4Reader) Locations(file int, fn func(k, groupID int64) error) (rejects int64, err error) {
+func (r *V4Reader) Locations(file int, fn func(k, groupID, num int64) error) (rejects int64, err error) {
 	t := r.x.tables[file]
 	p := make(v4Bucket, r.x.bsize)
 	for b := uint64(0); b < t.buckets(); b++ {
@@ -68,7 +70,7 @@ func (r *V4Reader) Locations(file int, fn func(k, groupID int64) error) (rejects
 			case v4Spilled:
 				home = (b - 1) & (t.buckets() - 1)
 			}
-			if err := fn(t.key(file, home, s>>24), int64(v4Value(s))); err != nil {
+			if err := fn(t.key(file, home, s>>24), int64(v4Value(s)), int64(p.num(i))); err != nil {
 				return rejects, err
 			}
 		}

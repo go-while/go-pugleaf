@@ -20,7 +20,7 @@ import (
 
 var v4TestSalt = [V3SaltSize]byte{1, 2, 3, 4, 5}
 
-// v4TestDir creates an empty v4 index with 2^b buckets of 4 KiB (511 slots) per file
+// v4TestDir creates an empty v4 index with 2^b buckets of 4 KiB (340 slots) per file
 func v4TestDir(t *testing.T, b uint) string {
 	t.Helper()
 	dir := filepath.Join(t.TempDir(), "history")
@@ -153,7 +153,7 @@ func TestV4Rules(t *testing.T) {
 		if none, err := h.LookupLocationsBatch([]string{"", ""}); none != nil || err != nil {
 			t.Errorf("batch of empty ids: %v, %v", none, err)
 		}
-		if want := (map[string][]Location{"<a@x>": {{GroupID: 11}, {GroupID: 12}}, "<r@x>": {}}); err != nil || !reflect.DeepEqual(locs, want) {
+		if want := (map[string][]Location{"<a@x>": {{GroupID: 11, ArticleNum: 5}, {GroupID: 12, ArticleNum: 6}}, "<r@x>": {}}); err != nil || !reflect.DeepEqual(locs, want) {
 			t.Errorf("batch: %v, %v", locs, err)
 		}
 	}
@@ -565,7 +565,7 @@ func TestV4SpillMoves(t *testing.T) {
 	x, reader := v4TestIndex(t, dir), v4TestIndex(t, dir)
 	k := v4TestKey(1, 0, 600)
 	var fill []int64
-	for i := uint64(1); i <= 511; i++ {
+	for i := uint64(1); i <= uint64(V4Slots(V4MinBucketSize)); i++ {
 		fill = append(fill, v4TestKey(1, 0, i))
 	}
 	v4TestWrite(t, x, v4TestOps(opAdd, 1, fill...)...)
@@ -711,7 +711,7 @@ func TestV4Builder(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	add(1, 600)
+	add(1, 430)
 	if err := w.AddReject(v4TestKey(1, 1, 700), 100); err != nil { // the bucket is full: a location makes room
 		t.Fatal(err)
 	}
@@ -721,21 +721,21 @@ func TestV4Builder(t *testing.T) {
 	if err := w.Finish(); err != nil {
 		t.Fatal(err)
 	}
-	if w.Slots != 811 {
+	if w.Slots != 641 {
 		t.Fatalf("%d slots", w.Slots)
 	}
 	if err := os.Rename(path, strings.TrimSuffix(path, ".new")); err != nil {
 		t.Fatal(err)
 	}
 	x := v4TestIndex(t, dir)
-	for home, n := range []uint64{200, 600} {
+	for home, n := range []uint64{200, 430} {
 		for i := uint64(1); i <= n; i++ {
 			if v4TestGroups(t, x, v4TestKey(1, uint64(home), i)) == nil {
 				t.Fatalf("home %d entry %d missing", home, i)
 			}
 		}
 	}
-	if st := v4TestVerify(t, x); st.Spilled != 90 || st.Rejects != 11 {
+	if st := v4TestVerify(t, x); st.Spilled != 91 || st.Rejects != 11 {
 		t.Fatalf("%+v", st)
 	}
 
@@ -743,7 +743,7 @@ func TestV4Builder(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	add(0, 700)
+	add(0, 330)
 	add(1, 400)
 	if err := w.Finish(); !errors.Is(err, ErrV4Full) {
 		t.Fatalf("too many entries: %v", err)
@@ -790,7 +790,7 @@ func TestV4Grow(t *testing.T) {
 	r := rand.New(rand.NewPCG(5, 5))
 	want := make(map[int64][]int64)
 	var ops []v4Op
-	for i := range 16 * 700 {
+	for i := range 16 * 400 {
 		k := int64(r.Uint64())
 		if i%10 == 0 && V3File(k) != 0 { // file 0 gets full buckets, which drop rejects
 			want[k] = nil
@@ -800,7 +800,7 @@ func TestV4Grow(t *testing.T) {
 		want[k] = []int64{int64(1 + i%50)}
 		ops = append(ops, v4Op{kind: opAdd, k: k, value: uint32(1 + i%50)})
 	}
-	for i := range 250 { // file 0 bucket 1 overflows into bucket 0
+	for i := range 200 { // file 0 bucket 1 overflows into bucket 0
 		k := v4TestKey(1, 1, uint64(1+i)<<20|uint64(i))
 		want[k] = []int64{7}
 		ops = append(ops, v4Op{kind: opAdd, k: k, value: 7})
@@ -939,7 +939,7 @@ func TestV4Format(t *testing.T) {
 			t.Fatalf("slot %x", s)
 		}
 	}
-	for slots, want := range map[int64]uint{0: 1, 613: 1, 614: 2, 1226: 2, 1300: 3} { // 511 slots, 306.6 used
+	for slots, want := range map[int64]uint{0: 1, 441: 1, 442: 2, 883: 2, 884: 3} { // 340 slots, build below 65%
 		if b, err := V4Log2Buckets(slots, V4MinBucketSize); b != want || err != nil {
 			t.Errorf("%d entries: 2^%d buckets, %v", slots, b, err)
 		}

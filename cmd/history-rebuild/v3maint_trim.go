@@ -19,7 +19,7 @@ package main
 // stale-number locations of articles the group DB still holds are kept. -validate-only reports
 // missing, wrong-number and unknown-number locations and writes nothing.
 //
-// A v4 index works the same way. It holds no article numbers and fewer key bits, so the keys of the group DB rows are
+// A v4 index works the same way. It holds fewer key bits, so the keys of the group DB rows are
 // cut to those bits (mask) before the comparison.
 //
 // -trim is offline (round-0 review finding D): it refuses while another process holds a history,
@@ -81,7 +81,7 @@ type v3TrimOptions struct {
 // v3TrimStats are the counters of one -trim or -validate-only run in v3 mode
 type v3TrimStats struct {
 	Validate      bool
-	V4            bool  // a v4 index: no article numbers
+	V4            bool  // a v4 index
 	RowsScanned   int64 // loc rows of the index
 	LocsScanned   int64 // locations of the index
 	RejRows       int64 // remembered rejects (no location: left to the reject prune)
@@ -484,14 +484,14 @@ func (t *v3Trim) spillIndex() error {
 	last := time.Now()
 	for f := 0; f < history.V3NumFiles; f++ {
 		if t.isV4 {
-			rejects, err := t.v4.Locations(f, func(k, gid int64) error {
+			rejects, err := t.v4.Locations(f, func(k, gid, num int64) error {
 				if t.st.LocsScanned&0xffff == 0 && t.ctx.Err() != nil {
 					return t.ctx.Err()
 				}
 				t.st.RowsScanned++
 				t.st.LocsScanned++
 				t.gids[gid] = struct{}{}
-				return add(v3TrimRec{gid: gid, k: k})
+				return add(v3TrimRec{gid: gid, k: k, num: num})
 			})
 			t.st.RejRows += rejects
 			if err != nil {
@@ -899,7 +899,6 @@ func (t *v3Trim) merge(name string, idx *v3GroupIter, gdb v3RecIter) error {
 		}
 		t.st.Found++
 		switch {
-		case t.isV4: // no numbers
 		case r.num == 0:
 			t.st.NoNumber++
 		case !slices.Contains(nums, r.num):
@@ -940,7 +939,6 @@ func (t *v3Trim) groupOnly(name string, g *v3PeekIter) error {
 		// written by a live process after the index pass
 		t.st.Found++
 		switch {
-		case t.isV4:
 		case l.ArticleNum == 0:
 			t.st.NoNumber++
 		case l.ArticleNum != r.num:
@@ -956,11 +954,7 @@ func (t *v3Trim) groupOnly(name string, g *v3PeekIter) error {
 // locsOf looks up key k; known is also true for a remembered reject and for a row that does not decode
 func (t *v3Trim) locsOf(k int64) (locs []history.Location, known bool, err error) {
 	if t.isV4 {
-		groups, known, err := t.v4.Lookup(k)
-		for _, g := range groups {
-			locs = append(locs, history.Location{GroupID: g})
-		}
-		return locs, known, err
+		return t.v4.LookupLocations(k)
 	}
 	var kind int
 	var blob []byte
@@ -1026,10 +1020,9 @@ func (s *v3TrimStats) PrintFinal(interrupted bool, err error) {
 	}
 	// the labels of the v2 summary (main.go PrintFinal), so scripts read both
 	fmt.Printf("Found in History:     %d\n", s.Found)
-	if !s.V4 {
-		fmt.Printf("Without number:       %d (found, but no article number in the index)\n", s.NoNumber)
-		fmt.Printf("Wrong number:         %d (found, but the index holds another article number)\n", s.WrongNumber)
-	}
+
+	fmt.Printf("Without number:       %d (found, but no article number in the index)\n", s.NoNumber)
+	fmt.Printf("Wrong number:         %d (found, but the index holds another article number)\n", s.WrongNumber)
 	fmt.Printf("Stale:                %d (index location, article gone from the group DB)\n", s.Stale)
 	if s.Validate {
 		fmt.Printf("Missing:              %d\n", s.Missing)
