@@ -62,6 +62,11 @@ By default, warm binary streams allocate 256, 256, 224 and 64 KiB blocks
 as needed, then repeat 256 KiB for larger articles.
 For example, a 769 KiB body on a warmed binary stream occupies 800 KiB.
 
+**Experimental:** the pipe path described here is used automatically in this mode
+where it applies. A short measurement between two hosts over a real network
+showed no saving in CPU time: with 1,448-byte segments the pipe was full after
+about 370 KB, and the rest of each article was copied as usual.
+
 On Linux/amd64 with AVX2, a plain TCP input whose previous body and current
 size limit are both at least 384 KiB can use an 800 KiB first block and a
 1 MiB pipe. The relay peeks into memory for the same validation as usual,

@@ -7,6 +7,7 @@ import (
 	"golang.org/x/sys/unix"
 )
 
+// Experimental: no CPU saving measured over a real network yet (docs/pure-transit.md).
 // No pipe cache. A slow or abandoned delivery holds at most one pair
 // until settlement, and can never leave bytes for another article.
 var transitPipes = make(chan struct{}, 32)
