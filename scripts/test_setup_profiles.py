@@ -219,6 +219,30 @@ class ProfileTests(unittest.TestCase):
                   self.assertRaisesRegex(setup.SetupError, flag)):
                 setup.commands(self.root, cfg)
 
+    def test_legacy_launcher_cannot_replace_rolling_launcher(self):
+        cfg = self.rolling("y", "", "", "", "y")
+        setup.save_state(self.root, cfg)
+        raw = setup.json.loads((self.root / "install.json").read_bytes())
+        # v0.6.49 validates this field before it overwrites the launcher.
+        with self.assertRaises(setup.SetupError):
+            setup.version(raw["version"])
+        self.assertEqual(setup.read_state(self.root), cfg)
+        cfg.pop("streaming")
+        setup.save_state(self.root, cfg)
+        self.assertEqual(setup.json.loads((self.root / "install.json").read_bytes()), cfg)
+
+    def test_maintenance_is_not_running(self):
+        cfg = self.pure("y", "", "", "")
+        setup.save_state(self.root, cfg)
+        out = io.StringIO()
+        with (setup.lock(self.root / "install.lock"), setup.lock(self.root / "runtime.lock"),
+              contextlib.redirect_stdout(out)):
+            setup.service_request(self.root, start=False)
+            with self.assertRaisesRegex(setup.SetupError, "maintenance"):
+                setup.service_request(self.root, start=True)
+        self.assertIn("maintenance", out.getvalue())
+        self.assertNotIn("active", out.getvalue())
+
     def test_reconfigure_only_stopped_pure_transit(self):
         cfg = self.pure("y", "", "", "")
         script = Path(__file__).resolve().parents[1] / "setup.sh"
