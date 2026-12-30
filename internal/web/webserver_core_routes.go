@@ -24,6 +24,7 @@ import (
 
 // Server represents the web server
 type WebServer struct {
+	HistoryState  func() string
 	DB            *database.Database
 	Router        *Router
 	Config        *config.WebConfig

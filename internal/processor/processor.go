@@ -142,6 +142,9 @@ func NewBatchQueue() *BatchQueue {
 	}
 }
 
+// HistoryInteractive is set at startup by web and nntp-server.
+var HistoryInteractive bool
+
 // HistoryConfigFor returns the history configuration NewProcessorE opens the history index
 // with: <dataDir>/history, the hardcoded values, HistoryPageCacheMB / HistoryMmapMB /
 // HistoryAllowInit as they are at the call, and groupDBs as the group database check of an
@@ -190,7 +193,16 @@ func NewProcessorE(db *database.Database, nntpPool *nntp.Pool, useShortHashLen i
 	}
 
 	// Initialize history system with 16-DB sharding
-	hist, err := history.NewHistory(HistoryConfigFor(db.GetDataDir(), useShortHashLen, db), db.WG)
+	cfg := HistoryConfigFor(db.GetDataDir(), useShortHashLen, db)
+	if history.ENABLE_HISTORY {
+		cfg.Remote, err = db.HistoryRemote()
+		if err != nil {
+			return nil, fmt.Errorf("read history settings: %w", err)
+		}
+		cfg.Remote.Fast = HistoryInteractive
+		cfg.Remote.Stop = common.ShutdownChan
+	}
+	hist, err := history.NewHistory(cfg, db.WG)
 	if err != nil {
 		return nil, fmt.Errorf("history init: %w", err)
 	}

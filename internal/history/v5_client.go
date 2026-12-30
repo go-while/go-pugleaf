@@ -25,7 +25,8 @@ type RemoteConfig struct {
 	Address    string
 	Password   string `json:"-" yaml:"-"`
 	Fast       bool   // interactive services never wait for reconnection on a lookup
-	RejectDays func() int
+	RejectDays int
+	Stop       <-chan struct{}
 }
 
 type remoteIndex struct {
@@ -43,11 +44,21 @@ type remoteIndex struct {
 var errPublic = errors.New("public history address requires HTTPS")
 var errProtocol = errors.New("invalid history response")
 
-func newRemote(cfg RemoteConfig, pending *atomic.Int64) (*remoteIndex, error) {
+func (cfg RemoteConfig) Validate() error {
+	if cfg.Address == "" {
+		return nil
+	}
 	u, err := url.Parse(cfg.Address)
 	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" || (u.Path != "" && u.Path != "/") || strings.TrimSpace(cfg.Password) == "" || strings.ContainsAny(cfg.Password, "\r\n") {
-		return nil, errors.New("history needs an http(s)://host:port address and password")
+		return errors.New("history needs an http(s)://host:port address and password")
 	}
+	return nil
+}
+func newRemote(cfg RemoteConfig, pending *atomic.Int64) (*remoteIndex, error) {
+	if err := cfg.Validate(); err != nil {
+		return nil, err
+	}
+	u, _ := url.Parse(cfg.Address)
 	cfg.Address = u.Scheme + "://" + u.Host
 	tr := &http.Transport{ResponseHeaderTimeout: 10 * time.Second, IdleConnTimeout: 90 * time.Second, MaxIdleConnsPerHost: 16, DisableCompression: true}
 	tr.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
@@ -139,8 +150,8 @@ func (c *remoteIndex) request(ctx context.Context, path string, b []byte) (*http
 		return nil, err
 	}
 	r.Header.Set("Authorization", "Bearer "+c.cfg.Password)
-	if path == "info" && c.cfg.RejectDays != nil {
-		r.Header.Set("X-History-Reject-Days", strconv.Itoa(c.cfg.RejectDays()))
+	if c.cfg.RejectDays >= 0 {
+		r.Header.Set("X-History-Reject-Days", strconv.Itoa(c.cfg.RejectDays))
 	}
 	return c.client.Do(r)
 }

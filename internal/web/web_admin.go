@@ -21,6 +21,7 @@ type SpamArticleInfo struct {
 
 // AdminPageData represents data for admin page
 type AdminPageData struct {
+	HistoryServer, HistoryState string
 	TemplateData
 	Maintenance                   MaintenanceStatus // global FNA/FTA job of the CFG tab
 	Users                         []*models.User

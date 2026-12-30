@@ -43,7 +43,7 @@ func v5Open(t *testing.T, addr string, fast bool) *History {
 	histTestEnable(t, true)
 	dir := filepath.Join(t.TempDir(), "absent")
 	cfg := histTestConfig(dir)
-	cfg.Remote = RemoteConfig{Address: addr, Password: testPass, Fast: fast, RejectDays: func() int { return 21 }}
+	cfg.Remote = RemoteConfig{Address: addr, Password: testPass, Fast: fast, RejectDays: 21}
 	h, err := NewHistory(cfg, nil)
 	if err != nil {
 		t.Fatal(err)

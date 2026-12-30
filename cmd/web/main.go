@@ -154,6 +154,7 @@ func main() {
 	*/
 	flag.Parse()
 	history.ENABLE_HISTORY = useHistory
+	processor.HistoryInteractive = true
 	processor.HistoryAllowInit = historyInit // read by processor.NewProcessorE
 	// One-shot maintenance modes (A-ops-12) need only the databases: no caches, no
 	// hostname, no processor, no progress DB, no history. They run right after
@@ -369,6 +370,7 @@ func main() {
 		log.Printf("[WEB]: %v", err)
 		exitAfterDB(db, 1)
 	}
+	server.HistoryState = proc.History.RemoteState
 	if !noCronjobs && server.CronManager != nil {
 		db.WG.Add(1)
 	}
@@ -422,6 +424,7 @@ func main() {
 		}
 	}
 
+	proc.History.BeginShutdown()
 	// Stop the cmd/web background loops (hierarchy updater, update file monitor)
 	closeWebStop()
 

@@ -103,6 +103,7 @@ func main() {
 		useHistory = false
 	}
 	history.ENABLE_HISTORY = useHistory
+	processor.HistoryInteractive = true
 	processor.HistoryAllowInit = historyInit // read by processor.NewProcessorE
 	common.SetLaxMessageID(laxMsgID)
 	if laxMsgID {
@@ -358,6 +359,7 @@ func main() {
 	sigChan := make(chan os.Signal, 1)
 	signal.Notify(sigChan, syscall.SIGINT, syscall.SIGTERM)
 	<-sigChan
+	proc.History.BeginShutdown()
 
 	log.Println("Shutting down NNTP server...")
 	if memory != nil {

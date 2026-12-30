@@ -40,6 +40,15 @@ func (s *WebServer) adminUpdateSettings(c *Context) {
 		return
 	}
 
+	if settingType == "history_server" {
+		if err := s.DB.SetHistoryRemote(strings.TrimSpace(c.PostForm("history_server")), strings.TrimSpace(c.PostForm("history_password"))); err != nil {
+			session.SetError("Could not save history settings. Use an HTTP or HTTPS address and enter the password.")
+		} else {
+			session.SetSuccess("History settings saved. Restart all programs to apply them.")
+		}
+		c.Redirect(http.StatusSeeOther, "/admin?tab=settings")
+		return
+	}
 	// Define setting configurations
 	settings := map[string]SettingConfig{
 		config.FORM_FIELD_HOSTNAME: {

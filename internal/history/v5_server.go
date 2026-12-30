@@ -103,15 +103,15 @@ func (s *HistoryServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	rd := &V4Reader{s.h.v4}
-	if r.Method == "GET" && r.URL.Path == "/v5/info" {
-		if v := r.Header.Get("X-History-Reject-Days"); v != "" {
-			days, err := strconv.ParseUint(v, 10, 31)
-			if err != nil {
-				http.Error(w, "invalid retention", 400)
-				return
-			}
-			s.days.Store(int64(days))
+	if v := r.Header.Get("X-History-Reject-Days"); v != "" {
+		days, err := strconv.ParseUint(v, 10, 31)
+		if err != nil {
+			http.Error(w, "invalid retention", 400)
+			return
 		}
+		s.days.Store(int64(days))
+	}
+	if r.Method == "GET" && r.URL.Path == "/v5/info" {
 		load, err := rd.x.load()
 		if err != nil {
 			http.Error(w, "cannot read history", 500)

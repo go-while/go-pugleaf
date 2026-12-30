@@ -218,6 +218,15 @@ func NewHistory(cfg *HistoryConfig, mainWG *sync.WaitGroup) (*History, error) {
 		if err != nil {
 			return nil, err
 		}
+		if stop := cfg.Remote.Stop; stop != nil {
+			go func() {
+				select {
+				case <-stop:
+					h.BeginShutdown()
+				case <-h.remote.ctx.Done():
+				}
+			}()
+		}
 		if !cfg.Remote.Fast {
 			if _, err = h.remote.identify(h.remote.ctx, true); err != nil {
 				h.remote.cancel()
