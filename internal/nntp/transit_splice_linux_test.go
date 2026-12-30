@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -220,5 +221,28 @@ func TestTransitSocketDelivery(t *testing.T) {
 	}
 	if cmd, err := c.readCommandLine(); err != nil || cmd != next {
 		t.Fatal(cmd, err)
+	}
+}
+
+// A deadline owned by the close drain must not be reset by a direct read.
+// Use an already expired deadline, never a race against elapsed time.
+func TestTransitSocketReadStop(t *testing.T) {
+	_, tcp := pairTCP(t)
+	c := pipeReader(tcp)
+	c.drainingReply = true
+	b := models.NewTransitSocketBody(c.transitHint, tcp)
+	defer b.Recycle()
+	c.transitRead = b
+	if err := tcp.SetReadDeadline(time.Unix(1, 0)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.textConn.R.Read(make([]byte, 64<<10)); !errors.Is(err, os.ErrDeadlineExceeded) {
+		t.Fatalf("deadline: %v", err)
+	}
+	if err := tcp.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.textConn.R.Read(make([]byte, 64<<10)); !errors.Is(err, net.ErrClosed) {
+		t.Fatalf("closed: %v", err)
 	}
 }
