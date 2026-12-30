@@ -361,7 +361,7 @@ func (h *History) AddLocationByKey(k, groupID, articleNum int64) error {
 }
 
 // RemoveLocationByKey queues "the message-id with v3 key k is no longer stored in groupID"
-// (v3 and v4 mode). As RemoveArticleAt, the group's location goes whatever number it holds.
+// (v3 and v4 mode). The number guard is the same as for RemoveArticleAt.
 func (h *History) RemoveLocationByKey(k, groupID, articleNum int64) error {
 	return h.enqueueKey(opRemoveKey, k, groupID, articleNum)
 }

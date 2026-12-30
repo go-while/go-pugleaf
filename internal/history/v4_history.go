@@ -113,7 +113,7 @@ func (h *History) flushV4(batch []historyOp) {
 	if h.IsRemote() {
 		info, e := h.remote.identify(h.remote.ctx, true)
 		if e != nil {
-			h.failedBatch(len(batch), len(batch), e)
+			h.finishKeyBatch(len(batch), len(batch), e)
 			return
 		}
 		salt = info.Salt
@@ -160,12 +160,13 @@ func (h *History) flushV4(batch []historyOp) {
 	if werr != nil {
 		err = werr
 	}
-	h.failedBatch(len(batch), failed, err)
+	h.finishKeyBatch(len(batch), failed, err)
 }
-func (h *History) failedBatch(total, failed int, err error) {
+
+func (h *History) finishKeyBatch(total, failed int, err error) {
 	h.stats.committed.Add(int64(total - failed))
 	if failed > 0 {
-		log.Printf("[HISTORY] ERROR: v4: %d of %d ops failed: %v", failed, total, err)
+		log.Printf("[HISTORY] ERROR: %d of %d ops failed: %v", failed, total, err)
 		h.stats.errors.Add(int64(failed))
 		if h.IsRemote() {
 			h.admissionErr.CompareAndSwap(nil, &err)

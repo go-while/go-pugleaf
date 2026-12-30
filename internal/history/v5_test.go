@@ -6,6 +6,8 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"errors"
 	"fmt"
 	"io"
@@ -37,12 +39,14 @@ func v5Serve(t *testing.T, dir string) *HistoryServer {
 	})
 	return srv
 }
+
 func v5URL(t *testing.T, handler http.Handler) string {
 	t.Helper()
 	ts := httptest.NewServer(handler)
 	t.Cleanup(ts.Close)
 	return ts.URL
 }
+
 func v5Open(t *testing.T, addr string, fast bool) *History {
 	t.Helper()
 	histTestEnable(t, true)
@@ -59,6 +63,7 @@ func v5Open(t *testing.T, addr string, fast bool) *History {
 	t.Cleanup(func() { h.remote.cancel(); h.Close() })
 	return h
 }
+
 func TestV5Rules(t *testing.T) {
 	dir := v4TestDir(t, 2)
 	srv := v5Serve(t, dir)
@@ -72,6 +77,7 @@ func TestV5Rules(t *testing.T) {
 		t.Fatal("retention not sent")
 	}
 }
+
 func TestV5LostReply(t *testing.T) {
 	dir := v4TestDir(t, 1)
 	srv := v5Serve(t, dir)
@@ -103,6 +109,7 @@ func TestV5LostReply(t *testing.T) {
 		t.Fatal(found, err)
 	}
 }
+
 func TestV5Unavailable(t *testing.T) {
 	var calls atomic.Int32
 	waiting := make(chan struct{}, 1)
@@ -132,6 +139,7 @@ func TestV5Unavailable(t *testing.T) {
 		t.Fatal(s)
 	}
 }
+
 func TestV5Protocol(t *testing.T) {
 	srv := v5Serve(t, v4TestDir(t, 1))
 	for _, tc := range []struct {
@@ -174,6 +182,7 @@ func TestV5Protocol(t *testing.T) {
 type unreadBody struct{ io.ReadCloser }
 
 func (unreadBody) Read([]byte) (int, error) { panic("body read before authentication") }
+
 func TestV5Batch(t *testing.T) {
 	srv := v5Serve(t, v4TestDir(t, 1))
 	var calls atomic.Int32
@@ -369,5 +378,77 @@ func TestV5DropDisconnectedWriter(t *testing.T) {
 	<-done
 	if _, found, err := s.h.v4.lookupLocs(1); found || err != nil {
 		t.Fatal(found, err)
+	}
+}
+
+func TestV5Transport(t *testing.T) {
+	s := v5Serve(t, v4TestDir(t, 1))
+	t.Run("TLS", func(t *testing.T) {
+		ts := httptest.NewTLSServer(s)
+		defer ts.Close()
+		h := v5Open(t, ts.URL, true)
+		roots := x509.NewCertPool()
+		roots.AddCert(ts.Certificate())
+		h.remote.client.Transport.(*http.Transport).TLSClientConfig = &tls.Config{RootCAs: roots}
+		if known, err := h.Exists("<new@test>"); known || err != nil {
+			t.Fatal(known, err)
+		}
+	})
+	t.Run("no redirects", func(t *testing.T) {
+		var followed atomic.Bool
+		dest := v5URL(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { followed.Store(true) }))
+		origin := v5URL(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { http.Redirect(w, r, dest, 307) }))
+		h := v5Open(t, origin, true)
+		if _, err := h.Exists("<new@test>"); err == nil || followed.Load() {
+			t.Fatal("unexpected redirect", err)
+		}
+		if h.remote.client.Transport.(*http.Transport).Proxy != nil {
+			t.Fatal("environment proxy enabled")
+		}
+	})
+	t.Run("wrong password", func(t *testing.T) {
+		histTestEnable(t, true)
+		cfg := histTestConfig("unused")
+		cfg.Remote = RemoteConfig{Address: v5URL(t, s), Password: "incorrect"}
+		h, err := NewHistory(cfg, nil)
+		if err == nil {
+			h.Close()
+			t.Fatal("accepted wrong password")
+		}
+		if !strings.Contains(err.Error(), "401") || strings.Contains(err.Error(), "incorrect") {
+			t.Fatal("bad authentication error")
+		}
+	})
+	t.Run("changed index", func(t *testing.T) {
+		var replaced atomic.Bool
+		url := v5URL(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if replaced.Load() {
+				r.URL.Path = "/v5/old/lookup"
+			}
+			s.ServeHTTP(w, r)
+		}))
+		h := v5Open(t, url, false)
+		replaced.Store(true)
+		if _, err := h.Exists("<new@test>"); err == nil || !strings.Contains(err.Error(), "409") {
+			t.Fatal("index switch was missed", err)
+		}
+	})
+}
+
+func TestV5ReadFault(t *testing.T) {
+	dir := v4TestDir(t, 1)
+	s := v5Serve(t, dir)
+	h := v5Open(t, v5URL(t, s), false)
+	const id = "<damaged@test>"
+	k, _ := h.KeyOf(id)
+	table := s.h.v4.tables[V3File(k)]
+	bucket, _ := table.locate(k)
+	if _, err := table.f.WriteAt([]byte{1}, s.h.v4.offset(bucket)+100); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), testWait)
+	defer cancel()
+	if _, err := h.remoteBatch(ctx, []string{"<other@test>", id}); err == nil || !strings.Contains(err.Error(), "bucket") {
+		t.Fatal("storage failure became a miss or transport retry", err)
 	}
 }

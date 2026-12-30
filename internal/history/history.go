@@ -246,7 +246,6 @@ func NewHistory(cfg *HistoryConfig, mainWG *sync.WaitGroup) (*History, error) {
 		if err := h.openIndex(); err != nil {
 			return nil, fmt.Errorf("failed to initialize database: %w", err)
 		}
-
 	}
 	h.opChan = make(chan historyOp, cfg.BatchSize*2)
 	h.mainWG = mainWG
@@ -292,9 +291,8 @@ func (h *History) RemoveArticle(messageID string, groupID int64) {
 }
 
 // RemoveArticleAt is RemoveArticle with the article number the row holds for groupID (0 = unknown).
-// It removes the exact token "groupID:articleNum" or a plain "groupID" token in one statement. A
-// group DB holds a message-id at most once, so a token of groupID with a different number can only
-// be a stale number (renumbering): when neither token matched, every token of groupID is removed.
+// A numbered v4 or v5 removal keeps a different known number. Older formats
+// remove the group even on a mismatch.
 func (h *History) RemoveArticleAt(messageID string, groupID, articleNum int64) {
 	h.enqueue(opRemove, messageID, groupID, articleNum)
 }

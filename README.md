@@ -514,3 +514,55 @@ and supports group IDs through 4194303. A format 1 prototype requires a
 fresh build from v3. Check `-validate-only` for missing or incorrect numbers,
 then run the default rebuild to fill them in. Inspect stale entries with
 `-validate-only` before removing them.
+
+### Network history (v5)
+
+One history server exclusively owns one installation's numbered v4 directory.
+Group IDs belong to the client's main database. Keep the index on a local
+filesystem on the server. With an empty HistoryServer setting the programs
+continue to use their local history.
+
+1. Back up the data and work on a consistent, offline copy. For a v2 source,
+   [migrate to v3](cmd/history-rebuild/README.md) first. On the history host,
+   put VERSION and all 16 closed v3 files in DATA/history. Run
+   `history-rebuild -data DATA -v4-build`, then
+   `history-rebuild -data DATA -analyze-only`. Check the result before continuing.
+2. Build with `./build_history-server.sh`. Give the service user write access to
+   DATA/history. Put a long, unique, single-line password in a private file it
+   can read. The [example service](configs/history-server.service) listens on
+   loopback. A remote deployment can use the following command.
+
+   ```sh
+   history-server -data /var/lib/pugleaf -listen 10.1.2.3:49119 \
+     -password-file /etc/pugleaf/history.password \
+     -tls-cert /etc/pugleaf/server.crt -tls-key /etc/pugleaf/server.key
+   ```
+
+3. Restrict access to the clients. Use an HTTPS URL matching the certificate.
+   Without TLS, both endpoints check the connected peer for loopback, RFC 1918,
+   IPv6 unique local or 100.64.0.0/10 space. Use plaintext only on a trusted
+   network. Protect the main database and its backups as they contain the shared
+   password. The info response contains the index salt and should stay private.
+4. Stop intake, expiry, maintenance and import jobs. In Admin → Settings set
+   **History server** to the full URL and enter the password. Restart all programs
+   together. These settings and reject retention are read at startup. The status
+   shows the web process's last contact. Changing the index requires restarting
+   the clients. An unavailable server never selects a local index.
+5. Run `history-rebuild -data CLIENT -restart` to catch up, then
+   `history-rebuild -data CLIENT -validate-only -tmp SCRATCH`. Check missing,
+   stale and wrong-number counts. The scratch directory must be outside the
+   client data tree. Validation streams 24 bytes per entry. A failed stream
+   aborts the scan before any removals. For `-trim`, stop all other clients
+   and leave the server running. Stop the server for local builds or checks.
+
+Web and NNTP lookups fail promptly during an outage. Other clients retry
+transport failures. One writer batch per process waits for a durable reply.
+Once the queue fills, producers wait. Shutdown gives the writer up to one
+minute. Inspect reported losses and run top-up after reconnecting. Top-up
+recovers stored locations only. A lost rejection can be learned again on the
+next offer. Expiry keeps failed removals pending for the next run.
+
+For rollback stop clients and server, copy the **current** complete v4
+directory back to the client (including VERSION and the journal), clear the
+address, then restart all clients. Verify again. The old v2 or v3 copy has
+missed intervening writes and removals.

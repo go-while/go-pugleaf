@@ -13,7 +13,8 @@ The per-group databases (`<data>/db/...`) are the source of truth for the locati
 mirrors them, so it can always be rebuilt from the group databases; only the remembered rejects
 and the "seen" entries of articles expired without `-trim-history` exist in the index alone.
 
-There are three formats. The tool and the services follow the history directory: **a `VERSION` file
+There are three local formats. A configured HistoryServer selects [network history](../../README.md#network-history-v5) first.
+For a local index, **a `VERSION` file
 means v3 or v4** (its first line says which); without it the directory is v2 (or empty). A new
 index is v3; v4 is used only after you built it with `-v4-build` (see [v4](#v4-smaller-and-faster-opt-in)).
 What this page says about v3 holds for v4, too, unless the v4 section says otherwise.
@@ -70,17 +71,19 @@ chars 2-3 select the table. `-useshorthashlen` is still accepted but has no effe
 
 ```
 <data>/history/VERSION                                  "pugleaf-history v4", format, files, bucket-size, salt, created (mode 0600)
-<data>/history/hist4_0.dat ... hist4_f.dat              16 tables of 16 KiB buckets, 8 bytes per entry
+<data>/history/hist4_0.dat ... hist4_f.dat              16 tables of 16 KiB buckets, 12 bytes per slot
 <data>/history/hist4.jnl                                journal of the writes since the last checkpoint
 <data>/history/VERSION.v3, hist3_X.sqlite3              the v3 index it was built from (until you delete it)
 ```
 
-An own file format: about 9 bytes per message-id instead of 21 (v3) or 38 (v2), measured with 100 million ids on
-ZFS with compression. The buckets are half empty after a build, so without compression the files take 16 to 30
-bytes per id. The keys and the salt are those of v3. What is different:
+The file size before compression is 16 × (buckets per file + 1) × bucket size for
+a new build. The target occupancy is below 65%, rounded down by the power-of-two bucket
+count. The minimum is 1,024 buckets per file. Use the actual file sizes after a grow.
 
-- **No article numbers.** The index knows the groups of a message-id, not its number in them. `nntp-server -xref full`
-  therefore serves the current group only, like `-xref partial`.
+- **Article numbers.** Format 2 adds an unsigned 32-bit number to each 8-byte key and
+  group slot. Zero means unknown. Higher numbers than 4,294,967,295 fail the write or
+  conversion. Build afresh from v3 if starting with an unnumbered format 1 prototype.
+  A numbered removal leaves a different known number in place.
 - **A new message-id is taken for a known one** about once in a billion (v3: once in 15 billion). Every doubling
   (below) that fills up again doubles this; `-analyze-only` prints it.
 - **The size is fixed** when the index is built. Every start logs how full it is and warns above 85%; then
@@ -132,8 +135,7 @@ Only one mode flag per run. Without a mode flag the tool rebuilds (v2) or tops u
 | `-v3-rebuild -tmp DIR [-new-salt]` | refused (migrate first) | **Full offline rebuild** (below) | yes |
 | `-v4-build` | refused (migrate first) | Build the v4 index (offline, above) | yes |
 
-On a **v4** directory the default mode, `-validate-only` and `-trim` work as on v3 (without article
-numbers), `-analyze-only` checks every bucket, `-v4-build` doubles the buckets, and
+On a **v4** directory the default mode, `-validate-only` and `-trim` work as on v3, `-analyze-only` checks every bucket, `-v4-build` doubles the buckets, and
 `-convert-pagesize`, `-v3-migrate` and `-v3-rebuild` refuse.
 
 Other flags: `-data <dir>` (default `./data`), `-progress N` (progress line every N articles,

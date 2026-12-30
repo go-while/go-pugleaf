@@ -52,6 +52,7 @@ func (o v4Op) encode(b []byte) {
 	le.PutUint64(b[8:], uint64(o.k))
 	le.PutUint64(b[16:], uint64(o.num))
 }
+
 func decodeOp(b []byte) (v4Op, error) {
 	kind, num := le.Uint32(b), le.Uint64(b[16:])
 	o := v4Op{kind: uint8(kind), value: le.Uint32(b[4:]), k: int64(le.Uint64(b[8:])), num: uint32(num)}
@@ -91,6 +92,7 @@ func OpenHistoryServer(dir, password, version string) (*HistoryServer, error) {
 	go h.pruneWorker()
 	return s, nil
 }
+
 func (s *HistoryServer) Close() error { return s.h.Close() }
 
 func (s *HistoryServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -173,42 +175,53 @@ func (s *HistoryServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if path == "lookup" {
-		bw := bufio.NewWriterSize(w, 64<<10)
-		var buf [12]byte
-		for len(b) > 0 {
-			if r.Context().Err() != nil {
-				return
-			}
-			locs, found, err := rd.LookupLocations(int64(le.Uint64(b)))
-			if err != nil || len(locs) >= 65535 {
-				if bw.Buffered() == 0 {
-					http.Error(w, "history read failed", 500)
-				}
-				return
-			}
-			n := uint16(len(locs))
-			if !found {
-				n = 65535
-			}
-			le.PutUint16(buf[:], n)
-			if _, err = bw.Write(buf[:2]); err != nil {
-				return
-			}
-			for _, l := range locs {
-				le.PutUint32(buf[:], uint32(l.GroupID))
-				le.PutUint64(buf[4:], uint64(l.ArticleNum))
-				if _, err = bw.Write(buf[:]); err != nil {
-					return
-				}
-			}
-			b = b[8:]
-		}
-		bw.Flush()
+		s.lookup(w, r, b)
 		return
 	}
-	ops := make([]v4Op, len(b)/size)
+	s.write(w, r, b)
+}
+
+func (s *HistoryServer) lookup(w http.ResponseWriter, r *http.Request, b []byte) {
+	bw := bufio.NewWriterSize(w, 64<<10)
+	var buf [12]byte
+	w.Header().Set("Trailer", complete)
+	w.WriteHeader(http.StatusOK)
+	for len(b) > 0 {
+		if r.Context().Err() != nil {
+			return
+		}
+		locs, found, err := s.h.v4.lookupLocs(int64(le.Uint64(b)))
+		if err != nil || len(locs) >= 65535 {
+			// Avoid appending error text after a partially streamed reply.
+			w.Header().Set(complete, "0")
+			return
+		}
+		n := uint16(len(locs))
+		if !found {
+			n = 65535
+		}
+		le.PutUint16(buf[:], n)
+		if _, err = bw.Write(buf[:2]); err != nil {
+			return
+		}
+		for _, l := range locs {
+			le.PutUint32(buf[:], uint32(l.GroupID))
+			le.PutUint64(buf[4:], uint64(l.ArticleNum))
+			if _, err = bw.Write(buf[:]); err != nil {
+				return
+			}
+		}
+		b = b[8:]
+	}
+	if bw.Flush() == nil {
+		w.Header().Set(complete, "1")
+	}
+}
+
+func (s *HistoryServer) write(w http.ResponseWriter, r *http.Request, b []byte) {
+	ops := make([]v4Op, len(b)/recordBytes)
 	for i := range ops {
-		o, err := decodeOp(b[i*size:])
+		o, err := decodeOp(b[i*recordBytes:])
 		if err != nil {
 			http.Error(w, err.Error(), 400)
 			return
@@ -227,7 +240,7 @@ func (s *HistoryServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if r.Context().Err() != nil {
 		return
 	}
-	n, err := rd.x.write(ops)
+	n, err := s.h.v4.write(ops)
 	reply := writeReply{Received: len(ops), Failed: n}
 	if err != nil {
 		reply.Reason = err.Error()

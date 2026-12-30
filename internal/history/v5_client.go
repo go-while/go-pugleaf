@@ -49,11 +49,14 @@ func (cfg RemoteConfig) Validate() error {
 		return nil
 	}
 	u, err := url.Parse(cfg.Address)
-	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" || (u.Path != "" && u.Path != "/") || strings.TrimSpace(cfg.Password) == "" || strings.ContainsAny(cfg.Password, "\r\n") {
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" ||
+		u.User != nil || u.RawQuery != "" || u.Fragment != "" || (u.Path != "" && u.Path != "/") ||
+		strings.TrimSpace(cfg.Password) == "" || strings.ContainsAny(cfg.Password, "\r\n") {
 		return errors.New("history needs an http(s)://host:port address and password")
 	}
 	return nil
 }
+
 func newRemote(cfg RemoteConfig, pending *atomic.Int64) (*remoteIndex, error) {
 	if err := cfg.Validate(); err != nil {
 		return nil, err
@@ -79,7 +82,9 @@ func (h *History) BeginShutdown() {
 		h.remote.shutdown.Do(func() { time.AfterFunc(time.Minute, h.remote.cancel) })
 	}
 }
+
 func (h *History) IsRemote() bool { return h != nil && h.remote != nil }
+
 func (h *History) RemoteState() string {
 	if !h.Enabled() {
 		return "disabled"
@@ -91,7 +96,7 @@ func (h *History) RemoteState() string {
 		return "unavailable"
 	}
 	if i := h.remote.info.Load(); i != nil {
-		return "connected to " + i.ID
+		return "last request succeeded on " + i.ID
 	}
 	return "waiting for first request"
 }
@@ -105,6 +110,9 @@ func (c *remoteIndex) call(ctx context.Context, path string, b []byte, wait bool
 			return ctx.Err()
 		}
 		err, again := c.attempt(ctx, path, b, read)
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
 		if err == nil {
 			if c.lastLog.Swap(0) != 0 {
 				log.Print("[HISTORY] connection restored")
@@ -140,6 +148,9 @@ func (c *remoteIndex) attempt(ctx context.Context, path string, b []byte, read f
 		return fmt.Errorf("history %s: HTTP %d", path, res.StatusCode), res.StatusCode == 503 || res.StatusCode == 502 || res.StatusCode == 504
 	}
 	err = read(res.Body)
+	if res.Trailer.Get(complete) == "0" {
+		return errors.New("history server could not read a bucket"), false
+	}
 	return err, !errors.Is(err, errProtocol)
 }
 
@@ -179,16 +190,22 @@ func (c *remoteIndex) identify(ctx context.Context, wait bool) (*IndexInfo, erro
 		if err := readJSON(r, &info); err != nil {
 			return err
 		}
-		if info.Entries < 0 || info.Entries > int64(V3NumFiles)*1<<V4MaxLog2Buckets*int64(V4Slots(V4MaxBucketSize)) || info.Load < 0 || info.Load > 1 || len(info.Salt) != V3SaltSize || info.ID != fmt.Sprintf("%016x", v4SaltID([V3SaltSize]byte(info.Salt))) {
+		capacity := int64(V3NumFiles) * (1 << V4MaxLog2Buckets) * int64(V4Slots(V4MaxBucketSize))
+		if info.Entries < 0 || info.Entries > capacity || info.Load < 0 || info.Load > 1 ||
+			len(info.Salt) != V3SaltSize || info.ID != fmt.Sprintf("%016x", v4SaltID([V3SaltSize]byte(info.Salt))) {
 			return errProtocol
 		}
 		for _, mask := range info.Masks {
-			if mask >= 0 || (-mask)&(-mask-1) != 0 || mask < -1<<27 {
+			if mask >= 0 || (-mask)&(-mask-1) != 0 || mask < -1<<(60-1-v4MinFPBits) {
 				return errProtocol
 			}
 		}
-		if !c.info.CompareAndSwap(nil, &info) && c.info.Load().ID != info.ID {
-			return errors.New("history index changed")
+		if c.info.CompareAndSwap(nil, &info) {
+			if info.Load > V4WarnLoad {
+				log.Printf("[HISTORY] remote index %.0f%% full. Plan an offline -v4-build", info.Load*100)
+			}
+		} else if c.info.Load().ID != info.ID {
+			return errProtocol
 		}
 		return nil
 	})
@@ -243,6 +260,11 @@ func (c *remoteIndex) lookup(ctx context.Context, keys []int64) ([][]Location, e
 
 func (h *History) remoteBatch(ctx context.Context, ids []string) (map[string][]Location, error) {
 	c := h.remote
+	if c.cfg.Fast {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, 10*time.Second)
+		defer cancel()
+	}
 	seen := make(map[string]bool, len(ids))
 	unique := make([]string, 0, len(ids))
 	for _, id := range ids {
@@ -350,11 +372,15 @@ func (h *History) RemoteReader(ctx context.Context) (*RemoteReader, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &RemoteReader{h.remote, ctx, *i}, nil
+	reader := &RemoteReader{h.remote, ctx, *i}
+	reader.Salt = slices.Clone(i.Salt)
+	return reader, nil
 }
 
-func (r *RemoteReader) Close() error        { return nil }
+func (r *RemoteReader) Close() error { return nil }
+
 func (r *RemoteReader) KeyMask(f int) int64 { return r.Masks[f] }
+
 func (r *RemoteReader) LookupLocations(k int64) ([]Location, bool, error) {
 	out, err := r.c.lookup(r.ctx, []int64{k})
 	if err != nil {
