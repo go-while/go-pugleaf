@@ -87,3 +87,5 @@ Every slice: full test list on a test host, then one frozen commit to history-v4
   Review round 2 (slice4-round2.md): passed at 556e2fa5, no open finding in slices 1, 2 and 4.
 - 16 bugs put back on purpose, one for every repair path, are all caught by the tests.
 - Open: slice 3 (waits for answer 1), slice 5 (waits for the disks of arc1-ca, after the fetches, about 2 January).
+- 2026-12-30: merged into testing-001 together with history v5, now with 32-bit article numbers (12 bytes per entry, 65% fill). Open: slice 3 and the
+  measurement on the hard disks of arc1-ca (slice 5).

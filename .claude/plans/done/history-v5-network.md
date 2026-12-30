@@ -149,3 +149,14 @@ repeat a failed batch, no proxy and no redirects, reply lengths are checked, the
 1. Build it? It also answers the open question about v4: with v5 the article numbers cost no memory on arc1-ca, so v4 would get them.
 2. Where does the server run? Ohio has the room (its ZFS cache is limited to 16 GB today; on SSDs that is enough to start with). news-can is
    100 times closer; does it have 30 GB of disk, better an SSD, and some memory to spare?
+
+## Outcome
+Merged into testing-001 on 2026-12-30 (502b1523, branch history-v5-network a0ce61fe). Not switched on anywhere.
+- Two review rounds: round 1 found two defects (the stop limit also cut off a healthy server; any trim error ended the expiry of all later
+  groups), both fixed with tests; round 2 found nothing. Records: /claude/projects/go-pugleaf/reviews/history-v5-network-2026-12-30/.
+- Full test list on the merged result: passed.
+- Trial on arc1-ca with a copy of 25 real groups, 5,171,826 entries, server and client on the same machine: the same counts locally and over the
+  network, a second top-up adds nothing, a trim removes exactly the 215,447 entries taken out, a top-up with the server killed 6 times loses
+  nothing, and the files copied back work as a local index.
+- Not measured: speed over a real distance, and the full index of 1.82 billion entries (about 32 GB of tables before compression).
+- Open, the user's decision: where the server runs, and when a live server switches.
