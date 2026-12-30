@@ -74,6 +74,10 @@ type History struct {
 	// v3 index state (plan history-v3); nil = v2 mode. Set once by NewHistory.
 	v3 *v3Index
 
+	// v4 index (v4_index.go); nil = v2 or v3 mode. Set once by NewHistory.
+	v4     *v4Index
+	remote *remoteIndex
+
 	// One write connection per database file with its prepared statements, kept across
 	// flushes (see dbWriter). Used only by executeDBTransaction (v3: v3ExecFile), which runs one
 	// goroutine per file and never two for the same file; Close closes them after the writer's
@@ -153,12 +157,13 @@ type HistoryStats struct {
 
 // HistoryConfig holds configuration for the history system
 type HistoryConfig struct {
-	HistoryDir      string `yaml:"history_dir" json:"history_dir"`
-	CacheExpires    int64  `yaml:"cache_expires" json:"cache_expires"`
-	CachePurge      int64  `yaml:"cache_purge" json:"cache_purge"`
-	ShardMode       int    `yaml:"shard_mode" json:"shard_mode"`
-	MaxConnections  int    `yaml:"max_connections" json:"max_connections"`
-	UseShortHashLen int    `yaml:"use_short_hash_len" json:"use_short_hash_len"` // legacy, unused by the message_id schema
+	Remote          RemoteConfig `json:"-" yaml:"-"`
+	HistoryDir      string       `yaml:"history_dir" json:"history_dir"`
+	CacheExpires    int64        `yaml:"cache_expires" json:"cache_expires"`
+	CachePurge      int64        `yaml:"cache_purge" json:"cache_purge"`
+	ShardMode       int          `yaml:"shard_mode" json:"shard_mode"`
+	MaxConnections  int          `yaml:"max_connections" json:"max_connections"`
+	UseShortHashLen int          `yaml:"use_short_hash_len" json:"use_short_hash_len"` // legacy, unused by the message_id schema
 
 	// Batching configuration for high-throughput writes
 	BatchSize    int   `yaml:"batch_size" json:"batch_size"`       // Number of ops per flush (default DefaultBatchSize)
@@ -182,6 +187,7 @@ type HistoryConfig struct {
 
 	// Index format (plan history-v3 section 7). Format is HistoryFormatAuto (0: classify the
 	// directory), HistoryFormatV2 (refuse a v3 directory) or HistoryFormatV3 (refuse v2 files).
+	// A v4 index opens with HistoryFormatAuto; only history-rebuild -v4-build creates one.
 	// An empty directory becomes v3 only with AllowInit or when GroupDBs reports no group
 	// database with articles; a true or failing check refuses. Without both, HistoryFormatV3
 	// refuses and HistoryFormatAuto creates the v2 files as before with a WARN (until the

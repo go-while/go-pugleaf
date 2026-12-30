@@ -142,6 +142,12 @@ func NewBatchQueue() *BatchQueue {
 	}
 }
 
+// HistoryInteractive is set at startup by web and nntp-server.
+var HistoryInteractive bool
+
+// Importers with their own signal handlers provide their stop channel at startup.
+var HistoryStop <-chan struct{}
+
 // HistoryConfigFor returns the history configuration NewProcessorE opens the history index
 // with: <dataDir>/history, the hardcoded values, HistoryPageCacheMB / HistoryMmapMB /
 // HistoryAllowInit as they are at the call, and groupDBs as the group database check of an
@@ -190,7 +196,19 @@ func NewProcessorE(db *database.Database, nntpPool *nntp.Pool, useShortHashLen i
 	}
 
 	// Initialize history system with 16-DB sharding
-	hist, err := history.NewHistory(HistoryConfigFor(db.GetDataDir(), useShortHashLen, db), db.WG)
+	cfg := HistoryConfigFor(db.GetDataDir(), useShortHashLen, db)
+	if history.ENABLE_HISTORY {
+		cfg.Remote, err = db.HistoryRemote()
+		if err != nil {
+			return nil, fmt.Errorf("read history settings: %w", err)
+		}
+		cfg.Remote.Fast = HistoryInteractive
+		cfg.Remote.Stop = HistoryStop
+		if cfg.Remote.Stop == nil {
+			cfg.Remote.Stop = common.ShutdownChan
+		}
+	}
+	hist, err := history.NewHistory(cfg, db.WG)
 	if err != nil {
 		return nil, fmt.Errorf("history init: %w", err)
 	}
@@ -275,6 +293,7 @@ func (proc *Processor) GetHistoryStats() history.HistoryStats {
 func (proc *Processor) Close() error {
 	log.Printf("Shutting down processor...")
 
+	proc.History.BeginShutdown()
 	// Wait for all batch processing to complete before closing
 	proc.WaitForBatchCompletion()
 
@@ -426,6 +445,9 @@ func (proc *Processor) XrefLocationsBatch(messageIDs []string) (map[string][]nnt
 	}
 	found, err := proc.History.LookupLocationsBatch(messageIDs)
 	if err != nil {
+		if proc.History.IsRemote() {
+			return map[string][]nntp.XrefLocation{}, nil
+		}
 		return nil, fmt.Errorf("history batch lookup for %d message-ids failed: %w", len(messageIDs), err)
 	}
 	if found == nil {

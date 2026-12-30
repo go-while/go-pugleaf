@@ -145,6 +145,16 @@ func trimHistoryBatch(groupDB *database.GroupDB, hist historyRemover, cutoff int
 		}
 	}
 	if len(missing) > 0 {
+		if h, ok := hist.(*history.History); ok && h.IsRemote() {
+			batch := make([]history.Removal, len(missing))
+			for i, r := range missing {
+				batch[i] = history.Removal{MessageID: r.messageID, GroupID: r.groupID, ArticleNum: r.articleNum}
+			}
+			if err := h.RemoveRemote(batch); err != nil {
+				return err
+			}
+			return tx.Commit()
+		}
 		before := hist.GetStats()
 		for _, entry := range missing {
 			hist.RemoveArticleAt(entry.messageID, entry.groupID, entry.articleNum)

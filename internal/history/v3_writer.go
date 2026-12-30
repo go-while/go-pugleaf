@@ -354,20 +354,20 @@ func (h *History) v3WriteKey(w *dbWriter, k int64, s *v3State) error {
 }
 
 // AddLocationByKey queues "the message-id with v3 key k is stored in groupID as articleNum (0 =
-// unknown)", for maintenance tools that work on keys (v3 mode only). Same rules and accounting
+// unknown)", for maintenance tools that work on keys (v3 and v4 mode). Same rules and accounting
 // as AddArticleAt; blocks when the queue is full.
 func (h *History) AddLocationByKey(k, groupID, articleNum int64) error {
 	return h.enqueueKey(opAddKey, k, groupID, articleNum)
 }
 
 // RemoveLocationByKey queues "the message-id with v3 key k is no longer stored in groupID"
-// (v3 mode only). As RemoveArticleAt, the group's location goes whatever number it holds.
+// (v3 and v4 mode). The number guard is the same as for RemoveArticleAt.
 func (h *History) RemoveLocationByKey(k, groupID, articleNum int64) error {
 	return h.enqueueKey(opRemoveKey, k, groupID, articleNum)
 }
 
 func (h *History) enqueueKey(kind uint8, k, groupID, articleNum int64) error {
-	if !h.IsV3() {
+	if _, ok := h.KeyOf(""); !ok {
 		return ErrHistoryNotV3
 	}
 	if groupID <= 0 {

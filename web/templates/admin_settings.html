@@ -20,6 +20,19 @@
                     </tr>
                 </thead>
                 <tbody>
+                    <tr>
+                        <td><strong>History server</strong> <span class="pl-badge">{{.HistoryState}}</span>
+                            <div class="adm-help">Leave the address empty for local storage. Restart all programs after changing this setting.</div>
+                        </td>
+                        <td>
+                            <form action="/admin/settings" method="post">
+                                <input type="hidden" name="setting" value="history_server">
+                                <label>Server URL <input type="url" name="history_server" value="{{.HistoryServer}}" placeholder="http://127.0.0.1:49119"></label>
+                                <label>Password <input type="password" name="history_password" autocomplete="new-password"></label>
+                                <button type="submit" class="pl-btn pl-btn-sm">Save history settings</button>
+                            </form>
+                        </td>
+                    </tr>
                     <!-- User Registration Setting -->
                     <tr>
                         <td>

@@ -19,6 +19,9 @@ package main
 // stale-number locations of articles the group DB still holds are kept. -validate-only reports
 // missing, wrong-number and unknown-number locations and writes nothing.
 //
+// A v4 index works the same way. It holds fewer key bits, so the keys of the group DB rows are
+// cut to those bits (mask) before the comparison.
+//
 // -trim is offline (round-0 review finding D): it refuses while another process holds a history,
 // group DB or main DB file (Linux /proc, at the start and again after the index pass, before the
 // first removal is queued), and it refuses without -force when group ids of the index are missing
@@ -60,6 +63,7 @@ type v3KeyRemover interface {
 
 // v3TrimOptions are the settings of runV3Trim
 type v3TrimOptions struct {
+	Remote     *history.RemoteReader
 	DataDir    string
 	HistoryDir string
 	TmpDir     string
@@ -78,6 +82,7 @@ type v3TrimOptions struct {
 // v3TrimStats are the counters of one -trim or -validate-only run in v3 mode
 type v3TrimStats struct {
 	Validate      bool
+	V4            bool  // a v4 index
 	RowsScanned   int64 // loc rows of the index
 	LocsScanned   int64 // locations of the index
 	RejRows       int64 // remembered rejects (no location: left to the reject prune)
@@ -120,6 +125,14 @@ type v3Trim struct {
 	printed int
 	logged  int
 	gids    map[int64]struct{} // group ids of the index (index pass)
+	v4      interface {
+		Close() error
+		KeyMask(int) int64
+		LookupLocations(int64) ([]history.Location, bool, error)
+		Locations(int, func(int64, int64, int64) error) (int64, error)
+	} // v4 index (nil = v3); as lookup and ro, open until the removals start
+	isV4 bool
+	mask [history.V3NumFiles]int64 // key bits the index holds
 }
 
 // v3KeyChecker is implemented by *history.History: the salt of the open index
@@ -135,17 +148,23 @@ func runV3Trim(ctx context.Context, o *v3TrimOptions, db *database.Database, rm 
 	if !o.Validate && rm == nil {
 		return st, errors.New("-trim without a history index to remove from")
 	}
-	ver, err := v3ReadVersion(o.HistoryDir)
+	var ver *history.V3Version
+	var err error
+	if o.Remote != nil {
+		ver = &history.V3Version{Salt: [history.V3SaltSize]byte(o.Remote.Salt), BucketSize: history.V4DefaultBucketSize}
+	} else {
+		ver, err = readIndexVersion(o.HistoryDir)
+	}
 	if err != nil {
 		return st, err
 	}
 	if ver == nil {
-		return st, fmt.Errorf("%s holds no VERSION: not a v3 history directory", o.HistoryDir)
+		return st, fmt.Errorf("%s holds no VERSION: not a v3 or v4 history directory", o.HistoryDir)
 	}
 	if kc, ok := rm.(v3KeyChecker); ok && rm != nil {
 		const probe = "<history-rebuild.salt-check@invalid>"
 		if k, ok := kc.KeyOf(probe); !ok || k != history.V3Key(ver.Salt[:], probe) {
-			return st, errors.New("the open history index is not the v3 index of VERSION (other salt or not v3)")
+			return st, errors.New("the open history index is not the index of VERSION (other salt or v2)")
 		}
 	}
 	if !o.Validate {
@@ -159,6 +178,7 @@ func runV3Trim(ctx context.Context, o *v3TrimOptions, db *database.Database, rm 
 	if err := v3CheckTmpDir(o.TmpDir, o.DataDir, o.HistoryDir); err != nil {
 		return st, err
 	}
+	st.V4 = ver.IsV4()
 	unlock, err := v3LockInit(filepath.Join(o.TmpDir, v3TrimWorkDir+".lock"))
 	switch {
 	case errors.Is(err, errV3LockBusy):
@@ -177,6 +197,7 @@ func runV3Trim(ctx context.Context, o *v3TrimOptions, db *database.Database, rm 
 		workDir: filepath.Join(o.TmpDir, v3TrimWorkDir),
 		cache:   map[int64]*trimGroupInfo{},
 		gids:    map[int64]struct{}{},
+		isV4:    ver.IsV4(),
 	}
 	// two sorts can hold records at once (a spill file and a group DB)
 	t.memRecs = int(max(o.MemBytes/2/v3TrimRecSize, 1))
@@ -185,7 +206,12 @@ func runV3Trim(ctx context.Context, o *v3TrimOptions, db *database.Database, rm 
 	}
 	// the work directory is replaced only when it is one of this tool's (owner file) for this
 	// history directory, or empty: never an unidentified directory (v3CheckWorkDir)
-	root, err := v3HistoryRoot(o.HistoryDir)
+	root := ""
+	if o.Remote != nil {
+		root = "v5-" + o.Remote.ID
+	} else {
+		root, err = v3HistoryRoot(o.HistoryDir)
+	}
 	if err != nil {
 		return st, err
 	}
@@ -202,6 +228,19 @@ func runV3Trim(ctx context.Context, o *v3TrimOptions, db *database.Database, rm 
 			log.Printf("%s remove %s: %v", v3Log, t.workDir, err)
 		}
 	}()
+	for f := range t.mask {
+		t.mask[f] = -1
+	}
+	if t.isV4 {
+		if o.Remote != nil {
+			t.v4 = o.Remote
+		} else if t.v4, err = history.OpenV4Reader(o.HistoryDir); err != nil {
+			return st, err
+		}
+		for f := range t.mask {
+			t.mask[f] = t.v4.KeyMask(f)
+		}
+	}
 	if err := t.spillIndex(); err != nil {
 		return st, err
 	}
@@ -235,6 +274,12 @@ func (t *v3Trim) prefix() string {
 }
 
 func (t *v3Trim) closeRO() {
+	if t.v4 != nil {
+		if err := t.v4.Close(); err != nil {
+			log.Printf("%s close the v4 index: %v", t.prefix(), err)
+		}
+		t.v4 = nil
+	}
 	for i := range t.ro {
 		if t.lookup[i] != nil {
 			_ = t.lookup[i].Close()
@@ -295,7 +340,7 @@ const v3TrimBytesPerLoc = 16
 // file and of a group DB; it warns when -tmp shares a filesystem with the group DBs or the
 // history (the services write there)
 func (t *v3Trim) checkSpace() error {
-	bytes, spill, need := v3TrimSpillEstimate(t.o.HistoryDir)
+	bytes, spill, need := trimEstimate(t.o.HistoryDir, t.o.Remote)
 	free, tdev, err := v3MaintDiskFree(t.o.TmpDir)
 	if err != nil {
 		return fmt.Errorf("free space of -tmp %s: %w", t.o.TmpDir, err)
@@ -305,7 +350,7 @@ func (t *v3Trim) checkSpace() error {
 		return err
 	}
 	free += uint64(stale)
-	log.Printf("%s estimate: ~%d locations in %s of hist3 files: spill ~%s, -tmp free %s", t.prefix(), bytes/v3TrimBytesPerLoc,
+	log.Printf("%s estimate: ~%d locations in %s of index files: spill ~%s, -tmp free %s", t.prefix(), bytes/v3TrimBytesPerLoc,
 		formatBytes(uint64(bytes)), formatBytes(need), formatBytes(free))
 	if need > free {
 		return fmt.Errorf("not enough free space on -tmp (%s): need ~%s (spill %s + sorted runs), free %s",
@@ -323,11 +368,27 @@ func (t *v3Trim) checkSpace() error {
 	return nil
 }
 
+func trimEstimate(hd string, r *history.RemoteReader) (int64, int64, uint64) {
+	if r == nil {
+		return v3TrimSpillEstimate(hd)
+	}
+	spill := r.Entries * v3TrimRecSize
+	return r.Entries * v3TrimBytesPerLoc, spill, uint64(spill + spill/8)
+}
+
 // v3TrimSpillEstimate estimates the -tmp space of a v3 -trim/-validate-only: the bytes of
 // rows in the hist3 files (sizes and -wal minus their free pages), the spill (24 bytes per
 // location, one location per 16 bytes) and the need (spill plus an eighth for the sorted
 // runs). A variable: tests fake it.
 var v3TrimSpillEstimate = func(hd string) (bytes, spill int64, need uint64) {
+	if ver, err := readIndexVersion(hd); err == nil && ver != nil && ver.IsV4() {
+		if r, err := history.OpenV4Reader(hd); err == nil { // an error comes again when the index is read
+			n := r.Entries()
+			_ = r.Close()
+			bytes, spill = n*v3TrimBytesPerLoc, n*v3TrimRecSize
+		}
+		return bytes, spill, uint64(spill + spill/8)
+	}
 	for f := 0; f < history.V3NumFiles; f++ {
 		p := filepath.Join(hd, history.V3FileName(f))
 		for _, suf := range []string{"", "-wal"} {
@@ -354,7 +415,10 @@ var v3IsTmpfsFn = v3IsTmpfs
 // estimate is above v3TrimRAMTmpMax), else a new private directory in $TMPDIR, only when the
 // estimate is at most v3TrimRAMTmpMax. cleanup removes a directory made here.
 func v3TrimTmpDir(tmpDir, dataDir, hd string) (dir string, cleanup func(), err error) {
-	_, _, need := v3TrimSpillEstimate(hd)
+	return trimTmp(tmpDir, dataDir, hd, nil)
+}
+func trimTmp(tmpDir, dataDir, hd string, r *history.RemoteReader) (dir string, cleanup func(), err error) {
+	_, _, need := trimEstimate(hd, r)
 	advice := "give -tmp DIR outside the history dataset (not a tmpfs)"
 	if tmpDir == "" {
 		if need > v3TrimRAMTmpMax {
@@ -449,6 +513,23 @@ func (t *v3Trim) spillIndex() error {
 	}
 	last := time.Now()
 	for f := 0; f < history.V3NumFiles; f++ {
+		if t.isV4 {
+			rejects, err := t.v4.Locations(f, func(k, gid, num int64) error {
+				if t.st.LocsScanned&0xffff == 0 && t.ctx.Err() != nil {
+					return t.ctx.Err()
+				}
+				t.st.RowsScanned++
+				t.st.LocsScanned++
+				t.gids[gid] = struct{}{}
+				return add(v3TrimRec{gid: gid, k: k, num: num})
+			})
+			t.st.RejRows += rejects
+			if err != nil {
+				bf.abort()
+				return fmt.Errorf("%s: %w", history.V4FileName(f), err)
+			}
+			continue
+		}
 		path := filepath.Join(t.o.HistoryDir, history.V3FileName(f))
 		db, err := v3OpenRO(path)
 		if err != nil {
@@ -626,6 +707,9 @@ func (g *v3GroupIter) next() (v3TrimRec, bool, error) {
 	}
 	r := g.p.cur
 	g.p.advance()
+	for g.p.ok && g.p.cur.gid == r.gid && g.p.cur.k == r.k { // V4Reader.Locations can give one twice
+		g.p.advance()
+	}
 	return r, true, g.p.err
 }
 
@@ -779,8 +863,9 @@ func (t *v3Trim) scanGroup(gid int64, name string) (v3RecIter, error) {
 			if len(mid) == 0 {
 				continue
 			}
-			k, _ := t.hx.key(mid)
-			buf = append(buf, art{k: int64(k), num: max(num, 0)})
+			h, _ := t.hx.key(mid)
+			k := int64(h)
+			buf = append(buf, art{k: k & t.mask[history.V3File(k)], num: max(num, 0)})
 		}
 		err = rows.Err()
 		if cerr := rows.Close(); err == nil {
@@ -871,36 +956,49 @@ func (t *v3Trim) groupOnly(name string, g *v3PeekIter) error {
 	if !t.o.Validate {
 		return g.err
 	}
-	stmt := t.lookup[history.V3File(r.k)]
-	var kind int
-	var blob []byte
-	err := stmt.QueryRow(r.k).Scan(&kind, &blob)
+	locs, known, err := t.locsOf(r.k)
 	switch {
-	case errors.Is(err, sql.ErrNoRows):
+	case err != nil:
+		return fmt.Errorf("lookup key %016x: %w", uint64(r.k), err)
+	case !known:
 		t.st.Missing++
 		t.print("missing: key %016x group '%s' (id=%d) article %d: not in the index", uint64(r.k), name, r.gid, r.num)
 		return g.err
-	case err != nil:
-		return fmt.Errorf("lookup key %016x: %w", uint64(r.k), err)
 	}
-	if kind == 1 {
-		locs, err := history.V3DecodeLocs(blob)
-		if err == nil {
-			if l, ok := findLocation(locs, r.gid); ok {
-				// written by a live process after the index pass
-				t.st.Found++
-				if l.ArticleNum == 0 {
-					t.st.NoNumber++
-				} else if l.ArticleNum != r.num {
-					t.st.WrongNumber++
-				}
-				return g.err
-			}
+	if l, ok := findLocation(locs, r.gid); ok {
+		// written by a live process after the index pass
+		t.st.Found++
+		switch {
+		case l.ArticleNum == 0:
+			t.st.NoNumber++
+		case l.ArticleNum != r.num:
+			t.st.WrongNumber++
 		}
+		return g.err
 	}
 	t.st.NotInEntry++
 	t.print("not in entry: key %016x group '%s' (id=%d) article %d: the index holds the key without this group", uint64(r.k), name, r.gid, r.num)
 	return g.err
+}
+
+// locsOf looks up key k; known is also true for a remembered reject and for a row that does not decode
+func (t *v3Trim) locsOf(k int64) (locs []history.Location, known bool, err error) {
+	if t.isV4 {
+		return t.v4.LookupLocations(k)
+	}
+	var kind int
+	var blob []byte
+	err = t.lookup[history.V3File(k)].QueryRow(k).Scan(&kind, &blob)
+	switch {
+	case errors.Is(err, sql.ErrNoRows):
+		return nil, false, nil
+	case err != nil:
+		return nil, false, err
+	}
+	if kind == 1 {
+		locs, _ = history.V3DecodeLocs(blob)
+	}
+	return locs, true, nil
 }
 
 // remove queues the removal of one location
@@ -938,7 +1036,7 @@ func (s *v3TrimStats) PrintFinal(interrupted bool, err error) {
 	if err != nil && !interrupted {
 		state = "Stopped"
 	}
-	fmt.Printf("\n%s (v3) %s\n", what, state)
+	fmt.Printf("\n%s (%s) %s\n", what, map[bool]string{false: "v3", true: "v4"}[s.V4], state)
 	fmt.Printf("=====================================\n")
 	fmt.Printf("Index rows scanned:   %d (%d locations, %d remembered rejects, %d rows that do not decode)\n",
 		s.RowsScanned, s.LocsScanned, s.RejRows, s.BadRows)
@@ -952,6 +1050,7 @@ func (s *v3TrimStats) PrintFinal(interrupted bool, err error) {
 	}
 	// the labels of the v2 summary (main.go PrintFinal), so scripts read both
 	fmt.Printf("Found in History:     %d\n", s.Found)
+
 	fmt.Printf("Without number:       %d (found, but no article number in the index)\n", s.NoNumber)
 	fmt.Printf("Wrong number:         %d (found, but the index holds another article number)\n", s.WrongNumber)
 	fmt.Printf("Stale:                %d (index location, article gone from the group DB)\n", s.Stale)
@@ -993,16 +1092,19 @@ func v3TrimMain(dataDir, historyDir, tmpDir, memStr string, validate, verbose, f
 		log.Printf("%s -mem %q: want a size of at least 1M (e.g. 512M, 1G)", v3Log, memStr)
 		return 1
 	}
-	if err := v3CheckNoJob(historyDir); err != nil {
-		log.Printf("%s %v", v3Log, err)
-		return 1
-	}
-	tmpDir, cleanup, err := v3TrimTmpDir(tmpDir, dataDir, historyDir)
+	remote, err := rebuildRemote(dataDir)
 	if err != nil {
-		log.Printf("%s %v", v3Log, err)
+		log.Print(err)
 		return 1
 	}
-	defer cleanup()
+	if remote.Address == "" {
+		if err := v3CheckNoJob(historyDir); err != nil {
+			log.Print(err)
+			return 1
+		}
+	} else {
+		historyDir = filepath.Join(dataDir, "cfg")
+	}
 	// -trim needs the unmounted-dataset protection of checkTrimPaths (non-empty catalog and
 	// group DB directory); -validate-only is read-only: it needs the main DB file only and
 	// reports an empty catalog or group DB directory in its counts
@@ -1034,25 +1136,45 @@ func v3TrimMain(dataDir, historyDir, tmpDir, memStr string, validate, verbose, f
 	}
 	var h *history.History
 	var rm v3KeyRemover
-	if !validate {
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	if !validate || remote.Address != "" {
 		fmt.Println("NOTE: -trim removes a location only when its key is absent from a fully read group DB. Stop every go-pugleaf")
 		fmt.Println("process first (services, importers, fetchers, cron jobs): the tool refuses while another process holds a history,")
 		fmt.Println("group DB or main DB file.")
 		history.ENABLE_HISTORY = true
 		hcfg := history.DefaultConfig()
 		hcfg.HistoryDir = historyDir
-		hcfg.Format = history.HistoryFormatV3
+		if remote.Address != "" {
+			remote.RejectDays = db.HistoryRejectDays()
+			remote.Stop = ctx.Done()
+			hcfg.Remote = remote
+		} else {
+			hcfg.Format = keyIndexFormat(historyDir)
+		}
 		h, err = history.NewHistory(hcfg, db.WG)
 		if err != nil {
 			log.Printf("Failed to open history: %v", err)
 			shutdownDatabase(db)
 			return 1
 		}
-		rm = h
+		if !validate {
+			rm = h
+		}
 	}
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
-	o := &v3TrimOptions{DataDir: dataDir, HistoryDir: historyDir, TmpDir: tmpDir, MemBytes: mem, Validate: validate, Verbose: verbose, Force: force}
+	reader, err := h.RemoteReader(ctx)
+	var cleanup func()
+	if err == nil {
+		tmpDir, cleanup, err = trimTmp(tmpDir, dataDir, historyDir, reader)
+	}
+	if err != nil {
+		log.Print(err)
+		h.Close()
+		shutdownDatabase(db)
+		return 1
+	}
+	defer cleanup()
+	o := &v3TrimOptions{Remote: reader, DataDir: dataDir, HistoryDir: historyDir, TmpDir: tmpDir, MemBytes: mem, Validate: validate, Verbose: verbose, Force: force}
 	st, runErr := runV3Trim(ctx, o, db, rm)
 	st.EndTime = time.Now()
 	errCount := st.Errors

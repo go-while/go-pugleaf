@@ -150,6 +150,17 @@ func main() {
 		}
 	}
 
+	// Set up signal handling for graceful shutdown. stopChan is closed on the first signal, so
+	// the group loop and the reject prune (which does not read the signal channel) both see it.
+	sigChan := make(chan os.Signal, 1)
+	signal.Notify(sigChan, os.Interrupt, syscall.SIGTERM)
+	stopChan := make(chan struct{})
+	go func() {
+		<-sigChan
+		log.Printf("Received shutdown signal, stopping...")
+		close(stopChan)
+	}()
+
 	// History index: only opened for -trim-history in live mode
 	var hist *history.History
 	if *trimHistory && *dryRun {
@@ -165,6 +176,11 @@ func main() {
 		hcfg.BatchTimeout = 50 // milliseconds; due trims hold the group write lock until history flushes
 		hcfg.GroupDBs = db     // an empty history directory beside group DBs with articles is refused
 		hcfg.AllowInit = *historyInit
+		hcfg.Remote, err = db.HistoryRemote()
+		if err != nil {
+			log.Fatalf("history settings: %v", err)
+		}
+		hcfg.Remote.Stop = stopChan
 		hist, err = history.NewHistory(hcfg, db.WG)
 		if err != nil {
 			log.Printf("Failed to open history: %v", err)
@@ -174,17 +190,6 @@ func main() {
 		log.Printf("TRIM HISTORY: deleted articles will be kept in history for one day")
 		log.Printf("TRIM HISTORY: remembered rejects older than %d days will be pruned (0 = kept)", db.HistoryRejectDays())
 	}
-
-	// Set up signal handling for graceful shutdown. stopChan is closed on the first signal, so
-	// the group loop and the reject prune (which does not read the signal channel) both see it.
-	sigChan := make(chan os.Signal, 1)
-	signal.Notify(sigChan, os.Interrupt, syscall.SIGTERM)
-	stopChan := make(chan struct{})
-	go func() {
-		<-sigChan
-		log.Printf("Received shutdown signal, stopping...")
-		close(stopChan)
-	}()
 
 	// Get newsgroups to process
 	newsgroups, err := getNewsgroupsToExpire(db, *targetGroup)
@@ -234,6 +239,7 @@ func main() {
 	missingGroups := 0
 	errorCount := 0
 	interrupted := false
+	skipTrims := false
 
 groupLoop:
 	for i, ng := range newsgroups {
@@ -266,9 +272,17 @@ groupLoop:
 				errorCount++
 				continue
 			}
-			if err := trimGroupHistory(db, ng.Name, hist, stopChan); err != nil {
-				log.Printf("Error trimming history for %s: %v", ng.Name, err)
-				errorCount++
+			// Keep scheduling new removals even when the server is down.
+			if !skipTrims {
+				if err := trimGroupHistory(db, ng.Name, hist, stopChan); err != nil {
+					errorCount++
+					if errors.Is(err, history.ErrRemoteRemoval) {
+						skipTrims = true
+						log.Printf("Skipping remaining history trims after failure for %s: %v", ng.Name, err)
+					} else {
+						log.Printf("Error trimming history for %s: %v", ng.Name, err)
+					}
+				}
 			}
 		}
 		if !ng.Active {

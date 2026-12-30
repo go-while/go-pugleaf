@@ -28,7 +28,7 @@ import (
 )
 
 // ErrHistoryNotV3 is returned by the key-level operations when the index is not in v3 mode
-var ErrHistoryNotV3 = errors.New("history index is not in v3 mode")
+var ErrHistoryNotV3 = errors.New("history index is not in v3 or v4 mode")
 
 // v3DSNQuery is the URI query of every v3 connection except the page cache. mode=rw opens an
 // existing file only: a file removed after the checks of openV3 is never recreated.
@@ -89,8 +89,18 @@ func (h *History) IsV3() bool {
 	return h != nil && h.enabled && h.v3 != nil
 }
 
-// KeyOf returns the v3 key of messageID (salted, see V3Key); ok is false outside v3 mode.
+// KeyOf returns the v3 key of messageID (salted, see V3Key), which v4 uses, too; ok is false in v2 mode.
 func (h *History) KeyOf(messageID string) (k int64, ok bool) {
+	if h.IsRemote() {
+		i, err := h.remote.identify(h.remote.ctx, !h.remote.cfg.Fast)
+		if err != nil {
+			return 0, false
+		}
+		return V3Key(i.Salt, messageID), true
+	}
+	if h != nil && h.enabled && h.v4 != nil {
+		return V3Key(h.v4.salt[:], messageID), true
+	}
 	if !h.IsV3() {
 		return 0, false
 	}
@@ -124,7 +134,10 @@ func (h *History) openIndex() error {
 	}
 	if ver != nil {
 		if h.config.Format == HistoryFormatV2 {
-			return fmt.Errorf("history directory %s holds a v3 index (VERSION): v2 mode refused", dir)
+			return fmt.Errorf("history directory %s holds a v3 or v4 index (VERSION): v2 mode refused", dir)
+		}
+		if ver.IsV4() {
+			return h.openV4(dir)
 		}
 		if done, err := h.openV3Locked(dir); done || err != nil {
 			return err
@@ -141,6 +154,9 @@ func (h *History) openIndex() error {
 	}
 	if ver == nil {
 		return h.classifyAndOpen(dir)
+	}
+	if ver.IsV4() {
+		return errV4JustBuilt
 	}
 	if h.config.Format == HistoryFormatV2 {
 		return fmt.Errorf("history directory %s holds a v3 index (VERSION): v2 mode refused", dir)
@@ -170,6 +186,10 @@ func (h *History) openV3Locked(dir string) (done bool, err error) {
 		unlock()
 		return err != nil, err
 	}
+	if ver.IsV4() { // built while this process waited for the lock
+		unlock()
+		return true, h.openV4(dir)
+	}
 	if m, merr := readV3Manifest(dir); merr != nil || m == nil || m.Kind != V3ManifestInit {
 		defer unlock()
 		if ver, err = v3CheckManifest(dir, ver); err != nil {
@@ -187,6 +207,9 @@ func (h *History) openV3Locked(dir string) (done bool, err error) {
 	defer unlock()
 	if ver, err = readV3Version(dir); err != nil || ver == nil {
 		return err != nil, err
+	}
+	if ver.IsV4() {
+		return true, errV4JustBuilt
 	}
 	if ver, err = v3CheckManifest(dir, ver); err != nil {
 		return true, err
@@ -467,7 +490,7 @@ var v3HexRun = regexp.MustCompile(`[0-9A-Fa-f]{16,}`)
 var v3Quoted = regexp.MustCompile(`"(?:[^"\\]|\\.)*"`)
 
 // v3LineKeys are the keys of VERSION and MANIFEST lines (v3_format.go)
-var v3LineKeys = []string{"format", "files", "salt", "created", "kind", "run-id", "sources"}
+var v3LineKeys = []string{"format", "files", "bucket-size", "salt", "created", "kind", "run-id", "sources"}
 
 // v3SafeErr keeps the salt out of an error of the VERSION/MANIFEST parsers, which quote the
 // line (and the parse errors may quote the value again). v3SafeLine (v3_format.go) redacts a
@@ -510,7 +533,7 @@ func v3QuotedKeyOnly(q string) string {
 		return `"<redacted>"`
 	}
 	s = strings.TrimSpace(s)
-	if s == V3VersionLine || s == "pugleaf-history v3 manifest" {
+	if s == V3VersionLine || s == V4VersionLine || s == "pugleaf-history v3 manifest" {
 		return q
 	}
 	key, rest := s, ""
@@ -526,7 +549,7 @@ func v3QuotedKeyOnly(q string) string {
 	return strconv.Quote(key + " <value redacted>")
 }
 
-// readV3Version reads VERSION; nil, nil when it does not exist. Every other error is fatal.
+// readV3Version reads VERSION (of a v3 or v4 index); nil, nil when it does not exist. Every other error is fatal.
 func readV3Version(dir string) (*V3Version, error) {
 	path := filepath.Join(dir, V3VersionFile)
 	data, err := os.ReadFile(path)
@@ -536,7 +559,7 @@ func readV3Version(dir string) (*V3Version, error) {
 	if err != nil {
 		return nil, fmt.Errorf("read %s: %w", path, err)
 	}
-	v, err := V3ParseVersionFile(string(data))
+	v, err := ParseVersionFile(string(data))
 	if err != nil {
 		return nil, v3SafeErr(path, err)
 	}

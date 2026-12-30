@@ -102,6 +102,18 @@ func lockV3InitNoWait(path string, exclusive bool) (unlock func(), err error) {
 	}, nil
 }
 
+// flockExclusive waits for the exclusive flock on f. The lock belongs to the open file, so goroutines of one process
+// do not exclude each other.
+func flockExclusive(f *os.File) error {
+	for {
+		if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX); !errors.Is(err, syscall.EINTR) {
+			return err
+		}
+	}
+}
+
+func funlock(f *os.File) { _ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN) }
+
 // syncDir fsyncs a directory, so renames and new names in it are durable
 func syncDir(dir string) error {
 	d, err := os.Open(dir)

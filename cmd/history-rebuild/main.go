@@ -76,6 +76,21 @@ type historyIndex interface {
 	GetStats() history.HistoryStats
 }
 
+// Standalone build hosts can have only the index. On a client select remote mode
+// before inspecting VERSION, migration markers or local database files.
+func rebuildRemote(dataDir string) (history.RemoteConfig, error) {
+	path := filepath.Join(dataDir, "cfg", "pugleaf.sq3")
+	if _, err := os.Stat(path); errors.Is(err, os.ErrNotExist) {
+		return history.RemoteConfig{}, nil
+	}
+	db, err := v3OpenRO(path)
+	if err != nil {
+		return history.RemoteConfig{}, err
+	}
+	defer db.Close()
+	return database.HistoryRemote(db)
+}
+
 func main() {
 	config.AppVersion = appVersion
 	log.Printf("Starting go-pugleaf History Rebuild Tool (version %s)", config.AppVersion)
@@ -99,8 +114,9 @@ func main() {
 		v3NewSalt        = flag.Bool("new-salt", false, "-v3-rebuild: build the index with a new salt from the group DBs alone (remembered rejects and expired-not-trimmed message-ids are lost)")
 		v3TmpDir         = flag.String("tmp", "", "scratch directory for the spill files, outside the history dataset: required by -v3-migrate and -v3-rebuild; -trim/-validate-only on a v3 index use a new directory in $TMPDIR (removed afterwards) when it is not given and the spill estimate is at most 1 GiB; above that give a directory on a disk filesystem (not a tmpfs)")
 		v3Mem            = flag.String("mem", "1G", "-v3-migrate, -v3-rebuild, and -trim/-validate-only on a v3 index: memory budget for sorting (e.g. 512M, 1G)")
-		trimForce        = flag.Bool("force", false, "-trim on a v3 index: remove the locations of group ids missing from the main DB even when there are any (without it such a run refuses, as a wrong or older main DB looks the same); -v3-rebuild -new-salt: build even when group DBs of groups with articles are missing (their locations are lost; without it the run refuses, as an unmounted group DB dataset looks the same)")
+		trimForce        = flag.Bool("force", false, "-trim on a v3 index: remove the locations of group ids missing from the main DB even when there are any (without it such a run refuses, as a wrong or older main DB looks the same); -v3-rebuild -new-salt: build even when group DBs of groups with articles are missing (their locations are lost; without it the run refuses, as an unmounted group DB dataset looks the same); -v4-build on a v4 index: double the buckets although it is not half full")
 		v3FromGroupDBs   = flag.Bool("v3-migrate-from-groupdbs", false, "-v3-migrate without v2 files: build the index from the group DBs alone (rejects and expired-not-trimmed ids are lost); refused otherwise, as an empty history directory may be an unmounted dataset")
+		v4Build          = flag.Bool("v4-build", false, "Build the v4 history index from the v3 index, or double the buckets of a v4 index that is getting full (offline: stop every go-pugleaf process first)")
 	)
 	flag.Parse()
 	flag.Visit(func(f *flag.Flag) {
@@ -111,13 +127,13 @@ func main() {
 	})
 
 	modes := 0
-	for _, m := range []bool{*validateOnly, *analyzeOnly, *trim, *convertPageSize, *v3Migrate, *v3Rebuild} {
+	for _, m := range []bool{*validateOnly, *analyzeOnly, *trim, *convertPageSize, *v3Migrate, *v3Rebuild, *v4Build} {
 		if m {
 			modes++
 		}
 	}
 	if modes > 1 {
-		log.Fatalf("Only one of -validate-only, -analyze-only, -trim, -convert-pagesize, -v3-migrate, -v3-rebuild can be used")
+		log.Fatalf("Only one of -validate-only, -analyze-only, -trim, -convert-pagesize, -v3-migrate, -v3-rebuild, -v4-build can be used")
 	}
 	if *v3NewSalt && !*v3Rebuild {
 		log.Fatalf("-new-salt is only used with -v3-rebuild")
@@ -160,11 +176,45 @@ func main() {
 
 	// mode detection: VERSION present = v3 (every mode works on the hist3 files), else v2. A
 	// VERSION that cannot be read is fatal: it must never be taken for a v2 directory.
-	ver, err := v3ReadVersion(historyDir)
+	remote, err := rebuildRemote(*dataDir)
+	if err != nil {
+		log.Fatalf("history settings: %v", err)
+	}
+	network := remote.Address != ""
+	if network && (*v4Build || *analyzeOnly || *v3Migrate || *v3Rebuild || *convertPageSize || *historyInit) {
+		log.Fatal("local history operation refused with HistoryServer configured; use the history host")
+	}
+	var ver *history.V3Version
+	if !network {
+		ver, err = readIndexVersion(historyDir)
+	}
 	if err != nil {
 		log.Fatalf("History directory %s: %v", historyDir, err)
 	}
-	isV3 := ver != nil
+	if *v4Build {
+		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+		err := runV4Build(ctx, *dataDir, historyDir, history.V4DefaultBucketSize, *trimForce)
+		stop()
+		if err != nil {
+			log.Fatalf("-v4-build: %v", err)
+		}
+		return
+	}
+	isV4 := ver != nil && ver.IsV4()
+	if isV4 && (*convertPageSize || *v3Migrate || *v3Rebuild) {
+		log.Fatalf("History directory %s holds a v4 index: -convert-pagesize, -v3-migrate and -v3-rebuild do not work on it", historyDir)
+	}
+	if isV4 && *analyzeOnly {
+		ok, err := analyzeV4(historyDir)
+		if err != nil {
+			log.Fatalf("Failed to analyze history: %v", err)
+		}
+		if !ok {
+			os.Exit(1)
+		}
+		return
+	}
+	isV3 := network || ver != nil // v3 or v4: every mode below works on keys
 	if *v3Rebuild && !isV3 && !history.DirExists(historyDir) {
 		log.Fatalf("History directory %s does not exist, nothing to rebuild with -v3-rebuild", historyDir)
 	}
@@ -174,6 +224,10 @@ func main() {
 	fmt.Printf("  Data dir:       %s\n", *dataDir)
 	fmt.Printf("  History dir:    %s\n", historyDir)
 	switch {
+	case network:
+		fmt.Println("  Index:          v5 (remote)")
+	case isV4:
+		fmt.Printf("  Index:          v4 (VERSION)\n")
 	case isV3:
 		fmt.Printf("  Index:          v3 (VERSION present)\n")
 	case checkV2IndexPresent(historyDir) == nil:
@@ -283,7 +337,7 @@ func main() {
 		return
 	}
 
-	if (*validateOnly || *trim) && !history.DirExists(historyDir) {
+	if !network && (*validateOnly || *trim) && !history.DirExists(historyDir) {
 		log.Fatalf("History directory %s does not exist, nothing to validate/trim", historyDir)
 	}
 	// -trim and -validate-only never create an index: without VERSION they need the v2 files
@@ -300,7 +354,7 @@ func main() {
 		}
 		return
 	}
-	if isV3 {
+	if isV3 && !network {
 		if err := v3CheckNoJob(historyDir); err != nil {
 			log.Fatal(err)
 		}
@@ -332,9 +386,15 @@ func main() {
 	history.ENABLE_HISTORY = true
 	hcfg := history.DefaultConfig()
 	hcfg.HistoryDir = historyDir
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
 	switch {
+	case network:
+		remote.RejectDays = db.HistoryRejectDays()
+		remote.Stop = ctx.Done()
+		hcfg.Remote = remote
 	case isV3:
-		hcfg.Format = history.HistoryFormatV3
+		hcfg.Format = keyIndexFormat(historyDir)
 	case *validateOnly || *trim:
 		hcfg.Format = history.HistoryFormatV2 // the v2 files were checked above
 	}
@@ -348,16 +408,6 @@ func main() {
 		shutdownDatabase(db)
 		os.Exit(1)
 	}
-
-	// Ctrl+C: stop after the current range/chunk, then flush and shut down
-	sigChan := make(chan os.Signal, 1)
-	signal.Notify(sigChan, os.Interrupt, syscall.SIGTERM)
-	ctx, cancel := context.WithCancel(context.Background())
-	go func() {
-		<-sigChan
-		log.Printf("[HISTORY-REBUILD]: Received shutdown signal, stopping after the current range...")
-		cancel()
-	}()
 
 	var errCount int64
 	var trimStats *TrimStats
@@ -428,6 +478,20 @@ func runGroups(ctx context.Context, db *database.Database, h historyIndex, dataD
 	sort.Slice(groups, func(i, j int) bool { return groups[i].Name < groups[j].Name })
 	stats.GroupsTotal = int64(len(groups))
 
+	if real, ok := h.(*history.History); ok && real.IsRemote() {
+		reader, err := real.RemoteReader(ctx)
+		if err != nil {
+			log.Printf("history id: %v", err)
+			stats.Errors++
+			return stats
+		}
+		historyDir = filepath.Join(dataDir, "cfg", "history-"+reader.ID)
+		if err := os.MkdirAll(historyDir, 0700); err != nil {
+			log.Printf("progress directory: %v", err)
+			stats.Errors++
+			return stats
+		}
+	}
 	lastDone := ""
 	if !validateOnly {
 		if restart {

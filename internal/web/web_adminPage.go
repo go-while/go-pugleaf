@@ -549,7 +549,13 @@ func (s *WebServer) adminPage(c *Context) {
 	// Get total admin users count for statistics
 	totalAdminCount := s.DB.GetAdminUsersCount()
 
+	addr, _ := s.DB.GetConfigValue("HistoryServer")
+	state := "disabled"
+	if s.HistoryState != nil {
+		state = s.HistoryState()
+	}
 	data := AdminPageData{
+		HistoryServer: addr, HistoryState: state,
 		TemplateData:               s.getBaseTemplateData(c, "Admin Interface"),
 		Users:                      users,
 		UserSearch:                 userSearch,

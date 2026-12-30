@@ -211,18 +211,42 @@ func NewHistory(cfg *HistoryConfig, mainWG *sync.WaitGroup) (*History, error) {
 		return h, nil
 	}
 
-	// Create history directory
-	if !dirExists(cfg.HistoryDir) {
-		if !mkdir(cfg.HistoryDir) {
-			return nil, fmt.Errorf("failed to create history directory: %s", cfg.HistoryDir)
+	if cfg.Remote.Address != "" {
+		cfg.BatchSize = min(cfg.BatchSize, maxRecords)
+		var err error
+		h.remote, err = newRemote(cfg.Remote, &h.pending)
+		if err != nil {
+			return nil, err
+		}
+		if stop := cfg.Remote.Stop; stop != nil {
+			go func() {
+				select {
+				case <-stop:
+					h.BeginShutdown()
+				case <-h.remote.ctx.Done():
+				}
+			}()
+		}
+		if !cfg.Remote.Fast {
+			if _, err = h.remote.identify(h.remote.ctx, true); err != nil {
+				h.remote.cancel()
+				h.remote.client.CloseIdleConnections()
+				return nil, err
+			}
+		}
+	} else {
+		// Create history directory
+		if !dirExists(cfg.HistoryDir) {
+			if !mkdir(cfg.HistoryDir) {
+				return nil, fmt.Errorf("failed to create history directory: %s", cfg.HistoryDir)
+			}
+		}
+
+		// Initialize database backend: v2 or v3 by the directory (v3_open.go)
+		if err := h.openIndex(); err != nil {
+			return nil, fmt.Errorf("failed to initialize database: %w", err)
 		}
 	}
-
-	// Initialize database backend: v2 or v3 by the directory (v3_open.go)
-	if err := h.openIndex(); err != nil {
-		return nil, fmt.Errorf("failed to initialize database: %w", err)
-	}
-
 	h.opChan = make(chan historyOp, cfg.BatchSize*2)
 	h.mainWG = mainWG
 	h.writerAlive = true
@@ -232,6 +256,9 @@ func NewHistory(cfg *HistoryConfig, mainWG *sync.WaitGroup) (*History, error) {
 	go h.writerWorker() // mainWG.Done() when finished
 	// the reject prune runs outside the writer goroutine so a cycle never delays a flush
 	// (plan nntp-peering); Close waits for it
+	if h.IsRemote() {
+		return h, nil
+	}
 	h.pruneDone = make(chan struct{})
 	go h.pruneWorker()
 	return h, nil
@@ -264,9 +291,8 @@ func (h *History) RemoveArticle(messageID string, groupID int64) {
 }
 
 // RemoveArticleAt is RemoveArticle with the article number the row holds for groupID (0 = unknown).
-// It removes the exact token "groupID:articleNum" or a plain "groupID" token in one statement. A
-// group DB holds a message-id at most once, so a token of groupID with a different number can only
-// be a stale number (renumbering): when neither token matched, every token of groupID is removed.
+// A numbered v4 or v5 removal keeps a different known number. Older formats
+// remove the group even on a mismatch.
 func (h *History) RemoveArticleAt(messageID string, groupID, articleNum int64) {
 	h.enqueue(opRemove, messageID, groupID, articleNum)
 }
@@ -324,6 +350,10 @@ func (h *History) Exists(messageID string) (bool, error) {
 	if h.v3 != nil {
 		return h.v3Exists(messageID)
 	}
+	if h.IsV4() {
+		_, found, err := h.v4Lookup(messageID)
+		return found, err
+	}
 	db, tableName, err := h.readDB(messageID)
 	if err != nil {
 		return false, err
@@ -353,6 +383,10 @@ func (h *History) LookupGroups(messageID string) ([]int64, error) {
 	}
 	if h.v3 != nil {
 		return h.v3LookupGroups(messageID)
+	}
+	if h.IsV4() {
+		groups, _, err := h.v4Lookup(messageID)
+		return groups, err
 	}
 	db, tableName, err := h.readDB(messageID)
 	if err != nil {
@@ -384,6 +418,9 @@ func (h *History) LookupLocations(messageID string) ([]Location, error) {
 	}
 	if h.v3 != nil {
 		return h.v3LookupLocations(messageID)
+	}
+	if h.IsV4() {
+		return h.v4LookupLocations(messageID)
 	}
 	db, tableName, err := h.readDB(messageID)
 	if err != nil {
@@ -436,6 +473,9 @@ func (h *History) LookupLocationsBatch(messageIDs []string) (map[string][]Locati
 	}
 	if h.v3 != nil {
 		return h.v3LookupLocationsBatch(messageIDs)
+	}
+	if h.IsV4() {
+		return h.v4LookupLocationsBatch(messageIDs)
 	}
 	groups := make(map[historyShardTable][]string)
 	var shardTables [historyNumDBs][]historyShardTable // per database, tables in first appearance order
@@ -639,6 +679,7 @@ func (h *History) Close() error {
 	}
 	var err error
 	h.closeOnce.Do(func() {
+		h.BeginShutdown()
 		h.closed.Store(true)
 		close(h.closeChan)
 		if !h.enabled {
@@ -656,6 +697,13 @@ func (h *History) Close() error {
 		closeV3Stmts(h.v3)
 		if h.db != nil {
 			err = h.db.Close()
+		}
+		if h.IsRemote() {
+			h.remote.cancel()
+			h.remote.client.CloseIdleConnections()
+		}
+		if h.v4 != nil {
+			err = h.v4.close()
 		}
 		log.Printf("[HISTORY] History system closed")
 	})
@@ -742,16 +790,19 @@ func (h *History) checkpointAll() {
 }
 
 // flushBatch writes batch grouped by database file (op order kept within a file), files in
-// parallel (v3: flushV3), then releases its pending count and admission slots
+// parallel (v3: flushV3, v4: flushV4), then releases its pending count and admission slots
 func (h *History) flushBatch(batch []historyOp) {
 	n := len(batch)
 	if n == 0 {
 		return
 	}
 	start := time.Now()
-	if h.v3 != nil {
+	switch {
+	case h.v3 != nil:
 		h.flushV3(batch)
-	} else {
+	case h.IsV4():
+		h.flushV4(batch)
+	default:
 		h.flushV2(batch)
 	}
 

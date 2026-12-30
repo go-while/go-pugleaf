@@ -972,9 +972,15 @@ func (proc *Processor) DownloadListed(newsgroup string, DLParChan chan struct{},
 		//log.Printf("DownloadArticles: Fetching %d articles for group '%s' using %d goroutines", toFetch, newsgroup, proc.Pool.Backend.MaxConns)
 		// the dupe check of a listing chunk: one lookup for all its message-ids. A-db-3: a
 		// failed lookup is not "not stored"; it fails the run (lookupErrChan), see below
+		var listingLocs map[string][]history.Location
+		remoteReuse := reuseEnabled && proc.History.IsRemote()
 		lookup := func(msgids []string) (map[string]bool, error) {
 			lookups.Add(1)
-			return downloadLookupMsgIds(groupDB, msgids)
+			stored, err := downloadLookupMsgIds(groupDB, msgids)
+			if err == nil && remoteReuse {
+				listingLocs, err = proc.History.LookupListing(msgids, feedStop)
+			}
+			return stored, err
 		}
 		prepareItem := func(messageID string, stored, tooLarge bool) *BatchItem {
 			if !common.ValidMessageID(messageID) {
@@ -986,7 +992,14 @@ func (proc *Processor) DownloadListed(newsgroup string, DLParChan chan struct{},
 				return &BatchItem{Error: errIsDuplicateError}
 			}
 			var art *models.Article
-			if reuseEnabled {
+			if remoteReuse {
+				locs := listingLocs[messageID]
+				ids := make([]int64, len(locs))
+				for i, l := range locs {
+					ids[i] = l.GroupID
+				}
+				art = proc.reuseGroups(messageID, currentGroupID, newsgroup, ids)
+			} else if reuseEnabled {
 				art = proc.reuseStoredArticle(messageID, currentGroupID, newsgroup)
 			}
 			if art == nil && tooLarge {
@@ -1022,7 +1035,11 @@ func (proc *Processor) DownloadListed(newsgroup string, DLParChan chan struct{},
 			item.ArticleNum = hdr.ArticleNum
 			return item
 		}
-		queued, complete, lerr := feedDownloadRun(xhdrChan, feedStop, feederStopped, groupBatch.ReturnQ, Batch.GetQ, int(MaxBatchSize), lookup, prepare, &handed)
+		chunk := int(MaxBatchSize)
+		if remoteReuse {
+			chunk = min(chunk, 1000)
+		}
+		queued, complete, lerr := feedDownloadRun(xhdrChan, feedStop, feederStopped, groupBatch.ReturnQ, Batch.GetQ, chunk, lookup, prepare, &handed)
 		if lerr != nil {
 			// the items of the failed chunk were not queued: the run returns the error
 			// (buffered, sent once; nobody reads it after the run returned)

@@ -99,7 +99,15 @@ func runCaseMergeMode(db *database.Database, dataDir, groupArg string, force, ve
 	for i := 0; i < 16; i++ {
 		probes = append(probes, history.V2FileName(i))
 	}
-	haveHistory := false
+	remote, err := db.HistoryRemote()
+	if err != nil {
+		log.Printf("[RECOVER] history settings: %v", err)
+		return 1
+	}
+	haveHistory := remote.Address != ""
+	if haveHistory {
+		probes = nil
+	}
 	for _, name := range probes {
 		_, perr := os.Stat(filepath.Join(histDir, name))
 		switch {
@@ -140,6 +148,7 @@ func runCaseMergeMode(db *database.Database, dataDir, groupArg string, force, ve
 		history.ENABLE_HISTORY = true
 		cfg := history.DefaultConfig()
 		cfg.HistoryDir = histDir
+		cfg.Remote = remote
 		if hist, err = history.NewHistory(cfg, nil); err != nil {
 			log.Printf("[RECOVER] open history %s: %v", histDir, err)
 			return 1
