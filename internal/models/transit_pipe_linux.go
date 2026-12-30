@@ -91,3 +91,57 @@ func (b *TransitBody) ReadTransitSocket(conn net.Conn, dst []byte) (int, error) 
 	}
 	return conn.Read(dst)
 }
+
+// WriteTransit sends the caller's private [headers, chunks..., dot] vector.
+// Exactly one sender can consume the pipe. All other senders and retries
+// still have the original checked bytes, even after a partial write.
+func (b *TransitBody) WriteTransit(tcp *net.TCPConn, v net.Buffers) (int64, error) {
+	p := b.pipe
+	if p == nil || p.size == 0 || !p.taken.CompareAndSwap(false, true) {
+		return v.WriteTo(tcp)
+	}
+	rc, err := tcp.SyscallConn()
+	if err != nil {
+		return 0, err
+	}
+	first := v[1]
+	prefix := net.Buffers{v[0], first[:p.offset]}
+	n, err := prefix.WriteTo(tcp)
+	if err != nil {
+		return n, err
+	}
+	sent := 0
+	var op error
+	err = rc.Write(func(fd uintptr) bool {
+		for sent < p.size {
+			m, e := unix.Splice(p.fd[0], nil, int(fd), nil, p.size-sent, unix.SPLICE_F_NONBLOCK|unix.SPLICE_F_MORE)
+			if m > 0 {
+				sent += int(m)
+				continue
+			}
+			switch e {
+			case unix.EINTR:
+				continue
+			case unix.EAGAIN:
+				return false
+			case nil, unix.EINVAL, unix.ENOSYS, unix.EOPNOTSUPP, unix.EPERM:
+				// The range is also present in memory. Resume at the first unsent byte.
+			default:
+				op = e
+			}
+			break
+		}
+		return true
+	})
+	n += int64(sent)
+	if err != nil {
+		return n, err
+	}
+	if op != nil {
+		return n, op
+	}
+	v[1] = first[p.offset+sent:]
+	tail := v[1:]
+	m, err := tail.WriteTo(tcp)
+	return n + m, err
+}

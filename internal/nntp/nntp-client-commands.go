@@ -2189,7 +2189,7 @@ func (dc *deadlineConn) writeTransit(tcp *net.TCPConn, head []byte, headers []st
 	// WriteTo consumes the vector, including on partial writes. Retain the
 	// original slice to clear all references before the body is recycled.
 	dc.writeVec = vec
-	n, err := vec.WriteTo(tcp)
+	n, err := body.WriteTransit(tcp, vec)
 	clear(dc.writeVec)
 	if dc.ctr != nil {
 		dc.count(&dc.ctr.txRaw, &dc.ctr.txWire, int(n))
