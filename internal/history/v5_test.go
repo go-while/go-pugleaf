@@ -292,6 +292,52 @@ func (unavailableTransport) RoundTrip(*http.Request) (*http.Response, error) {
 	return nil, io.ErrUnexpectedEOF
 }
 
+type drainTransport struct{ calls int }
+
+func (d *drainTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	d.calls++
+	if d.calls == 2 || d.calls == 4 {
+		return nil, io.ErrUnexpectedEOF
+	}
+	body := `{"Received":1}`
+	if strings.HasSuffix(r.URL.Path, "/lookup") {
+		body = "\xff\xff"
+	}
+	return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(body))}, nil
+}
+
+func TestV5DrainKeepsHealthyServer(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c, err := newRemote(RemoteConfig{Address: "http://127.0.0.1", Password: testPass}, new(atomic.Int64))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer c.cancel()
+		d := new(drainTransport)
+		c.client.Transport = d
+		c.info.Store(&IndexInfo{ID: "test"})
+		h := &History{remote: c}
+		h.BeginShutdown()
+		time.Sleep(55 * time.Second)
+		if _, err := c.lookup(c.ctx, []int64{1}); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(10 * time.Second)
+		batch := []v4Op{{kind: opAdd, value: 1}}
+		if _, err := c.write(c.ctx, batch, true); err != nil || d.calls != 3 {
+			t.Fatalf("no retry after progress: %v, calls=%d", err, d.calls)
+		}
+		time.Sleep(61 * time.Second)
+		h.BeginShutdown() // Close must not restart the wait
+		if _, err := c.lookup(c.ctx, []int64{1}); err == nil || d.calls != 4 {
+			t.Fatalf("expected one failed lookup: %v, calls=%d", err, d.calls)
+		}
+		if _, err := c.write(c.ctx, batch, true); err != nil || d.calls != 5 {
+			t.Fatalf("late batch lost: %v, calls=%d", err, d.calls)
+		}
+	})
+}
+
 func TestV5DrainDeadline(t *testing.T) {
 	histTestEnable(t, true)
 	synctest.Test(t, func(t *testing.T) {
@@ -306,14 +352,15 @@ func TestV5DrainDeadline(t *testing.T) {
 		h.AddArticleAt("<a@v5>", 1, 3)
 		h.AddArticleAt("<b@v5>", 1, 4)
 		h.AddArticleAt("<c@v5>", 1, 5)
+		go h.AddArticleAt("<blocked@v5>", 1, 6)
 		h.BeginShutdown()
 		time.Sleep(59 * time.Second)
-		if h.GetStats().Pending != 3 {
+		if h.GetStats().Pending != 4 {
 			t.Fatal("stopped early")
 		}
 		time.Sleep(2 * time.Second)
 		synctest.Wait()
-		if st := h.GetStats(); st.Pending != 0 || st.Errors != 3 || st.TotalCommitted != 0 {
+		if st := h.GetStats(); st.Pending != 0 || st.Errors != 4 || st.TotalCommitted != 0 {
 			t.Fatalf("queue did not drain before Close: %+v", st)
 		}
 		if err := h.Close(); !errors.Is(err, context.Canceled) {

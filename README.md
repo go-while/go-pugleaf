@@ -557,8 +557,10 @@ continue to use their local history.
 
 Web and NNTP lookups fail promptly during an outage. Other clients retry
 transport failures. One writer batch per process waits for a durable reply.
-Once the queue fills, producers wait. Shutdown gives the writer up to one
-minute. Inspect reported losses and run top-up after reconnecting. Top-up
+Once the queue fills, producers wait. During shutdown each successful request
+renews the one-minute retry window. After a minute without progress, each
+new batch or lookup gets one attempt. A healthy server can keep accepting
+work until the queue drains. Inspect reported losses and run top-up after reconnecting. Top-up
 recovers stored locations only. A lost rejection can be learned again on the
 next offer. Expiry keeps failed removals pending for the next run.
 

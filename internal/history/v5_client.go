@@ -15,7 +15,6 @@ import (
 	"slices"
 	"strconv"
 	"strings"
-	"sync"
 	"sync/atomic"
 	"time"
 )
@@ -34,7 +33,7 @@ type remoteIndex struct {
 	client    *http.Client
 	ctx       context.Context
 	cancel    context.CancelFunc
-	shutdown  sync.Once
+	retryEnd  atomic.Pointer[time.Time]
 	info      atomic.Pointer[IndexInfo]
 	nextProbe atomic.Int64
 	lastLog   atomic.Int64
@@ -76,10 +75,12 @@ func newRemote(cfg RemoteConfig, pending *atomic.Int64) (*remoteIndex, error) {
 	return &remoteIndex{cfg: cfg, ctx: ctx, cancel: cancel, pending: pending, client: &http.Client{Transport: tr, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}}, nil
 }
 
-// BeginShutdown starts the drain deadline before waiting for a full queue.
+// BeginShutdown bounds retries during an outage. Group batches can still
+// produce new work long after this point, even on a normal shutdown.
 func (h *History) BeginShutdown() {
 	if h.IsRemote() {
-		h.remote.shutdown.Do(func() { time.AfterFunc(time.Minute, h.remote.cancel) })
+		end := time.Now().Add(time.Minute)
+		h.remote.retryEnd.CompareAndSwap(nil, &end)
 	}
 }
 
@@ -102,18 +103,24 @@ func (h *History) RemoteState() string {
 }
 
 func (c *remoteIndex) call(ctx context.Context, path string, b []byte, wait bool, read func(io.Reader) error) error {
-	if !wait && c.nextProbe.Load() > time.Now().UnixNano() {
+	if !wait && c.retryEnd.Load() == nil && c.nextProbe.Load() > time.Now().UnixNano() {
 		return errors.New("history unavailable")
 	}
+	const attemptLimit = 10 * time.Second
+	limit := attemptLimit
 	for delay := time.Second; ; delay = min(delay*2, 15*time.Second) {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		err, again := c.attempt(ctx, path, b, read)
+		err, again := c.attempt(ctx, path, b, read, limit)
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
 		if err == nil {
+			if prev := c.retryEnd.Load(); prev != nil {
+				end := time.Now().Add(time.Minute)
+				c.retryEnd.CompareAndSwap(prev, &end)
+			}
 			if c.lastLog.Swap(0) != 0 {
 				log.Print("[HISTORY] connection restored")
 			}
@@ -128,16 +135,31 @@ func (c *remoteIndex) call(ctx context.Context, path string, b []byte, wait bool
 		if !wait || !again {
 			return err
 		}
+		// Always give a new request its first try, even after a long idle
+		// period. Limit retries and recheck for progress after the backoff.
+		pause := delay
+		if end := c.retryEnd.Load(); end != nil {
+			pause = min(pause, time.Until(*end))
+			if pause <= 0 {
+				return err
+			}
+		}
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
-		case <-time.After(delay):
+		case <-time.After(pause):
+		}
+		if end := c.retryEnd.Load(); end != nil {
+			limit = min(attemptLimit, time.Until(*end))
+			if limit <= 0 {
+				return context.Canceled
+			}
 		}
 	}
 }
 
-func (c *remoteIndex) attempt(ctx context.Context, path string, b []byte, read func(io.Reader) error) (error, bool) {
-	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+func (c *remoteIndex) attempt(ctx context.Context, path string, b []byte, read func(io.Reader) error, limit time.Duration) (error, bool) {
+	ctx, cancel := context.WithTimeout(ctx, limit)
 	defer cancel()
 	res, err := c.request(ctx, path, b)
 	if err != nil {
