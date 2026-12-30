@@ -98,8 +98,18 @@ func recycleBodyBlock(b []byte) {
 	pool.put(b)
 }
 
-func (b *TransitBody) releasePipe() {
-	if b.pipe != nil {
+// FinishIntake drops an unused reservation before queue accounting.
+// A small article following a binary should not pin a wide block.
+func (b *TransitBody) FinishIntake() {
+	if b == nil || b.pipe == nil {
+		return
+	}
+	if b.Size() <= transitChunkBytes {
+		old := b.data
+		b.data = append(getBodyBlock(bodyChunks, transitChunkBytes), old...)
+		recycleBodyBlock(old)
+	}
+	if b.Size() <= transitChunkBytes || b.pipe.size < 16<<10 {
 		b.DiscardPipe()
 		b.pipe = nil
 	}
@@ -110,7 +120,7 @@ func (b *TransitBody) Recycle() {
 	if b == nil || b.data == nil {
 		return
 	}
-	b.releasePipe()
+	b.DiscardPipe()
 	for _, v := range b.full {
 		recycleBodyBlock(v)
 	}
@@ -191,10 +201,7 @@ func (b *TransitBody) ReadWireBatch(r *bufio.Reader, budget int64, maxLines int)
 			if p := b.pipe; capture && p != nil {
 				// Exclude the dot and any pipelined input from the pipe send.
 				p.finished = true
-				p.size = min(p.size, b.Size()-p.offset)
-				if p.size < 16<<10 {
-					b.releasePipe()
-				}
+				p.size = max(0, min(p.size, b.Size()-p.offset))
 			}
 			return used, lines, dots, rest, e
 		}

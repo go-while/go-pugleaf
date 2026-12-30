@@ -348,6 +348,7 @@ func (c *ClientConnection) readBlock(maxBytes int64, wire **models.TransitBody) 
 		return nil, nil, ErrArticleTooLarge
 	}
 	if wire != nil {
+		packed.FinishIntake()
 		*wire = packed
 		c.transitHint = min(packed.Size(), 1<<20)
 	}

@@ -38,6 +38,16 @@ func TestTransitPipeBudget(t *testing.T) {
 	if b.RetainedBytes() != wideBytes+pipeBytes {
 		t.Fatal("wrong pipe charge")
 	}
+	b.AppendWireLine([]byte("small\r\n"))
+	b.FinishIntake()
+	if b.RetainedBytes() != transitChunkBytes || len(transitPipes) != 0 || string(b.data) != "small\r\n" {
+		t.Fatal("small body pinned pipe")
+	}
+	b.Recycle()
+	b = NewTransitSocketBody(wideBytes, tcp)
+	if b.pipe == nil {
+		t.Fatal("pipe unavailable after release")
+	}
 	fd := b.pipe.fd
 	if _, err := unix.Write(fd[1], []byte("abandoned data")); err != nil {
 		t.Fatal(err)
