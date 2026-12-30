@@ -9,7 +9,7 @@ type transitPipe struct {
 	finished     bool
 }
 
-func (*transitPipe) close()                                                   {}
+func (*TransitBody) DiscardPipe()                                             {}
 func NewTransitSocketBody(hint int, _ net.Conn) *TransitBody                  { return NewTransitBody(hint) }
 func (*TransitBody) ReadTransitSocket(conn net.Conn, dst []byte) (int, error) { return conn.Read(dst) }
 

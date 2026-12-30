@@ -73,7 +73,9 @@ or all 32 pipe slots are occupied, intake uses the usual chunks.
 A retained pipe adds 1 MiB to both global and per-peer article charges.
 For example, the same 769 KiB body with a pipe costs 1,824 KiB before
 headers. A small queue can therefore refuse it. Each pipe uses two file
-descriptors until the body is released, including while a retry is pending.
+descriptors. The first sender to claim it closes both after its write,
+even on failure. Settlement or shutdown closes an unclaimed pipe. The
+queue charge stays fixed until the last delivery settles.
 
 The relay checks capacity for every selected peer before it accepts an article.
 Each peer has its own queue lock. Workers take new deliveries in arrival order

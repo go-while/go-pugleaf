@@ -100,7 +100,7 @@ func recycleBodyBlock(b []byte) {
 
 func (b *TransitBody) releasePipe() {
 	if b.pipe != nil {
-		b.pipe.close()
+		b.DiscardPipe()
 		b.pipe = nil
 	}
 }

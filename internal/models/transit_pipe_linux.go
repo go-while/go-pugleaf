@@ -24,6 +24,14 @@ func (p *transitPipe) close() {
 	<-transitPipes
 }
 
+// DiscardPipe races with senders on peer removal and shutdown. The winner
+// owns both descriptors. Never mutate the shared body or its queue charge.
+func (b *TransitBody) DiscardPipe() {
+	if b != nil && b.pipe != nil && b.pipe.taken.CompareAndSwap(false, true) {
+		b.pipe.close()
+	}
+}
+
 func NewTransitSocketBody(hint int, conn net.Conn) *TransitBody {
 	if _, ok := conn.(*net.TCPConn); !ok || !binaryScan || hint < 384<<10 {
 		return NewTransitBody(hint)
@@ -74,7 +82,7 @@ func (b *TransitBody) ReadTransitSocket(conn net.Conn, dst []byte) (int, error) 
 			if e != nil || want == 0 {
 				return true
 			}
-			got, e := unix.Splice(int(fd), nil, p.fd[1], nil, want, unix.SPLICE_F_NONBLOCK)
+			got, _ := unix.Splice(int(fd), nil, p.fd[1], nil, want, unix.SPLICE_F_NONBLOCK)
 			if got > 0 {
 				n = int(got)
 			}
@@ -100,6 +108,7 @@ func (b *TransitBody) WriteTransit(tcp *net.TCPConn, v net.Buffers) (int64, erro
 	if p == nil || p.size == 0 || !p.taken.CompareAndSwap(false, true) {
 		return v.WriteTo(tcp)
 	}
+	defer p.close()
 	rc, err := tcp.SyscallConn()
 	if err != nil {
 		return 0, err

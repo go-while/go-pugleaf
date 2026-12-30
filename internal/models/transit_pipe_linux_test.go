@@ -1,9 +1,10 @@
 package models
 
 import (
-	"golang.org/x/sys/unix"
 	"net"
 	"testing"
+
+	"golang.org/x/sys/unix"
 )
 
 func TestTransitPipeBudget(t *testing.T) {
@@ -40,6 +41,10 @@ func TestTransitPipeBudget(t *testing.T) {
 	fd := b.pipe.fd
 	if _, err := unix.Write(fd[1], []byte("abandoned data")); err != nil {
 		t.Fatal(err)
+	}
+	b.DiscardPipe()
+	if len(transitPipes) != 0 || b.RetainedBytes() != wideBytes+pipeBytes {
+		t.Fatal("escaped reader lost backing or pipe leaked")
 	}
 	b.Recycle()
 	b.Recycle()
