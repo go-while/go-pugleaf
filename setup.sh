@@ -138,7 +138,15 @@ def atomic_write(path, contents, mode=0o600):
         Path(temporary).unlink(missing_ok=True)
 
 
+# Pre-streaming launchers ignore new keys and overwrite setup.sh even on a
+# same-release rerun. Their strict tag parser rejects this manifest revision
+# before that write. Only the on-disk tag carries it, never a release path.
+ROLLING_SUFFIX = "+setup.rolling1"
+
+
 def save_state(root, settings):
+    if "streaming" in settings:
+        settings = {**settings, "version": settings["version"] + ROLLING_SUFFIX}
     atomic_write(root / "install.json", (json.dumps(settings, indent=2) + "\n").encode())
 
 
@@ -1295,7 +1303,7 @@ def restore_backup(root, settings):
     data = Path(settings["data"])
     require(not backup.is_symlink() and backup.resolve().parent == (root / "backups").resolve(),
             "The recorded backup is outside the installation's backup directory.")
-    previous = json.loads((backup / "install.json").read_bytes())
+    previous = read_state(backup)
     check_install_ready(previous)
     require(previous["data"] == settings["data"] and previous["version"] == settings["version"],
             "The backup manifest does not match the installation being recovered.")
@@ -1345,7 +1353,15 @@ def restore_backup(root, settings):
 def read_state(root):
     path = root / "install.json"
     if path.is_file():
-        return json.loads(path.read_bytes())
+        settings = json.loads(path.read_bytes())
+        tag = settings["version"]
+        if tag.endswith(ROLLING_SUFFIX):
+            require("streaming" in settings and deployment_profile(settings) == PURE,
+                    "Missing rolling delivery settings. Restore install.json from backup.")
+            streaming_options(settings)
+            settings["version"] = tag[:-len(ROLLING_SUFFIX)]
+        version(settings["version"])
+        return settings
     return None
 
 
@@ -1462,6 +1478,30 @@ def setup_peers(root, web_port):
                 stop([process])
 
 
+def service_request(root, start):
+    # Runtime exclusivity is also held by stopped-instance maintenance.
+    # Take the installation lock before interpreting it or reading state.
+    if not root.is_dir():
+        if start:
+            check_install_ready(None)
+        show_status(root, None)
+        return
+    with contextlib.ExitStack() as locks:
+        try:
+            locks.enter_context(lock(root / "install.lock"))
+        except SetupError as exc:
+            message = "Setup or maintenance in progress. Try again when it finishes."
+            if start:
+                raise SetupError(message) from exc
+            print(message)
+            return
+        settings = read_state(root)
+        if start:
+            start_installation(root, settings)
+        else:
+            show_status(root, settings)
+
+
 def show_status(root, settings):
     if not settings:
         print("Pugleaf is not installed. Run setup.sh to begin.")
@@ -1533,11 +1573,8 @@ def main():
     arch = {"x86_64": "amd64", "aarch64": "arm64"}.get(platform.machine())
     require(arch, f"No supported release for {platform.machine()}")
     root = (Path.home() / ".local/share/go-pugleaf").resolve()
-    if args.status:
-        show_status(root, read_state(root))
-        return
-    if args.start:
-        start_installation(root, read_state(root))
+    if args.status or args.start:
+        service_request(root, args.start)
         return
     if args.configure_peers:
         setup_peers(root, args.web_port)
@@ -1594,6 +1631,9 @@ def main():
                 if not launcher.is_file() or launcher.read_bytes() != source:
                     atomic_write(launcher, source, 0o700)
                     print("Updated the local setup launcher.")
+                if "streaming" in settings:
+                    # Protect manifests written by the original streaming preview too.
+                    save_state(root, settings)
                 show_status(root, settings)
                 print(f"Start with {shlex.quote(str(root / 'setup.sh'))} --start.")
                 return

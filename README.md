@@ -108,6 +108,11 @@ Answer **no** to rolling delivery and confirm to return to batches.
 ./setup.sh --configure-streaming
 ~/.local/share/go-pugleaf/setup.sh --start
 ```
+While rolling delivery is enabled, install.json adds `+setup.rolling1` to the stored
+version. This makes older installers reject the manifest before replacing the launcher.
+Use the installed setup.sh or a newer streaming-capable copy. The release tag and
+binary directory stay unchanged. Switching back to batches removes the suffix.
+
 
 | Setting | Suggested after opting in | Meaning |
 |---|---:|---|
