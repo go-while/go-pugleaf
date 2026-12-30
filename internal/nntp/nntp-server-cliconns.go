@@ -36,7 +36,8 @@ type ClientConnection struct {
 
 	// Hint only. Each body owns its buffer until all senders let it go.
 	transitHint   int
-	transitTail   []byte // unread suffix of a direct read, at most one body chunk
+	transitRead   *models.TransitBody // only during a direct read
+	transitTail   []byte              // unread suffix of a direct read, at most one body chunk
 	transitOffset int
 	transitErr    error
 	drainingReply bool // the close drain owns the read deadline

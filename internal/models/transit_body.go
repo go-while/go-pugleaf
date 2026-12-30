@@ -11,6 +11,7 @@ import (
 // Only intake appends. All peers borrow the same immutable chunks until
 // final settlement. prefix is the total size of the fully occupied chunks.
 type TransitBody struct {
+	pipe                      *transitPipe
 	data                      []byte
 	full                      [][]byte
 	prefix                    int
@@ -18,7 +19,13 @@ type TransitBody struct {
 	hasNUL                    bool
 }
 
-// Bound idle payload to 2 MiB of small buffers and 18 MiB of chunks.
+// In addition to 2 MiB of small buffers and 18 MiB of chunks, keep
+// at most 12 wide blocks for the Linux socket path.
+const wideBytes = 800 << 10
+const pipeBytes = 1 << 20
+
+var wideBodies = newBodyPool(12)
+
 const transitChunkBytes = 256 << 10
 const smallBodyBytes = 8 << 10
 
@@ -76,6 +83,8 @@ func NewTransitBody(hint int) *TransitBody {
 func recycleBodyBlock(b []byte) {
 	pool := bodyChunks
 	switch cap(b) {
+	case wideBytes:
+		pool = wideBodies
 	case 224 << 10:
 		pool = body224
 	case 64 << 10:
@@ -89,11 +98,19 @@ func recycleBodyBlock(b []byte) {
 	pool.put(b)
 }
 
+func (b *TransitBody) releasePipe() {
+	if b.pipe != nil {
+		b.pipe.close()
+		b.pipe = nil
+	}
+}
+
 // Recycle is safe only once all readers have released their references.
 func (b *TransitBody) Recycle() {
 	if b == nil || b.data == nil {
 		return
 	}
+	b.releasePipe()
 	for _, v := range b.full {
 		recycleBodyBlock(v)
 	}
@@ -140,7 +157,7 @@ func (b *TransitBody) AppendWireBatch(raw []byte, maxLines int) (consumed, lines
 // before any further use of b, and preserve an error following those bytes.
 func (b *TransitBody) ReadWireBatch(r *bufio.Reader, budget int64, maxLines int) (used, lines, dots int, rest []byte, err error) {
 	prefix := r.Buffered()
-	n := min(cap(b.data)-len(b.data), int(min(budget, transitChunkBytes)))
+	n := min(cap(b.data)-len(b.data), int(min(budget, int64(cap(b.data)))))
 	if maxLines <= 0 || n-prefix < r.Size() || prefix > 1024 {
 		return
 	}
@@ -155,10 +172,35 @@ func (b *TransitBody) ReadWireBatch(r *bufio.Reader, budget int64, maxLines int)
 	}
 	// With no buffered bytes and at least r.Size() bytes of space, Read
 	// passes the destination directly to the underlying reader.
-	got, err := r.Read(raw[prefix:])
-	raw = raw[: prefix+got : prefix+got]
-	used, lines, dots = b.scanWireBatch(raw, maxLines, true)
-	return used, lines, dots, raw[used:], err
+	// Capture one contiguous range in the first block. The prefix is
+	// already consumed. Never wait beyond a complete unprocessed line.
+	capture := b.pipe != nil && b.pipe.size == 0 && b.prefix == 0
+	if capture {
+		b.pipe.offset = b.Size() + prefix
+	}
+	for {
+		got, e := r.Read(raw[prefix:])
+		end := prefix + got
+		consumed, added, stuffed := b.scanWireBatch(raw[:end:end], maxLines-lines, true)
+		used += consumed
+		lines += added
+		dots += stuffed
+		rest = raw[consumed:end:end]
+		if !capture || b.pipe.finished || got == 0 || e != nil || consumed == 0 || lines >= maxLines ||
+			len(rest) > 1024 || len(raw)-end < r.Size() || bytes.IndexByte(rest, '\n') >= 0 {
+			if p := b.pipe; capture && p != nil {
+				// Exclude the dot and any pipelined input from the pipe send.
+				p.finished = true
+				p.size = min(p.size, b.Size()-p.offset)
+				if p.size < 16<<10 {
+					b.releasePipe()
+				}
+			}
+			return used, lines, dots, rest, e
+		}
+		raw = raw[consumed:]
+		prefix = len(rest)
+	}
 }
 
 func (b *TransitBody) scanWireBatch(raw []byte, maxLines int, inPlace bool) (consumed, lines, stuffing int) {
@@ -265,6 +307,9 @@ func (b *TransitBody) Size() int {
 func (b *TransitBody) RetainedBytes() int {
 	if b == nil {
 		return 0
+	}
+	if b.pipe != nil {
+		return b.prefix + cap(b.data) + pipeBytes
 	}
 	return b.prefix + cap(b.data)
 }

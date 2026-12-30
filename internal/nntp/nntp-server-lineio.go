@@ -110,6 +110,9 @@ func (r transitReader) Read(p []byte) (int, error) {
 	if !r.c.drainingReply {
 		r.c.UpdateDeadlines()
 	}
+	if b := r.c.transitRead; b != nil {
+		return b.ReadTransitSocket(r.c.conn, p)
+	}
 	return r.c.conn.Read(p)
 }
 
@@ -242,7 +245,9 @@ func (c *ClientConnection) readBlock(maxBytes int64, wire **models.TransitBody) 
 			}
 			if c.conn != nil && len(c.transitTail) == 0 && c.transitErr == nil {
 				budget := min(maxBytes-(total-stuffing), drainLimit-total)
+				c.transitRead = packed
 				used, lines, dots, rest, e := packed.ReadWireBatch(r, budget, maxLines-lineCount)
+				c.transitRead = nil
 				// Includes incomplete lines, the terminator and pipelined
 				// commands. They must survive both appends and recycling.
 				if len(rest) > cap(c.transitTail) {
@@ -315,7 +320,7 @@ func (c *ClientConnection) readBlock(maxBytes int64, wire **models.TransitBody) 
 		}
 		if wire != nil && !inHeaders {
 			if packed == nil {
-				packed = models.NewTransitBody(min(c.transitHint, int(min(maxBytes, 1<<20))))
+				packed = models.NewTransitSocketBody(min(c.transitHint, int(min(maxBytes, 1<<20))), c.conn)
 			}
 			packed.AppendWireLine(raw)
 		} else {
