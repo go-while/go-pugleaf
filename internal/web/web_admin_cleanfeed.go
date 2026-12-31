@@ -21,7 +21,7 @@ const maxCleanfeedLegacyBytes = 256 * 1024
 
 func cleanfeedFormBodyLimit() int64 {
 	// The browser can turn LF into CRLF before percent-encoding the form.
-	return int64(6*(len(cleanfeed.ListNames())*cleanfeed.ListMaxBytes+4*maxCleanfeedPrefixBytes+maxCleanfeedLegacyBytes) + 4096)
+	return int64(6*(len(cleanfeed.ListNames())*cleanfeed.ListMaxBytes+5*maxCleanfeedPrefixBytes+maxCleanfeedLegacyBytes) + 4096)
 }
 
 // authorizeCleanfeedForm runs before the router reads a potentially large body.
@@ -105,6 +105,7 @@ func newCleanfeedEditor(settings database.CleanfeedSettings, formError string) *
 		Groups: []cleanfeedField{
 			{Name: "exclude_groups", Label: "Exclude from Cleanfeed", Value: strings.Join(p.ExcludeGroupPrefixes, "\n")},
 			{Name: "binary_prefixes", Label: "Allow binaries", Value: strings.Join(p.BinaryGroupPrefixes, "\n")},
+			{Name: "text_patterns", Label: "Never allow binaries", Help: "Expressions, not prefixes. They win over the two lists that allow binaries.", Value: strings.Join(p.TextGroupPatterns, "\n")},
 			{Name: "html_prefixes", Label: "Allow top-level HTML", Value: strings.Join(p.HTMLGroupPrefixes, "\n")},
 			{Name: "multipart_html_prefixes", Label: "Allow multipart HTML", Value: strings.Join(p.MultipartHTMLGroupPrefixes, "\n")},
 		},
@@ -188,6 +189,7 @@ func parseCleanfeedForm(c *Context) (database.CleanfeedSettings, error) {
 		TrustedBypassContent:       c.PostForm("trusted_bypass_content") == "1",
 		ExcludeGroupPrefixes:       strings.Fields(c.PostForm("exclude_groups")),
 		BinaryGroupPrefixes:        strings.Fields(c.PostForm("binary_prefixes")),
+		TextGroupPatterns:          strings.Fields(c.PostForm("text_patterns")),
 		HTMLGroupPrefixes:          strings.Fields(c.PostForm("html_prefixes")),
 		MultipartHTMLGroupPrefixes: strings.Fields(c.PostForm("multipart_html_prefixes")),
 		Thresholds:                 limits,
@@ -206,7 +208,7 @@ func parseCleanfeedForm(c *Context) (database.CleanfeedSettings, error) {
 	if c.formErr != nil {
 		invalid = fmt.Errorf("invalid Cleanfeed form: %w", c.formErr)
 	}
-	for _, name := range [...]string{"revision", "exclude_groups", "binary_prefixes", "html_prefixes", "multipart_html_prefixes"} {
+	for _, name := range [...]string{"revision", "exclude_groups", "binary_prefixes", "text_patterns", "html_prefixes", "multipart_html_prefixes"} {
 		value, present := c.GetPostForm(name)
 		if !present && invalid == nil {
 			invalid = fmt.Errorf("missing Cleanfeed field %q", name)

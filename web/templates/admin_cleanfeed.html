@@ -63,13 +63,14 @@
         </fieldset>
         <fieldset class="col-12">
             <legend class="h5">Group exceptions</legend>
-            <p class="text-muted small mb-2">Enter one group prefix per line.</p>
+            <p class="text-muted small mb-2">Enter one group prefix per line, except where a list calls for expressions.</p>
             <div class="row g-3">
                 {{range .Groups}}
                 <div class="col-sm-6">
                     <label class="form-label" for="cf-{{.Name}}">{{.Label}}</label>
                     <textarea class="form-control font-monospace" rows="4" spellcheck="false" id="cf-{{.Name}}" name="{{.Name}}">
 {{.Value}}</textarea>
+                    {{if .Help}}<div class="adm-help">{{.Help}}</div>{{end}}
                 </div>
                 {{end}}
             </div>

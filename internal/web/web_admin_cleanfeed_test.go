@@ -103,6 +103,7 @@ func TestAdminCleanfeedEditor(t *testing.T) {
 	current, err = db.CleanfeedSettings()
 	if err != nil || !current.Enabled[config.CleanfeedFetcher] || current.Enabled[config.CleanfeedNNTP] ||
 		current.Policy.MaxFollowups != 3 || current.Policy.Thresholds.RepeatBody != 2 || current.Policy.Thresholds.RawBase64Lines != 0 ||
+		strings.Join(current.Policy.TextGroupPatterns, "\n") != strings.Join(initial.Policy.TextGroupPatterns, "\n") || len(initial.Policy.TextGroupPatterns) == 0 ||
 		current.Lists["bad_subject"] != "^blocked subject$" || current.Lists["trusted_hosts"] != comments {
 		t.Fatalf("saved settings differ from the submitted policy: %v", err)
 	}
