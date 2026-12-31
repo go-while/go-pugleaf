@@ -114,6 +114,7 @@ type AdminPageData struct {
 	Error                         string
 	ActiveTab                     string // Added for tab state
 
+	Cleanfeed *cleanfeedEditor
 }
 
 // getUptime returns server uptime (placeholder)

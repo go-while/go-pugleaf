@@ -17,6 +17,8 @@ import (
 	"sync"
 	"time"
 
+	"github.com/go-while/go-pugleaf/internal/common"
+	"github.com/go-while/go-pugleaf/internal/config"
 	"github.com/go-while/go-pugleaf/internal/database"
 	"github.com/go-while/go-pugleaf/internal/history"
 	"github.com/go-while/go-pugleaf/internal/models"
@@ -40,13 +42,13 @@ var errRejected = errors.New("rejected")
 
 // counters are the per-input (and total) results.
 type counters struct {
-	File                                                               string
-	Group                                                              string // forced target group of the input (-group, -group-from-name), "" otherwise
-	Read, Stored, Present, Rejected, Errors, ParserSkipped, NearMisses int
-	Skipped                                                            map[skipReason]int
-	StoppedEarly, Unread, MarkedDone                                   bool
-	admissionStopped                                                   bool
-	CommitFailed                                                       bool // the commit wait of the input failed
+	File                                                                         string
+	Group                                                                        string // forced target group of the input (-group, -group-from-name), "" otherwise
+	Read, Stored, Present, Rejected, Filtered, Errors, ParserSkipped, NearMisses int
+	Skipped                                                                      map[skipReason]int
+	StoppedEarly, Unread, MarkedDone                                             bool
+	admissionStopped                                                             bool
+	CommitFailed                                                                 bool // the commit wait of the input failed
 	// news spool inputs (-spool, disc images; plan mbox-import-discs), 0 for an mbox input:
 	Files        int // regular files walked
 	NotArticle   int // files that are no article, A-news batch or mbox (binaries, tar, README, ...)
@@ -178,6 +180,7 @@ func (c *counters) add(o *counters) {
 	c.Stored += o.Stored
 	c.Present += o.Present
 	c.Rejected += o.Rejected
+	c.Filtered += o.Filtered
 	c.Errors += o.Errors
 	c.ParserSkipped += o.ParserSkipped
 	c.NearMisses += o.NearMisses
@@ -562,6 +565,9 @@ func countHandled(c *counters, msgid, group string, stored, present bool, err er
 	switch {
 	case errors.Is(err, errStopped):
 		c.admissionStopped = true
+	case errors.Is(err, common.ErrCleanfeed):
+		c.Rejected++
+		c.Filtered++
 	case errors.Is(err, errRejected):
 		c.Rejected++
 		log.Printf("[MBOX-IMPORT] rejected msgid=%s group=%s: %v", msgid, group, err)
@@ -1165,6 +1171,9 @@ func logTotals(r *runSummary) {
 	if t == nil {
 		t = newCounters("")
 	}
+	if t.Filtered != 0 {
+		log.Printf("[MBOX-IMPORT] Cleanfeed filtered %d article(s)", t.Filtered)
+	}
 	log.Printf("[MBOX-IMPORT] done inputs=%d marked-done=%d input-errors=%d read=%d stored=%d present=%d skipped=%d (%s) rejected=%d errors=%d commit-errors=%d",
 		r.Inputs, r.MarkedDone, r.InputErrors, t.Read, t.Stored, t.Present, t.skippedTotal(), t.skippedDetail(), t.Rejected, t.Errors, r.CommitErrors)
 }
@@ -1290,9 +1299,13 @@ func (p *processorInput) Handle(msgid string, art func() (*models.Article, error
 	return p.handleChecked(msgid, article, p.checkArticle(article), group)
 }
 
-// checkArticle runs the article-only bulk checks (checkedSink); several workers call it at once.
+// checkArticle runs the article-only bulk checks (checkedSink) and then Cleanfeed, when it is on
+// for the importer; several workers call it at once.
 func (p *processorInput) checkArticle(article *models.Article) error {
-	return p.sink.proc.CheckBulkArticle(article)
+	if err := p.sink.proc.CheckBulkArticle(article); err != nil {
+		return err
+	}
+	return p.sink.db.CheckCleanfeed(config.CleanfeedImporter, article, nil)
 }
 
 // handleChecked is Handle after the build, with checkErr the result of checkArticle: it
@@ -1354,6 +1367,9 @@ func (p *processorInput) handlePresent(msgid string, article *models.Article, gr
 // to look the message-id up here.
 func (p *processorInput) handle(msgid string, article *models.Article, checkErr error, group string, known *bool) (bool, bool, error) {
 	s := p.sink
+	if errors.Is(checkErr, common.ErrCleanfeed) {
+		return false, false, checkErr // not remembered: the admin may change the policy
+	}
 	if checkErr != nil {
 		// ProcessArticle refuses it the same way and remembers the id as rejected, so a
 		// peer offering it later gets "not wanted": keep that without calling it

@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/go-while/go-pugleaf/internal/common"
+	"github.com/go-while/go-pugleaf/internal/config"
 	"github.com/go-while/go-pugleaf/internal/database"
 	"github.com/go-while/go-pugleaf/internal/history"
 	"github.com/go-while/go-pugleaf/internal/models"
@@ -281,6 +282,15 @@ func (proc *Processor) processArticle(article *models.Article, legacyNewsgroup s
 	}
 
 	// part of parsing data moved to nntp-client-commands.go:L~850 (func ParseLegacyArticleLines)
+	// Mbox and web posts check once at their earlier admission boundary.
+	key := config.CleanfeedNNTP
+	if bulkmode {
+		key = config.CleanfeedFetcher
+	}
+	if err := proc.DB.CheckCleanfeed(key, article, lines, intakeGroups...); err != nil {
+		releaseClaim(msgIdItem)
+		return history.CaseError, err
+	}
 	// the history index is written by the batch system after the article was committed (db_batch.go)
 	article.MsgIdItem = msgIdItem
 

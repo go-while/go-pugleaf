@@ -145,10 +145,14 @@ func (c *ClientConnection) sendWelcome() error {
 	if c.postingAllowed() {
 		code = 200
 	}
+	text := hostname + " NNTP server ready"
 	if c.isTLS {
-		return c.sendResponse(code, fmt.Sprintf("%s NNTP server ready (TLS)", hostname))
+		text += " (TLS)"
 	}
-	return c.sendResponse(code, fmt.Sprintf("%s NNTP server ready", hostname))
+	if c.server != nil && c.server.DB.CleanfeedEnabled(config.CleanfeedNNTP) {
+		text += " +CF"
+	}
+	return c.sendResponse(code, text)
 }
 
 // handleCommand parses and dispatches a command

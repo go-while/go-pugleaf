@@ -212,6 +212,7 @@ func (c *ClientConnection) handleIHave(args []string) error {
 		c.peerStatsFeed(offer, messageID, 437, size, false, text)
 		return c.sendResponse(437, text)
 	}
+	incomingPath := c.intakePath(head)
 	head = c.feedPath(head)
 
 	article, err := c.buildFeedArticle(head, body, wire)
@@ -225,6 +226,7 @@ func (c *ClientConnection) handleIHave(args []string) error {
 		c.peerStatsFeed(offer, messageID, 437, size, false, text)
 		return c.sendResponse(437, text)
 	}
+	article.IntakePath = incomingPath
 	c.setIntakePolicy(article, size)
 	if !reconcileMessageID(article, messageID) {
 		log.Printf("IHAVE message-id mismatch: command '%s' article '%s'", messageID, article.MessageID)
@@ -412,6 +414,7 @@ func (c *ClientConnection) handleTakeThis(args []string) error {
 		c.peerStatsFeed(offer, id, 439, size, false, text)
 		return reply(439, text)
 	}
+	incomingPath := c.intakePath(head)
 	head = c.feedPath(head)
 
 	article, err := c.buildFeedArticle(head, body, wire)
@@ -424,6 +427,7 @@ func (c *ClientConnection) handleTakeThis(args []string) error {
 		c.peerStatsFeed(offer, id, 439, size, false, text)
 		return reply(439, text)
 	}
+	article.IntakePath = incomingPath
 	c.setIntakePolicy(article, size)
 	if !reconcileMessageID(article, id) {
 		log.Printf("TAKETHIS message-id mismatch: command '%s' article '%s'", id, article.MessageID)

@@ -68,6 +68,13 @@ const CFG_KEY_POSTQUEUE_MAXATTEMPTS string = "PostQueueMaxAttempts"
 // invalid or out-of-range value reads as DefaultMaxCrossPosts.
 const CFG_KEY_MAXCROSSPOSTS string = "MaxCrossPosts"
 
+const (
+	CleanfeedNNTP     = "cleanfeed_nntp"
+	CleanfeedWeb      = "cleanfeed_web"
+	CleanfeedImporter = "cleanfeed_mbox_importer"
+	CleanfeedFetcher  = "cleanfeed_fetcher"
+)
+
 // DefaultMaxCrossPosts is the MaxCrossPosts used when the key is missing or invalid.
 const DefaultMaxCrossPosts = 9
 

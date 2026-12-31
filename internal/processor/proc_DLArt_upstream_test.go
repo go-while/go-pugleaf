@@ -696,3 +696,38 @@ func TestDLArtUpXHdrContinuationLimitResumesAtCoveredArticle(t *testing.T) {
 		t.Fatalf("ARTICLE commands = %d, want %d", offered, high)
 	}
 }
+
+func TestDLArtUpCleanfeedAllFilteredAndRetry(t *testing.T) {
+	const high = 3
+	group := dlFakeNewGroup()
+	f := &upFake{high: high, articleHeaders: func(_ int64, headers []string) []string {
+		return append(headers, "Content-Type: application/octet-stream")
+	}}
+	e := upFakeSetup(t, group, f)
+	if err := e.proc.DB.SetConfigBool(config.CleanfeedFetcher, true); err != nil {
+		t.Fatal(err)
+	}
+	e.proc.DB.StartCleanfeed(config.CleanfeedFetcher)
+	if err := e.run(1, high); err != nil {
+		t.Fatal(err)
+	}
+	if got := e.stored(); len(got) != 0 {
+		t.Fatalf("Cleanfeed stored articles: %v", got)
+	}
+	if got := e.progress(); got != high {
+		t.Fatalf("cursor = %d, want %d", got, high)
+	}
+	if err := e.pdb.UpdateFetchProgress(dlFakeProvider, group, high, map[string]string{dlFakeMsgID(group, 2): "test retry"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.proc.RetryFetchArticles(group, e.pdb, e.stop); err != nil {
+		t.Fatal(err)
+	}
+	due, err := e.pdb.DueFetchRetries(dlFakeProvider, group, time.Now().Add(time.Hour), 16)
+	if err != nil || len(due) != 0 {
+		t.Fatalf("retry row after a Cleanfeed refusal: %v, %v", due, err)
+	}
+	if got := e.stored(); len(got) != 0 {
+		t.Fatalf("Cleanfeed retry stored articles: %v", got)
+	}
+}

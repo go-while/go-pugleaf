@@ -15,6 +15,7 @@ import (
 	"time"
 
 	mbox "github.com/go-while/go-lib-mbox2nntp"
+	"github.com/go-while/go-pugleaf/internal/config"
 	"github.com/go-while/go-pugleaf/internal/database"
 	"github.com/go-while/go-pugleaf/internal/models"
 	"github.com/go-while/go-pugleaf/internal/processor"
@@ -1109,4 +1110,27 @@ func TestMboxPipelineDatabase(t *testing.T) {
 	if got := lists[1][ppAlpha]; strings.Join(got, "\n") != strings.Join(want, "\n") {
 		t.Errorf("%s holds:\n%s\nwant:\n%s", ppAlpha, strings.Join(got, "\n"), strings.Join(want, "\n"))
 	}
+}
+
+func TestMboxPipelineCleanfeedBeforeGroupCreation(t *testing.T) {
+	miNeedDB(t)
+	miSetup(t)
+	dir := t.TempDir()
+	data := filepath.Join(dir, "db")
+	miWithDB(t, data, func(db *database.Database) {
+		if err := db.SetConfigBool(config.CleanfeedImporter, true); err != nil {
+			t.Fatal(err)
+		}
+	})
+	mbox := strings.ReplaceAll(ppMboxGroups(1, 3, ppAlpha), "\nSubject:", "\nContent-Type: application/octet-stream\nSubject:")
+	path := ppGzip(t, dir, ppAlpha+".mbox.gz", mbox)
+	code, summary := miRun(t, "-data", data, "-workers", "2", "-mark-done=false", path)
+	if code != 0 || summary == nil || summary.Total.Filtered == 0 || summary.Total.Stored != 0 {
+		t.Fatalf("exit %d summary %+v", code, summary)
+	}
+	miWithDB(t, data, func(db *database.Database) {
+		if group, err := db.GetNewsgroupByName(ppAlpha); group != nil || err == nil {
+			t.Fatalf("filter created %s", ppAlpha)
+		}
+	})
 }

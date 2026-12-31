@@ -528,6 +528,7 @@ func main() {
 	if err != nil {
 		log.Fatalf("[FETCHER]: Failed to create processor: %v", err)
 	}
+	db.StartCleanfeed(config.CleanfeedFetcher)
 	// Set up the date parser adapter to use processor's ParseNNTPDate
 	database.GlobalDateParser = processor.ParseNNTPDate
 

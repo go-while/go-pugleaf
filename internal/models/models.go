@@ -189,6 +189,9 @@ type Article struct {
 	PathFromLocalCopy bool `json:"-" db:"-"`
 	// PathCrossposted marks bulk intake with multiple groups in the source header.
 	PathCrossposted bool `json:"-" db:"-"`
+
+	IntakePath string `json:"-" db:"-"` // peer Path before this server prepends its identity
+
 	// HistoryReservation belongs to the single group batch of an mbox import.
 	HistoryReservation *history.ArticleReservation `json:"-" db:"-"`
 }
@@ -245,6 +248,7 @@ func RecycleArticle(art *Article) {
 	art.Posted = false
 	art.IntakeHeaderCheck = ""
 	art.IntakeWireSize = 0
+	art.IntakePath = ""
 	art.FeedOut = false
 	art.FeedStored = false
 	art.PathFromLocalCopy = false

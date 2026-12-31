@@ -1056,7 +1056,7 @@ func (proc *Processor) DownloadListed(newsgroup string, DLParChan chan struct{},
 			notifyChan <- queued
 		}
 	}()
-	var dups, lastDups, gots, lastGots, notf, lastNotf, errs, lastErrs int64
+	var dups, lastDups, gots, lastGots, notf, lastNotf, errs, lastErrs, filtered, lastFiltered int64
 	var lastListed int64           // listed numbers at the last progress (stall check)
 	var failures map[string]string // temporary ARTICLE failures to save with the cursor
 	var mismatch int64             // articles the provider served under a foreign Message-ID
@@ -1132,7 +1132,7 @@ forProcessing:
 			if draining && drained() {
 				break forProcessing // the silent stop's drain is complete
 			}
-			if gotQueued > 0 && gots+errs+notf == gotQueued {
+			if gotQueued > 0 && gots+errs+notf+filtered == gotQueued {
 				//log.Printf("OK-DA1: '%s' (dups: %d, gots: %d, notf: %d, errs: %d, gotQueued: %d)", newsgroup, dups, gots, notf, errs, gotQueued)
 				break forProcessing // Exit processing loop if all items are processed
 			}
@@ -1140,7 +1140,7 @@ forProcessing:
 			// a listing that still grows is progress too: the feeder checks and queues its
 			// items only once the listing (chunk) is complete
 			listed := outcomes.listedCount()
-			if dups > lastDups || gots > lastGots || notf > lastNotf || errs > lastErrs || listed > lastListed {
+			if dups > lastDups || gots > lastGots || notf > lastNotf || errs > lastErrs || filtered > lastFiltered || listed > lastListed {
 				lastListed = listed
 				lastProgress = now
 				nextCheck = now.Add(aliveCheck) // Reset last check time
@@ -1148,6 +1148,7 @@ forProcessing:
 				lastGots = gots
 				lastNotf = notf
 				lastErrs = errs
+				lastFiltered = filtered
 			}
 
 			if nextCheck.Before(now) {
@@ -1155,12 +1156,12 @@ forProcessing:
 					return fmt.Errorf("DownloadArticles: got common.WantShutdown() in group '%s'", newsgroup)
 				}
 				// No progress for a while: log a warning, then again every downloadStuckLogEvery
-				log.Printf("DownloadArticles: '%s' Stuck? %d articles processed (%d dups, %d gots, %d notf, %d errs, gotQueued: %d) no progress for %v of %v (since Start=%v)", newsgroup, dups+gots+notf+errs, dups, gots, notf, errs, gotQueued, now.Sub(lastProgress).Round(time.Second), stallLimit, time.Since(startTime))
+				log.Printf("DownloadArticles: '%s' Stuck? %d articles processed (%d dups, %d gots, %d notf, %d errs, gotQueued: %d) no progress for %v of %v (since Start=%v)", newsgroup, dups+gots+notf+errs+filtered, dups, gots, notf, errs, gotQueued, now.Sub(lastProgress).Round(time.Second), stallLimit, time.Since(startTime))
 				nextCheck = now.Add(downloadStuckLogEvery)
 			}
 			if stalled := now.Sub(lastProgress); stallLimit > 0 && stalled > stallLimit { // If we are stuck for too long
 				log.Printf("DownloadArticles: '%s' Timeout... stopping import: no progress for %v (limit %v)", newsgroup, stalled.Round(time.Second), stallLimit)
-				return fmt.Errorf("DownloadArticles: '%s' Timeout... %d articles processed (%d dups, %d got, %d errs)", newsgroup, dups+gots+notf+errs, dups, gots, errs)
+				return fmt.Errorf("DownloadArticles: '%s' Timeout... %d articles processed (%d dups, %d got, %d errs)", newsgroup, dups+gots+notf+errs+filtered, dups, gots, errs)
 			}
 
 		case item := <-groupBatch.ReturnQ:
@@ -1301,7 +1302,9 @@ forProcessing:
 					}
 					//log.Printf("DownloadArticles --> proc.ProcessArticle '%s' in group '%s'", *item.MessageID, newsgroup)
 					response, err := proc.ProcessArticle(item.Article, newsgroup, bulkmode)
-					if err != nil {
+					if errors.Is(err, common.ErrCleanfeed) {
+						filtered++
+					} else if err != nil {
 						log.Printf("DownloadArticles: '%s' Failed to process article (%s): response=%d err='%v'", newsgroup, *item.MessageID, response, err)
 						if !errors.Is(err, common.ErrIntakeRejected) { // a rejected article stays rejected
 							if failures == nil {
@@ -1329,7 +1332,7 @@ forProcessing:
 			if draining && drained() {
 				break forProcessing // the silent stop's drain is complete
 			}
-			if gotQueued > 0 && gots+errs+notf == gotQueued {
+			if gotQueued > 0 && gots+errs+notf+filtered == gotQueued {
 				//log.Printf("OK-DA2: '%s' (dups: %d, gots: %d, notf: %d, errs: %d, gotQueued: %d)", newsgroup, dups, gots, notf, errs, gotQueued)
 				break forProcessing // Exit processing loop if all items are processed
 			}
@@ -1431,7 +1434,10 @@ forProcessing:
 	}
 	// threading.go:296: GroupCounter.Increment(newsgroup) // Increment the group counter
 	groupCnt := GroupCounter.GetReset(newsgroup)
-	log.Printf("DownloadArticles: '%s' processed %d articles [gotQueued=%d] (dups: %d, gots: %d, errs: %d, mismatch: %d, not found: %d, adds: %d, reused: %d, numbers passed unlisted: %d, dupe check lookups: %d) in %v end=%d", newsgroup, gots+errs+dups, gotQueued, dups, gots, errs, mismatch, notf, groupCnt, reused.Load(), unlisted, lookups.Load(), time.Since(startTime), end)
+	log.Printf("DownloadArticles: '%s' processed %d articles [gotQueued=%d] (dups: %d, gots: %d, errs: %d, mismatch: %d, not found: %d, adds: %d, reused: %d, numbers passed unlisted: %d, dupe check lookups: %d) in %v end=%d", newsgroup, gots+errs+dups+filtered, gotQueued, dups, gots, errs, mismatch, notf, groupCnt, reused.Load(), unlisted, lookups.Load(), time.Since(startTime), end)
+	if filtered != 0 {
+		log.Printf("[FETCHER] %s: Cleanfeed filtered %d article(s)", newsgroup, filtered)
+	}
 	// do another one if we haven't run enough times
 	runtime.GC()
 

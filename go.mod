@@ -3,6 +3,7 @@ module github.com/go-while/go-pugleaf
 go 1.27.5
 
 require (
+	github.com/go-while/go-cleanfeed-ng v0.1.0
 	github.com/go-while/go-lib-mbox2nntp v0.0.0-20261203165019-996c0d2622b5
 	github.com/go-while/mbox2nntp v0.3.2
 	github.com/go-while/nntp-testkit v0.16.0

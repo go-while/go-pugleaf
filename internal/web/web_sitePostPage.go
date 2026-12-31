@@ -479,12 +479,18 @@ func (s *WebServer) sitePostSubmit(c *Context) {
 
 	// Put article into the queue channel
 	// This channel will be processed by the PostQueueWorker in the processor package
-	if models.TryEnqueueWebPost(article) {
+	filterErr := s.DB.CheckCleanfeed(config.CleanfeedWeb, article, headers)
+	if filterErr == nil && models.TryEnqueueWebPost(article) {
 		log.Printf("Article queued successfully for user '%s', message-id: '%s'", session.User.Username, article.MessageID)
 
 	} else {
-		log.Printf("[WEB]: Post queue is full or shutting down")
-		// The reservation above already charged a post and started the back-off: give the post
+		postError := "Server is busy, please try again later"
+		if filterErr == nil {
+			log.Printf("[WEB]: Post queue is full or shutting down")
+		} else {
+			postError = strings.TrimPrefix(filterErr.Error(), common.ErrIntakeRejected.Error()+": ")
+		}
+		// A failed admission still charged a post and started the back-off: give the post
 		// back, but leave a short retry window instead of the user's previous last post time.
 		// WebPostingBackOff is the only per-user throttle on this route, so restoring it fully
 		// would let a client hammer submits while the queue is full; ~5 seconds is enough to
@@ -500,7 +506,7 @@ func (s *WebServer) sitePostSubmit(c *Context) {
 			PrefilledNewsgroup:    newsgroupsStr,
 			PrefilledSubject:      subject,
 			PrefilledBody:         body,
-			Error:                 "Server is busy, please try again later",
+			Error:                 postError,
 			WebPostMaxArticleSize: strconv.Itoa(maxArticleSize),
 			IsReply:               isReply,
 			ReplyToArticleNum:     replyTo,
