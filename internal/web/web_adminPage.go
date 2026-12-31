@@ -554,6 +554,17 @@ func (s *WebServer) adminPage(c *Context) {
 	if s.HistoryState != nil {
 		state = s.HistoryState()
 	}
+	var cleanfeedForm *cleanfeedEditor
+	status := http.StatusOK
+	if draft, ok := c.Get(cleanfeedDraftKey); ok {
+		activeTab = "cleanfeed"
+		cleanfeedForm = draft.(*cleanfeedEditor)
+		if cleanfeedForm.Error != "" {
+			status = http.StatusUnprocessableEntity
+		}
+	} else if activeTab == "cleanfeed" {
+		cleanfeedForm = s.loadCleanfeedEditor()
+	}
 	data := AdminPageData{
 		HistoryServer: addr, HistoryState: state,
 		TemplateData:               s.getBaseTemplateData(c, "Admin Interface"),
@@ -597,6 +608,7 @@ func (s *WebServer) adminPage(c *Context) {
 		CurrentHostname:            currentHostname,
 		WebPostMaxArticleSize:      webPostMaxSize,
 		MaxCrossPosts:              s.DB.MaxCrossPosts(),
+		Cleanfeed:                  cleanfeedForm,
 		Maintenance:                s.maintenanceStatus(),
 		MaxCrossPostsLimit:         config.MaxCrossPostsLimit,
 		PeerDateMaxAgeHours:        int(s.DB.PeerDateMaxAge() / time.Hour),
@@ -661,7 +673,7 @@ func (s *WebServer) adminPage(c *Context) {
 	}
 
 	// Render the modular admin templates (cached under the "admin" name with adminTemplateFuncs)
-	s.renderTemplateSet(c, http.StatusOK, "admin", adminTemplateFuncs, "base.html", view, adminTemplateFiles...)
+	s.renderTemplateSet(c, status, "admin", adminTemplateFuncs, "base.html", view, adminTemplateFiles...)
 }
 
 // adminPageView is AdminPageData with the copy/xref mode state of the settings tab.
@@ -729,6 +741,7 @@ var adminTemplateFiles = []string{
 	"admin_statistics.html",
 	"admin_spam.html",
 	"admin_settings.html",
+	"admin_cleanfeed.html",
 	"admin_crons.html",
 	"admin_postqueue.html",
 }

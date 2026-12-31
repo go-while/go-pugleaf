@@ -525,7 +525,7 @@ sha256sum -c checksums.sha256
 
 ## 📄 License
 
-GPL v2 - see [LICENSE](LICENSE)
+GPL v2 - see [LICENSE](LICENSE), with an exception for combining it with go-cleanfeed-ng - see [LICENSE-EXCEPTION](LICENSE-EXCEPTION)
 
 ## 🙏 Acknowledgements
 

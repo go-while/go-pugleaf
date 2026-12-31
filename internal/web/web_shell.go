@@ -63,6 +63,7 @@ var adminNavItems = []struct{ tab, href, label, icon string }{
 	{"sitenews", "/admin?tab=sitenews", "Site news", "newspaper"},
 	{"users", "/admin?tab=users", "Users", "people"},
 	{"spam", "/admin?tab=spam", "Spam", "shield-exclamation"},
+	{"cleanfeed", "/admin?tab=cleanfeed", "Cleanfeed", "funnel"},
 	{"apitokens", "/admin?tab=apitokens", "API tokens", "key"},
 	{"nntpusers", "/admin?tab=nntpusers", "NNTP users", "person-badge"},
 	{"", "/admin/peers", "Peers", "diagram-3"},

@@ -140,6 +140,9 @@ func (db *Database) cleanupGroupDBsWithLimit(idle time.Duration, maxOpen int) {
 // step, so a new OpenDatabase can follow.
 func (db *Database) Shutdown() error {
 	db.stopBackground() // no-op on a bare &Database{} (tests)
+	if run := db.cleanfeed.Load(); run != nil {
+		<-run.done
+	}
 	if db.bgStop != nil {
 		// only a Database created by OpenDatabase owns INIT, and it gives it up once: a second
 		// Shutdown of the same Database must not reset INIT for a Database opened after it.

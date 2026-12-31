@@ -71,8 +71,8 @@ func (cc *ConfigCache) GetConfigValue(key string) (string, error) {
 
 // refreshCache loads all configuration values from the database
 func (cc *ConfigCache) RefreshCache() error {
-	// Query all config values from database
-	rows, err := cc.db.mainDB.Query("SELECT key, value FROM config")
+	// Cleanfeed reads its potentially large policy directly when its revision changes.
+	rows, err := cc.db.mainDB.Query("SELECT key, value FROM config WHERE key <> ?", cleanfeedSettingsKey)
 	if err != nil {
 		return err
 	}

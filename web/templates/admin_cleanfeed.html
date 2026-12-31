@@ -1,0 +1,112 @@
+{{define "admin_cleanfeed"}}
+<!-- Cleanfeed Tab -->
+<section class="adm-tab" id="cleanfeed" aria-labelledby="cleanfeed-title">
+<div class="pl-page-head">
+    <div>
+        <h1 id="cleanfeed-title"><i class="bi bi-funnel" aria-hidden="true"></i>Cleanfeed</h1>
+        <p class="pl-page-sub">Refuses unwanted articles before they are stored. Off by default for every intake; running programs pick up a change within about 15 seconds.</p>
+    </div>
+</div>
+{{if .Error}}
+<div class="alert alert-danger" role="alert">{{.Error}}</div>
+{{end}}
+{{if .Notice}}
+<div class="alert alert-info" role="status">{{.Notice}}</div>
+{{end}}
+{{if .Intakes}}
+<div class="pl-panel"><div class="pl-panel-body">
+<form action="/admin/cleanfeed" method="post">
+    <input type="hidden" name="revision" value="{{.Revision}}">
+    {{if .LegacyWarning}}
+    <div class="alert alert-warning" role="alert">
+        <p>Some legacy lists could not be loaded.</p>
+        <pre class="text-wrap">{{.LegacyWarning}}</pre>
+        <div class="form-check">
+            <input class="form-check-input" type="checkbox" id="cf-replace-unreadable" name="replace_unreadable" value="1" required>
+            <label class="form-check-label" for="cf-replace-unreadable">Use the rules in this form in place of the unreadable lists</label>
+        </div>
+    </div>
+    {{end}}
+    <div class="row g-4">
+        <fieldset class="col-lg-5">
+            <legend class="h5">Intake</legend>
+            {{range .Intakes}}
+            <div class="form-check mb-2">
+                <input class="form-check-input" type="checkbox" id="cf-{{.Name}}" name="{{.Name}}" value="1"{{if .Checked}} checked{{end}}>
+                <label class="form-check-label" for="cf-{{.Name}}">{{.Label}}</label>
+                {{if .Help}}<div class="adm-help">{{.Help}}</div>{{end}}
+            </div>
+            {{end}}
+        </fieldset>
+        <fieldset class="col-lg-7">
+            <legend class="h5">Policy</legend>
+            {{range .Rules}}
+            <div class="form-check mb-2">
+                <input class="form-check-input" type="checkbox" id="cf-{{.Name}}" name="{{.Name}}" value="1"{{if .Checked}} checked{{end}}>
+                <label class="form-check-label" for="cf-{{.Name}}">{{.Label}}</label>
+                {{if .Help}}<div class="adm-help">{{.Help}}</div>{{end}}
+            </div>
+            {{end}}
+        </fieldset>
+        <fieldset class="col-12">
+            <legend class="h5">Limits</legend>
+            <p class="text-muted small mb-2">Zero disables the corresponding check.</p>
+            <div class="row g-3">
+                {{range .Limits}}
+                <div class="col-sm-6 col-lg-4">
+                    <label class="form-label" for="cf-{{.Name}}">{{.Label}}</label>
+                    <input class="form-control" type="number" min="0" step="1" required id="cf-{{.Name}}" name="{{.Name}}" value="{{.Value}}">
+                    {{if .Help}}<div class="adm-help">{{.Help}}</div>{{end}}
+                </div>
+                {{end}}
+            </div>
+        </fieldset>
+        <fieldset class="col-12">
+            <legend class="h5">Group exceptions</legend>
+            <p class="text-muted small mb-2">Enter one group prefix per line, except where a list calls for expressions.</p>
+            <div class="row g-3">
+                {{range .Groups}}
+                <div class="col-sm-6">
+                    <label class="form-label" for="cf-{{.Name}}">{{.Label}}</label>
+                    <textarea class="form-control font-monospace" rows="4" spellcheck="false" id="cf-{{.Name}}" name="{{.Name}}">
+{{.Value}}</textarea>
+                    {{if .Help}}<div class="adm-help">{{.Help}}</div>{{end}}
+                </div>
+                {{end}}
+            </div>
+        </fieldset>
+        <fieldset class="col-12">
+            <legend class="h5">Rule lists</legend>
+            <p class="text-muted small mb-2">Use one Go regular expression per line except where a list calls for literal values. Before the first save, the editor reads lists from the data directory’s <code>cfg/cleanfeed/</code>. Saved lists take precedence.</p>
+            {{range .Lists}}
+            <details class="border rounded p-2 mb-2"{{if $.Error}} open{{end}}>
+                <summary><code>{{.Name}}</code></summary>
+                <label class="form-label mt-2" for="cf-list-{{.Name}}">{{.Help}}</label>
+                <textarea class="form-control font-monospace" rows="5" spellcheck="false" id="cf-list-{{.Name}}" name="{{.Name}}">
+{{.Value}}</textarea>
+            </details>
+            {{end}}
+        </fieldset>
+    </div>
+    <details class="border rounded p-2 mt-3"{{if .Legacy}} open{{end}}>
+        <summary>Site policy</summary>
+        <label class="form-label mt-2" for="cf-legacy">Legacy group exceptions, PHN selectors, and guarded article rules (JSON)</label>
+        <textarea class="form-control font-monospace" rows="10" spellcheck="false" id="cf-legacy" name="legacy_policy">
+{{.Legacy}}</textarea>
+    </details>
+    <button class="pl-btn pl-btn-primary mt-3" type="submit">Save Cleanfeed settings</button>
+</form>
+<details class="border rounded p-2 mt-4"{{if .Profile}} open{{end}}>
+    <summary>Load a policy profile</summary>
+    <form action="/admin/cleanfeed" method="post">
+        <input type="hidden" name="action" value="load_profile">
+        <label class="form-label mt-2" for="cf-profile">Paste a Cleanfeed policy profile (JSON)</label>
+        <textarea class="form-control font-monospace" rows="8" spellcheck="false" id="cf-profile" name="profile" required>
+{{.Profile}}</textarea>
+        <button class="pl-btn mt-2" type="submit">Load into form</button>
+    </form>
+</details>
+</div></div>
+{{end}}
+</section>
+{{end}}

@@ -24,6 +24,7 @@ import (
 	"time"
 
 	"github.com/go-while/go-pugleaf/internal/common"
+	"github.com/go-while/go-pugleaf/internal/config"
 	"github.com/go-while/go-pugleaf/internal/database"
 	"github.com/go-while/go-pugleaf/internal/models"
 	"github.com/go-while/go-pugleaf/internal/peerstats"
@@ -795,6 +796,15 @@ func feedWireSize(head, body []string) int64 {
 
 // ---------------------------------------------------------------------------
 // Path (RFC 5537 §3.2.1)
+
+// intakePath is the Path as the peer sent it, for Cleanfeed (feedPath prepends our identity
+// afterwards); "" while the filter is off.
+func (c *ClientConnection) intakePath(head []string) string {
+	if !c.server.DB.CleanfeedEnabled(config.CleanfeedNNTP) {
+		return ""
+	}
+	return common.HeaderValue(head, "Path")
+}
 
 // feedPath prepends this server's path identity to the Path of an article received from a
 // peer (INN convention): when the leftmost Path element is the peer's path_token the article

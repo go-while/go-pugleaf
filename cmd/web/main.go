@@ -349,6 +349,7 @@ func main() {
 			log.Printf("[WEB]: web posts are not queued for the peers: %v", err)
 		}
 	}
+	db.StartCleanfeed(config.CleanfeedWeb)
 	postQueueWorker := proc.NewPostQueueWorker()
 	postQueueWorker.Start()
 	log.Printf("[WEB]: PostQueueWorker started for web posting")

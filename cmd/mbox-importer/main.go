@@ -415,6 +415,7 @@ func runWith(args []string, stopChan <-chan struct{}) (code int) {
 	}
 	opts.keepXref = proc.CopyXrefMode // read once by NewProcessorE
 
+	db.StartCleanfeed(config.CleanfeedImporter)
 	res := importScans(planned, scan, opts, newProcessorSink(db, proc, stop), stop, track)
 	res.InputErrors += len(expandErrs)
 	res.Inputs += len(expandErrs)

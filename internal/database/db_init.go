@@ -65,6 +65,8 @@ type Database struct {
 
 	committedPathHook atomic.Pointer[func(path, crosspostID string)]
 
+	cleanfeed atomic.Pointer[cleanfeedRuntime] // initialized by an intake executable before serving
+
 	WG       *sync.WaitGroup
 	StopChan chan struct{} // Channel to signal shutdown
 

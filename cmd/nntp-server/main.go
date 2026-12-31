@@ -241,6 +241,10 @@ func main() {
 		log.Fatalf("Failed to create processor: %v", err)
 	}
 
+	if !transit.enabled { // pure transit relays articles unfiltered
+		db.StartCleanfeed(config.CleanfeedNNTP)
+	}
+
 	// Create and start NNTP server with processor support
 	processorAdapter := NewProcessorAdapter(proc)
 	nntpServer, err := nntp.NewNNTPServer(db, &mainConfig.Server, wg, processorAdapter)
