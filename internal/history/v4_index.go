@@ -231,8 +231,8 @@ func (x *v4Index) catchUp() error {
 }
 
 // recover replays the journal from offset from: the batches not marked as written, or all of them (after a
-// possible loss of the page cache, followed by a checkpoint). What follows the last valid record is a record its
-// writer did not finish: it is cut off.
+// possible loss of the page cache, followed by a checkpoint). Cut off an unfinished tail only if no valid
+// record follows it. Replaying a prefix across an interior fault can roll back a newer table entry.
 func (x *v4Index) recover(seq uint64, from, size int64, all bool) error {
 	buf := make([]byte, max(size-from, 0))
 	if _, err := x.jnl.ReadAt(buf, from); err != nil && !errors.Is(err, io.EOF) {
@@ -244,6 +244,13 @@ func (x *v4Index) recover(seq uint64, from, size int64, all bool) error {
 	for {
 		n, entries, length := v4DecodeRecord(seq, buf[end-from:])
 		if length == 0 {
+			// Both a record header and an entry occupy 16 bytes. Even if
+			// the damaged length is wrong, later records remain aligned.
+			for off := end + v4RecordHeaderLen; off+v4RecordHeaderLen <= size; off += v4EntryLen {
+				if _, _, n := v4DecodeRecord(seq, buf[off-from:]); n != 0 {
+					return fmt.Errorf("%s: damaged journal at offset %d before valid record at %d (rebuild the index with history-rebuild)", x.jnl.Name(), end, off)
+				}
+			}
 			break
 		}
 		end += int64(length)
