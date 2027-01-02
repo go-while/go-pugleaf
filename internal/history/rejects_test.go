@@ -333,7 +333,7 @@ func TestRejectBackgroundPruneKeepsRejectsWithoutRetention(t *testing.T) {
 
 func TestRejectDisabledHistory(t *testing.T) {
 	histTestEnable(t, false)
-	h, err := NewHistory(histTestConfig(t.TempDir()), nil)
+	h, err := NewHistory(histTestConfigV2(t.TempDir()), nil)
 	if err != nil {
 		t.Fatalf("NewHistory: %v", err)
 	}

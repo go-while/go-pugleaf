@@ -23,7 +23,7 @@ const (
 	DefaultConnectTimeout  = 30 * time.Second
 	DefaultConnectErrSleep = 5 * time.Second
 	DefaultRequeueDelay    = 10 * time.Second
-	DefaultMaxArticleSize  = 256 * 1024 // 256 KiB default max article size (providers and the NNTP server fallback)
+	DefaultMaxArticleSize  = 256 * 1024 // 256 KiB default max article size of the NNTP server (the provider presets have no limit)
 
 	// NNTPServer defaults
 	NNTPServerMaxConns = 500 // Maximum concurrent NNTP connections
@@ -68,6 +68,13 @@ const CFG_KEY_POSTQUEUE_MAXATTEMPTS string = "PostQueueMaxAttempts"
 // invalid or out-of-range value reads as DefaultMaxCrossPosts.
 const CFG_KEY_MAXCROSSPOSTS string = "MaxCrossPosts"
 
+const (
+	CleanfeedNNTP     = "cleanfeed_nntp"
+	CleanfeedWeb      = "cleanfeed_web"
+	CleanfeedImporter = "cleanfeed_mbox_importer"
+	CleanfeedFetcher  = "cleanfeed_fetcher"
+)
+
 // DefaultMaxCrossPosts is the MaxCrossPosts used when the key is missing or invalid.
 const DefaultMaxCrossPosts = 9
 
@@ -104,10 +111,44 @@ const (
 // PeerDateHoursLimit is the largest peer Date limit the admin page accepts (one year).
 const PeerDateHoursLimit = 24 * 365
 
+// CFG_KEY_GROUPSEARCH_CACHE_SIZE is how many recent /groups?q= search terms the web server
+// keeps the result of (0 = the result cache is off). The web server reads it through the config
+// cache at every search, so a change on the admin settings page applies without a restart. A
+// missing, invalid or out-of-range value reads as DefaultGroupSearchCacheSize.
+const CFG_KEY_GROUPSEARCH_CACHE_SIZE string = "GroupSearchCacheSize"
+
+// CFG_KEY_GROUPSEARCH_CACHE_TTL is how many minutes a cached /groups?q= result answers before
+// the next search for the term scans again. A missing, invalid or out-of-range value reads as
+// DefaultGroupSearchCacheTTLMinutes.
+const CFG_KEY_GROUPSEARCH_CACHE_TTL string = "GroupSearchCacheTTLMinutes"
+
+// Defaults and bounds of the two group search cache settings.
+const (
+	DefaultGroupSearchCacheSize       = 50
+	GroupSearchCacheSizeLimit         = 1000 // largest accepted size; 0 is the smallest (off)
+	DefaultGroupSearchCacheTTLMinutes = 60
+	GroupSearchCacheTTLMinLimit       = 1    // smallest accepted TTL in minutes
+	GroupSearchCacheTTLMaxLimit       = 1440 // largest accepted TTL in minutes (one day)
+)
+
 // CFG_KEY_PATHCLUSTER is the Path identity of the cluster this server belongs to (INN
 // inn.conf pathcluster): intake writes "<cluster>!<identity>!" in front of the Path, once.
 // Empty or missing = off.
 const CFG_KEY_PATHCLUSTER string = "PathCluster"
+
+// CFG_KEY_FROMSEARCH_PUBLIC decides who may use the From search (/search?from=): "true" =
+// everyone, anything else (the default) = logged-in users only.
+const CFG_KEY_FROMSEARCH_PUBLIC string = "FromSearchPublic"
+
+// CFG_KEY_LAZY_THREADING switches the batch writer to lazy threading (database thread_lazy.go):
+// "true" = on, anything else (the default) = off. Every process that opens the database reads
+// it once at start, so a change applies after a restart.
+const CFG_KEY_LAZY_THREADING string = "LazyThreading"
+
+// CFG_KEY_INPATHS turns on the inpaths recorder (Path statistics, docs/inpaths.md) of
+// nntp-server and nntp-fetcher: "true" = on, anything else (the default) = off. Each process
+// reads it once at start (a restart applies a change); the -inpaths flag turns it on too.
+const CFG_KEY_INPATHS string = "RecordInpaths"
 
 // Admin settings form field names
 const FORM_FIELD_HOSTNAME string = "local_nntp_hostname"
@@ -115,6 +156,8 @@ const FORM_FIELD_WEBPOSTSIZE string = "web_post_size"
 const FORM_FIELD_MAXCROSSPOSTS string = "max_crossposts"
 const FORM_FIELD_PEERDATEMAXAGE string = "peer_date_max_age_hours"
 const FORM_FIELD_PEERDATEMAXFUTURE string = "peer_date_max_future_hours"
+const FORM_FIELD_GROUPSEARCH_CACHE_SIZE string = "group_search_cache_size"
+const FORM_FIELD_GROUPSEARCH_CACHE_TTL string = "group_search_cache_ttl_minutes"
 const FORM_FIELD_ABUSEMAIL string = "abuse_mail"
 const FORM_FIELD_WEBLOCALNNTP string = "web_local_nntp_server_addr_info"
 const FORM_FIELD_REVERSEPROXY string = "reverse_proxy_addr"
@@ -126,6 +169,9 @@ const FORM_FIELD_BADIPS string = "bad_ips"
 const FORM_FIELD_BLOCKBADIPS string = "block_bad_ips"
 const FORM_FIELD_API_ENABLED string = "api_toogle"
 const FORM_FIELD_PATHCLUSTER string = "path_cluster"
+const FORM_FIELD_FROMSEARCH_PUBLIC string = "from_search_public"
+const FORM_FIELD_LAZY_THREADING string = "lazy_threading"
+const FORM_FIELD_INPATHS string = "record_inpaths"
 
 // Config holds the main configuration for go-pugleaf
 type MainConfig struct {
@@ -166,7 +212,7 @@ type Provider struct {
 	Compress   bool   `json:"compress"`         // Send COMPRESS DEFLATE (RFC 8054) after login; a refusal is logged once and the connection stays plain
 	// Proxy configuration fields
 	ProxyEnabled  bool   `json:"proxy_enabled"`  // Whether to use proxy for this provider
-	ProxyType     string `json:"proxy_type"`     // Proxy type: socks4, socks5
+	ProxyType     string `json:"proxy_type"`     // Proxy type: socks5
 	ProxyHost     string `json:"proxy_host"`     // Proxy server hostname/IP
 	ProxyPort     int    `json:"proxy_port"`     // Proxy server port
 	ProxyUsername string `json:"proxy_username"` // Proxy authentication username
@@ -209,6 +255,9 @@ type WebConfig struct {
 	CronEdit   bool   `json:"cron_edit"` // Allow editing cron jobs via web interface
 }
 
+// DefaultProviders are the providers a fresh database is seeded with. MaxArtSize is 0 (no
+// limit) in every entry: the fetcher skips each article over a provider's limit and never
+// comes back to it, so a limit is the admin's own choice.
 var DefaultProviders = []Provider{
 	{
 		Grp:          "localhost",
@@ -221,7 +270,7 @@ var DefaultProviders = []Provider{
 		MaxConns:     100,
 		Enabled:      false,
 		Priority:     97,
-		MaxArtSize:   262144,
+		MaxArtSize:   0,
 		ProxyEnabled: false,
 		ProxyType:    "socks5",
 		ProxyHost:    "127.0.0.1",
@@ -238,7 +287,7 @@ var DefaultProviders = []Provider{
 		MaxConns:     3,
 		Enabled:      false,
 		Priority:     99,
-		MaxArtSize:   262144,
+		MaxArtSize:   0,
 		ProxyEnabled: false,
 		ProxyType:    "socks5",
 		ProxyHost:    "127.0.0.1",
@@ -255,7 +304,7 @@ var DefaultProviders = []Provider{
 		MaxConns:     3,
 		Enabled:      false,
 		Priority:     100,
-		MaxArtSize:   262144,
+		MaxArtSize:   0,
 		ProxyEnabled: true,
 		ProxyType:    "socks5",
 		ProxyHost:    "127.0.0.1",
@@ -272,7 +321,7 @@ var DefaultProviders = []Provider{
 		MaxConns:     3,
 		Enabled:      false,
 		Priority:     99,
-		MaxArtSize:   262144,
+		MaxArtSize:   0,
 		ProxyEnabled: false,
 		ProxyType:    "socks5",
 		ProxyHost:    "127.0.0.1",
@@ -289,7 +338,7 @@ var DefaultProviders = []Provider{
 		MaxConns:     3,
 		Enabled:      false,
 		Priority:     100,
-		MaxArtSize:   262144,
+		MaxArtSize:   0,
 		ProxyEnabled: true,
 		ProxyType:    "socks5",
 		ProxyHost:    "127.0.0.1",
@@ -306,7 +355,7 @@ var DefaultProviders = []Provider{
 		MaxConns:     3,
 		Enabled:      false,
 		Priority:     99,
-		MaxArtSize:   262144,
+		MaxArtSize:   0,
 		ProxyEnabled: false,
 		ProxyType:    "socks5",
 		ProxyHost:    "127.0.0.1",
@@ -323,7 +372,7 @@ var DefaultProviders = []Provider{
 		MaxConns:     3,
 		Enabled:      false,
 		Priority:     100,
-		MaxArtSize:   262144,
+		MaxArtSize:   0,
 		ProxyEnabled: true,
 		ProxyType:    "socks5",
 		ProxyHost:    "127.0.0.1",
@@ -340,7 +389,7 @@ var DefaultProviders = []Provider{
 		MaxConns:     3,
 		Enabled:      false,
 		Priority:     99,
-		MaxArtSize:   262144,
+		MaxArtSize:   0,
 		ProxyEnabled: false,
 		ProxyType:    "socks5",
 		ProxyHost:    "127.0.0.1",
@@ -357,7 +406,7 @@ var DefaultProviders = []Provider{
 		MaxConns:     3,
 		Enabled:      false,
 		Priority:     100,
-		MaxArtSize:   262144,
+		MaxArtSize:   0,
 		ProxyEnabled: true,
 		ProxyType:    "socks5",
 		ProxyHost:    "127.0.0.1",
@@ -374,7 +423,7 @@ var DefaultProviders = []Provider{
 		MaxConns:     3,
 		Enabled:      false,
 		Priority:     99,
-		MaxArtSize:   262144,
+		MaxArtSize:   0,
 		ProxyEnabled: false,
 		ProxyType:    "socks5",
 		ProxyHost:    "127.0.0.1",
@@ -391,7 +440,7 @@ var DefaultProviders = []Provider{
 		MaxConns:     3,
 		Enabled:      false,
 		Priority:     100,
-		MaxArtSize:   262144,
+		MaxArtSize:   0,
 		ProxyEnabled: true,
 		ProxyType:    "socks5",
 		ProxyHost:    "127.0.0.1",
@@ -408,7 +457,7 @@ var DefaultProviders = []Provider{
 		MaxConns:     3,
 		Enabled:      false,
 		Priority:     99,
-		MaxArtSize:   262144,
+		MaxArtSize:   0,
 		ProxyEnabled: false,
 		ProxyType:    "socks5",
 		ProxyHost:    "127.0.0.1",
@@ -425,7 +474,7 @@ var DefaultProviders = []Provider{
 		MaxConns:     3,
 		Enabled:      false,
 		Priority:     100,
-		MaxArtSize:   262144,
+		MaxArtSize:   0,
 		ProxyEnabled: true,
 		ProxyType:    "socks5",
 		ProxyHost:    "127.0.0.1",
@@ -442,7 +491,7 @@ var DefaultProviders = []Provider{
 		MaxConns:     3,
 		Enabled:      false,
 		Priority:     99,
-		MaxArtSize:   262144,
+		MaxArtSize:   0,
 		ProxyEnabled: false,
 		ProxyType:    "socks5",
 		ProxyHost:    "127.0.0.1",
@@ -459,7 +508,7 @@ var DefaultProviders = []Provider{
 		MaxConns:     3,
 		Enabled:      false,
 		Priority:     100,
-		MaxArtSize:   262144,
+		MaxArtSize:   0,
 		ProxyEnabled: true,
 		ProxyType:    "socks5",
 		ProxyHost:    "127.0.0.1",
@@ -476,7 +525,7 @@ var DefaultProviders = []Provider{
 		MaxConns:     3,
 		Enabled:      false,
 		Priority:     99,
-		MaxArtSize:   262144,
+		MaxArtSize:   0,
 		ProxyEnabled: false,
 		ProxyType:    "socks5",
 		ProxyHost:    "127.0.0.1",
@@ -493,7 +542,7 @@ var DefaultProviders = []Provider{
 		MaxConns:     3,
 		Enabled:      false,
 		Priority:     100,
-		MaxArtSize:   262144,
+		MaxArtSize:   0,
 		ProxyEnabled: true,
 		ProxyType:    "socks5",
 		ProxyHost:    "127.0.0.1",
@@ -510,7 +559,7 @@ var DefaultProviders = []Provider{
 		MaxConns:     3,
 		Enabled:      false,
 		Priority:     99,
-		MaxArtSize:   262144,
+		MaxArtSize:   0,
 		ProxyEnabled: false,
 		ProxyType:    "socks5",
 		ProxyHost:    "127.0.0.1",
@@ -527,7 +576,7 @@ var DefaultProviders = []Provider{
 		MaxConns:     3,
 		Enabled:      false,
 		Priority:     100,
-		MaxArtSize:   262144,
+		MaxArtSize:   0,
 		ProxyEnabled: true,
 		ProxyType:    "socks5",
 		ProxyHost:    "127.0.0.1",
@@ -545,7 +594,7 @@ var DefaultProviders = []Provider{
 		Enabled:      false,
 		Posting:      true,
 		Priority:     101,
-		MaxArtSize:   262144,
+		MaxArtSize:   0,
 		ProxyEnabled: false,
 		ProxyType:    "socks5",
 		ProxyHost:    "127.0.0.1",
@@ -563,7 +612,7 @@ var DefaultProviders = []Provider{
 		Enabled:      false,
 		Posting:      true,
 		Priority:     102,
-		MaxArtSize:   262144,
+		MaxArtSize:   0,
 		ProxyEnabled: true,
 		ProxyType:    "socks5",
 		ProxyHost:    "127.0.0.1",
@@ -580,7 +629,7 @@ var DefaultProviders = []Provider{
 		MaxConns:   3,
 		Enabled:    false,
 		Priority:   199,
-		MaxArtSize: 262144,
+		MaxArtSize: 0,
 	},
 	{
 		// news.blueworldhosting.com is BlueWorldHosting's smaller public server; the archive is
@@ -595,7 +644,7 @@ var DefaultProviders = []Provider{
 		MaxConns:   3,
 		Enabled:    false,
 		Priority:   200,
-		MaxArtSize: 262144,
+		MaxArtSize: 0,
 	},
 }
 

@@ -39,9 +39,10 @@ type gapE2EEnv struct {
 }
 
 // gapE2EStart starts the fake provider with the articles nums of gapE2EGroup (dated date(n),
-// nil: routeE2EArticle's dates), the store options so and the faults f, and seeds a fresh data
-// root with it as the only enabled provider and the group as an active newsgroup.
-func gapE2EStart(t *testing.T, bin, host string, nums []int, date func(n int) time.Time, so fakeserver.StoreOptions, f fakeserver.Faults) *gapE2EEnv {
+// nil: routeE2EArticle's dates) and the articles extra (with their Number), the store options so
+// and the faults f, and seeds a fresh data root with it as the only enabled provider and the
+// group as an active newsgroup.
+func gapE2EStart(t *testing.T, bin, host string, nums []int, date func(n int) time.Time, so fakeserver.StoreOptions, f fakeserver.Faults, extra ...fakeserver.Article) *gapE2EEnv {
 	t.Helper()
 	tmp := t.TempDir()
 	e := &gapE2EEnv{bin: bin, host: host, data: filepath.Join(tmp, "data-test-e2e-emptygap"), run: filepath.Join(tmp, "run")}
@@ -58,6 +59,9 @@ func gapE2EStart(t *testing.T, bin, host string, nums []int, date func(n int) ti
 			a = routeE2EArticleAt("g", gapE2EGroup, n, date(n))
 		}
 		a.Number = int64(n)
+		st.AddArticle(gapE2EGroup, a)
+	}
+	for _, a := range extra {
 		st.AddArticle(gapE2EGroup, a)
 	}
 	srv, err := fakeserver.Start(fakeserver.Options{Addr: "127.0.0.1:0", Store: st, StoreOpts: so, Faults: f, Deadline: routeE2EWait})

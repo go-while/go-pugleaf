@@ -222,16 +222,18 @@ func (db *Database) PathCluster() string {
 	return v
 }
 
-// Bounds of the admin setting "Article Size Limit" (config WebPostMaxArticleSize), the range
-// the settings form and the web post page accept.
+// Bounds of the setting "Article Size Limit" (config WebPostMaxArticleSize). The admin page
+// stores at most 1 MiB; more needs the webserver flag -webpostmaxsize.
 const (
 	MinArticleSizeLimit int64 = 1000
 	MaxArticleSizeLimit int64 = 16 << 20
+	// MinFeedSizeLimit is what nntp-server accepts at least: a smaller setting limits only web posts.
+	MinFeedSizeLimit int64 = 262144
 )
 
-// ArticleSizeLimit returns the admin setting "Article Size Limit" (config
-// WebPostMaxArticleSize) in bytes: the limit of web posts, and of nntp-server when it runs
-// without -maxartsize. ok is false when the value is missing, unreadable or out of range.
+// ArticleSizeLimit returns the limit of nntp-server in bytes when it runs without -maxartsize:
+// the admin setting "Article Size Limit" (config WebPostMaxArticleSize), at least
+// MinFeedSizeLimit. ok is false when the setting is missing, unreadable or out of range.
 func (db *Database) ArticleSizeLimit() (int64, bool) {
 	v, err := db.GetConfigValue(config.CFG_KEY_WEBPOSTSIZE)
 	if err != nil {
@@ -241,5 +243,5 @@ func (db *Database) ArticleSizeLimit() (int64, bool) {
 	if err != nil || n < MinArticleSizeLimit || n > MaxArticleSizeLimit {
 		return 0, false
 	}
-	return n, true
+	return max(n, MinFeedSizeLimit), true
 }

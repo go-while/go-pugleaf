@@ -101,7 +101,7 @@ func (db *Database) SearchNNTPUsers(searchTerm string, limit int) ([]*models.NNT
 		}
 		nntpUsers = append(nntpUsers, &u)
 	}
-	return nntpUsers, nil
+	return nntpUsers, rows.Err()
 }
 
 // GetAllNNTPUsers retrieves all NNTP users
@@ -124,7 +124,7 @@ func (db *Database) GetAllNNTPUsers() ([]*models.NNTPUser, error) {
 		}
 		users = append(users, &u)
 	}
-	return users, nil
+	return users, rows.Err()
 }
 
 // VerifyNNTPUserPassword verifies a user's password against the stored bcrypt hash

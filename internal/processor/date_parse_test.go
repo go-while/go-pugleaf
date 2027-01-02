@@ -57,7 +57,7 @@ func TestDateParseArchiveShapes(t *testing.T) {
 		{"Wed, 30 Nov 94 09:02:54 MEZ", "1994-11-30 08:02:54", true},
 		{"Sat, 23 May 1992 18:46:50 MEZT", "1992-05-23 16:46:50", true},
 		{"Mon, 06 Jan 86 13:01 MET", "1986-01-06 12:01:00", true},
-		{"Fri, 5 May 95 13:23 BST-1", "1995-05-05 12:23:00", true},
+		{"Fri, 5 May 95 13:23 BST-1", "1995-05-05 14:23:00", true},
 		{"15 Oct 94 09:09 GMT+0300", "1994-10-15 06:09:00", true},
 		{"Thu, 10 Oct 96 14:13 GMT+1300", "1996-10-10 01:13:00", true},
 		{"Mon, 30 Mar 1992 07:04:43 GMT+1", "1992-03-30 06:04:43", true},
@@ -105,6 +105,46 @@ func TestDateParseArchiveShapes(t *testing.T) {
 	// the strict flag stays false for a date without a readable year and month
 	if _, ok := ParseNNTPDateStrict("14th century"); ok {
 		t.Error("\"14th century\" reported as a good parse")
+	}
+}
+
+// TestDateParseZoneOffset: a zone name followed by a numeric offset ("BST-1") takes the
+// offset, as INN's lax parser does, also with the zone glued to the clock; a zone or offset
+// inside an RFC 5322 comment, anywhere in the value, is never read. want is UTC.
+func TestDateParseZoneOffset(t *testing.T) {
+	for _, tc := range []struct{ in, want string }{
+		{"Fri, 5 May 95 13:23 BST-1", "1995-05-05 14:23:00"},
+		{"Fri, 5 May 1995 23:23:00BST-1", "1995-05-06 00:23:00"},
+		{"Fri, 5 May 1995 (via BST-1) 00:30:00 +0100", "1995-05-04 23:30:00"},
+		{"Fri, 5 May 1995 13:23:00 bst -1", "1995-05-05 14:23:00"},
+		{"Fri, 5 May 1995 13:23:00 CET+2", "1995-05-05 11:23:00"},
+		{"Fri, 5 May 1995 13:23:00 EST-0500", "1995-05-05 18:23:00"},
+		{"Fri, 5 May 1995 13:23:00 MEZ+01:30", "1995-05-05 11:53:00"},
+		{"Mon, 30 Mar 1992 07:04:43GMT+1", "1992-03-30 06:04:43"},
+		{"Fri, 5 May 1995 13:23:00 BST-1 (x", "1995-05-05 14:23:00"},
+		// comments: nested, with a quoted-pair, trailing
+		{"Fri, 5 May 1995 13:23:00 (a (BST-1) b) +0000", "1995-05-05 13:23:00"},
+		{"Fri, 5 May 1995 13:23:00 (x \\) BST-1) +0000", "1995-05-05 13:23:00"},
+		{"Fri, 5 May 1995 13:23:00 BST (was BST-1)", "1995-05-05 12:23:00"},
+		// an unterminated comment runs to the end; the completed one before it stays removed
+		{"Fri, 5 May 1995 (via BST-1) 00:30:00 +0100 (x", "1995-05-04 23:30:00"},
+		// several offsets after the time: the last one wins (INN)
+		{"Fri, 5 May 1995 00:30:00 CET-1 +0100", "1995-05-04 23:30:00"},
+		{"6/29/02 7:30:00 PM Eastern Daylight Time -0500", "2002-06-30 00:30:00"},
+		{"Fri, 5 May 1995 00:30:00 CET-1 +100", "1995-05-04 23:30:00"},
+		{"Fri, 5 May 1995 00:30:00 CET-1 +01:00", "1995-05-04 23:30:00"},
+		{"Fri, 5 May 1995 00:30:00 CET-1 GMT+1", "1995-05-04 23:30:00"},
+		{"6/29/02 7:30:00 PM Eastern Daylight Time -05:00", "2002-06-30 00:30:00"},
+		// an invalid last offset does not replace a valid earlier one
+		{"6/29/02 7:30:00 PM -0500 +9999", "2002-06-30 00:30:00"},
+	} {
+		got, ok := ParseNNTPDateStrict(tc.in)
+		if g := got.UTC().Format("2006-01-02 15:04:05"); !ok || g != tc.want {
+			t.Errorf("%q = %s (ok=%v), want %s", tc.in, g, ok, tc.want)
+		}
+		if l := ParseNNTPDate(tc.in); !l.Equal(got) {
+			t.Errorf("%q: lenient %v differs from strict %v", tc.in, l, got)
+		}
 	}
 }
 

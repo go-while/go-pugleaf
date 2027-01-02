@@ -204,9 +204,7 @@ For database analysis and recovery operations:
 // In analyze.go (recover-db uses ParseNNTPDateStrict instead)
 date := ParseNNTPDate(ov.Date)
 if date.IsZero() {
-    InvalidMutex.Lock()
-    InvalidDates[ov.MessageID] = ov.Date
-    InvalidMutex.Unlock()
+    addInvalidDate(ov.MessageID, ov.Date) // counts all, keeps the first 100
     log.Printf("[WARN]: Could not parse date:'%s'", ov.Date)
 }
 ```

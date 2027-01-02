@@ -179,6 +179,7 @@ func (s *WebServer) getGroupOverview(c *Context) {
 	defer groupDB.Return()
 
 	// Handle page-based to cursor conversion for compatibility
+	pastEnd := false // the page lies behind the last article: it is empty, not the first page
 	if page > 1 && lastArticleNum == 0 {
 		skipCount := (page - 1) * LIMIT_listGroups
 		var cursorArticleNum int64
@@ -187,18 +188,36 @@ func (s *WebServer) getGroupOverview(c *Context) {
 			WHERE hide = 0
 			ORDER BY article_num DESC
 			LIMIT 1 OFFSET ?`, []interface{}{skipCount - 1}, &cursorArticleNum)
-		if err != nil {
-			lastArticleNum = 0
-		} else {
+		switch {
+		case err == nil:
 			lastArticleNum = cursorArticleNum
+		case errors.Is(err, sql.ErrNoRows):
+			pastEnd = true
+		default:
+			log.Printf("[API]: getGroupOverview group='%s' page %d: %v", groupName, page, err)
+			c.JSON(http.StatusInternalServerError, H{"error": "Internal server error"})
+			return
 		}
 	}
 
-	overviews, totalCount, hasMore, err := s.DB.GetOverviewsPaginated(groupDB, lastArticleNum, LIMIT_listGroups)
-	if err != nil {
-		log.Printf("[API]: getGroupOverview group='%s': %v", groupName, err)
-		c.JSON(http.StatusInternalServerError, H{"error": "Internal server error"})
-		return
+	var overviews []*models.Overview
+	var totalCount int
+	var hasMore bool
+	if pastEnd {
+		totalCount = -1 // as GetOverviewsPaginated: only the count, no page is loaded
+		if g, gerr := s.DB.MainDBGetNewsgroup(groupDB.Newsgroup); gerr == nil && g != nil {
+			totalCount = int(g.MessageCount)
+		}
+	} else {
+		overviews, totalCount, hasMore, err = s.DB.GetOverviewsPaginated(groupDB, lastArticleNum, LIMIT_listGroups)
+		if err != nil {
+			log.Printf("[API]: getGroupOverview group='%s': %v", groupName, err)
+			c.JSON(http.StatusInternalServerError, H{"error": "Internal server error"})
+			return
+		}
+	}
+	if overviews == nil {
+		overviews = []*models.Overview{} // an empty page is an empty list, not null
 	}
 
 	var totalPages int
@@ -210,7 +229,8 @@ func (s *WebServer) getGroupOverview(c *Context) {
 		if totalPages == 0 {
 			totalPages = 1
 		}
-		hasNext = page < totalPages
+		// a page above the clamp is answered with this one again: no next page after it
+		hasNext = page < min(totalPages, maxOffsetArticles/LIMIT_listGroups+1)
 		hasPrev = page > 1
 	} else {
 		// Cursor-based response

@@ -1,7 +1,6 @@
 package processor
 
 import (
-	"fmt"
 	"log"
 	"regexp"
 	"sort"
@@ -19,19 +18,28 @@ var (
 	yearRegex            = regexp.MustCompile(`\b(19\d\d|20\d\d)\b`)
 	monthRegex           = regexp.MustCompile(`\b(jan|january|feb|february|mar|march|apr|april|may|jun|june|jul|july|aug|august|sep|sept|september|oct|october|nov|november|dec|december)\b`)
 	dayRegex             = regexp.MustCompile(`\b(0?[1-9]|[12]\d|3[01])\b`)
-	timeRegex            = regexp.MustCompile(`\b(\d{1,2}):(\d{1,2})(?::(\d{1,2}))?\b`)
+	timeRegex            = regexp.MustCompile(`\b(\d{1,2})\s*:\s*(\d{1,2})(?:\s*:\s*(\d{1,2}))?(?:[.,]\d+)?\b`)
 	// day next to a month name: "3 Mar", "03-Mar", "Mar 3", "Nov10", "May 19th", "February 11,"
 	dayBeforeMonthRe = regexp.MustCompile(`(?i)\b(0?[1-9]|[12]\d|3[01])(?:\s?(?:st|nd|rd|th))?[-\s/.,]*(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\b`)
 	dayAfterMonthRe  = regexp.MustCompile(`(?i)\b(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\.?[-\s/.,]*(0?[1-9]|[12]\d|3[01])(?:\s?(?:st|nd|rd|th))?\b`)
 	ampmRe           = regexp.MustCompile(`(?i)\d\s*([ap])\.?m\b`)
 	numOffsetRe      = regexp.MustCompile(`(?:^|\s)([+-])(\d{2}):?(\d{2})\b`)
-	gmtOffsetRe      = regexp.MustCompile(`(?i)\b(?:GMT|UTC)\s*([+-])\s*(\d{1,2})(?::?(\d{2}))?\b`)
+	// a zone name followed by a numeric offset ("GMT+1", "BST-1", "23:23:00BST-1"): the
+	// offset wins, as in INN's lax parser; group 1 is the character before the name. More
+	// zone names before that one ("GMT BST+1") are dropped with it.
+	zoneOffsetRe = regexp.MustCompile(`(?i)(^|[^A-Za-z])(?:(?:` + zoneAbbrAlternation() + `) )*(?:` + zoneAbbrAlternation() + `)\s*([+-])\s*(\d{1,2})(?::?(\d{2}))?\b`)
+	// several numeric offsets in a row ("CET-1 +01:00" -> "-0100 +01:00"), each "+hhmm",
+	// "+hh:mm" or "+hmm": the last valid one wins, as in INN's lax parser
+	offsetRunRe = regexp.MustCompile(`(^|\s)(?:[+-](?:\d{2}:?\d{2}|\d{3})\s+)+[+-](?:\d{2}:?\d{2}|\d{3})\b`)
 	// "91May07 11:07 pm": YYMonDD as written by some BBS gateways
 	yyMonDDRe = regexp.MustCompile(`^(\d{2})([A-Za-z]{3})(\d{2})\b`)
 	// an RFC 5322 §4.3 obs-year (two or three digits) in the year position: after the
 	// month name, before the time ("28 May 104 11:01:32", "28 May 60 11:01:32")
-	obsYearRe     = regexp.MustCompile(`(?i)\b((?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\.?[-\s]+)(\d{2,3})([-\s]+\d{1,2}:)`)
-	letterDigitRe = regexp.MustCompile(`([A-Za-z])(\d)|(\d)([A-Za-z])`)
+	obsYearRe = regexp.MustCompile(`(?i)\b((?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\.?[-\s]+)(\d{2,3})([-\s]+\d{1,2}:)`)
+	// a one-digit year, only after a day and a month ("1 Mar  1 11:19:23"): alone after the
+	// month the digit is the day ("Mar 1 11:19:23")
+	oneDigitYearRe = regexp.MustCompile(`(?i)\b(\d{1,2}[-\s]+(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\.?[-\s]+)(\d)([-\s]+\d{1,2}:)`)
+	letterDigitRe  = regexp.MustCompile(`([A-Za-z])(\d)|(\d)([A-Za-z])`)
 	// everything up to the time and an optional zone/offset: what remains of a date line
 	// that carries trailing junk ("<br>", " ,", "From: ...", a JIS escape)
 	dateCoreRe        = regexp.MustCompile(`^(.*?\d{1,2}:\d{2}(?::\d{2})?(?:\s*[ap]\.?m\.?)?(?:\s*(?:[+-]\d{4}|[+-]\d{2}:\d{2}|GMT\s*[+-]\d{1,2}|[A-Za-z]{1,5}))?)`)
@@ -573,7 +581,8 @@ func ParseNNTPDateStrict(dateStr string) (time.Time, bool) {
 			return t, true
 		}
 	}
-	// Remove trailing parenthesized timezone, e.g., " (NZDT)"
+	// Remove RFC 5322 comments, e.g. " (NZDT)" or "(via BST-1)"
+	dateStr = stripDateComments(dateStr)
 	dateStr = parenRe.ReplaceAllString(dateStr, "")
 	dateStr = strings.TrimSpace(dateStr)
 
@@ -614,6 +623,35 @@ func ParseNNTPDateStrict(dateStr string) (time.Time, bool) {
 	return t, ok
 }
 
+// stripDateComments replaces each RFC 5322 comment of a Date value, nested ones and
+// quoted-pairs included, with a space, so a zone written in a comment ("(via BST-1)") is
+// never read as the date's own. An unterminated comment runs to the end of s and is
+// dropped too (RFC 5322, INN's skip_cfws); an unmatched ")" is kept.
+func stripDateComments(s string) string {
+	if !strings.Contains(s, "(") {
+		return s
+	}
+	var b strings.Builder
+	depth := 0
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		switch {
+		case depth > 0 && c == '\\':
+			i++ // quoted-pair
+		case c == '(':
+			depth++
+		case c == ')' && depth > 0:
+			depth--
+			if depth == 0 {
+				b.WriteByte(' ')
+			}
+		case depth == 0:
+			b.WriteByte(c)
+		}
+	}
+	return b.String()
+}
+
 // zoneOffsets maps time zone abbreviations (and the spelled-out US names) to the numeric
 // offset Go's layouts understand. time.Parse accepts any letters where a layout says MST
 // but silently treats an abbreviation it does not know as UTC, so every abbreviation that
@@ -634,13 +672,17 @@ var zoneOffsets = map[string]string{
 	"AEST": "+1000", "AEDT": "+1100", "NZST": "+1200", "NZDT": "+1300",
 }
 
-// zoneLongNames are the spelled-out zone names some Windows mailers wrote.
-var zoneLongNames = []struct{ name, offset string }{
-	{"Eastern Daylight Time", "-0400"}, {"Eastern Standard Time", "-0500"},
-	{"Central Daylight Time", "-0500"}, {"Central Standard Time", "-0600"},
-	{"Mountain Daylight Time", "-0600"}, {"Mountain Standard Time", "-0700"},
-	{"Pacific Daylight Time", "-0700"}, {"Pacific Standard Time", "-0800"},
+// zoneLongOffsets maps the spelled-out zone names some Windows mailers wrote, in lower case.
+var zoneLongOffsets = map[string]string{
+	"eastern daylight time": "-0400", "eastern standard time": "-0500",
+	"central daylight time": "-0500", "central standard time": "-0600",
+	"mountain daylight time": "-0600", "mountain standard time": "-0700",
+	"pacific daylight time": "-0700", "pacific standard time": "-0800",
 }
+
+// zoneLongRe finds such a name in the value itself. The position found in a lower-case copy is
+// wrong behind a byte that is not UTF-8: strings.ToLower writes three bytes for it.
+var zoneLongRe = regexp.MustCompile(`(?i)(?:eastern|central|mountain|pacific) (?:daylight|standard) time`)
 
 func zoneAbbrAlternation() string {
 	names := make([]string, 0, len(zoneOffsets))
@@ -662,24 +704,47 @@ func normalizeDateString(dateStr string) string {
 		dateStr = m[3] + " " + m[2] + " " + m[1] + dateStr[len(m[0]):]
 	}
 	dateStr = rewriteObsYear(dateStr)
-	for _, z := range zoneLongNames {
-		if i := strings.Index(strings.ToLower(dateStr), strings.ToLower(z.name)); i >= 0 {
-			dateStr = dateStr[:i] + z.offset + dateStr[i+len(z.name):]
-			break
-		}
+	if m := zoneLongRe.FindStringIndex(dateStr); m != nil {
+		dateStr = dateStr[:m[0]] + zoneLongOffsets[strings.ToLower(dateStr[m[0]:m[1]])] + dateStr[m[1]:]
 	}
-	if m := gmtOffsetRe.FindStringSubmatchIndex(dateStr); m != nil {
-		sign := dateStr[m[2]:m[3]]
-		h := dateStr[m[4]:m[5]]
+	// One pass over the string: a Date value can hold thousands of zones, and a new search
+	// from the beginning for each of them would take hours.
+	var b strings.Builder
+	last := 0
+	for _, m := range zoneOffsetRe.FindAllStringSubmatchIndex(dateStr, -1) {
+		pre := dateStr[m[2]:m[3]]
+		if pre != "" && pre != " " {
+			pre += " " // "23:23:00BST-1" -> "23:23:00 -0100"
+		}
+		sign := dateStr[m[4]:m[5]]
+		h := dateStr[m[6]:m[7]]
 		if len(h) == 1 {
 			h = "0" + h
 		}
 		mm := "00"
-		if m[6] >= 0 {
-			mm = dateStr[m[6]:m[7]]
+		if m[8] >= 0 {
+			mm = dateStr[m[8]:m[9]]
 		}
-		dateStr = dateStr[:m[0]] + sign + h + mm + dateStr[m[1]:]
+		b.WriteString(dateStr[last:m[0]] + pre + sign + h + mm)
+		last = m[1]
 	}
+	dateStr = b.String() + dateStr[last:]
+	dateStr = offsetRunRe.ReplaceAllStringFunc(dateStr, func(run string) string {
+		f := strings.Fields(run)
+		for i := len(f) - 1; i >= 0; i-- {
+			o := strings.Replace(f[i], ":", "", 1)
+			if len(o) == 4 {
+				o = o[:1] + "0" + o[1:] // "+100" -> "+0100"
+			}
+			if o[1:3] <= "14" && o[3:] < "60" { // the hours and minutes bruteForceDateParseOK accepts
+				if strings.HasPrefix(run, " ") {
+					o = " " + o
+				}
+				return o
+			}
+		}
+		return run
+	})
 	dateStr = zoneAbbrRe.ReplaceAllStringFunc(dateStr, func(abbr string) string {
 		return zoneOffsets[strings.ToUpper(abbr)]
 	})
@@ -698,11 +763,16 @@ func normalizeDateString(dateStr string) string {
 // so no date that parses today changes its reading. A misread year matters: it trips the
 // 72 h stale / 24 h future check of peer intake and 437s an otherwise valid article.
 //
+// A one-digit year is 200x: some mailers wrote 2000 and 2001 as "0" and "1".
+//
 // A three-digit year is only expanded up to next year: "199" (2099) or "999" is a broken
 // field, not a date, and stays unreadable, so a bulk article keeps falling back to its other
 // date headers instead of being filed with, and then refused for, a far-future date.
 func rewriteObsYear(dateStr string) string {
 	m := obsYearRe.FindStringSubmatchIndex(dateStr)
+	if m == nil {
+		m = oneDigitYearRe.FindStringSubmatchIndex(dateStr)
+	}
 	if m == nil {
 		return dateStr
 	}
@@ -711,6 +781,8 @@ func rewriteObsYear(dateStr string) string {
 		return dateStr
 	}
 	switch {
+	case m[5]-m[4] == 1:
+		y += 2000
 	case m[5]-m[4] == 3:
 		if y+1900 > time.Now().UTC().Year()+1 {
 			return dateStr
@@ -735,13 +807,13 @@ var fallbackDateHeaders = []string{"posted", "date-received", "nntp-posting-date
 // them like an unreadable Date and prefers a fallback header (Date-Received is usually sane).
 var minArchiveDate = time.Date(1980, 1, 1, 0, 0, 0, 0, time.UTC)
 
-// archiveDateUsable reports whether t is a parsed date from the Usenet era: not zero, not
+// ArchiveDateUsable reports whether t is a parsed date from the Usenet era: not zero, not
 // before 1980, and not further ahead than the future margin ProcessArticle allows. A
 // far-future Date (a broken clock, or a year a mailer wrote as "2099") is as unusable as a
 // pre-Usenet one: without the upper bound bulk intake would file the article with a date
 // threading.go then refuses as "date in the future" and remembers as a reject, although the
 // article carries a sane Date-Received or Posted.
-func archiveDateUsable(t time.Time) bool {
+func ArchiveDateUsable(t time.Time) bool {
 	return !t.IsZero() && !t.Before(minArchiveDate) && !t.After(time.Now().UTC().Add(MaxFutureDate))
 }
 
@@ -750,7 +822,7 @@ func archiveDateUsable(t time.Time) bool {
 func fallbackDate(headers map[string][]string) (time.Time, string) {
 	for _, name := range fallbackDateHeaders {
 		if v := common.GetHeaderFirst(headers, name); v != "" {
-			if t, ok := ParseNNTPDateStrict(v); ok && archiveDateUsable(t) {
+			if t, ok := ParseNNTPDateStrict(v); ok && ArchiveDateUsable(t) {
 				return t, name
 			}
 		}
@@ -764,7 +836,7 @@ func fallbackDate(headers map[string][]string) (time.Time, string) {
 // is still filed; only an unreadable Date without any fallback yields the zero time.
 func bulkArticleDate(dateString string, headers map[string][]string) (time.Time, string) {
 	t := ParseNNTPDate(dateString)
-	if archiveDateUsable(t) {
+	if ArchiveDateUsable(t) {
 		return t, ""
 	}
 	if ft, name := fallbackDate(headers); !ft.IsZero() {
@@ -804,6 +876,11 @@ func bruteForceDateParse(dateStr string) time.Time {
 	return t
 }
 
+// clockField also excludes digits next to a colon in an incomplete clock.
+func clockField(s string, start, end int) bool {
+	return (start > 0 && s[start-1] == ':') || (end < len(s) && s[end] == ':')
+}
+
 // bruteForceDateParseOK is bruteForceDateParse that also reports success: ok is false,
 // with the zero time, when the string holds no year (1900-2099) or no month.
 func bruteForceDateParseOK(dateStr string) (time.Time, bool) {
@@ -841,8 +918,12 @@ func bruteForceDateParseOK(dateStr string) (time.Time, bool) {
 	var year, month, day int
 	var hour, min, sec int = 12, 0, 0 // Default to noon if no time found
 
+	// Exclude the whole clock from calendar fields, including fractional
+	// seconds and spaces left by stripped comments. Keep a separator so
+	// digits on opposite sides cannot join into a new number.
+	calendar := timeRegex.ReplaceAllString(dateStr, "#")
 	// Pattern 1: Find 4-digit year (1970-2099)
-	if yearMatch := yearRegex.FindString(dateStr); yearMatch != "" {
+	if yearMatch := yearRegex.FindString(calendar); yearMatch != "" {
 		if y, err := strconv.Atoi(yearMatch); err == nil {
 			year = y
 		}
@@ -858,17 +939,18 @@ func bruteForceDateParseOK(dateStr string) (time.Time, bool) {
 	// Pattern 3: the day. A number next to the month name wins ("3 Mar", "Mar 3", "Nov10");
 	// otherwise the first 1..31 that is not part of a time (next to a colon). A leading
 	// zero is allowed ("09-Jan-2007"), and a day may equal the month number ("3 Mar").
-	if m := dayBeforeMonthRe.FindStringSubmatch(dateStr); m != nil {
-		day, _ = strconv.Atoi(m[1])
-	} else if m := dayAfterMonthRe.FindStringSubmatchIndex(dateStr); m != nil && (m[3] >= len(dateStr) || dateStr[m[3]] != ':') {
-		day, _ = strconv.Atoi(dateStr[m[2]:m[3]])
+	dayStart := -1
+	if m := dayBeforeMonthRe.FindStringSubmatchIndex(calendar); m != nil && !clockField(calendar, m[2], m[3]) {
+		dayStart = m[2]
+		day, _ = strconv.Atoi(calendar[m[2]:m[3]])
+	} else if m := dayAfterMonthRe.FindStringSubmatchIndex(calendar); m != nil && !clockField(calendar, m[2], m[3]) {
+		dayStart = m[2]
+		day, _ = strconv.Atoi(calendar[m[2]:m[3]])
 	} else {
-		for _, loc := range dayRegex.FindAllStringIndex(dateStr, -1) {
-			if (loc[0] > 0 && dateStr[loc[0]-1] == ':') || (loc[1] < len(dateStr) && dateStr[loc[1]] == ':') {
-				continue // hour, minute or second
-			}
-			if d, err := strconv.Atoi(dateStr[loc[0]:loc[1]]); err == nil && d >= 1 && d <= 31 {
-				day = d
+		for _, loc := range dayRegex.FindAllStringIndex(calendar, -1) {
+			if !clockField(calendar, loc[0], loc[1]) {
+				dayStart = loc[0]
+				day, _ = strconv.Atoi(calendar[loc[0]:loc[1]])
 				break
 			}
 		}
@@ -897,61 +979,28 @@ func bruteForceDateParseOK(dateStr string) (time.Time, bool) {
 		}
 	}
 
-	// If we couldn't find a year, try to extract 2-digit year and guess the century
-	if year == 0 {
-		// Look for all 2-digit numbers and filter intelligently
-		allMatches := twoDigitYearRegex.FindAllString(dateStr, -1)
-
-		// First pass: look for numbers >= 60 (clearly years from 1960s-1990s)
-		for _, match := range allMatches {
-			if y, err := strconv.Atoi(match); err == nil {
-				if y >= 60 { // Likely a year if >= 60
-					if y >= 69 {
-						year = 1900 + y
-					} else {
-						year = 2000 + y
-					}
-					break
-				}
+	// Exclude the actual day and clock fields by position. A real year may
+	// repeat their digits, and an hour alone must never supply a missing year.
+	if year == 0 && month != 0 {
+		candidate := -1
+		for _, loc := range twoDigitYearRegex.FindAllStringIndex(calendar, -1) {
+			if loc[0] == dayStart || clockField(calendar, loc[0], loc[1]) {
+				continue
+			}
+			y, _ := strconv.Atoi(calendar[loc[0]:loc[1]])
+			// Keep the existing preference for 60..99, then 32..59, then 00..31.
+			if y >= 60 {
+				candidate = y
+				break
+			}
+			if candidate < 0 || (candidate < 32 && y >= 32) {
+				candidate = y
 			}
 		}
-
-		// Second pass: look for numbers that could be 2000s years (32-59 range)
-		if year == 0 {
-			for _, match := range allMatches {
-				if y, err := strconv.Atoi(match); err == nil {
-					if y >= 32 && y <= 59 {
-						year = 2000 + y
-						break
-					}
-				}
-			}
-		}
-
-		// Third pass: handle ambiguous cases (00-31) - be more selective about skipping
-		if year == 0 && len(allMatches) > 0 {
-			for _, match := range allMatches {
-				if y, err := strconv.Atoi(match); err == nil {
-					// Skip numbers that are definitely day/month if we already have them
-					if (y == day && day > 0) || (y == month && month > 0) {
-						continue
-					}
-					// Skip obvious time components (appeared in HH:MM:SS context)
-					if y <= 23 && strings.Contains(dateStr, fmt.Sprintf(":%02d", y)) {
-						continue
-					}
-					if y <= 59 && (strings.Contains(dateStr, fmt.Sprintf(":%02d:", y)) || strings.Contains(dateStr, fmt.Sprintf(":%02d ", y))) {
-						continue
-					}
-					// Apply 2-digit year logic
-					if y >= 69 {
-						year = 1900 + y
-					} else {
-						year = 2000 + y
-					}
-					break
-				}
-			}
+		if candidate >= 69 {
+			year = 1900 + candidate
+		} else if candidate >= 0 {
+			year = 2000 + candidate
 		}
 	}
 

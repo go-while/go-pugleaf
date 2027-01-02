@@ -49,6 +49,11 @@ func showUsageExamples() {
 	fmt.Println("                 (default: history entries are kept, so expired articles are still")
 	fmt.Println("                 rejected as duplicates when offered again). It also prunes the")
 	fmt.Println("                 remembered rejects older than the HistoryRejectDays setting")
+	fmt.Println("  -history-init: with -trim-history: create a new empty v3 history index although group")
+	fmt.Println("                 databases with articles exist; for one run only, then drop it. Only for")
+	fmt.Println("                 a deliberately empty history: convert a v2 index with history-rebuild")
+	fmt.Println("                 -v3-migrate; without a v2 index use history-rebuild -v3-migrate")
+	fmt.Println("                 -v3-migrate-from-groupdbs")
 	fmt.Println()
 	fmt.Println("Safety Features:")
 	fmt.Println("  - Always runs in dry-run mode first unless -force is specified")
@@ -93,6 +98,7 @@ func main() {
 		peerCutoff    = flag.Bool("peer-cutoff", false, "Expire using the configured peer intake age limit and sender timestamp")
 		prune         = flag.Bool("prune", false, "Remove oldest articles to respect max_articles limit per group")
 		trimHistory   = flag.Bool("trim-history", false, "Trim history one day after article deletion (default: keep history entries)")
+		historyInit   = flag.Bool("history-init", false, "with -trim-history: "+database.HistoryInitFlagUsage)
 		showHelp      = flag.Bool("help", false, "Show usage examples and exit")
 		dataDir       = flag.String("data", "./data", "Directory to store database files")
 	)
@@ -144,26 +150,6 @@ func main() {
 		}
 	}
 
-	// History index: only opened for -trim-history in live mode
-	var hist *history.History
-	if *trimHistory && *dryRun {
-		log.Printf("DRY RUN MODE: -trim-history has no effect")
-	}
-	if *trimHistory && !*dryRun {
-		history.ENABLE_HISTORY = true
-		hcfg := history.DefaultConfig()
-		hcfg.HistoryDir = filepath.Join(*dataDir, "history")
-		hcfg.BatchTimeout = 50 // milliseconds; due trims hold the group write lock until history flushes
-		hist, err = history.NewHistory(hcfg, db.WG)
-		if err != nil {
-			log.Printf("Failed to open history: %v", err)
-			shutdown(db, nil)
-			os.Exit(1)
-		}
-		log.Printf("TRIM HISTORY: deleted articles will be kept in history for one day")
-		log.Printf("TRIM HISTORY: remembered rejects older than %d days will be pruned (0 = kept)", db.HistoryRejectDays())
-	}
-
 	// Set up signal handling for graceful shutdown. stopChan is closed on the first signal, so
 	// the group loop and the reject prune (which does not read the signal channel) both see it.
 	sigChan := make(chan os.Signal, 1)
@@ -175,8 +161,45 @@ func main() {
 		close(stopChan)
 	}()
 
+	// History index: only opened for -trim-history in live mode
+	var hist *history.History
+	if *trimHistory && *dryRun {
+		log.Printf("DRY RUN MODE: -trim-history has no effect")
+	}
+	if *historyInit && (!*trimHistory || *dryRun) {
+		log.Printf("WARNING: -history-init has no effect without -trim-history in live mode (the history index is not opened)")
+	}
+	if *trimHistory && !*dryRun {
+		history.ENABLE_HISTORY = true
+		hcfg := history.DefaultConfig()
+		hcfg.HistoryDir = filepath.Join(*dataDir, "history")
+		hcfg.BatchTimeout = 50 // milliseconds; due trims hold the group write lock until history flushes
+		hcfg.GroupDBs = db     // an empty history directory beside group DBs with articles is refused
+		hcfg.AllowInit = *historyInit
+		hcfg.Remote, err = db.HistoryRemote()
+		if err != nil {
+			log.Fatalf("history settings: %v", err)
+		}
+		hcfg.Remote.Stop = stopChan
+		hist, err = history.NewHistory(hcfg, db.WG)
+		if err != nil {
+			log.Printf("Failed to open history: %v", err)
+			shutdown(db, nil)
+			os.Exit(1)
+		}
+		log.Printf("TRIM HISTORY: deleted articles will be kept in history for one day")
+		log.Printf("TRIM HISTORY: remembered rejects older than %d days will be pruned (0 = kept)", db.HistoryRejectDays())
+	}
+
 	// Get newsgroups to process
 	newsgroups, err := getNewsgroupsToExpire(db, *targetGroup)
+	if err == nil && hist != nil {
+		// A group that was deactivated after an expiry still has history trims waiting in its
+		// file: with -trim-history the inactive groups come too, for those trims only.
+		var inactive []*models.Newsgroup
+		inactive, err = inactiveNewsgroups(db, *targetGroup)
+		newsgroups = append(newsgroups, inactive...)
+	}
 	if err != nil {
 		log.Printf("Failed to get newsgroups: %v", err)
 		shutdown(db, hist)
@@ -216,6 +239,7 @@ func main() {
 	missingGroups := 0
 	errorCount := 0
 	interrupted := false
+	skipTrims := false
 
 groupLoop:
 	for i, ng := range newsgroups {
@@ -248,10 +272,21 @@ groupLoop:
 				errorCount++
 				continue
 			}
-			if err := trimGroupHistory(db, ng.Name, hist, stopChan); err != nil {
-				log.Printf("Error trimming history for %s: %v", ng.Name, err)
-				errorCount++
+			// Keep scheduling new removals even when the server is down.
+			if !skipTrims {
+				if err := trimGroupHistory(db, ng.Name, hist, stopChan); err != nil {
+					errorCount++
+					if errors.Is(err, history.ErrRemoteRemoval) {
+						skipTrims = true
+						log.Printf("Skipping remaining history trims after failure for %s: %v", ng.Name, err)
+					} else {
+						log.Printf("Error trimming history for %s: %v", ng.Name, err)
+					}
+				}
 			}
+		}
+		if !ng.Active {
+			continue // an inactive group is here for its history trims only
 		}
 
 		// Determine what operations to perform
@@ -410,6 +445,25 @@ func pruneExpiredRejects(p rejectPruner, days int, stop <-chan struct{}) (ok boo
 	return true
 }
 
+// inactiveNewsgroups returns the inactive groups that targetGroup ($all or prefix*) selects.
+func inactiveNewsgroups(db *database.Database, targetGroup string) ([]*models.Newsgroup, error) {
+	prefix, wildcard := strings.CutSuffix(targetGroup, "*")
+	if targetGroup != "$all" && !wildcard {
+		return nil, nil
+	}
+	all, err := db.MainDBGetAllNewsgroups()
+	if err != nil {
+		return nil, fmt.Errorf("failed to get the inactive newsgroups: %v", err)
+	}
+	var inactive []*models.Newsgroup
+	for _, ng := range all {
+		if !ng.Active && (!wildcard || strings.HasPrefix(ng.Name, prefix)) {
+			inactive = append(inactive, ng)
+		}
+	}
+	return inactive, nil
+}
+
 // getNewsgroupsToExpire returns newsgroups matching the target pattern
 func getNewsgroupsToExpire(db *database.Database, targetGroup string) ([]*models.Newsgroup, error) {
 	var newsgroups []*models.Newsgroup
@@ -514,13 +568,47 @@ func existingGroupDB(db *database.Database, groupName string) (*database.GroupDB
 	return db.GetGroupDB(groupName)
 }
 
+// replySpan is the article number range of the replies whose thread root a run deleted. They
+// lose their threads rows with the root (deleteArticles) and are threaded again when the run
+// of the group ends, as recover-db -thread-pending would thread them.
+type replySpan struct{ lo, hi int64 }
+
+// note widens the span by the replies that stay although their thread root is one of nums.
+// It runs in the delete transaction, which holds the write lock: no reply comes in between.
+func (s *replySpan) note(tx *sql.Tx, placeholders string, twice []any) error {
+	var lo, hi sql.NullInt64
+	if err := tx.QueryRow(fmt.Sprintf(
+		"SELECT MIN(child_article), MAX(child_article) FROM threads WHERE root_article IN (%s) AND child_article NOT IN (%s)",
+		placeholders, placeholders), twice...).Scan(&lo, &hi); err != nil {
+		return fmt.Errorf("find the replies of expired thread roots: %w", err)
+	}
+	if lo.Valid && (s.lo == 0 || lo.Int64 < s.lo) {
+		s.lo = lo.Int64
+	}
+	s.hi = max(s.hi, hi.Int64)
+	return nil
+}
+
+// rethread threads the noted replies again and adds a failure to *errp. It reads only their
+// number range, and nothing at all when no root with replies was deleted.
+func (s *replySpan) rethread(db *database.Database, groupDB *database.GroupDB, errp *error) {
+	if s.lo == 0 {
+		return
+	}
+	if _, err := db.ThreadPendingArticles(groupDB, s.lo-1, s.hi, 0); err != nil {
+		*errp = errors.Join(*errp, fmt.Errorf("thread the replies of expired thread roots again: %w", err))
+	}
+}
+
 // expireArticlesInGroup expires articles older than cutoffDate in the specified group
-func expireArticlesInGroup(db *database.Database, groupName string, cutoffDate time.Time, batchSize int, dryRun, peerCutoff bool, trimGroupID int64) (int, int, error) {
+func expireArticlesInGroup(db *database.Database, groupName string, cutoffDate time.Time, batchSize int, dryRun, peerCutoff bool, trimGroupID int64) (_, _ int, err error) {
 	groupDB, err := existingGroupDB(db, groupName)
 	if err != nil || groupDB == nil {
 		return 0, 0, err
 	}
 	defer groupDB.Return()
+	var orphans replySpan
+	defer orphans.rethread(db, groupDB, &err)
 
 	totalExpired := 0
 	totalScanned := 0
@@ -576,7 +664,7 @@ func expireArticlesInGroup(db *database.Database, groupName string, cutoffDate t
 
 		// Delete articles in this batch if not dry run
 		if !dryRun && len(articlesToDelete) > 0 {
-			deleted, err := expireBatch(db, groupDB, groupName, articlesToDelete, trimGroupID)
+			deleted, err := expireBatch(db, groupDB, groupName, articlesToDelete, trimGroupID, &orphans)
 			expiredInBatch = deleted
 			if err != nil {
 				return totalExpired + deleted, totalScanned, err
@@ -681,8 +769,9 @@ func toNullTime(v interface{}) sql.NullTime {
 }
 
 // deleteArticles returns the number of article rows actually deleted and committed.
-// With trim enabled, it records the future history removals in the same transaction.
-func deleteArticles(groupDB *database.GroupDB, articleNums []int64, trimGroupID int64) (int, error) {
+// With trim enabled, it records the future history removals in the same transaction. orphans gets
+// the replies that lose their thread row with their root.
+func deleteArticles(groupDB *database.GroupDB, articleNums []int64, trimGroupID int64, orphans *replySpan) (int, error) {
 	if len(articleNums) == 0 {
 		return 0, nil
 	}
@@ -746,10 +835,10 @@ func deleteArticles(groupDB *database.GroupDB, articleNums []int64, trimGroupID 
 		// No overview delete: the legacy overview table is gone since the unified schema (migrations/old/).
 
 		// Thread rows: the expired articles' own rows, and every row of a thread whose root
-		// expired (its thread_cache row goes below, so those replies are orphans until the next
-		// rebuild). A surviving reply whose parent expired keeps its row: it is still in a live
-		// thread (intake and the rebuild write reply rows, plan thread-orphan-followups), and
-		// dropping it would make the next reply to it a bogus root.
+		// expired (its thread_cache row goes below; the run threads those replies again when
+		// it ends, see replySpan). A surviving reply whose parent expired keeps its row: it is
+		// still in a live thread (intake and the rebuild write reply rows, plan
+		// thread-orphan-followups), and dropping it would make the next reply to it a bogus root.
 		threadQuery := fmt.Sprintf(
 			"DELETE FROM threads WHERE root_article IN (%s) OR child_article IN (%s)",
 			placeholders, placeholders)
@@ -759,6 +848,9 @@ func deleteArticles(groupDB *database.GroupDB, articleNums []int64, trimGroupID 
 		copy(threadArgs[0:len(args)], args)
 		copy(threadArgs[len(args):], args)
 
+		if err := orphans.note(tx, placeholders, threadArgs); err != nil {
+			return 0, err
+		}
 		_, err = tx.Exec(threadQuery, threadArgs...)
 		if err != nil {
 			// Don't fail if threads table doesn't exist
@@ -825,12 +917,14 @@ func getPlaceholders(count int) string {
 }
 
 // pruneArticlesInGroup removes oldest articles to keep the group under maxArticles limit
-func pruneArticlesInGroup(db *database.Database, groupName string, maxArticles int, batchSize int, dryRun bool, ageExpired int, trimGroupID int64) (int, int, error) {
+func pruneArticlesInGroup(db *database.Database, groupName string, maxArticles int, batchSize int, dryRun bool, ageExpired int, trimGroupID int64) (_, _ int, err error) {
 	groupDB, err := existingGroupDB(db, groupName)
 	if err != nil || groupDB == nil {
 		return 0, 0, err
 	}
 	defer groupDB.Return()
+	var orphans replySpan
+	defer orphans.rethread(db, groupDB, &err)
 
 	// First count total articles
 	var totalArticles int
@@ -891,7 +985,7 @@ func pruneArticlesInGroup(db *database.Database, groupName string, maxArticles i
 			}
 
 			batch := articlesToDelete[i:end]
-			deleted, err := expireBatch(db, groupDB, groupName, batch, trimGroupID)
+			deleted, err := expireBatch(db, groupDB, groupName, batch, trimGroupID, &orphans)
 			totalPruned += deleted
 			if err != nil {
 				return totalPruned, totalArticles, err
@@ -908,8 +1002,8 @@ func pruneArticlesInGroup(db *database.Database, groupName string, maxArticles i
 }
 
 // expireBatch accounts for each committed delete before starting the next batch.
-func expireBatch(db *database.Database, groupDB *database.GroupDB, groupName string, nums []int64, trimGroupID int64) (int, error) {
-	deleted, err := deleteArticles(groupDB, nums, trimGroupID)
+func expireBatch(db *database.Database, groupDB *database.GroupDB, groupName string, nums []int64, trimGroupID int64, orphans *replySpan) (int, error) {
+	deleted, err := deleteArticles(groupDB, nums, trimGroupID, orphans)
 	if err != nil || deleted == 0 {
 		return deleted, err
 	}

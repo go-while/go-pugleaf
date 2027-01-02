@@ -1,6 +1,7 @@
 package database
 
 import (
+	"database/sql"
 	"errors"
 	"fmt"
 	"log"
@@ -200,10 +201,15 @@ func ParsePeerHosts(hosts string) []string {
 }
 
 func validPeerHost(h string) bool {
-	if net.ParseIP(h) != nil {
+	if _, _, err := net.ParseCIDR(h); err == nil {
 		return true
 	}
-	if _, _, err := net.ParseCIDR(h); err == nil {
+	return ValidHost(h)
+}
+
+// ValidHost reports whether h is an IP address or a host name, without scheme, port or path.
+func ValidHost(h string) bool {
+	if net.ParseIP(h) != nil {
 		return true
 	}
 	if len(h) > 253 {
@@ -298,13 +304,19 @@ func (db *Database) SetPeerOutPassword(id int64, password string) error {
 	return requireOneRow(res, id)
 }
 
-// DeletePeer removes a peer.
+// DeletePeer removes a peer. Peers that were its standby stand by for nobody afterwards: with a
+// reference to a peer that is gone UpdatePeer would refuse every change of them.
 func (db *Database) DeletePeer(id int64) error {
-	res, err := RetryableExec(db.mainDB, `DELETE FROM peers WHERE id = ?`, id)
-	if err != nil {
-		return err
-	}
-	return requireOneRow(res, id)
+	return RetryableTransactionExec(db.mainDB, func(tx *sql.Tx) error {
+		if _, err := tx.Exec(`UPDATE peers SET standby_for = 0, updated_at = CURRENT_TIMESTAMP WHERE standby_for = ?`, id); err != nil {
+			return err
+		}
+		res, err := tx.Exec(`DELETE FROM peers WHERE id = ?`, id)
+		if err != nil {
+			return err
+		}
+		return requireOneRow(res, id)
+	})
 }
 
 func requireOneRow(res interface{ RowsAffected() (int64, error) }, id int64) error {

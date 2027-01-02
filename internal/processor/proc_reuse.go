@@ -32,6 +32,9 @@ func (proc *Processor) reuseStoredArticle(messageID string, currentGroupID int64
 		ReuseStats.Errors.Add(1)
 		return nil
 	}
+	return proc.reuseGroups(messageID, currentGroupID, currentGroup, ids)
+}
+func (proc *Processor) reuseGroups(messageID string, currentGroupID int64, currentGroup string, ids []int64) *models.Article {
 	if len(ids) == 0 {
 		return nil
 	}

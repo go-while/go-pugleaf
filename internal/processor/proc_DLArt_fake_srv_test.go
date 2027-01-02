@@ -16,6 +16,7 @@ package processor
 // The server never contacts any host: fakeserver listens on 127.0.0.1:0.
 
 import (
+	"cmp"
 	"fmt"
 	"strconv"
 	"strings"
@@ -120,6 +121,7 @@ type dlFake struct {
 	// hungClosed counts the hung connections the client closed, hungReused the commands
 	// the client still sent on one.
 	hungIDs    map[string]bool
+	hungAsked  atomic.Int64 // ARTICLEs for hungIDs received
 	hungClosed atomic.Int64
 	hungReused atomic.Int64
 
@@ -131,6 +133,10 @@ type dlFake struct {
 	// refuseIDs: these connections (accept order, from 1) are closed right after the
 	// greeting as well (single failed connects among working ones).
 	refuseIDs map[int]bool
+
+	// deadConns: the connections up to this one (accept order, from 1) are closed at their next
+	// ARTICLE (a server that was restarted).
+	deadConns atomic.Int64
 
 	// dripIDs: ARTICLE for these message-ids answers 220 and a header block, then one body
 	// line every dripEvery (well below the client's read timeout), never the terminating
@@ -169,7 +175,16 @@ type dlFake struct {
 	// deadline bounds the endless writer; 0: dlFakeDeadline.
 	deadline time.Duration
 
-	articles atomic.Int64 // ARTICLE commands over all connections
+	// lostIDs: ARTICLE for these message-ids answers 430. true: the number still gets the
+	// article (an INN whose history lost the id); false: 423, the article is gone.
+	lostIDs map[string]bool
+
+	// lostReply is the answer to ARTICLE <id> for lostIDs; "": 430.
+	lostReply string
+	// byNumber: ARTICLE <number> gets the article of every number (without it only lostIDs).
+	byNumber bool
+
+	articles atomic.Int64 // ARTICLE <message-id> commands over all connections
 	sent480  atomic.Int64 // 480 replies written to ARTICLE
 }
 
@@ -247,6 +262,9 @@ func (f *dlFake) handle(c *fakeserver.Conn) {
 		case "XOVER":
 			f.xover(c, group, args)
 		case "ARTICLE":
+			if int64(c.ID()) <= f.deadConns.Load() {
+				return
+			}
 			if !f.article(c, group, args) {
 				authOK = false // the 480 ended this connection's login
 			}
@@ -409,17 +427,24 @@ func dlFakeRange(s string) (int64, int64, bool) {
 	return from, to, true
 }
 
-// article answers "ARTICLE <message-id>". It returns false when it wrote a 480 (the
-// connection's login ended).
+// article answers "ARTICLE <message-id>", and "ARTICLE <number>" for lostIDs or byNumber (423
+// for every other number). It returns false when it wrote a 480 (the connection's login ended).
 func (f *dlFake) article(c *fakeserver.Conn, group string, args []string) bool {
-	seen := f.articles.Add(1)
-	if len(args) != 1 || !strings.HasPrefix(args[0], "<") {
-		_ = c.WriteLines("501 ARTICLE by number not served")
+	if len(args) != 1 {
+		_ = c.WriteLines("501 syntax error")
 		return true
 	}
-	id := args[0]
+	id, seen := args[0], int64(0)
+	byNumber := !strings.HasPrefix(id, "<")
+	if byNumber {
+		n, _ := strconv.ParseInt(id, 10, 64)
+		id = dlFakeMsgID(group, n)
+	} else {
+		seen = f.articles.Add(1)
+	}
 	// a hung or dripping article answers so whatever the ARTICLE count (auth480From)
 	if f.hungIDs[id] {
+		f.hungAsked.Add(1)
 		f.hung(c, group, id)
 		return true
 	}
@@ -427,11 +452,25 @@ func (f *dlFake) article(c *fakeserver.Conn, group string, args []string) bool {
 		_ = c.WriteLines("503 provider trouble")
 		return true
 	}
+	served, lost := f.lostIDs[id]
+	switch {
+	case byNumber && !served && !f.byNumber:
+		_ = c.WriteLines("423 no article with that number")
+		return true
+	case !byNumber && lost:
+		_ = c.WriteLines(cmp.Or(f.lostReply, "430 no such article"))
+		return true
+	}
 	if f.dripIDs[id] {
 		f.drip(c, id)
 		return true
 	}
 	if f.auth480From > 0 && seen >= f.auth480From && f.auth480Left.Add(-1) >= 0 {
+		// with hung articles the login expires once one of them is in flight, so the stopped
+		// run has a hung connection to close
+		for stop := time.Now().Add(f.deadline); len(f.hungIDs) > 0 && f.hungAsked.Load() == 0 && time.Now().Before(stop); {
+			time.Sleep(time.Millisecond)
+		}
 		f.sent480.Add(1)
 		_ = c.WriteLines("480 login expired")
 		return false

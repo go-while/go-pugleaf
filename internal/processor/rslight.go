@@ -94,9 +94,8 @@ type LegacyThread struct {
 // NewLegacyImporter creates a new legacy importer. It returns an error instead of exiting
 // when the processor (hostname, history) cannot be initialized.
 func NewLegacyImporter(db *database.Database, etcPath, spoolPath string, useShortHashLen int) (*LegacyImporter, error) {
-	// we dont need a specific provider here, just an empty backend config
-	// to have access to the processor functions
-	proc, err := NewProcessorE(db, nntp.NewPool(&nntp.BackendConfig{}), useShortHashLen)
+	// Offline import never fetches articles and needs no pool cleanup worker.
+	proc, err := NewProcessorE(db, nil, useShortHashLen)
 	if err != nil {
 		return nil, fmt.Errorf("legacy importer: %w", err)
 	}

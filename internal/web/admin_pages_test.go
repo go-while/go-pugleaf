@@ -136,7 +136,7 @@ func TestAdminPagesFormsKept(t *testing.T) {
 		wants []string
 	}{
 		{"/admin?tab=settings", []string{
-			`action="/admin/settings" method="post"`, `name="setting"`, `value="toggle"`,
+			`action="/admin/settings" method="post"`, `name="setting"`, `name="registration_toggle" value="`,
 			`action="/admin/hierarchies/update"`, `action="/admin/hierarchies/restore-descriptions"`,
 			`action="/admin/maintenance/start"`, `name="job" value="FNA"`, `name="job" value="FTA"`,
 		}},

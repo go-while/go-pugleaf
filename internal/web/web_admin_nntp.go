@@ -369,7 +369,7 @@ func (s *WebServer) adminToggleNNTPUser(c *Context) {
 		return
 	}
 
-	if nntpUser.IsActive {
+	if !wantedState(c, nntpUser.IsActive) {
 		err = s.DB.DeactivateNNTPUser(id)
 		if err != nil {
 			log.Printf("Error deactivating NNTP user: %v", err)

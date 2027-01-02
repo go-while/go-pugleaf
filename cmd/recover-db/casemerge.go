@@ -65,16 +65,58 @@ func runCaseMergeMode(db *database.Database, dataDir, groupArg string, force, ve
 		lowers = append(lowers, lower)
 	}
 	sort.Strings(lowers)
+	var variants, articles, created int64
 	for _, lower := range lowers {
-		var names []string
+		target, names := "", []string{}
 		for _, g := range sets[lower] {
-			names = append(names, g.Name)
+			if g.Name == lower {
+				target = fmt.Sprintf("%s (%d articles, active %v)", lower, g.MessageCount, g.Active)
+				continue
+			}
+			variants, articles = variants+1, articles+g.MessageCount
+			names = append(names, fmt.Sprintf("%s (%d, active %v)", g.Name, g.MessageCount, g.Active))
 		}
-		log.Printf("[RECOVER] %s <- %s", lower, strings.Join(names, ", "))
+		if target == "" {
+			target, created = lower+" (would be created)", created+1
+		}
+		log.Printf("[RECOVER] %s <- %s", target, strings.Join(names, ", "))
 	}
-	log.Printf("[RECOVER] -merge-case-variants: %d names with more than one spelling", len(lowers))
-	if !force || len(lowers) == 0 {
+	log.Printf("[RECOVER] -merge-case-variants: %d names with more than one spelling: %d variants with %d articles (newsgroups.message_count) to merge, %d targets to create",
+		len(lowers), variants, articles, created)
+	if !force {
+		log.Printf("[RECOVER] -merge-case-variants: dry run: no group was merged, created or removed and no group database was opened; -force merges (snapshot first, stop every writer)")
 		return 0
+	}
+	if len(lowers) == 0 {
+		return 0
+	}
+	histDir := filepath.Join(dataDir, "history")
+	// a history index exists when VERSION (v3) or any of the 16 v2 files does (as the history
+	// backend decides); only a history that is really absent is skipped: a probe that fails
+	// otherwise (no permission, I/O error) would merge without updating the index and leave its
+	// entries pointing at the removed variants; refused before any group database is opened
+	probes := []string{history.V3VersionFile}
+	for i := 0; i < 16; i++ {
+		probes = append(probes, history.V2FileName(i))
+	}
+	remote, err := db.HistoryRemote()
+	if err != nil {
+		log.Printf("[RECOVER] history settings: %v", err)
+		return 1
+	}
+	haveHistory := remote.Address != ""
+	if haveHistory {
+		probes = nil
+	}
+	for _, name := range probes {
+		_, perr := os.Stat(filepath.Join(histDir, name))
+		switch {
+		case perr == nil:
+			haveHistory = true
+		case !errors.Is(perr, os.ErrNotExist):
+			log.Printf("[RECOVER] -merge-case-variants: cannot check the history index in %s: %v: refused, nothing was changed", histDir, perr)
+			return 1
+		}
 	}
 	// the merge removes a variant's file and with it the history trims expire-news scheduled
 	// there: refuse before any change while one is pending
@@ -102,11 +144,11 @@ func runCaseMergeMode(db *database.Database, dataDir, groupArg string, force, ve
 
 	var hist *history.History
 	var before history.HistoryStats
-	histDir := filepath.Join(dataDir, "history")
-	if _, err := os.Stat(filepath.Join(histDir, "hashdb_0.sqlite3")); err == nil {
+	if haveHistory {
 		history.ENABLE_HISTORY = true
 		cfg := history.DefaultConfig()
 		cfg.HistoryDir = histDir
+		cfg.Remote = remote
 		if hist, err = history.NewHistory(cfg, nil); err != nil {
 			log.Printf("[RECOVER] open history %s: %v", histDir, err)
 			return 1
@@ -173,7 +215,12 @@ func pendingHistoryTrims(db *database.Database, dataDir, name string) (int64, er
 	if err != nil {
 		return 0, err
 	}
-	defer gdb.Return()
+	// close it again: the variant's file is removed later, so no cache entry outlives the check
+	defer func() {
+		if cerr := db.ForceCloseGroupDB(gdb); cerr != nil {
+			log.Printf("[RECOVER] '%s': close: %v", name, cerr)
+		}
+	}()
 	var n int64
 	err = database.RetryableQueryRowScan(gdb.DB, `SELECT COUNT(*) FROM sqlite_schema WHERE type = 'table' AND name = 'expire_history_pending'`, nil, &n)
 	if err != nil || n == 0 {

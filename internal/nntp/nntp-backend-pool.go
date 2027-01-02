@@ -13,6 +13,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/go-while/go-pugleaf/internal/common"
 	"github.com/go-while/go-pugleaf/internal/models"
 )
 
@@ -41,6 +42,10 @@ type Pool struct {
 	// done is closed by ClosePool: it wakes every GetContext waiting for a connection. nil in
 	// a Pool not made by NewPool.
 	done chan struct{}
+
+	// downSince is when connecting failed for the first time since a connection worked; zero:
+	// it works (waitReconnect). Guarded by mux.
+	downSince time.Time
 
 	// Statistics
 	totalCreated int64
@@ -87,6 +92,10 @@ type idleConn struct {
 var ErrNewsgroupNotFound = fmt.Errorf("newsgroup not found")
 var ErrArticleNotFound = fmt.Errorf("article not found")
 var ErrArticleRemoved = fmt.Errorf("article removed (DMCA)")
+
+// errIDRefused: ARTICLE <message-id> got a 501 (INN: "Syntax error in Message-ID"). The server
+// may still list the article and have it under its number.
+var errIDRefused = errors.New("message-id refused by the server")
 
 // ErrNoConnection is wrapped by Pool.GetArticle when it had no connection to send ARTICLE on
 // because the pool is closed or a connection could not be created (dial, DNS, refused, TLS,
@@ -287,8 +296,64 @@ func (pool *Pool) XHdrFetchRange(group string, start, end int64, xhdrChan chan<-
 // (BackendConn.checkAfterEmptyEnd): stray data there is ErrStrayReply, a 211 for another
 // group ErrWrongGroup, and a GROUP failure (411, 480, 5xx, a timeout) is returned as it is.
 // stats may be read once it returned.
+//
+// A dropped line that may stand for a missing article of the range (Malformed, MisplacedMin)
+// makes it list the range once more and stream the numbers the first listing did not have, so
+// a line that was garbled once costs no article. stats then counts the second listing only. A
+// second listing that fails has no effect: the first one, which was complete, is the result.
 func (pool *Pool) XHdrFetchRangeStats(group string, start, end int64, xhdrChan chan<- HeaderLine, shutdownChan <-chan struct{}, stats *XHdrRangeStats) error {
-	return pool.readXHdrRange(group, "message-id", start, end, xhdrChan, shutdownChan, true, stats)
+	defer close(xhdrChan)
+	if stats == nil {
+		stats = new(XHdrRangeStats)
+	}
+	list := func(take func(HeaderLine)) error {
+		*stats = XHdrRangeStats{}
+		lines, errc := make(chan HeaderLine, cap(xhdrChan)), make(chan error, 1)
+		go func() {
+			errc <- pool.readXHdrRange(group, "message-id", start, end, lines, shutdownChan, true, stats)
+		}()
+		for hdr := range lines {
+			take(hdr)
+		}
+		return <-errc
+	}
+	listed := make(map[int64]bool)
+	err := list(func(hdr HeaderLine) {
+		listed[hdr.ArticleNum] = true
+		xhdrChan <- hdr
+	})
+	// a misplaced number that was also listed in its own place is not missing (a server that
+	// names one number more than asked)
+	missing := stats.Malformed > 0 || (stats.MisplacedMin > 0 && !listed[stats.MisplacedMin])
+	if err != nil || !missing {
+		return err
+	}
+	log.Printf("[NNTP-CLIENT] XHDR '%s' %d-%d: %d reply lines dropped (%d malformed, lowest misplaced %d), listing the range once more", group, start, end, stats.Dropped, stats.Malformed, stats.MisplacedMin)
+	first := *stats
+	var more []HeaderLine // held back until the second listing is complete
+	err = list(func(hdr HeaderLine) {
+		if !listed[hdr.ArticleNum] {
+			more = append(more, hdr)
+		}
+	})
+	if err != nil {
+		log.Printf("[NNTP-CLIENT] XHDR '%s' %d-%d: the second listing failed, the first one counts: %v", group, start, end, err)
+		*stats = first
+		return nil
+	}
+	for _, hdr := range more {
+		xhdrChan <- hdr
+	}
+	return nil
+}
+
+// XHdrListRange is XHdrFetchRangeStats for any header field (e.g. "Date", for the fetcher's
+// start-by-date search): the same complete-range rules (423 = no article there, capped replies
+// continued or XHdrContinuationLimit, records outside a request dropped and counted in stats,
+// the GROUP check after an empty end). The caller must read xhdrChan concurrently; it is
+// closed on every return.
+func (pool *Pool) XHdrListRange(group, header string, start, end int64, xhdrChan chan<- HeaderLine, shutdownChan <-chan struct{}, stats *XHdrRangeStats) error {
+	return pool.readXHdrRange(group, header, start, end, xhdrChan, shutdownChan, true, stats)
 }
 
 func (pool *Pool) readXHdrRange(group, header string, start, end int64, xhdrChan chan<- HeaderLine, shutdownChan <-chan struct{}, fetchRange bool, stats *XHdrRangeStats) error {
@@ -330,6 +395,15 @@ func (pool *Pool) GetArticle(messageID *string, bulkmode bool) (*models.Article,
 // fails and the error wraps ErrArticleStopped. Every failed exchange but 430/451 closes its
 // connection.
 func (pool *Pool) GetArticleStop(messageID *string, bulkmode bool, stop <-chan struct{}) (*models.Article, error) {
+	return pool.GetListedArticle(messageID, "", 0, bulkmode, stop)
+}
+
+// GetListedArticle is GetArticleStop for an article the server listed as number num of group
+// (0: not known). When it answers 430 to the message-id, the same connection asks for the
+// number: an INN that lost old ids from its history still has the articles (all of
+// news.digitalmars.com before July 2006). The same for a 501 (errIDRefused). With an empty
+// message-id only the number is asked for.
+func (pool *Pool) GetListedArticle(messageID *string, group string, num int64, bulkmode bool, stop <-chan struct{}) (*models.Article, error) {
 	pool.mux.RLock()
 	if pool.closed {
 		pool.mux.RUnlock()
@@ -379,7 +453,14 @@ func (pool *Pool) GetArticleStop(messageID *string, bulkmode bool, stop <-chan s
 			}
 		}()
 	}
-	article, err := client.GetArticle(messageID, bulkmode)
+	var article *models.Article
+	err = ErrArticleNotFound
+	if *messageID != "" {
+		article, err = client.GetArticle(messageID, bulkmode)
+	}
+	if (err == ErrArticleNotFound || errors.Is(err, errIDRefused)) && num > 0 {
+		article, err = client.articleByNumber(messageID, group, num, bulkmode)
+	}
 	close(done)
 	watcher.Wait() // no CloseNow after this point: the connection may go back to the pool
 	if stopped.Load() {
@@ -554,8 +635,8 @@ func (pool *Pool) removeWaiterLocked(w *poolWaiter) bool {
 // one. Idle connections are taken directly only while no waiter is queued, so a newcomer never
 // takes a returned connection past a waiter; a newcomer may still create a connection in a
 // free slot while waiters are queued (they are woken for that slot too and the first to lock
-// takes it). When creating a connection fails, it falls back once to an idle connection of
-// another group before it returns the error.
+// takes it). When creating a connection fails, it falls back to an idle connection of another
+// group, else it waits and starts over (waitReconnect) before it returns the error.
 func (pool *Pool) getContext(ctx context.Context, wantMode int, group string) (*BackendConn, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -566,7 +647,6 @@ func (pool *Pool) getContext(ctx context.Context, wantMode int, group string) (*
 	// preferNew: the idle connection taken last had to be closed (mode, expiry): create a
 	// new one in its slot before taking another idle one, as the channel pool did
 	preferNew := false
-	fellBack := false // the fallback to another group's idle connection after a failed create
 	for {
 		pool.mux.Lock()
 		if pool.closed {
@@ -595,26 +675,28 @@ func (pool *Pool) getContext(ctx context.Context, wantMode int, group string) (*
 
 		if create {
 			c, err := pool.newConn(ctx, wantMode)
-			if err == nil || fellBack || ctx.Err() != nil {
+			if err == nil || ctx.Err() != nil {
 				return c, err
 			}
 			// a provider that refuses another connection: an idle one of another group
 			// serves the command (its GROUP switches it) instead of failing it
-			fellBack = true
 			pool.mux.Lock()
 			if !pool.closed && len(pool.waiters) == 0 {
 				pconn = pool.takeIdleLocked(group, true)
 			}
 			pool.mux.Unlock()
-			if pconn == nil {
+			if pconn != nil {
+				if ok, perr := pool.prepareIdle(ctx, pconn, wantMode); ok {
+					return pconn, nil
+				} else if perr != nil {
+					return nil, perr
+				}
+			}
+			if !pool.waitReconnect(ctx) {
 				return nil, err
 			}
-			if ok, perr := pool.prepareIdle(ctx, pconn, wantMode); ok {
-				return pconn, nil
-			} else if perr != nil {
-				return nil, perr
-			}
-			return nil, err
+			deadline = time.Now().Add(wait)
+			continue
 		}
 		if pconn != nil {
 			ok, err := pool.prepareIdle(ctx, pconn, wantMode)
@@ -644,6 +726,33 @@ func (pool *Pool) getContext(ctx context.Context, wantMode int, group string) (*
 		}
 		// else a slot was freed: look again
 	}
+}
+
+// reconnectPause is the first pause of waitReconnect. A var for the tests.
+var reconnectPause = time.Second
+
+// waitReconnect waits before another try to connect; false: give up. The time counts for the
+// whole pool from the first failure since a connection worked (downSince), so an outage costs
+// Backend.ReconnectFor once, not once per article or group. The pauses double up to 30 s. A
+// provider that never answered is not waited for.
+func (pool *Pool) waitReconnect(ctx context.Context) bool {
+	pool.mux.Lock()
+	if pool.downSince.IsZero() {
+		pool.downSince = time.Now()
+	}
+	down, answered := time.Since(pool.downSince), pool.totalCreated > 0
+	pool.mux.Unlock()
+	if !answered || down >= pool.Backend.ReconnectFor {
+		return false
+	}
+	select {
+	case <-time.After(max(reconnectPause, min(down, 30*time.Second))):
+		return true
+	case <-ctx.Done():
+	case <-pool.done:
+	case <-common.ShutdownChan:
+	}
+	return false
 }
 
 // waitQueued waits as the queued waiter w until Put hands it a connection (returned), a slot
@@ -800,6 +909,9 @@ func (pool *Pool) newConn(ctx context.Context, wantMode int) (*BackendConn, erro
 		return nil, err
 	}
 	pconn.UpdateLastUsed() // Mark as used since we're handing it out
+	pool.mux.Lock()
+	pool.downSince = time.Time{}
+	pool.mux.Unlock()
 	return pconn, nil
 }
 
@@ -880,6 +992,7 @@ func (pool *Pool) Put(conn *BackendConn) error {
 		pool.closeConn(conn, true)
 		return nil
 	}
+	pool.downSince = time.Time{} // it works
 	if w := pool.takeWaiterLocked(group); w != nil {
 		w.ch <- conn // buffered, never blocks: handed straight to the waiter, as the channel did
 		pool.mux.Unlock()
@@ -981,7 +1094,7 @@ func (pool *Pool) ClosePool() error {
 		// meanwhile, before the remaining count is reported.
 		deadline := time.Now().Add(closePoolDrainWait)
 		for {
-			pool.closeIdleConns()
+			pool.CloseIdleConns()
 			pool.mux.RLock()
 			active := pool.activeConns
 			pool.mux.RUnlock()
@@ -1001,10 +1114,10 @@ func (pool *Pool) ClosePool() error {
 	return nil
 }
 
-// closeIdleConns closes every idle connection, synchronously: ForceCloseConn would free the
+// CloseIdleConns closes every idle connection, synchronously: ForceCloseConn would free the
 // slot from a goroutine after ClosePool took its count, and every clean run ended with a
 // "positive count" warning for its idle connections.
-func (pool *Pool) closeIdleConns() {
+func (pool *Pool) CloseIdleConns() {
 	pool.mux.Lock()
 	idle := pool.idle
 	pool.idle = nil
@@ -1204,7 +1317,11 @@ func (pool *Pool) startCleanupWorker() {
 // cacheDir/<provider host>.list. cacheDir comes from the caller's -data root
 // (e.g. filepath.Join(dataDir, "cache")); WriteNewsgroupListToFile creates it.
 func (pool *Pool) FileCachedListNewsgroups(cacheDir string) ([]string, error) {
-	cacheFile := filepath.Join(cacheDir, fmt.Sprintf("%s.list", pool.Backend.cacheHost()))
+	host := pool.Backend.cacheHost()
+	if host != filepath.Base(host) {
+		return nil, fmt.Errorf("provider host %q is not a host name", host) // the file must stay in cacheDir
+	}
+	cacheFile := filepath.Join(cacheDir, fmt.Sprintf("%s.list", host))
 	groups, err := LoadNewsgroupListFromFile(cacheFile)
 	if len(groups) > 0 && err == nil {
 		return groups, nil
@@ -1232,23 +1349,29 @@ func WriteNewsgroupListToFile(filename string, groups []GroupInfo) error {
 	if err := os.MkdirAll(dir, 0755); err != nil {
 		return fmt.Errorf("failed to create directory %s: %w", dir, err)
 	}
-	file, err := os.Create(filename)
+	// A partial list would silently exclude groups from routing for 24 hours.
+	file, err := os.CreateTemp(dir, ".newsgroups-*")
 	if err != nil {
 		return fmt.Errorf("failed to create file: %w", err)
 	}
-	defer file.Close()
+	defer os.Remove(file.Name())
 	writer := bufio.NewWriter(file)
 	for _, group := range groups {
 		line := fmt.Sprintf("%s\n", group.Name)
 		_, err := writer.WriteString(line)
 		if err != nil {
+			_ = file.Close()
 			return fmt.Errorf("failed to write to file: %w", err)
 		}
 	}
 	if err := writer.Flush(); err != nil {
+		_ = file.Close()
 		return fmt.Errorf("failed to flush writer: %w", err)
 	}
-	return nil
+	if err := file.Close(); err != nil {
+		return fmt.Errorf("failed to close newsgroup list: %w", err)
+	}
+	return os.Rename(file.Name(), filename)
 }
 
 func LoadNewsgroupListFromFile(filename string) ([]string, error) {
@@ -1264,10 +1387,7 @@ func LoadNewsgroupListFromFile(filename string) ([]string, error) {
 		return nil, fmt.Errorf("failed to stat file: %w", err)
 	}
 	if time.Since(info.ModTime()) > 24*time.Hour {
-		err := os.Remove(filename)
-		if err != nil {
-			return nil, fmt.Errorf("failed to remove stale cache file: %w", err)
-		}
+		// A concurrent refresh may already have replaced the file we opened.
 		log.Printf("[NNTP-POOL] Cache file %s is stale (age: %v), refreshing...", filename, time.Since(info.ModTime()))
 		return nil, nil
 	}

@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
 
 	"github.com/go-while/go-pugleaf/internal/database"
@@ -63,5 +64,33 @@ func TestAdfOptFtaResolveNamedGroups(t *testing.T) {
 	}
 	if len(entries) != 0 {
 		t.Fatalf("group database directories were created: %v", entries)
+	}
+}
+
+// TestFixGroupThreadActivityReturnsWriteFailure: a thread_cache update that fails is the
+// group's error (exit 1), not a log line and a successful group.
+func TestFixGroupThreadActivityReturnsWriteFailure(t *testing.T) {
+	db := adfOptOpenDB(t)
+	const group = "test.fix.activity"
+	if err := db.InsertNewsgroup(&models.Newsgroup{Name: group, Active: true}); err != nil {
+		t.Fatal(err)
+	}
+	g, err := db.GetGroupDB(group)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer g.Return()
+	if _, err := g.DB.Exec(`INSERT INTO articles (article_num, message_id, date_sent)
+			VALUES (1, '<fixture@example.invalid>', '2020-01-01 00:00:00');
+		INSERT INTO articles (article_num, message_id, date_sent)
+			VALUES (2, '<undated@example.invalid>', NULL);
+		INSERT INTO thread_cache (thread_root, child_articles, last_activity) VALUES (1, '2', '2100-01-01 00:00:00');
+		CREATE TRIGGER fixture_update_failure BEFORE UPDATE ON thread_cache
+		BEGIN SELECT RAISE(ABORT, 'fixture update failed'); END;`); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := fixGroupThreadActivity(db, group); err == nil || !strings.Contains(err.Error(), "fixture update failed") {
+		t.Fatalf("expected the update failure, got %v", err)
 	}
 }

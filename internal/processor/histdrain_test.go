@@ -74,7 +74,7 @@ func TestHistDrainCloseWaitsForHeldCapture(t *testing.T) {
 	if err := db.InsertNewsgroup(&models.Newsgroup{Name: group, Description: "histdrain test", Active: true, Status: "y", LowWater: 1}); err != nil {
 		t.Fatalf("InsertNewsgroup %s: %v", group, err)
 	}
-	hist, err := history.NewHistory(HistoryConfigFor(dir, 7), db.WG)
+	hist, err := history.NewHistory(HistoryConfigFor(dir, 7, db), db.WG)
 	if err != nil {
 		t.Fatalf("NewHistory: %v", err)
 	}
@@ -135,7 +135,7 @@ func TestHistDrainCloseWaitsForHeldCapture(t *testing.T) {
 		t.Fatalf("article %s stored = %v, %v; want true", msgid, stored, err)
 	}
 	var wg2 sync.WaitGroup
-	hist2, err := history.NewHistory(HistoryConfigFor(dir, 7), &wg2)
+	hist2, err := history.NewHistory(HistoryConfigFor(dir, 7, db2), &wg2)
 	if err != nil {
 		t.Fatalf("NewHistory (reopen): %v", err)
 	}
@@ -149,5 +149,21 @@ func TestHistDrainCloseWaitsForHeldCapture(t *testing.T) {
 	}
 	if len(locs) != 1 || locs[0].ArticleNum <= 0 {
 		t.Fatalf("history locations of the stored article %s = %+v, want one with an article number", msgid, locs)
+	}
+}
+
+func TestProcessorCloseStopsCacheCleanup(t *testing.T) {
+	stop := history.NewMsgIdItemCache().StartCleanupRoutine()
+	defer stop()
+	stopped := false
+	proc := &Processor{stopCacheCleanup: func() {
+		stop()
+		stopped = true
+	}}
+	if err := proc.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if !stopped {
+		t.Fatal("Close returned without stopping cache cleanup")
 	}
 }

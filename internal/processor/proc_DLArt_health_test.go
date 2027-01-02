@@ -10,6 +10,7 @@ package processor
 import (
 	"errors"
 	"fmt"
+	"io"
 	"strings"
 	"testing"
 	"time"
@@ -20,27 +21,36 @@ import (
 )
 
 func TestRunHealthReusedIsNoAnswer(t *testing.T) {
-	noConn := fmt.Errorf("x: %w", nntp.ErrNoConnection)
+	hung := fmt.Errorf("x: %w", nntp.ErrArticleTimeout)
 	h := runHealth{limit: 3}
-	h.failed(noConn)
+	h.failed(hung)
 	h.article(true) // a reused crosspost: no reset
-	h.failed(noConn)
+	h.failed(hung)
 	h.article(true)
-	if v := h.failed(noConn); v != healthOutage {
-		t.Fatalf("third ErrNoConnection with only reused articles in between: %v, want healthOutage", v)
+	if v := h.failed(hung); v != healthHung {
+		t.Fatalf("third timeout with only reused articles in between: %v, want healthHung", v)
 	}
 
 	h = runHealth{limit: 3}
-	h.failed(noConn)
-	h.failed(noConn)
+	h.failed(hung)
+	h.failed(hung)
 	h.article(false) // a fetched article resets
-	if v := h.failed(noConn); v != healthGoOn {
-		t.Fatalf("ErrNoConnection after a fetched article: %v, want healthGoOn", v)
+	if v := h.failed(hung); v != healthGoOn {
+		t.Fatalf("timeout after a fetched article: %v, want healthGoOn", v)
 	}
 	h.answered() // 430 resets too
-	h.failed(noConn)
-	if v := h.failed(noConn); v != healthGoOn {
-		t.Fatalf("second ErrNoConnection after a 430: %v, want healthGoOn", v)
+	h.failed(hung)
+	if v := h.failed(hung); v != healthGoOn {
+		t.Fatalf("second timeout after a 430: %v, want healthGoOn", v)
+	}
+}
+
+// An article that could not be asked for ends the run at once: the progress must not pass it.
+func TestRunHealthNoConnection(t *testing.T) {
+	h := runHealth{limit: 3}
+	h.answered()
+	if v := h.failed(fmt.Errorf("x: %w", nntp.ErrNoConnection)); v != healthOutage {
+		t.Fatalf("first ErrNoConnection after an answer: %v, want healthOutage", v)
 	}
 }
 
@@ -54,13 +64,18 @@ func TestRunHealthLocalCountsNothing(t *testing.T) {
 			t.Fatalf("pool busy %d: %v", i, v)
 		}
 	}
-	if h.completed != 0 || h.noConn != 0 || h.timeouts != 0 {
+	if h.completed != 0 || h.broken != 0 {
 		t.Fatalf("local failures counted: %+v", h)
 	}
 }
 
 func TestRunHealthTimeouts(t *testing.T) {
-	timeout := fmt.Errorf("x: %w", nntp.ErrArticleTimeout)
+	t.Run("hangs", func(t *testing.T) { runHealthBroken(t, nntp.ErrArticleTimeout) })
+	t.Run("hangs up", func(t *testing.T) { runHealthBroken(t, io.EOF) })
+}
+
+func runHealthBroken(t *testing.T, broke error) {
+	timeout := fmt.Errorf("x: %w", broke)
 	h := runHealth{limit: 5}
 	for i := 1; i < 5; i++ {
 		if v := h.failed(timeout); v != healthGoOn {
@@ -472,12 +487,12 @@ func TestDLArtRecordModeSlowFirstArticlePassed(t *testing.T) {
 	waitCount(t, "dripping connections closed by the client", f.dripClosed.Load, 1)
 }
 
-// While the run drains after a silent stop, an item whose connection is refused was never
-// requested: it gets no row and the checkpoint stays below it. Article 1 drips (in flight at
-// the stop), 2-60 answer 503 at once; every ARTICLE dials (IdleExpire), and the dial of
-// article 22 (connection 23: XHDR + 21 articles before it) and every later one is refused.
-// The silent stop comes with article 21; article 22 is then refused while draining (or
-// skipped): the cursor ends at most at 21, past the slow article 1, and 22 is no row.
+// While the run drains after a silent stop, an item that finds no connection has no outcome: it
+// gets no row and the checkpoint stays below it. Article 1 drips (in flight at the stop), 2-60
+// answer 503 at once; every ARTICLE dials (IdleExpire), and from connection 23 on (XHDR + 21
+// articles before it) the provider refuses. The silent stop comes with article 21; article 22
+// is then refused (or skipped), and so is article 1 when it is asked for again: the cursor
+// stays, and neither is a row.
 func TestDLArtRecordModeDrainRefusedIsNoOutcome(t *testing.T) {
 	const high = 60
 	var slowID string
@@ -495,22 +510,18 @@ func TestDLArtRecordModeDrainRefusedIsNoOutcome(t *testing.T) {
 		cfg.ReadTimeout = 10 * testWait
 		cfg.ArticleTimeout = 3 * time.Second
 	})
-	if err := e.run(1, high); err == nil {
-		t.Fatal("record-mode run against a provider that answers nothing returned nil")
+	if err := e.run(1, high); err == nil || !strings.Contains(err.Error(), "record mode") {
+		t.Fatalf("record-mode run against a provider that answers nothing: %v", err)
 	}
-	p := e.progress()
-	if p < 1 || p > 21 {
-		t.Fatalf("progress = %d, want 1..21 (past the slow article 1, below the refused article 22)", p)
+	e.wantProgress(0)
+	rows := e.dueRows()
+	if len(rows) == 0 {
+		t.Error("the failures before the silent stop are no retry rows")
 	}
-	inRows := make(map[string]bool)
-	for _, r := range e.dueRows() {
-		inRows[r.MessageID] = true
-	}
-	if inRows[dlFakeMsgID(e.group, 22)] {
-		t.Error("article 22 (refused while draining, never requested) is a retry row")
-	}
-	if !inRows[slowID] {
-		t.Errorf("the slow first article %s is not a retry row", slowID)
+	for _, r := range rows {
+		if r.MessageID == slowID || r.MessageID == dlFakeMsgID(e.group, 22) {
+			t.Errorf("%s (refused while draining) is a retry row", r.MessageID)
+		}
 	}
 }
 

@@ -166,6 +166,51 @@ func TestSenderMissingArticle(t *testing.T) {
 	}
 }
 
+// TestSenderOverviewOnlyDefers: a stored row without a body (overview only) is deferred, never
+// sent as an empty article and never finished; a stored empty body is a real article.
+func TestSenderOverviewOnlyDefers(t *testing.T) {
+	f := newSndFixture(t, nil)
+	const group = "feed.test"
+	overview := "<overview@test.invalid>"
+	empty := "<empty@test.invalid>"
+	ov := sndArticle(overview, group)
+	ov.HeadersJSON, ov.BodyText, ov.BodyMissing = "", "", true
+	f.arts.add(group, ov)
+	eb := sndArticle(empty, group)
+	eb.BodyText = ""
+	f.arts.add(group, eb)
+	if err := f.q.Enqueue([]Item{{PeerID: 1, MessageID: overview, Newsgroup: group}, {PeerID: 1, MessageID: empty, Newsgroup: group}}); err != nil {
+		t.Fatal(err)
+	}
+	f.peers.set(sndPeer(1, "ovpeer"))
+	if err := f.s.Start(); err != nil {
+		t.Fatal(err)
+	}
+	testkit.WaitFor(t, sndWait, "the empty-body article to be done", func() bool { return len(f.q.doneIDs()) > 0 })
+	testkit.WaitFor(t, sndWait, "the overview row to be deferred", func() bool { return len(f.q.deferred()) > 0 })
+	f.s.Stop()
+	if ids := f.q.doneIDs(); len(ids) != 1 || ids[0] != empty {
+		t.Errorf("done = %v, want only %s", ids, empty)
+	}
+	d := f.q.deferred()[0]
+	if d.MessageID != overview || !strings.Contains(d.Err, "no body stored") {
+		t.Errorf("deferred %+v, want %s with the no-body reason", d, overview)
+	}
+	f.dial.mu.Lock()
+	last := f.dial.last
+	f.dial.mu.Unlock()
+	if last == nil {
+		t.Fatal("no connection: the empty-body article was not sent")
+	}
+	for _, b := range last.batches() {
+		for _, id := range b {
+			if id == overview {
+				t.Errorf("overview-only row %s was sent", overview)
+			}
+		}
+	}
+}
+
 // TestSenderArticleReadErrorDefers: a newsgroup that cannot be read is temporary.
 func TestSenderArticleReadErrorDefers(t *testing.T) {
 	f := newSndFixture(t, nil)

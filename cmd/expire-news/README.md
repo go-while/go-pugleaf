@@ -50,6 +50,7 @@ The `expire-news` tool manages article lifecycle in newsgroups by providing two 
 | `-force` | Required for actual deletions | false |
 | `-batch-size` | Articles to process per batch (1-10000) | 1000 |
 | `-trim-history` | Trim history locations at least 24 hours after article deletion | false |
+| `-history-init` | With `-trim-history`: allow creating a new empty v3 history index although group databases with articles exist (an empty history directory beside them is otherwise refused as a likely unmounted dataset). Use it for one run only, then remove it: kept in a cron line or unit file it disables that guard. Only for a deliberately empty history: convert an existing v2 index with `history-rebuild -v3-migrate`; without a v2 index, index the group databases with `history-rebuild -v3-migrate -v3-migrate-from-groupdbs` | false |
 | `-data` | Data directory | `./data` |
 | `-help` | Show usage examples and exit | false |
 
@@ -61,7 +62,9 @@ The `expire-news` tool manages article lifecycle in newsgroups by providing two 
 - `news.*` - Process all groups starting with "news."
 
 `$all` and wildcards (a name prefix followed by `*`) select only active groups. A single group
-that does not exist or is inactive is an error (exit code 1).
+that does not exist or is inactive is an error (exit code 1). With `-trim-history`, `$all` and
+wildcards also visit the inactive groups, only to run the history trims that are due there (a
+group that was deactivated after an expiry); an inactive group is never expired or pruned.
 
 An active group can appear in the catalog before its first article arrives. Expiry, pruning
 and history trimming skip groups without a database file, including during dry runs.
@@ -122,6 +125,15 @@ Removes oldest articles (by `article_num`) to keep groups under their `max_artic
 
 **Pruning Logic**: If a group has 920 articles and `max_articles = 10`, it will delete articles 1-910 and keep articles 911-920 (the newest 10).
 
+### Threads whose first article expires
+
+When the first article of a thread expires or is pruned while replies to it stay, the replies
+are threaded again when the group's run ends, as `recover-db -thread-pending` would thread
+them: the thread stays in the web group view, now starting at its oldest remaining reply (two
+replies that both answered only the expired article become two threads). For this the run reads
+the article numbers between the lowest and the highest such reply once more; a run that removed
+no thread start with remaining replies reads nothing extra.
+
 ### History Index (`-trim-history`)
 
 By default expired or pruned articles **stay in the message-id history index**
@@ -138,6 +150,9 @@ A later deletion without `-trim-history` cancels any older scheduled trim
 for that location. Run large trim backlogs off-peak. The command holds the
 group write transaction while each batch of history removals commits, so
 writers for that group may wait.
+
+The trim works the same on a v2 and a v3 history index (history-v3): it goes
+through the history API, which removes the group's location by message-id.
 
 ```bash
 ./expire-news -group '$all' -days 30 -force -trim-history
@@ -263,8 +278,8 @@ Use -force to actually perform deletions
 ## Error Handling
 
 The tool handles various error conditions gracefully:
-- With `$all` or a wildcard, inactive groups are not selected; a single `-group` that is missing
-  or inactive stops the run (exit code 1)
+- With `$all` or a wildcard, inactive groups are not expired or pruned; a single `-group` that is
+  missing or inactive stops the run (exit code 1)
 - Database connection issues are logged and processing continues with other groups
 - Invalid article data is logged but doesn't stop the process
 - Transaction failures cause rollback and error reporting

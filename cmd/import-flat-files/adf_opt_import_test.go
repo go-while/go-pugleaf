@@ -169,3 +169,48 @@ func TestAdfOptImportReadFileLongLine(t *testing.T) {
 		t.Fatalf("readFile returned %d bytes, want %d verbatim", len(got), len(content))
 	}
 }
+
+func TestDryRunDoesNotRetainArticles(t *testing.T) {
+	adfOptImportReset(t)
+	*dryRun = true
+	dir := t.TempDir()
+	hash := "abc0123456789abcdef0123456789abcdef"
+	adfOptImportWritePair(t, dir, dir, "0/0/1", hash, "header", "body")
+	base := filepath.Join(dir, "0/0/1", hash)
+	a := &Article{Dir1: "0", Dir2: "0", Dir3: "1", MessageIDHash: hash, HeadFile: base + ".head", BodyFile: base + ".body"}
+	ch := make(chan *Article, 1)
+	ch <- a
+	close(ch)
+	var wg sync.WaitGroup
+	wg.Add(1)
+	worker(0, ch, NewDBManager(), &wg)
+	if a.Head != "" || a.Body != "" || atomic.LoadInt64(&totalProcessed) != 1 {
+		t.Error("dry run must read and count the article without retaining its payload")
+	}
+}
+
+func TestWorkerFlushesLargePayload(t *testing.T) {
+	adfOptImportReset(t)
+	dir := t.TempDir()
+	hash := "abc0123456789abcdef0123456789abcdef"
+	adfOptImportWritePair(t, dir, dir, "0/0/1", hash, "header", "")
+	base := filepath.Join(dir, "0/0/1", hash)
+	if err := os.Truncate(base+".body", 8<<20); err != nil {
+		t.Fatal(err)
+	}
+	dm := NewDBManager()
+	defer dm.Close()
+	ch := make(chan *Article)
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go worker(0, ch, dm, &wg)
+	ch <- &Article{Dir1: "0", Dir2: "0", Dir3: "1", MessageIDHash: hash, HeadFile: base + ".head", BodyFile: base + ".body"}
+	// The unbuffered send returns only after the worker finishes the first iteration.
+	ch <- &Article{Dir1: "0", Dir2: "0", Dir3: "1", MessageIDHash: hash + "1", HeadFile: base + ".head", BodyFile: base + ".head"}
+	beforeClose := atomic.LoadInt64(&totalProcessed)
+	close(ch)
+	wg.Wait()
+	if beforeClose != 1 || totalProcessed != 2 {
+		t.Fatalf("processed %d before close, %d total, want 1 and 2", beforeClose, totalProcessed)
+	}
+}

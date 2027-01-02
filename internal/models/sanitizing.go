@@ -17,6 +17,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/go-while/go-pugleaf/internal/cache"
+	"golang.org/x/text/encoding"
 	"golang.org/x/text/encoding/charmap"
 	"golang.org/x/text/encoding/htmlindex"
 	"golang.org/x/text/transform"
@@ -135,8 +136,10 @@ func decodeCharsetToUTF8(data []byte, charset string) (string, error) {
 	}
 
 	// Get encoding from htmlindex (supports many more charsets than Go's standard library)
+	// hz-gb-2312, iso-2022-kr and iso-2022-cn have no decoder there: encoding.Replacement turns the
+	// whole text into one U+FFFD. Refuse them, so the caller shows the 7-bit text as it is.
 	enc, err := htmlindex.Get(charset)
-	if err != nil {
+	if err != nil || enc == encoding.Replacement {
 		return "", fmt.Errorf("unsupported charset: %s", charset)
 	}
 
@@ -199,7 +202,7 @@ func charsetReader(charset string, input io.Reader) (io.Reader, error) {
 		return input, nil
 	}
 	enc, err := htmlindex.Get(cs)
-	if err != nil {
+	if err != nil || enc == encoding.Replacement { // as in decodeCharsetToUTF8
 		return nil, fmt.Errorf("unsupported charset: %s", charset)
 	}
 	if enc == nil {

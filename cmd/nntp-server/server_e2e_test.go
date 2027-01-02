@@ -175,10 +175,12 @@ func e2eMain(m *testing.M) int {
 	e2eDataDir = absDir
 
 	// What processor.NewProcessor does, minus the hostname DNS check and log.Fatal.
+	// A new v3 index in the fresh directory (AllowInit: the test needs no group database check).
 	hist, err := history.NewHistory(&history.HistoryConfig{
 		HistoryDir:     filepath.Join(absDir, "history"),
 		BatchTimeout:   50, // ms
 		MaxConnections: 4,
+		AllowInit:      true,
 	}, db.WG)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "[E2E] NewHistory:", err)

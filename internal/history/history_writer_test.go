@@ -104,7 +104,7 @@ func TestHistoryWriterMixedOpsWithCachedStatements(t *testing.T) {
 // lookups still get a connection besides it.
 func TestHistoryMaxConnectionsOneRaisedToTwo(t *testing.T) {
 	histTestEnable(t, true)
-	cfg := histTestConfig(t.TempDir() + "/history")
+	cfg := histTestConfigV2(t.TempDir() + "/history")
 	cfg.MaxConnections = 1
 	h, err := NewHistory(cfg, nil)
 	if err != nil {

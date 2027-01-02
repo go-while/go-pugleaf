@@ -107,6 +107,7 @@
           <tr{{if not .Enabled}} class="adm-row-off"{{end}}>
             <td>
               <form method="POST" action="/admin/peers/toggle" style="display: inline;">
+                <input type="hidden" name="active" value="{{if .Enabled}}false{{else}}true{{end}}">
                 <input type="hidden" name="id" value="{{.ID}}">
                 {{if .Enabled}}
                 <button type="submit" class="pl-btn pl-btn-sm" title="{{.Name}}: enabled, click to disable"><i class="bi bi-toggle-on" aria-hidden="true"></i><span class="visually-hidden">{{.Name}}: enabled, click to disable</span></button>
@@ -262,7 +263,7 @@
                       <div>
                         <label class="form-label" for="pe{{.ID}}-inmax">Max article size from the peer (bytes)</label>
                         <input type="number" class="form-control form-control-sm" id="pe{{.ID}}-inmax" name="in_max_size" value="{{if .InMaxSize}}{{.InMaxSize}}{{end}}" min="0" max="16777216" placeholder="{{if $.ServerMaxArtSize}}{{$.ServerMaxArtSize}} (server limit){{else}}server limit{{end}}">
-                        <div class="form-text">Empty = the server limit (CFG &ldquo;Article Size Limit&rdquo;). Announced in the INN/Diablo config below.</div>
+                        <div class="form-text">Empty = the server limit (256KB, or CFG &ldquo;Article Size Limit&rdquo; when larger). Announced in the INN/Diablo config below.</div>
                       </div>
                       <div>
                         <label class="form-label" for="pe{{.ID}}-hcheck">Header check (IHAVE/TAKETHIS)</label>
@@ -418,7 +419,7 @@
           <div>
             <label class="form-label" for="new_peer_inmax">Max article size from the peer (bytes)</label>
             <input type="number" class="form-control form-control-sm" id="new_peer_inmax" name="in_max_size" min="0" max="16777216" placeholder="{{if $.ServerMaxArtSize}}{{$.ServerMaxArtSize}} (server limit){{else}}server limit{{end}}">
-            <div class="form-text">Empty = the server limit (CFG &ldquo;Article Size Limit&rdquo;).</div>
+            <div class="form-text">Empty = the server limit (256KB, or CFG &ldquo;Article Size Limit&rdquo; when larger).</div>
           </div>
           <div>
             <label class="form-label" for="new_peer_hcheck">Header check (IHAVE/TAKETHIS)</label>

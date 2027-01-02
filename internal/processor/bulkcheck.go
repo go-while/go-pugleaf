@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"log"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/go-while/go-pugleaf/internal/common"
@@ -11,12 +12,19 @@ import (
 	"github.com/go-while/go-pugleaf/internal/models"
 )
 
+// AcceptControl makes the bulk (fetcher/importer) path store a control message as an
+// ordinary article in its group instead of refusing it (nntp-fetcher -accept-control: an
+// archive keeps control.cancel and the other control groups). The message is never carried
+// out: go-pugleaf processes no control messages. NNTP intake (peers, POST) still refuses them.
+var AcceptControl atomic.Bool
+
 // bulkChecked is what the article-only checks of the bulk path (bulkArticleChecks) hand back
 // to ProcessArticle for an article that passed them.
 type bulkChecked struct {
-	lines    []string  // the checked header block that will be stored (nil: the article has none)
-	maxCross int       // MaxCrossPosts as read for the Newsgroups check
-	dateSent time.Time // the date the article is filed under
+	lines       []string  // the checked header block that will be stored (nil: the article has none)
+	maxCross    int       // MaxCrossPosts as read for the Newsgroups check
+	dateSent    time.Time // the date the article is filed under
+	crossposted bool      // the article names more than one group
 }
 
 // bulkArticleChecks runs the checks of ProcessArticle's bulk (fetcher, importer, post queue)
@@ -68,10 +76,14 @@ func (proc *Processor) bulkArticleChecks(article *models.Article, legacyNewsgrou
 		if verbose {
 			logHeaderDefects(article.MessageID, defects)
 		}
-		// A-intake-3: the fetched Message-ID header must be the requested id
+		// A-intake-3: the fetched Message-ID header must name the requested id; what else it
+		// holds (sameMessageID) is not stored, HEAD, ARTICLE and peers need the bare id
 		if mid := common.HeaderValue(normalized, "Message-ID"); mid != "" && mid != article.MessageID {
-			logf("[INTAKE] article '%s' (bulk) rejected: Message-ID header %q differs", article.MessageID, mid)
-			return res, rejected("invalid message-id")
+			if !sameMessageID(mid, article.MessageID) {
+				logf("[INTAKE] article '%s' (bulk) rejected: Message-ID header %q differs", article.MessageID, mid)
+				return res, rejected("invalid message-id")
+			}
+			normalized = common.ReplaceHeader(normalized, "Message-ID", article.MessageID)
 		}
 		res.lines = normalized
 	}
@@ -79,7 +91,9 @@ func (proc *Processor) bulkArticleChecks(article *models.Article, legacyNewsgrou
 	// D3 and decision 6 of plan nntp-peering: the bulk (fetcher/importer) path refuses a
 	// control message exactly like NNTP intake does (validateIntakeHeaders), logs it once
 	// per group per run and remembers it as rejected. A Supersedes header stays ignored.
-	if ctl := bulkControlHeader(article, res.lines); ctl != "" {
+	// With AcceptControl (nntp-fetcher -accept-control, for archives) it is stored as an
+	// ordinary article in its group instead; it is never carried out.
+	if ctl := bulkControlHeader(article, res.lines); ctl != "" && !AcceptControl.Load() {
 		if verbose && controlRefusals.first(legacyNewsgroup) {
 			log.Printf("[INTAKE] control message %s (%s) in '%s' refused: control messages are not processed (logged once per group)",
 				article.MessageID, ctl, legacyNewsgroup)
@@ -106,6 +120,7 @@ func (proc *Processor) bulkArticleChecks(article *models.Article, legacyNewsgrou
 		}
 		return res, rejected("too many newsgroups")
 	}
+	res.crossposted = len(ngs) > 1
 
 	if article.Subject == "" {
 		logf("[HDR-SPAM] Article '%s' empty subject... headers='%#v'", article.MessageID, article.Headers)

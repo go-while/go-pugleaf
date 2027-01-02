@@ -1,6 +1,7 @@
 package nntp
 
 import (
+	"database/sql"
 	"errors"
 	"fmt"
 	"io"
@@ -45,13 +46,25 @@ func (c *ClientConnection) handlePost() error {
 		return c.sendResponse(480, "Authentication required for posting")
 	}
 
+	// Read the user again: the admin may have changed or deleted it since the login. When
+	// the read fails, what was read at the login still counts.
+	if c.user != nil && c.server.DB != nil {
+		u, err := c.server.DB.GetNNTPUserByID(c.user.ID)
+		if errors.Is(err, sql.ErrNoRows) {
+			return c.sendResponse(440, "Posting not permitted for this user")
+		}
+		if err == nil {
+			c.user = u
+		}
+	}
+
 	// Check if user has posting permission
-	if c.user != nil && !c.user.Posting {
+	if c.user != nil && (!c.user.IsActive || !c.user.Posting) {
 		return c.sendResponse(440, "Posting not permitted for this user")
 	}
-	// A web user muted by the admin (users.no_posting) may not post over NNTP either.
+	// A web user disabled or muted by the admin (users.no_posting) may not post over NNTP either.
 	if c.user != nil && c.user.WebUserID > 0 && c.server.DB != nil {
-		if u, err := c.server.DB.GetUserByID(c.user.WebUserID); err == nil && u.NoPosting != 0 {
+		if u, err := c.server.DB.GetUserByID(c.user.WebUserID); err == nil && (u.Disabled != 0 || u.NoPosting != 0) {
 			return c.sendResponse(440, "Posting not permitted for this user")
 		}
 	}
@@ -199,6 +212,7 @@ func (c *ClientConnection) handleIHave(args []string) error {
 		c.peerStatsFeed(offer, messageID, 437, size, false, text)
 		return c.sendResponse(437, text)
 	}
+	incomingPath := c.intakePath(head)
 	head = c.feedPath(head)
 
 	article, err := c.buildFeedArticle(head, body, wire)
@@ -212,6 +226,7 @@ func (c *ClientConnection) handleIHave(args []string) error {
 		c.peerStatsFeed(offer, messageID, 437, size, false, text)
 		return c.sendResponse(437, text)
 	}
+	article.IntakePath = incomingPath
 	c.setIntakePolicy(article, size)
 	if !reconcileMessageID(article, messageID) {
 		log.Printf("IHAVE message-id mismatch: command '%s' article '%s'", messageID, article.MessageID)
@@ -399,6 +414,7 @@ func (c *ClientConnection) handleTakeThis(args []string) error {
 		c.peerStatsFeed(offer, id, 439, size, false, text)
 		return reply(439, text)
 	}
+	incomingPath := c.intakePath(head)
 	head = c.feedPath(head)
 
 	article, err := c.buildFeedArticle(head, body, wire)
@@ -411,6 +427,7 @@ func (c *ClientConnection) handleTakeThis(args []string) error {
 		c.peerStatsFeed(offer, id, 439, size, false, text)
 		return reply(439, text)
 	}
+	article.IntakePath = incomingPath
 	c.setIntakePolicy(article, size)
 	if !reconcileMessageID(article, id) {
 		log.Printf("TAKETHIS message-id mismatch: command '%s' article '%s'", id, article.MessageID)

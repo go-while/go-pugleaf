@@ -16,16 +16,16 @@
     </p>
     <nav class="pl-pager m-0" aria-label="Pages">
         {{- if .Pagination.HasPrev}}
-        <a href="?page=1" aria-label="First" title="First page"><i class="bi bi-chevron-double-left" aria-hidden="true"></i></a>
-        <a href="?page={{.Pagination.PrevPage}}" aria-label="Previous" title="Previous page"><i class="bi bi-chevron-left me-1" aria-hidden="true"></i>Previous</a>
+        <a href="?page=1{{with .Pagination.Sort}}&sort={{.}}{{end}}" aria-label="First" title="First page"><i class="bi bi-chevron-double-left" aria-hidden="true"></i></a>
+        <a href="?page={{.Pagination.PrevPage}}{{with .Pagination.Sort}}&sort={{.}}{{end}}" aria-label="Previous" title="Previous page"><i class="bi bi-chevron-left me-1" aria-hidden="true"></i>Previous</a>
         {{- else}}
         <span class="disabled" aria-hidden="true"><i class="bi bi-chevron-double-left"></i></span>
         <span class="disabled" aria-hidden="true"><i class="bi bi-chevron-left me-1"></i>Previous</span>
         {{- end}}
         <span aria-current="page">{{.Pagination.CurrentPage}}</span>
         {{- if .Pagination.HasNext}}
-        <a href="?page={{.Pagination.NextPage}}" aria-label="Next" title="Next page">Next<i class="bi bi-chevron-right ms-1" aria-hidden="true"></i></a>
-        <a href="?page={{.Pagination.LastLinkablePage}}" aria-label="Last" title="Last page"><i class="bi bi-chevron-double-right" aria-hidden="true"></i></a>
+        <a href="?page={{.Pagination.NextPage}}{{with .Pagination.Sort}}&sort={{.}}{{end}}" aria-label="Next" title="Next page">Next<i class="bi bi-chevron-right ms-1" aria-hidden="true"></i></a>
+        <a href="?page={{.Pagination.LastLinkablePage}}{{with .Pagination.Sort}}&sort={{.}}{{end}}" aria-label="Last" title="Last page"><i class="bi bi-chevron-double-right" aria-hidden="true"></i></a>
         {{- else}}
         <span class="disabled" aria-hidden="true">Next<i class="bi bi-chevron-right ms-1"></i></span>
         <span class="disabled" aria-hidden="true"><i class="bi bi-chevron-double-right"></i></span>

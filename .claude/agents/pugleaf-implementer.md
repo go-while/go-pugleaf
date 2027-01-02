@@ -31,7 +31,7 @@ packages that have tests. Fix failures you caused. If a failure is pre-existing,
 present at the base commit and report it instead of fixing it.
 
 ## Finish
-- Commit on your branch with a descriptive message ending in the `Co-Authored-By:` trailer.
+- Commit on your branch with a descriptive message, without a `Co-Authored-By:` trailer or agent names.
   Several focused commits are fine. Never merge, rebase onto other branches, or push.
 - Final report (plain text):
   - worktree path, branch, commit SHAs

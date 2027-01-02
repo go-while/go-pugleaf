@@ -1,0 +1,169 @@
+/* go-pugleaf theme "386": a DOS / Bootstrap-386 look (issues.md "Web theme 386"), our own CSS
+ * over the shell's markup. Active only while <html data-pl-theme="386"> (theme-init.js and the
+ * theme toggle), so every selector starts with html[data-pl-theme="386"] and the other themes
+ * stay untouched. Bootstrap runs in its light mode underneath.
+ * Blue desktop, gray panels with hard black shadows, CGA colours, monospace fonts only (no font
+ * file is bundled). Text on gray is black (links blue); text on the blue desktop is white, links
+ * and headings yellow, muted text light cyan. Contrast of text against its background is at
+ * least 4.5:1. */
+
+html[data-pl-theme="386"] {
+    color-scheme: light;
+    --pl-bg: #000084;
+    --pl-surface: #bbbbbb;
+    --pl-surface-2: #00a8a8;
+    --pl-border: #000000;
+    --pl-hover: #54fefe;
+    --pl-selected: #0000a8;
+    --pl-selected-text: #fefe54;
+    --pl-shadow: 8px 8px 0 #000000;
+    --pl-radius: 0;
+    --pl-font: "Fixedsys Excelsior 3.01", "Fixedsys Excelsior", Fixedsys, "Perfect DOS VGA 437",
+        "Px437 IBM VGA 8x16", ui-monospace, "Cascadia Mono", "DejaVu Sans Mono", "Liberation Mono",
+        Consolas, "Lucida Console", monospace;
+    --pl-mono: var(--pl-font);
+    --bs-body-font-family: var(--pl-font);
+    --bs-font-monospace: var(--pl-font);
+    --bs-border-color: #000000;
+    --bs-border-radius: 0;
+    --bs-border-radius-sm: 0;
+    --bs-border-radius-lg: 0;
+}
+
+/* Text tokens on gray: the shell (header, sidebar, footer) and everything drawn on a panel. */
+html[data-pl-theme="386"],
+html[data-pl-theme="386"] .pl-main :is(.pl-panel, .card, .pl-reader, .pl-tp-list .pl-art, .modal-content,
+    .alert, .pl-badge, .chat-header, .chat-controls, .chat-input-area, .thinking-block) {
+    --pl-text: #000000;
+    --pl-muted: #2b2b2b;
+    --pl-accent: #0000a8;
+    --pl-accent-text: #ffffff;
+    --pl-focus: #000000;
+    --pl386-head: #0000a8;
+    --bs-body-bg: #bbbbbb;
+    --bs-body-color: #000000;
+    --bs-emphasis-color: #000000;
+    --bs-secondary-color: #2b2b2b;
+    --bs-link-color: #0000a8;
+    --bs-link-color-rgb: 0, 0, 168;
+    --bs-link-hover-color: #000000;
+    --bs-link-hover-color-rgb: 0, 0, 0;
+}
+html[data-pl-theme="386"] .pl-main :is(.pl-panel, .card, .pl-reader, .pl-tp-list .pl-art, .modal-content,
+    .chat-header, .chat-controls, .chat-input-area) {
+    color: var(--pl-text);
+}
+
+/* Text tokens on the blue desktop (the main area outside the panels). */
+html[data-pl-theme="386"] .pl-main {
+    --pl-text: #ffffff;
+    --pl-muted: #54fefe;
+    --pl-accent: #fefe54;
+    --pl-accent-text: #000000;
+    --pl-focus: #fefe54;
+    --pl386-head: #fefe54;
+    --bs-body-bg: #000084;
+    --bs-body-color: #ffffff;
+    --bs-emphasis-color: #ffffff;
+    --bs-secondary-color: #54fefe;
+    --bs-link-color: #fefe54;
+    --bs-link-color-rgb: 254, 254, 84;
+    --bs-link-hover-color: #ffffff;
+    --bs-link-hover-color-rgb: 255, 255, 255;
+    color: var(--pl-text);
+}
+html[data-pl-theme="386"] .pl-main :is(h1, h2, h3, .h1, .h2, .h3) { color: var(--pl386-head); }
+
+/* Shell */
+html[data-pl-theme="386"] .pl-header { border-bottom: 2px solid #000000; }
+html[data-pl-theme="386"] .pl-sidebar { border-right: 2px solid #000000; }
+html[data-pl-theme="386"] .pl-footer { border-top: 2px solid #000000; }
+
+/* Blinking cursor after the brand and the page title; steps(1): on or off, no fading. */
+html[data-pl-theme="386"] :is(.pl-brand span, .pl-page-head h1)::after {
+    content: "_";
+    content: "_" / "";
+    margin-left: .1em;
+    animation: pl386-blink 1s steps(1, end) infinite;
+}
+@keyframes pl386-blink {
+    50% { opacity: 0; }
+}
+
+/* Panels: thick black frame and a hard drop shadow */
+html[data-pl-theme="386"] .pl-main :is(.pl-panel, .card, .pl-tp-list .pl-art, .modal-content) {
+    border: 2px solid #000000;
+    box-shadow: 8px 8px 0 #000000;
+}
+html[data-pl-theme="386"] .pl-main .pl-tp-list .pl-art-root { border-color: #fefe54; }
+html[data-pl-theme="386"] .pl-main .pl-tp-list .pl-art:target { outline: 3px solid #fefe54; outline-offset: 2px; }
+html[data-pl-theme="386"] .pl-main .alert {
+    border: 2px solid #000000;
+    box-shadow: 4px 4px 0 #000000;
+}
+
+/* Buttons and pager: gray keys with a shadow; pressed, they move onto their shadow. */
+html[data-pl-theme="386"] :is(.pl-btn, .pl-pager a, .pl-pager span) {
+    border: 1px solid #000000;
+    background: #bbbbbb;
+    color: #000000;
+    box-shadow: 3px 3px 0 #000000;
+}
+/* .pl-btn.pl-btn-x outranks the :is() above, whose specificity is that of ".pl-pager a" */
+html[data-pl-theme="386"] .pl-btn.pl-btn-primary { background: #00a8a8; }
+html[data-pl-theme="386"] .pl-btn.pl-btn-danger { background: #ff5555; }
+html[data-pl-theme="386"] :is(.pl-btn, .pl-pager a):hover { background: #54fefe; color: #000000; }
+html[data-pl-theme="386"] .pl-btn.pl-btn-danger:hover { background: #a80000; color: #ffffff; }
+html[data-pl-theme="386"] :is(.pl-btn, .pl-pager a):active {
+    transform: translate(3px, 3px);
+    box-shadow: none;
+}
+html[data-pl-theme="386"] .pl-pager [aria-current="page"] { background: #fefe54; color: #000000; }
+html[data-pl-theme="386"] .pl-pager .disabled { box-shadow: none; }
+
+/* Inputs: a terminal line, green on black */
+html[data-pl-theme="386"] :is(.form-control, .form-select, .pl-search input) {
+    border: 1px solid #000000;
+    background-color: #000000;
+    color: #33ff00;
+}
+html[data-pl-theme="386"] :is(.form-control, .form-select, .pl-search input):focus { box-shadow: 0 0 0 2px #fefe54; }
+html[data-pl-theme="386"] .form-select {
+    --bs-form-select-bg-img: url("data:image/svg+xml,%3csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3e%3cpath fill='none' stroke='%2333ff00' stroke-linecap='round' stroke-linejoin='round' stroke-width='2' d='m2 5 6 6 6-6'/%3e%3c/svg%3e");
+}
+html[data-pl-theme="386"] :is(.form-control, .form-select):disabled { background-color: #545454; color: #bbbbbb; }
+html[data-pl-theme="386"] :is(.form-control, .pl-search input)::placeholder { color: #22aa00; }
+html[data-pl-theme="386"] .pl-search .bi { color: #33ff00; }
+html[data-pl-theme="386"] .form-check-input { border-color: #000000; }
+
+/* Article text: a black screen, quote depths in CGA colours */
+html[data-pl-theme="386"] .pl-art-body {
+    --bs-link-color-rgb: 254, 254, 84;
+    --bs-link-hover-color-rgb: 255, 255, 255;
+    --pl-focus: #fefe54;
+    padding: 8px 10px;
+    background: #000000;
+    color: #bbbbbb;
+}
+html[data-pl-theme="386"] .pl-art-body .q1 { color: #33ff00; }
+html[data-pl-theme="386"] .pl-art-body .q2 { color: #fefe54; }
+html[data-pl-theme="386"] .pl-art-body .q3 { color: #54fefe; }
+html[data-pl-theme="386"] .pl-art-body .q4 { color: #ff5555; }
+html[data-pl-theme="386"] .pl-art-body .pl-sig { color: #a8a8a8; }
+html[data-pl-theme="386"] :is(.pl-spam, .pl-art-spam-badge) { color: #840000; }
+
+/* Phone width: smaller shadows */
+@media (max-width: 767.98px) {
+    html[data-pl-theme="386"] { --pl-shadow: 4px 4px 0 #000000; }
+    html[data-pl-theme="386"] .pl-main :is(.pl-panel, .card, .pl-tp-list .pl-art, .modal-content) {
+        box-shadow: 4px 4px 0 #000000;
+    }
+}
+
+@media (prefers-reduced-motion: reduce) {
+    html[data-pl-theme="386"] :is(.pl-brand span, .pl-page-head h1)::after { animation: none; }
+    html[data-pl-theme="386"] :is(.pl-btn, .pl-pager a):active { transform: none; }
+}
+
+/* A hovered subject on the selected row keeps the row's yellow: the accent would be blue on blue. */
+html[data-pl-theme="386"] .pl-row.is-selected a.pl-subject:hover { color: var(--pl-selected-text); }

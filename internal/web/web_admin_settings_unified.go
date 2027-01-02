@@ -40,6 +40,15 @@ func (s *WebServer) adminUpdateSettings(c *Context) {
 		return
 	}
 
+	if settingType == "history_server" {
+		if err := s.DB.SetHistoryRemote(strings.TrimSpace(c.PostForm("history_server")), strings.TrimSpace(c.PostForm("history_password"))); err != nil {
+			session.SetError("Could not save history settings. Use an HTTP or HTTPS address and enter the password.")
+		} else {
+			session.SetSuccess("History settings saved. Restart all programs to apply them.")
+		}
+		c.Redirect(http.StatusSeeOther, "/admin?tab=settings")
+		return
+	}
 	// Define setting configurations
 	settings := map[string]SettingConfig{
 		config.FORM_FIELD_HOSTNAME: {
@@ -94,6 +103,29 @@ func (s *WebServer) adminUpdateSettings(c *Context) {
 			},
 			EmptyAllowed: false,
 		},
+		config.FORM_FIELD_GROUPSEARCH_CACHE_SIZE: {
+			FormField: config.FORM_FIELD_GROUPSEARCH_CACHE_SIZE,
+			ConfigKey: config.CFG_KEY_GROUPSEARCH_CACHE_SIZE,
+			Validator: s.validateGroupSearchCacheSize,
+			Processor: nil, // Uses config key directly; applied to the cache at once below
+			SuccessMsg: func(value string) string {
+				if n, _ := strconv.Atoi(value); n == 0 {
+					return "Group search cache disabled"
+				}
+				return "Group search cache set to: the last " + value + " searches"
+			},
+			EmptyAllowed: false,
+		},
+		config.FORM_FIELD_GROUPSEARCH_CACHE_TTL: {
+			FormField: config.FORM_FIELD_GROUPSEARCH_CACHE_TTL,
+			ConfigKey: config.CFG_KEY_GROUPSEARCH_CACHE_TTL,
+			Validator: s.validateGroupSearchCacheTTL,
+			Processor: nil, // Uses config key directly; applied to the cache at once below
+			SuccessMsg: func(value string) string {
+				return "Group search cache entries now expire after " + value + " minutes"
+			},
+			EmptyAllowed: false,
+		},
 		config.FORM_FIELD_ABUSEMAIL: {
 			FormField:    config.FORM_FIELD_ABUSEMAIL,
 			ConfigKey:    config.CFG_KEY_ABUSEMAIL,
@@ -123,7 +155,7 @@ func (s *WebServer) adminUpdateSettings(c *Context) {
 			Processor: nil, // Uses config key directly
 			SuccessMsg: func(value string) string {
 				if value == "" {
-					return "Reverse proxy address cleared (reverse proxy disabled)"
+					return "Ok. Reboot webserver now! Reverse proxy address reset to the default (loopback and private networks)"
 				}
 				return "Ok. Reboot webserver now! Reverse proxy address set to: " + value
 			},
@@ -217,6 +249,60 @@ func (s *WebServer) adminUpdateSettings(c *Context) {
 			},
 			EmptyAllowed: true,
 		},
+		config.FORM_FIELD_FROMSEARCH_PUBLIC: {
+			FormField: config.FORM_FIELD_FROMSEARCH_PUBLIC,
+			ConfigKey: config.CFG_KEY_FROMSEARCH_PUBLIC,
+			Validator: func(value string) error {
+				if value != "true" && value != "false" {
+					return fmt.Errorf("Invalid From search access: true (public) or false (logged-in users only)")
+				}
+				return nil
+			},
+			Processor: nil, // Uses config key directly; the search reads it through the config cache
+			SuccessMsg: func(value string) string {
+				if value == "true" {
+					return "From search is public"
+				}
+				return "From search is for logged-in users only"
+			},
+			EmptyAllowed: false,
+		},
+		config.FORM_FIELD_LAZY_THREADING: {
+			FormField: config.FORM_FIELD_LAZY_THREADING,
+			ConfigKey: config.CFG_KEY_LAZY_THREADING,
+			Validator: func(value string) error {
+				if value != "true" && value != "false" {
+					return fmt.Errorf("Invalid lazy threading value: true (on) or false (off)")
+				}
+				return nil
+			},
+			Processor: nil, // Uses config key directly; each process reads it once at start
+			SuccessMsg: func(value string) string {
+				if value == "true" {
+					return "Lazy threading on: applies after a restart of every process that writes articles"
+				}
+				return "Lazy threading off: applies after a restart of every process that writes articles"
+			},
+			EmptyAllowed: false,
+		},
+		config.FORM_FIELD_INPATHS: {
+			FormField: config.FORM_FIELD_INPATHS,
+			ConfigKey: config.CFG_KEY_INPATHS,
+			Validator: func(value string) error {
+				if value != "true" && value != "false" {
+					return fmt.Errorf("Invalid inpaths setting: true (record) or false (off)")
+				}
+				return nil
+			},
+			Processor: nil, // Uses config key directly; nntp-server and nntp-fetcher read it at start
+			SuccessMsg: func(value string) string {
+				if value == "true" {
+					return "Inpaths recording on (restart nntp-server and nntp-fetcher to apply)"
+				}
+				return "Inpaths recording off (restart nntp-server and nntp-fetcher to apply; -inpaths still turns it on)"
+			},
+			EmptyAllowed: false,
+		},
 		config.FORM_FIELD_API_ENABLED: {
 			FormField:    config.FORM_FIELD_API_ENABLED,
 			ConfigKey:    config.CFG_KEY_API_ENABLED,
@@ -307,7 +393,10 @@ func (s *WebServer) adminUpdateSettings(c *Context) {
 			return
 		}
 		if settingType == config.FORM_FIELD_WEBPOSTSIZE {
-			s.setPostBodyCap(value) // validated above: 1 KiB..16 MiB
+			s.setPostBodyCap(value) // validated above: 1 KiB..1 MiB
+		}
+		if settingType == config.FORM_FIELD_GROUPSEARCH_CACHE_SIZE || settingType == config.FORM_FIELD_GROUPSEARCH_CACHE_TTL {
+			s.applyGroupSearchCacheSettings() // a smaller size drops the oldest entries now
 		}
 	}
 
@@ -369,8 +458,8 @@ func (s *WebServer) validateWebPostSize(sizeStr string) error {
 		return fmt.Errorf("Size must be at least 1024 bytes (1KB)")
 	}
 
-	if size > 16*1024*1024 {
-		return fmt.Errorf("Size must not exceed 16777216 bytes (16MB)")
+	if size > 1<<20 {
+		return fmt.Errorf("Size must not exceed 1048576 bytes (1MB): a larger limit needs the webserver flag -webpostmaxsize")
 	}
 
 	return nil
@@ -403,10 +492,28 @@ func (s *WebServer) validatePeerDateHours(value string) error {
 }
 
 // validateReverseProxyList refuses a trusted-proxy list with any entry that is not an IP or
-// CIDR (the value is already normalized). Empty means the default private ranges.
+// CIDR (the value is already normalized). Empty means the default private ranges, "off" none.
 func (s *WebServer) validateReverseProxyList(value string) error {
 	if _, _, err := parseTrustedProxyList(splitProxyList(value)); err != nil {
-		return fmt.Errorf("Reverse proxy list not saved: %v (use comma-separated IPs or CIDRs)", err)
+		return fmt.Errorf("Reverse proxy list not saved: %v (use comma-separated IPs or CIDRs, or only off)", err)
+	}
+	return nil
+}
+
+// validateGroupSearchCacheSize accepts 0 (off)..config.GroupSearchCacheSizeLimit searches.
+func (s *WebServer) validateGroupSearchCacheSize(value string) error {
+	n, err := strconv.Atoi(value)
+	if err != nil || n < 0 || n > config.GroupSearchCacheSizeLimit {
+		return fmt.Errorf("Group search cache size must be a number between 0 (off) and %d", config.GroupSearchCacheSizeLimit)
+	}
+	return nil
+}
+
+// validateGroupSearchCacheTTL accepts config.GroupSearchCacheTTLMinLimit..MaxLimit minutes.
+func (s *WebServer) validateGroupSearchCacheTTL(value string) error {
+	n, err := strconv.Atoi(value)
+	if err != nil || n < config.GroupSearchCacheTTLMinLimit || n > config.GroupSearchCacheTTLMaxLimit {
+		return fmt.Errorf("Group search cache time must be a number of minutes between %d and %d", config.GroupSearchCacheTTLMinLimit, config.GroupSearchCacheTTLMaxLimit)
 	}
 	return nil
 }
@@ -424,6 +531,12 @@ func (s *WebServer) processHostname(server *WebServer, hostname string) error {
 	return processor.SetHostname(hostname, server.DB)
 }
 
+// switchOff reports whether a settings switch goes off. The page sends the wanted state, so an old
+// page cannot undo what another admin changed meanwhile; any other value flips the stored state.
+func switchOff(wanted, stored string) bool {
+	return wanted == "false" || (wanted != "true" && stored == "true")
+}
+
 func (s *WebServer) processRegistrationToggle(server *WebServer, value string) error {
 	// Get current registration status
 	currentStatus, err := server.DB.GetConfigValue(config.CFG_KEY_REGISTRATION)
@@ -434,7 +547,7 @@ func (s *WebServer) processRegistrationToggle(server *WebServer, value string) e
 
 	// Toggle the status
 	var newStatus string
-	if currentStatus == "true" {
+	if switchOff(value, currentStatus) {
 		newStatus = "false"
 	} else {
 		newStatus = "true"
@@ -459,7 +572,7 @@ func (s *WebServer) processBlockBadBotsToggle(server *WebServer, value string) e
 	// Toggle the status
 	var newStatus string
 	blockEnabled := false
-	if currentStatus == "true" {
+	if switchOff(value, currentStatus) {
 		newStatus = "false"
 		blockEnabled = false
 	} else {
@@ -491,7 +604,7 @@ func (s *WebServer) processBlockBadIPsToggle(server *WebServer, value string) er
 	// Toggle the status
 	var newStatus string
 	blockEnabled := false
-	if currentStatus == "true" {
+	if switchOff(value, currentStatus) {
 		newStatus = "false"
 		blockEnabled = false
 	} else {
@@ -522,7 +635,7 @@ func (s *WebServer) processAPIEnabledToggle(server *WebServer, value string) err
 
 	// Toggle the status
 	var newStatus string
-	if currentStatus == "true" {
+	if switchOff(value, currentStatus) {
 		newStatus = "false"
 	} else {
 		newStatus = "true"

@@ -140,6 +140,9 @@ func (db *Database) cleanupGroupDBsWithLimit(idle time.Duration, maxOpen int) {
 // step, so a new OpenDatabase can follow.
 func (db *Database) Shutdown() error {
 	db.stopBackground() // no-op on a bare &Database{} (tests)
+	if run := db.cleanfeed.Load(); run != nil {
+		<-run.done
+	}
 	if db.bgStop != nil {
 		// only a Database created by OpenDatabase owns INIT, and it gives it up once: a second
 		// Shutdown of the same Database must not reset INIT for a Database opened after it.
@@ -422,6 +425,10 @@ func (db *Database) IncrementArticleSpam(groupName string, articleNum int64) err
 
 // IncrementArticleHide increments the hide counter for a specific article
 func (db *Database) IncrementArticleHide(groupName string, articleNum int64) error {
+	// GetGroupDB creates a missing database: only for a known newsgroup
+	if _, err := db.GetNewsgroupID(groupName); err != nil {
+		return fmt.Errorf("failed to get newsgroup ID: %w", err)
+	}
 	groupDB, err := db.GetGroupDB(groupName)
 	if err != nil {
 		return fmt.Errorf("failed to get group databases: %w", err)
@@ -438,6 +445,10 @@ func (db *Database) IncrementArticleHide(groupName string, articleNum int64) err
 
 // UnHideArticle sets the hide counter to zero for a specific article
 func (db *Database) UnHideArticle(groupName string, articleNum int64) error {
+	// GetGroupDB creates a missing database: only for a known newsgroup
+	if _, err := db.GetNewsgroupID(groupName); err != nil {
+		return fmt.Errorf("failed to get newsgroup ID: %w", err)
+	}
 	groupDB, err := db.GetGroupDB(groupName)
 	if err != nil {
 		return fmt.Errorf("failed to get group databases: %w", err)

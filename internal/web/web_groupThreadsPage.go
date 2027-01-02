@@ -10,9 +10,10 @@ import (
 const Threads_perPage int64 = 50
 
 // groupThreadsPage answers the legacy thread list /groups/{group}/threads with a permanent
-// redirect to the reader's threads view, /groups/{group}?view=threads&page=N (page only when it
-// is a valid page above 1, clamped like the reader clamps it). The group access check runs
-// first, so unknown and (for non-admins) inactive groups stay 404 as before.
+// redirect to the reader, /groups/{group}?page=N (page only when it is a valid page above 1,
+// clamped like the reader clamps it). It names no view: a group without a thread index opens in
+// the flat view, its threads view is empty. The group access check runs first, so unknown and
+// (for non-admins) inactive groups stay 404 as before.
 func (s *WebServer) groupThreadsPage(c *Context) {
 	groupName := c.Param("group")
 
@@ -21,12 +22,12 @@ func (s *WebServer) groupThreadsPage(c *Context) {
 		return // Error response already sent by checkGroupAccess
 	}
 
-	target := "/groups/" + url.PathEscape(groupName) + "?view=" + ListViewThreads
+	target := "/groups/" + url.PathEscape(groupName)
 	if p := parsePositive(c.Query("page")); p > 1 {
 		if p > int64(listMaxPage()) {
 			p = int64(listMaxPage())
 		}
-		target += "&page=" + strconv.FormatInt(p, 10)
+		target += "?page=" + strconv.FormatInt(p, 10)
 	}
 	c.Redirect(http.StatusMovedPermanently, target)
 }

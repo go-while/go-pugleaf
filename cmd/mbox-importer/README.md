@@ -179,8 +179,9 @@ rule 4, as the versions up to 0.6.24 did.
   `WARNING ... all N importable articles skipped as foreign` line and the input **fails**: it counts as
   an input error (exit code 1, also in a dry run), it is not renamed `.done`, and its row in the
   tracking database is `failed` with the reason `all articles foreign: the file name gives group
-  "..."; check it or use -foreign file`. Import it again with `-foreign file` (a failed row is taken
-  again without `-reimport`; `-reimport` is only needed for a copy an earlier version marked done).
+  "..."; check it or use -foreign file`. Import it again with `-foreign file` (the next run takes a
+  failed row again without `-reimport`; `-reimport` is only needed for a copy an earlier version
+  marked done).
   The same holds for a UAT archive, and for an mbox file inside a disc image, zip, `.tar.gz` or
   `-spool` directory: the warning names the spool and the mbox file, and the spool input as a whole
   fails (it is not marked done; its other articles are stored, and are `present` when it is imported
@@ -195,10 +196,11 @@ rule 4, as the versions up to 0.6.24 did.
 | `-nntphostname` | (none) | Your NNTP hostname; required on the first run, later runs use the value stored in the database. It must resolve in DNS: the processor checks it at start |
 | `-useshorthashlen` | `7` | Legacy short hash length (2-7). The value of the first run is stored in the database; later runs use the stored value and warn if it differs. No effect on the history index |
 | `-history` | `true` | Maintain and use the message-id history index in `<data>/history` |
+| `-history-init` | `false` | Allow creating a new empty v3 history index although group databases with articles exist. Without it an empty history directory beside groups with articles (most likely an unmounted history dataset) is refused at start. Use it for one start only, then remove it: kept in a unit file or script it disables that guard. Only for a deliberately empty history: convert an existing v2 index with `history-rebuild -v3-migrate`; without a v2 index, index the group databases with `history-rebuild -v3-migrate -v3-migrate-from-groupdbs`. No effect when the history directory already holds an index, or with `-history=false` |
 | `-history-cache-mb` | `0` | SQLite page cache of the history index **per connection** in MiB; `0` = the default 8000 KiB. Each cache is private to its connection: the index has 16 files with up to 8 connections each, so the total can reach 128 × this value (a cache fills only as pages are read, and SQLite's `cache_size` is a soft limit). Sensible values are a few tens of MiB (`-history-cache-mb 64` can grow to 8 GiB in total). At most 4096; a larger value is clamped with a warning. Negative values are refused. No effect with `-history=false` |
-| `-history-mmap-mb` | `0` | SQLite mmap size of the history index per connection in MiB; `0` = the default 16. This is the setting that **shares** memory: mapped pages are the kernel's page cache pages of the file, used by all connections and processes, so a larger mmap adds no private page cache per connection (only address space and page tables). On ZFS those pages sit in the Linux page cache on top of the ARC (the data is held twice), so for a ZFS-backed history the ARC size matters more and a large mmap may bring little. With a mapping, a disk I/O error on a mapped page, or a history file truncated or replaced while the importer runs (e.g. `history-rebuild` or a copy over the live files), ends the process with SIGBUS instead of an error return (SQLite behaviour). At most 2047 (SQLite's own compile-time limit is 2 GiB − 64 KiB per file); a larger value is clamped with a warning. Negative values are refused. No effect with `-history=false`. The start log shows the effective values: `[HISTORY] page cache N MiB per connection (...), mmap K MiB per file (...)` |
+| `-history-mmap-mb` | `0` | SQLite mmap size of the history index per connection in MiB; `0` = the default 16. This is the setting that **shares** memory: mapped pages are the kernel's page cache pages of the file, used by all connections and processes, so a larger mmap adds no private page cache per connection (only address space and page tables). On ZFS those pages sit in the Linux page cache on top of the ARC (the data is held twice), so for a ZFS-backed history the ARC size matters more and a large mmap may bring little. With a mapping, a disk I/O error on a mapped page, or a history file truncated or replaced while the importer runs (e.g. `history-rebuild` or a copy over the live files), ends the process with SIGBUS instead of an error return (SQLite behaviour). At most 2047 (SQLite's own compile-time limit is 2 GiB − 64 KiB per file); a larger value is clamped with a warning. Negative values are refused. No effect with `-history=false`. The start log shows the effective values: `[HISTORY] v3 index opened: ... page cache N KiB per connection, max C connections per file, mmap K MiB)` (a v2 index: `[HISTORY] page cache N MiB per connection (...), mmap K MiB per file (...)`) |
 | `-sqlite-page-size` | `65536` | SQLite page size of the group databases this run **creates** (a new main database always gets 4096): a power of two from 4096 to 65536, best the recordsize of the ZFS dataset the group databases live in; it writes far less than 4 KiB pages (measured on recordsize 16K: 4 KiB pages 102 s / 8.2 GB written, 64 KiB pages 48 s / 4.5 GB, database 800 -> 498 MB; see [docs/sqlite-pagesize.md](../../docs/sqlite-pagesize.md)). Existing files keep their page size; `-convert-pagesize` rewrites group databases. The page caches are set in KiB, so the memory per connection does not depend on it |
-| `-history-page-size` | `16384` | SQLite page size of the history files this run **creates** (a power of two from 4096 to 65536). For the history the page size matters little; 16 KiB pages were the fastest on a 64K dataset. Existing files keep theirs: convert them with `history-rebuild -convert-pagesize -history-page-size N` with every process stopped |
+| `-history-page-size` | `16384` | SQLite page size of the **v2** history files this run **creates** (a power of two from 4096 to 65536); a new v3 index always uses 16 KiB pages. For the history the page size matters little; 16 KiB pages were the fastest on a 64K dataset. Existing files keep theirs: convert them with `history-rebuild -convert-pagesize -history-page-size N` with every process stopped |
 | `-convert-pagesize` | `false` | Rewrite a group database whose page size differs from `-sqlite-page-size` the first time the run opens it, before its writer uses it: `VACUUM` on a connection of its own, with its temporary copy in `<data>/db` (never in memory), so the file needs up to about twice its size in extra disk space while it runs. Only with exclusive access: when another process (web, NNTP server, another importer) has the file open, the group is skipped, logged once and tried again the next time the run opens it. A failure (disk full, I/O error) leaves the database as it was (VACUUM is atomic) and the import goes on. Each conversion logs `[DATABASE] page size of group '...' converted 4096 -> 65536: <bytes before> -> <bytes after> bytes in <duration>`. The history index is not converted here: use `history-rebuild -convert-pagesize` with every process stopped |
 | `-convert-pagesize-min-mb` | `64` | With `-convert-pagesize`: leave group databases smaller than this many MiB as they are; they are only counted in the shutdown log line, not listed. Every table and index takes at least one page, so a small database grows with large pages (an empty one from about 151 KB to about 2.2 MB with 64 KiB pages), and most groups are small. `0` converts every size |
 | `-convert-pagesize-max-mb` | `1024` | With `-convert-pagesize`: leave group databases larger than this many MiB as they are (logged once); `0` = no limit. The writer of a group waits while its file is converted, so this bounds the wait. Convert the large ones offline with `recover-db -convert-pagesize` |
@@ -306,9 +308,9 @@ On Linux: the `zstd` package; the `xz-utils` package (Debian, Ubuntu) or `xz`; t
 The inputs are imported in the order given (a directory in name order): one after the other, or
 with `-parallel N` by N readers that each take the next input, every reader handing its articles to
 the processor. At the end of an input the importer waits until the batch writer has committed that
-input's articles (bounded by `-commit-timeout`; with parallel inputs the per-group count also covers
-articles other inputs handed to the same group, which only makes the wait longer) and logs the
-summary line. The log lines of parallel inputs interleave; each carries its `file=`.
+input's articles (bounded by `-commit-timeout`; the wait counts only the input's own articles, so
+with parallel inputs another input's articles of the same group neither end it nor fail it) and
+logs the summary line. The log lines of parallel inputs interleave; each carries its `file=`.
 
 ### Throughput
 
@@ -317,7 +319,10 @@ rewrite, the target group, building the article and the processor's article-only
 the reader goes on reading and unpacking. One goroutine per input takes the parsed articles in
 file order and does the rest as before: the counts, the group, the duplicate lookup, the history
 reservation and the hand-over to the batch writer. A shutdown signal drops the articles not
-handed over yet (they are not counted as read, and the input is not marked done).
+handed over yet (they are not counted as read, and the input is not marked done). `read`,
+`skipped` and `parser-skipped` of a stopped input end where the hand-over stopped, as with
+`-workers 1`; `near-misses`, the file counts of a spool and the `re-encoded-fields` line of a
+UAT input may include what was read ahead.
 
 The duplicate lookup ("is this Message-ID already in its target group?") does not wait for the
 hand-over goroutine: with `-workers 2` or more the parsed articles are collected per target group
@@ -461,7 +466,7 @@ An input row has one of these states:
 | `pending` | known, not imported yet. With `-from-iafetch` also a file the importer could read but will not read now: `reason` is `missing` (recorded, not on disk), `size-changed`, `stat-error` or `md5-mismatch`/`md5-error` (`-verify-md5`). Every scan looks at these again |
 | `importing` | a run holds it right now |
 | `done` | imported |
-| `failed` | an input error, article errors or a failed commit wait; `reason` says which |
+| `failed` | an input error, article errors or a failed commit wait; `reason` says which. The next run (the next start of the importer) reads it again |
 | `stopped` | SIGINT/SIGTERM ended the import of this input |
 | `unsupported` | the importer cannot read this file at all; `reason` says why (`tar`, `txt`, `ufs`, `xml`, `torrent`, `csv`, `unsupported-suffix`). These are final: no scan tries them again. Disc images (`iso`, `sqsh`, `img`, `cdr`) were in this list until the importer learned to read them |
 
@@ -475,6 +480,11 @@ know one) means the file was imported before. It is not read again and counted i
 
 A file that changed (another size or mtime) is imported again; its articles that are already in the
 group are counted as `present`. `-reimport` ignores the done state and reads every input again.
+
+**One run reads the same file once.** With `-follow` a later scan of the same process leaves an
+input alone that an earlier scan has read: a `failed` one too, and with `-reimport` a `done` one.
+It is counted as `already-imported` as well, whatever its status; `-status` shows which failed. Only
+a changed file is read again; a failed input is tried again by the next run.
 
 **The rename is no longer the only memory.** `-mark-done` keeps its default and its meaning, but
 with the tracking database on, a rename the file system refuses (`permission denied`) is logged once
@@ -496,11 +506,13 @@ never counts) and the same process start time (field 22 of `/proc/<pid>/stat`, s
 handed out again does not count either). Only where `/proc` gives neither value does it fall back to
 asking whether the pid exists. An input a live run holds is left to that run and counted as
 `held-by-another-run`, so two importers on one tracking database never import the same input. There
-is no lock file.
+is no lock file. A run that is already going (`-follow`) makes the same test when it reaches a held
+input: when the other importer has ended or was killed meanwhile, it takes the input and logs
+`tracking: takes input "…" from run 7 on host "…"`.
 
 An unfinished run of **another host** cannot be checked from here (the tracking database may sit on
 a shared file system), so its inputs stay `importing` and are skipped. `-reimport` takes such a row
-away from it — and any row whose run is no longer in the table — and logs one line per row:
+away from it and logs one line per row:
 
 ```
 [MBOX-IMPORT] tracking: -reimport takes input "…" from run 7 on host "arc1-ca"
@@ -659,7 +671,8 @@ exit code 0, because nothing of that input was read.
 
 **`-follow D`** keeps the importer going: after the inputs of a scan are done it waits `D`, scans
 iafetch's database again and imports what is new (a file that was `pending` and is now readable
-included). The process is **one run** of the tracking database, whatever the number of scans: the
+included; an input that failed is not tried again before the next start, unless its file changed).
+The process is **one run** of the tracking database, whatever the number of scans: the
 `runs` row holds the totals of all of them, and the summary lines above tell the scans apart. A scan
 that fails (the database is unreadable for a moment) is logged, is **not** a scan of its own — it
 gets no number and no summary line — and is tried again after the next wait; only the first scan can
@@ -761,8 +774,12 @@ mbox-importer -data /path/to/data -drop-empty-groups empty-groups.txt
 - A listed group is deleted only when its `newsgroups` row exists with `message_count` 0 (or NULL)
   **and** its group database has no article (it is opened read-only; a missing file counts as
   empty). Every other listed group is skipped and logged with the reason (`no newsgroups row`,
-  `message_count=…`, `group database has articles`); groups not in the list are never looked at.
-  A group database with an article is never removed.
+  `message_count=…`, `group database has articles`, `… pending history trims`); groups not in the
+  list are never looked at. A group database with an article is never removed.
+- **Pending history trims:** `expire-news -trim-history` keeps the Message-IDs of expired articles
+  in the group database for 24 hours before it takes them out of the history. A group where such
+  IDs still wait is skipped, because without that file they would stay blocked for good. Run
+  `expire-news -trim-history` after the 24 hours, then drop the group again.
 - The deletable groups are deleted in chunks of 500 like the web admin's bulk delete: set
   inactive, then `BulkDeleteNewsgroups` (the row, its section memberships, spam flags and spam
   rows), then each row is checked gone. If the delete of a chunk fails, its groups get their
@@ -777,7 +794,7 @@ mbox-importer -data /path/to/data -drop-empty-groups empty-groups.txt
 - `-dry-run` opens the main and group databases read-only and only lists (`would delete
   group=…`, `would remove the files of group=…`).
 - One summary line: `[MBOX-IMPORT] drop-empty-groups done: listed=… empty=… deleted=…
-  file-only=… files-removed=… skipped=… check-errors=… file-errors=… dry-run=…`. Exit code 0
+  file-only=… file-only-removed=… skipped=… check-errors=… file-errors=… dry-run=…`. Exit code 0
   (skipped groups included), 1 when the list or a database could not be read, a group's check
   or a chunk's delete failed, a file could not be removed, or an import run is unfinished.
 - `-data` must be given explicitly (exit 2 otherwise), and a `-data` without
@@ -932,7 +949,8 @@ image behind it. Mount the next image somewhere else (or `-reimport` it), or the
 "already imported"; a per-image mount point such as `/mnt/nn-1992-16` keeps the rows apart and
 readable in `-status`.
 
-**7z runs in its own process group.** Ctrl-C therefore does not reach it directly: the importer
+**7z runs in its own process group** (not on Windows: there the importer kills 7z alone, not
+processes 7z started). Ctrl-C therefore does not reach it directly: the importer
 kills it (and its children), removes the unpack directory and ends the input as stopped, exit code
 130. A process that is killed outright (`SIGKILL`, a crash, a power cut) cannot clean up, so a
 `mbox-importer-disc-*` tree is left under `-tmpdir`: no later run removes it, delete it by hand.
@@ -1017,7 +1035,7 @@ per-input summary line gains five counters:
   article (`alt/cad/autocad/1005`), counted and not read — the article itself is in the group the
   pointer names, and crossposts are not processed by this importer anyway;
 - `anews-batches`: files in the old A-news batch format (several articles in one file), as in the
-  earliest utzoo tapes;
+  earliest utzoo tapes, with or without `#! rnews N` lines before the articles;
 - `file-errors`: files or directories that could not be opened or read to their end (each one is
   logged with its name). A one-article file is read whole before it is handed on, so a read error
   never stores a truncated article. Unreadable files do **not** keep the input from being marked

@@ -188,7 +188,7 @@ func TestMboxCmdDropEmptyGroups(t *testing.T) {
 	for _, want := range []string{
 		fmt.Sprintf("[MBOX-IMPORT] drop-empty-groups: deleted group=%q", empty),
 		fmt.Sprintf("[MBOX-IMPORT] drop-empty-groups: skipped group=%q: no newsgroups row", missing),
-		"[MBOX-IMPORT] drop-empty-groups done: listed=4 empty=2 deleted=2 file-only=0 files-removed=0 skipped=2 check-errors=0 file-errors=0 dry-run=false",
+		"[MBOX-IMPORT] drop-empty-groups done: listed=4 empty=2 deleted=2 file-only=0 file-only-removed=0 skipped=2 check-errors=0 file-errors=0 dry-run=false",
 	} {
 		if !strings.Contains(logs.String(), want) {
 			t.Errorf("log lacks %q\n%s", want, logs.String())
@@ -323,11 +323,8 @@ func TestMboxCmdDropEmptyGroupsChunkFailure(t *testing.T) {
 		deMakeGroupActive(t, db, c2b, true, false)
 		// the crash between row delete and file removal: rows gone, files left
 		for _, g := range []string{orphan, orphanFull} {
-			if err := db.UpdateNewsgroupActive(g, false); err != nil {
-				t.Fatalf("deactivate %s: %v", g, err)
-			}
-			if ok, err := db.DeleteNewsgroup(g); err != nil || !ok {
-				t.Fatalf("DeleteNewsgroup %s: %t, %v", g, ok, err)
+			if _, err := db.GetMainDB().Exec(`DELETE FROM newsgroups WHERE name = ?`, g); err != nil {
+				t.Fatalf("delete the row of %s: %v", g, err)
 			}
 		}
 		if _, err := db.GetMainDB().Exec(`CREATE TRIGGER drop_test_block BEFORE DELETE ON newsgroups
@@ -350,7 +347,7 @@ func TestMboxCmdDropEmptyGroupsChunkFailure(t *testing.T) {
 	if res == nil || strings.Join(res.deleted, ",") != strings.Join([]string{c1a, c1b, c3a}, ",") || res.fileErrors != 0 {
 		t.Fatalf("result %+v, want %s,%s,%s deleted", res, c1a, c1b, c3a)
 	}
-	if want := "deleted=3 file-only=0 files-removed=0 skipped=2"; !strings.Contains(logs.String(), want) {
+	if want := "deleted=3 file-only=0 file-only-removed=0 skipped=2"; !strings.Contains(logs.String(), want) {
 		t.Errorf("summary lacks %q\n%s", want, logs.String())
 	}
 	for _, g := range []string{c1a, c1b, c3a} {
@@ -402,6 +399,9 @@ func TestMboxCmdDropEmptyGroupsChunkFailure(t *testing.T) {
 		t.Errorf("re-run skipped %v", skipped)
 	}
 	if want := fmt.Sprintf("[MBOX-IMPORT] drop-empty-groups: removed the files of group=%q (no newsgroups row, file-only cleanup)", orphan); !strings.Contains(logs.String(), want) {
+		t.Errorf("log lacks %q\n%s", want, logs.String())
+	}
+	if want := "deleted=0 file-only=1 file-only-removed=1 skipped=2"; !strings.Contains(logs.String(), want) {
 		t.Errorf("log lacks %q\n%s", want, logs.String())
 	}
 	if dir, f := groupDBFiles(data, orphan); miExists(f) || miExists(dir) {

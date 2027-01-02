@@ -183,8 +183,8 @@ func (s *WebServer) adminPeersPage(c *Context) {
 	if err != nil {
 		log.Printf("[WEB]: Failed to read %s for the peer config snippets: %v", config.CFG_KEY_HOSTNAME, err)
 	}
-	// The size limit the snippets announce for a peer without its own in_max_size: the admin
-	// setting "Article Size Limit", which nntp-server follows unless it runs with -maxartsize.
+	// The size limit the snippets announce for a peer without its own in_max_size:
+	// 256 KiB or a larger "Article Size Limit", as nntp-server does unless it runs with -maxartsize.
 	serverMax, _ := s.DB.ArticleSizeLimit()
 	views := make([]*PeerView, 0, len(peers))
 	for _, p := range peers {
@@ -386,7 +386,7 @@ func (s *WebServer) adminTogglePeer(c *Context) {
 	if !ok {
 		return
 	}
-	peer.Enabled = !peer.Enabled
+	peer.Enabled = wantedState(c, peer.Enabled)
 	if err := s.DB.UpdatePeer(peer); err != nil {
 		log.Printf("[WEB]: Failed to toggle peer %d: %v", peer.ID, err)
 		session.SetError("Failed to change the peer")

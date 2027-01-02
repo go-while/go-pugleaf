@@ -24,6 +24,7 @@ import (
 
 // Server represents the web server
 type WebServer struct {
+	HistoryState  func() string
 	DB            *database.Database
 	Router        *Router
 	Config        *config.WebConfig
@@ -59,6 +60,8 @@ type WebServer struct {
 	shellHier atomic.Pointer[shellHierEntry] // sidebar hierarchies, refreshed after shellHierTTL (web_shell.go)
 
 	groupSearch *groupSearchIndex // group name search of /groups?q= (group_search_index.go)
+
+	authorBloom atomic.Pointer[database.AuthorBloom] // From search filters; nil = From search off (web_fromSearch.go)
 }
 
 // TemplateData represents common template data
@@ -318,10 +321,20 @@ func (s *WebServer) setPostBodyCap(sizeStr string) {
 	log.Printf("[WEB]: Request body cap: %d bytes (%s: %d bytes)", s.Router.MaxBodyBytes(), routeSitePostSubmit, httpxBodyLimitForPost(size))
 }
 
+// authorizeSitePostSubmit runs before the router reads the body: without a login nothing of it is read.
+func (s *WebServer) authorizeSitePostSubmit(c *Context) {
+	if c.Request.Method == http.MethodPost && c.Request.URL.Path == routeSitePostSubmit && s.getWebSession(c) == nil {
+		c.Redirect(http.StatusFound, "/login")
+		c.Abort()
+		return
+	}
+	c.Next()
+}
+
 // setupRoutes configures all HTTP routes
 func (s *WebServer) setupRoutes() {
 	// Static files first (highest priority)
-	s.Router.Use(s.BotDetectionMiddleware())
+	s.Router.Use(s.BotDetectionMiddleware(), s.authorizeCleanfeedForm, s.authorizeSitePostSubmit)
 
 	// Static files come from the FS embedded at build time
 	s.Router.GET("/static/{filepath...}", EmbeddedStaticHandler("/static"))
@@ -464,6 +477,8 @@ func (s *WebServer) setupRoutes() {
 	s.Router.POST("/admin/hierarchies/restore-descriptions", s.adminRestoreHierarchyDescriptions)
 	s.Router.POST("/admin/settings", s.adminUpdateSettings)
 	s.Router.POST("/admin/settings/copy-xref-mode", s.adminEnableCopyXrefMode)
+	s.Router.POST(cleanfeedSavePath, s.adminSaveCleanfeed)
+	s.Router.SetRouteMaxBodyBytes(http.MethodPost, cleanfeedSavePath, cleanfeedFormBodyLimit())
 	s.Router.POST("/admin/crons/create", s.adminCreateCronJob)
 	s.Router.POST("/admin/crons/update", s.adminUpdateCronJob)
 	s.Router.POST("/admin/crons/toggle", s.adminToggleCronJob)
@@ -499,8 +514,8 @@ func (s *WebServer) setupRoutes() {
 	s.Router.GET("/groups/{group}/articles/{articleNum}/preview", s.getArticlePreview)         // Article preview (tree view hover)
 	s.Router.GET("/groups/{group}/message/{messageId}", s.articleByMessageIdPage)              // Article by message ID
 	s.Router.GET("/groups/{group}/tree/{threadRoot}", s.threadTreePage)                        // View thread as tree
-	s.Router.GET("/search", s.searchRedirect)
-	s.Router.GET("/search/{$}", s.searchRedirect)
+	s.Router.GET("/search", s.searchPage)
+	s.Router.GET("/search/{$}", s.searchPage)
 	s.Router.GET("/stats", s.statsPage)
 	s.Router.GET("/stats/{$}", s.statsPage)
 	s.Router.GET("/SiteHelp", s.helpPage)
@@ -613,7 +628,7 @@ func configureTrustedProxies(router *Router, addrs string) ([]*net.IPNet, error)
 
 // configureTrustedProxiesWithHeader makes the router take the client IP from exactly one forwarded header,
 // and only when the direct peer is a configured reverse proxy (comma, semicolon or whitespace
-// separated IPs/CIDRs; empty means DefaultReverseProxy). An entry that does not parse is an
+// separated IPs/CIDRs; empty means DefaultReverseProxy, "off" no proxy at all). An entry that does not parse is an
 // error, never skipped: a half-applied list would trust the wrong peers.
 //
 // Trusting more than one header is unsafe: behind a proxy that sets only X-Real-IP and passes the
@@ -644,8 +659,11 @@ func configureTrustedProxiesWithHeader(router *Router, addrs, header string) ([]
 }
 
 // parseTrustedProxyList parses IPs (as /32 or /128) and CIDRs; the first entry that does not
-// parse is returned as an error.
+// parse is returned as an error. The single entry "off" (any case) is a list without networks.
 func parseTrustedProxyList(entries []string) ([]string, []*net.IPNet, error) {
+	if len(entries) == 1 && strings.EqualFold(entries[0], "off") {
+		return entries, nil, nil
+	}
 	list := make([]string, 0, len(entries))
 	nets := make([]*net.IPNet, 0, len(entries))
 	for _, entry := range entries {

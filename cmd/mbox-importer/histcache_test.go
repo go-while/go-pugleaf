@@ -38,14 +38,20 @@ func TestMboxCmdHistoryCacheFlags(t *testing.T) {
 	})
 
 	// the test processor skips NewProcessorE's DNS check but opens the history with the
-	// configuration NewProcessorE builds (processor.HistoryConfigFor), so the log line below
-	// only shows the values when processor passes them on; it records the globals it saw
+	// configuration NewProcessorE builds (processor.HistoryConfigFor, with the database as
+	// the group database check: a fresh data directory gets a v3 index), so the log line below
+	// only shows the values when processor passes them on; it records the globals it saw.
+	// The v2 case asks for the v2 files (Format V2) and checks the v2 log line.
 	var gotCache, gotMmap int
+	var asV2 bool
 	newProcessor = func(db *database.Database, hashLen int) (*processor.Processor, error) {
 		gotCache, gotMmap = processor.HistoryPageCacheMB, processor.HistoryMmapMB
-		cfg := processor.HistoryConfigFor(db.GetDataDir(), hashLen)
+		cfg := processor.HistoryConfigFor(db.GetDataDir(), hashLen, db)
 		cfg.BatchTimeout = 50 // ms
 		cfg.MaxConnections = 4
+		if asV2 {
+			cfg.Format = history.HistoryFormatV2
+		}
 		hist, err := history.NewHistory(cfg, db.WG)
 		if err != nil {
 			return nil, err
@@ -65,22 +71,29 @@ func TestMboxCmdHistoryCacheFlags(t *testing.T) {
 	// the cases run in order: a run without the flags after one with them is back at 0
 	for _, tc := range []struct {
 		name               string
+		v2                 bool
 		flags              []string
 		wantCache, wantMap int
 		wantLog            []string
 	}{
-		{"set", []string{"-history-cache-mb", "64", "-history-mmap-mb", "256"}, 64, 256, []string{
-			"[HISTORY] page cache 64 MiB per connection (_cache_size=-65536, max 4 connections per file), mmap 256 MiB per file (mmap_size=268435456)",
+		{"set", false, []string{"-history-cache-mb", "64", "-history-mmap-mb", "256"}, 64, 256, []string{
+			"[HISTORY] v3 index opened: ",
+			"page cache 65536 KiB per connection, max 4 connections per file, mmap 256 MiB)",
 		}},
-		{"default", nil, 0, 0, []string{
-			"[HISTORY] page cache 8 MiB per connection (_cache_size=-8000, max 4 connections per file), mmap 16 MiB per file (mmap_size=16777216)",
+		{"default", false, nil, 0, 0, []string{
+			"[HISTORY] v3 index opened: ",
+			"page cache 8000 KiB per connection, max 4 connections per file, mmap 16 MiB)",
 		}},
-		{"clamped", []string{"-history-cache-mb", "99999", "-history-mmap-mb", "99999"}, 99999, 99999, []string{
+		{"clamped", false, []string{"-history-cache-mb", "99999", "-history-mmap-mb", "99999"}, 99999, 99999, []string{
+			"[HISTORY] v3 index opened: ",
 			"[HISTORY] WARN: PageCacheMB 99999 is above the cap, using 4096",
 			"[HISTORY] WARN: MmapMB 99999 is above the cap, using 2047",
-			"[HISTORY] page cache 4096 MiB per connection (_cache_size=-4194304, max 4 connections per file), mmap 2047 MiB per file (mmap_size=2146435072)",
+			"page cache 4194304 KiB per connection, max 4 connections per file, mmap 2047 MiB)",
 		}},
-		{"history off", []string{"-history=false", "-history-cache-mb", "64"}, 64, 0, []string{
+		{"v2", true, []string{"-history-cache-mb", "64", "-history-mmap-mb", "256"}, 64, 256, []string{
+			"[HISTORY] page cache 64 MiB per connection (_cache_size=-65536, max 4 connections per file), mmap 256 MiB per file (mmap_size=268435456)",
+		}},
+		{"history off", false, []string{"-history=false", "-history-cache-mb", "64"}, 64, 0, []string{
 			"[MBOX-IMPORT] -history-cache-mb / -history-mmap-mb have no effect with -history=false",
 			"[HISTORY] history index disabled",
 		}},
@@ -89,6 +102,7 @@ func TestMboxCmdHistoryCacheFlags(t *testing.T) {
 			data := filepath.Join(t.TempDir(), "data")
 			in := miWrite(t, t.TempDir(), "g.mbox", miFixture())
 			gotCache, gotMmap = -1, -1
+			asV2 = tc.v2
 
 			var buf bytes.Buffer
 			log.SetOutput(&buf)

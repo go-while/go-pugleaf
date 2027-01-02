@@ -318,6 +318,40 @@ func TestDLArtFakeLaggingFrontend(t *testing.T) {
 	}
 }
 
+// The provider lists articles it does not find by message-id (news.digitalmars.com: an INN
+// whose history lost them): they are fetched by number, also the one that fails at first and
+// comes with the retry pass. One is gone there too. The same when it refuses the message-id
+// with a 501 (gmane: quoted ids).
+func TestDLArtFakeListedByNumberOnly(t *testing.T) {
+	t.Run("430", func(t *testing.T) { listedByNumberOnly(t, "") })
+	t.Run("501", func(t *testing.T) { listedByNumberOnly(t, "501 Syntax error in Message-ID") })
+}
+
+func listedByNumberOnly(t *testing.T, lostReply string) {
+	const high, gone, late = 30, 5, 7
+	group := dlFakeNewGroup()
+	f := &dlFake{high: high, lostReply: lostReply, lostIDs: make(map[string]bool), failIDs: map[string]bool{dlFakeMsgID(group, late): true}}
+	for n := int64(1); n <= 10; n++ {
+		f.lostIDs[dlFakeMsgID(group, n)] = n != gone
+	}
+	e := dlFakeSetup(t, group, f, nil)
+	logs := postCommitCaptureLog(t)
+	if err := e.run(1, high); err != nil {
+		t.Fatalf("DownloadArticles: %v", err)
+	}
+	f.failIDs = nil
+	if err := e.proc.RetryFetchArticles(group, e.pdb, e.stop); err != nil {
+		t.Fatalf("RetryFetchArticles: %v", err)
+	}
+	if got := e.stored(); len(got) != high-1 || got[dlFakeMsgID(group, gone)] != 0 {
+		t.Errorf("%d articles stored, want %d, without %s: %v", len(got), high-1, dlFakeMsgID(group, gone), got)
+	}
+	e.wantProgress(high)
+	if !strings.Contains(logs.String(), "not found: 1,") {
+		t.Errorf("no 'not found: 1' in the log\n%s", logs.String())
+	}
+}
+
 // 3. The provider's XHDR message-ids are out of step with its articles.
 func TestDLArtFakeOverviewOutOfStep(t *testing.T) {
 	// 3a: every XHDR line carries the next article's message-id. The fetcher asks for
@@ -370,7 +404,110 @@ func TestDLArtFakeOverviewOutOfStep(t *testing.T) {
 		}
 	})
 
-	// 3c: the articles are served without a Subject header. ProcessArticle rejects them
+	// 3b2: as 3b, but the number holds the same article: the provider lists it under an id of
+	// its own (nntp.perl.org, news.php.net). It is stored under the id it carries, a second
+	// copy (two numbers carry one id here) only once.
+	t.Run("listed under another id", func(t *testing.T) {
+		const high = 20
+		group := dlFakeNewGroup()
+		carried := func(n int64) string { return fmt.Sprintf("<carried-%d.%s@other.invalid>", n/2, group) }
+		f := &dlFake{
+			high:     high,
+			byNumber: true,
+			articleHeaders: func(n int64, headers []string) []string {
+				for i, h := range headers {
+					if strings.HasPrefix(h, "Message-ID:") {
+						headers[i] = "Message-ID: " + carried(n)
+					}
+				}
+				return headers
+			},
+		}
+		e := dlFakeSetup(t, group, f, nil)
+		logs := postCommitCaptureLog(t)
+		// article 1 comes with the retry pass, the others with the run
+		if err := e.pdb.UpdateFetchProgress(dlFakeProvider, group, 1, map[string]string{dlFakeMsgID(group, 1): database.NumberedReason(1, "seeded")}); err != nil {
+			t.Fatal(err)
+		}
+		if err := e.proc.RetryFetchArticles(group, e.pdb, e.stop); err != nil {
+			t.Fatalf("RetryFetchArticles: %v", err)
+		}
+		if left, err := e.pdb.DueFetchRetries(dlFakeProvider, group, time.Now().Add(1000*time.Hour), 16); err != nil || len(left) != 0 {
+			t.Errorf("retry rows left: %v, %v", left, err)
+		}
+		if err := e.run(2, high); err != nil {
+			t.Fatalf("DownloadArticles: %v", err)
+		}
+		got := e.stored()
+		for n := int64(1); n <= high; n++ {
+			if got[carried(n)] != 1 {
+				t.Errorf("article %d: %s stored %d times, want once", n, carried(n), got[carried(n)])
+			}
+		}
+		if len(got) != high/2+1 {
+			t.Errorf("%d articles stored, want %d: %v", len(got), high/2+1, got)
+		}
+		e.wantProgress(high)
+		if strings.Contains(logs.String(), "provider out of step") {
+			t.Errorf("logged as out of step\n%s", logs.String())
+		}
+	})
+
+	// 3c: the Message-ID header holds more than the id, or the id without its brackets, as in
+	// old mails. That is the article asked for: it is stored, with the bare id as its header.
+	// The listing may hold the remark, too.
+	t.Run("more than the id in the message-id header", func(t *testing.T) {
+		forms := []func(id string) string{
+			func(id string) string { return id + " (sfid-20080312_101112_123456_ABCDEF01)" },
+			func(id string) string { return id + "\n\t(remark)" },
+			func(id string) string { return id + "+20240712" },
+			func(id string) string { return id + " <poster@example.invalid>" },
+			func(id string) string { return "remark " + id },
+			func(id string) string { return strings.Replace(id, "@", "@\n ", 1) },
+			func(id string) string { return strings.Trim(id, "<>") },
+		}
+		high := int64(len(forms))
+		group := dlFakeNewGroup()
+		f := &dlFake{
+			high: high,
+			xhdrID: func(conn int, g string, n int64, id string) string {
+				if n == high {
+					id += " (added by postmaster@example.invalid)"
+				}
+				return id
+			},
+			articleHeaders: func(n int64, headers []string) []string {
+				var out []string
+				for _, h := range headers {
+					if strings.HasPrefix(h, "Message-ID:") {
+						h = "Message-ID: " + forms[n-1](dlFakeMsgID(group, n))
+					}
+					out = append(out, strings.Split(h, "\n")...)
+				}
+				return out
+			},
+		}
+		e := dlFakeSetup(t, group, f, nil)
+		// article 1 comes with the retry pass, the others with the run
+		if err := e.pdb.UpdateFetchProgress(dlFakeProvider, group, 1, map[string]string{dlFakeMsgID(group, 1): "seeded"}); err != nil {
+			t.Fatal(err)
+		}
+		if err := e.proc.RetryFetchArticles(group, e.pdb, e.stop); err != nil {
+			t.Fatalf("RetryFetchArticles: %v", err)
+		}
+		if err := e.run(2, high); err != nil {
+			t.Fatalf("DownloadArticles: %v", err)
+		}
+		e.wantStoredRange(1, high)
+		headers := "\n" + e.storedHeaders() + "\n"
+		for n := int64(1); n <= high; n++ {
+			if want := "\nMessage-ID: " + dlFakeMsgID(group, n) + "\n"; !strings.Contains(headers, want) {
+				t.Errorf("article %d: no stored line %q in %s", n, want, headers)
+			}
+		}
+	})
+
+	// 3d: the articles are served without a Subject header. ProcessArticle rejects them
 	// one by one ([HDR-SPAM]); nothing is stored. Pinned, not changed.
 	t.Run("blank subject", func(t *testing.T) {
 		const high = 20

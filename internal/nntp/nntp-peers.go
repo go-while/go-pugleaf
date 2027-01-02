@@ -9,8 +9,9 @@ package nntp
 // peer has hosts, only from one of them). nntp_users.posting means POST and nothing else.
 //
 // The peer list is cached in a PeerRegistry for peerListTTL and reloaded lazily on the next
-// match, so an admin edit applies without a restart; resolved host names are cached for
-// peerDNSTTL. The registry starts no goroutine, so there is nothing to stop on shutdown.
+// match or feed command, so an admin edit applies without a restart, also to connections
+// that are open already; resolved host names are cached for peerDNSTTL. The registry starts
+// no goroutine, so there is nothing to stop on shutdown.
 
 import (
 	"context"
@@ -23,6 +24,7 @@ import (
 	"time"
 
 	"github.com/go-while/go-pugleaf/internal/common"
+	"github.com/go-while/go-pugleaf/internal/config"
 	"github.com/go-while/go-pugleaf/internal/database"
 	"github.com/go-while/go-pugleaf/internal/models"
 	"github.com/go-while/go-pugleaf/internal/peerstats"
@@ -117,8 +119,8 @@ func NewPeerRegistry(store PeerStore) *PeerRegistry {
 	}
 }
 
-// Invalidate drops the cached peer list, so the next match reads the table again. Nothing
-// calls it yet (the web admin runs in another process); an edit applies within peerListTTL.
+// Invalidate drops the cached peer list, so the next match reads the table again. Login calls
+// it; the web admin runs in another process, so its edits apply within peerListTTL.
 func (r *PeerRegistry) Invalidate() {
 	if r == nil {
 		return
@@ -335,6 +337,7 @@ func (r *PeerRegistry) Login(username, password string, ip net.IP) (peer *models
 		log.Printf("[NNTP-PEER] peer %q logged in from %s, which its hosts do not hold: refused", p.Name, ip)
 		return nil, true
 	}
+	r.Invalidate() // the cached list may be older than the row that just logged in (refreshPeer)
 	return p, true
 }
 
@@ -499,6 +502,30 @@ func (c *ClientConnection) resolvePeer() bool {
 		log.Printf("[NNTP-PEER] %s may feed as peer %q (matched by address)", c.conn.RemoteAddr(), p.Name)
 	}
 	return true
+}
+
+// refreshPeer replaces the connection's peer with its current row from the cached list of
+// enabled peers, found by its id. A peer that was disabled or deleted is no longer in the
+// list, and one whose login or hosts were changed must still admit this connection: if not,
+// the connection is no peer connection any more, and stays none until it logs in or connects
+// again.
+func (c *ClientConnection) refreshPeer() {
+	if c.peer == nil || c.server.Peers == nil {
+		return
+	}
+	for _, p := range c.server.Peers.enabledPeers() {
+		if p.ID != c.peer.ID {
+			continue
+		}
+		if p.InUsername != c.peer.InUsername || p.Hosts != c.peer.Hosts &&
+			!(p.Hosts == "" && c.peerLoggedIn) && !c.server.Peers.hostsMatch(p, c.remoteIP()) {
+			break
+		}
+		c.peer = p
+		return
+	}
+	log.Printf("[NNTP-PEER] %s may no longer feed: peer %q is disabled or deleted, or its login or hosts were changed", c.conn.RemoteAddr(), c.peer.Name)
+	c.peer = nil
 }
 
 // takePeerSlot counts this connection as an inbound connection of peer p and reports false
@@ -769,6 +796,15 @@ func feedWireSize(head, body []string) int64 {
 
 // ---------------------------------------------------------------------------
 // Path (RFC 5537 §3.2.1)
+
+// intakePath is the Path as the peer sent it, for Cleanfeed (feedPath prepends our identity
+// afterwards); "" while the filter is off.
+func (c *ClientConnection) intakePath(head []string) string {
+	if !c.server.DB.CleanfeedEnabled(config.CleanfeedNNTP) {
+		return ""
+	}
+	return common.HeaderValue(head, "Path")
+}
 
 // feedPath prepends this server's path identity to the Path of an article received from a
 // peer (INN convention): when the leftmost Path element is the peer's path_token the article

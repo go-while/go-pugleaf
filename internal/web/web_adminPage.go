@@ -451,7 +451,7 @@ func (s *WebServer) adminPage(c *Context) {
 	webPostMaxSize, err := s.DB.GetConfigValue(config.CFG_KEY_WEBPOSTSIZE)
 	if err != nil {
 		log.Printf("Failed to get WebPostMaxArticleSize: %v", err)
-		webPostMaxSize = "262144" // Default to 256KB on error
+		webPostMaxSize = "32768" // Default to 32KB on error
 	}
 
 	// Get current AbuseMail from database
@@ -520,12 +520,53 @@ func (s *WebServer) adminPage(c *Context) {
 	}
 	apiEnabled := apiEnabledStr == "true"
 
+	fromSearchPublic, err := s.DB.GetConfigValue(config.CFG_KEY_FROMSEARCH_PUBLIC)
+	if err != nil {
+		log.Printf("Failed to get FromSearchPublic: %v", err)
+	}
+	lazyThreading, err := s.DB.GetConfigValue(config.CFG_KEY_LAZY_THREADING)
+	if err != nil {
+		log.Printf("Failed to get LazyThreading: %v", err)
+	}
+	recordInpaths, err := s.DB.GetConfigValue(config.CFG_KEY_INPATHS)
+	if err != nil {
+		log.Printf("Failed to get RecordInpaths: %v", err)
+	}
+	fromSearchGroups := -1
+	if b := s.authorBloom.Load(); b != nil {
+		fromSearchGroups = b.Len()
+	}
+
+	// Group search cache settings and counters (group_search_cache.go)
+	gsCacheSize, gsCacheTTL := s.groupSearchCacheSettings()
+	var gsCacheStats groupSearchCacheStats
+	if s.groupSearch != nil {
+		gsCacheStats = s.groupSearch.cache.stats()
+	}
+
 	// Get total users count for statistics
 	totalUsersCount := s.DB.GetUsersCount()
 	// Get total admin users count for statistics
 	totalAdminCount := s.DB.GetAdminUsersCount()
 
+	addr, _ := s.DB.GetConfigValue("HistoryServer")
+	state := "disabled"
+	if s.HistoryState != nil {
+		state = s.HistoryState()
+	}
+	var cleanfeedForm *cleanfeedEditor
+	status := http.StatusOK
+	if draft, ok := c.Get(cleanfeedDraftKey); ok {
+		activeTab = "cleanfeed"
+		cleanfeedForm = draft.(*cleanfeedEditor)
+		if cleanfeedForm.Error != "" {
+			status = http.StatusUnprocessableEntity
+		}
+	} else if activeTab == "cleanfeed" {
+		cleanfeedForm = s.loadCleanfeedEditor()
+	}
 	data := AdminPageData{
+		HistoryServer: addr, HistoryState: state,
 		TemplateData:               s.getBaseTemplateData(c, "Admin Interface"),
 		Users:                      users,
 		UserSearch:                 userSearch,
@@ -567,11 +608,15 @@ func (s *WebServer) adminPage(c *Context) {
 		CurrentHostname:            currentHostname,
 		WebPostMaxArticleSize:      webPostMaxSize,
 		MaxCrossPosts:              s.DB.MaxCrossPosts(),
+		Cleanfeed:                  cleanfeedForm,
 		Maintenance:                s.maintenanceStatus(),
 		MaxCrossPostsLimit:         config.MaxCrossPostsLimit,
 		PeerDateMaxAgeHours:        int(s.DB.PeerDateMaxAge() / time.Hour),
 		PeerDateMaxFutureHours:     int(s.DB.PeerDateMaxFuture() / time.Hour),
 		PeerDateHoursLimit:         config.PeerDateHoursLimit,
+		GroupSearchCacheSize:       gsCacheSize,
+		GroupSearchCacheTTLMinutes: gsCacheTTL,
+		GroupSearchCacheStats:      gsCacheStats,
 		PathCluster:                s.DB.PathCluster(),
 		AbuseMail:                  abuseMail,
 		WebLocalNNTPServerAddrInfo: webLocalNNTPServerAddrInfo,
@@ -588,6 +633,8 @@ func (s *WebServer) adminPage(c *Context) {
 		FormFieldMaxCrossPosts:        config.FORM_FIELD_MAXCROSSPOSTS,
 		FormFieldPeerDateMaxAge:       config.FORM_FIELD_PEERDATEMAXAGE,
 		FormFieldPeerDateMaxFuture:    config.FORM_FIELD_PEERDATEMAXFUTURE,
+		FormFieldGroupSearchCacheSize: config.FORM_FIELD_GROUPSEARCH_CACHE_SIZE,
+		FormFieldGroupSearchCacheTTL:  config.FORM_FIELD_GROUPSEARCH_CACHE_TTL,
 		FormFieldPathCluster:          config.FORM_FIELD_PATHCLUSTER,
 		FormFieldAbuseMail:            config.FORM_FIELD_ABUSEMAIL,
 		FormFieldWebLocalNNTP:         config.FORM_FIELD_WEBLOCALNNTP,
@@ -599,6 +646,13 @@ func (s *WebServer) adminPage(c *Context) {
 		FormFieldBadIPs:               config.FORM_FIELD_BADIPS,
 		FormFieldBlockBadIPs:          config.FORM_FIELD_BLOCKBADIPS,
 		FormFieldAPIEnabled:           config.FORM_FIELD_API_ENABLED,
+		FromSearchPublic:              fromSearchPublic == "true",
+		FromSearchGroups:              fromSearchGroups,
+		FormFieldFromSearchPublic:     config.FORM_FIELD_FROMSEARCH_PUBLIC,
+		LazyThreading:                 lazyThreading == "true",
+		FormFieldLazyThreading:        config.FORM_FIELD_LAZY_THREADING,
+		RecordInpaths:                 recordInpaths == "true",
+		FormFieldInpaths:              config.FORM_FIELD_INPATHS,
 		PostQueue:                     postQueue,
 		QueueStats:                    queueStats,
 		StatusFilter:                  statusFilter,
@@ -619,7 +673,7 @@ func (s *WebServer) adminPage(c *Context) {
 	}
 
 	// Render the modular admin templates (cached under the "admin" name with adminTemplateFuncs)
-	s.renderTemplateSet(c, http.StatusOK, "admin", adminTemplateFuncs, "base.html", view, adminTemplateFiles...)
+	s.renderTemplateSet(c, status, "admin", adminTemplateFuncs, "base.html", view, adminTemplateFiles...)
 }
 
 // adminPageView is AdminPageData with the copy/xref mode state of the settings tab.
@@ -687,6 +741,7 @@ var adminTemplateFiles = []string{
 	"admin_statistics.html",
 	"admin_spam.html",
 	"admin_settings.html",
+	"admin_cleanfeed.html",
 	"admin_crons.html",
 	"admin_postqueue.html",
 }

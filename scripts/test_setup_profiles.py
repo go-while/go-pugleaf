@@ -21,6 +21,7 @@ setup = load_setup()
 FLAGS = {"-pure-transit", "-feed", "-maxartsize", "-transit-id-minutes", "-transit-max-ids",
          "-transit-max-articles", "-transit-max-bytes", "-transit-peer-articles",
          "-transit-peer-bytes", "-transit-drain"}
+STREAM = {"-transit-takethis-window", "-transit-check-window", "-transit-window-bytes", "-transit-direct"}
 
 
 def help_output(flags):
@@ -151,13 +152,130 @@ class ProfileTests(unittest.TestCase):
             setup.start_installation(self.root, cfg)
         install.assert_not_called()
 
-    def test_unsupported_upgrade_does_not_stop_or_migrate(self):
+    def rolling(self, *answers, flags=FLAGS | STREAM):
         cfg = self.pure("y", "", "", "")
+        with (patch("builtins.input", side_effect=answers),
+              contextlib.redirect_stdout(io.StringIO())):
+            setup.streaming_prompt(cfg, flags)
+        return cfg
+
+    def test_batch_is_default_and_old_servers_skip_prompt(self):
+        for cfg in (self.pure("y", "", "", ""), self.rolling(""), self.rolling(flags=FLAGS)):
+            self.assertNotIn("streaming", cfg)
+            for flags in (FLAGS, FLAGS | STREAM):
+                with patch.object(setup, "help_text", return_value=help_output(flags)):
+                    args = setup.commands(self.root, cfg)[0][0][1]
+                self.assertFalse({a.split("=")[0] for a in args} & STREAM)
+
+    def test_rolling_defaults_and_opt_in_direct(self):
+        for answers, takes, checks, budget, direct in [
+            (["y", "", "", "", ""], 500, 500, 8388608, False),
+            (["y", "0", "131073", "131072", "0", "1", "0", str(2**63), "65535", "y"],
+             131072, 1, 65535, True),
+        ]:
+            with self.subTest(direct=direct):
+                cfg = self.rolling(*answers)
+                setup.save_state(self.root, cfg)
+                saved = setup.read_state(self.root)
+                with patch.object(setup, "help_text", return_value=help_output(FLAGS | STREAM)):
+                    services, periodic = setup.commands(self.root, saved)
+                self.assertIsNone(periodic)
+                self.assertEqual([s[0] for s in services], ["nntp"])
+                args = services[0][1]
+                self.assertIn(f"-transit-takethis-window={takes}", args)
+                self.assertIn(f"-transit-check-window={checks}", args)
+                self.assertIn(f"-transit-window-bytes={budget}", args)
+                self.assertEqual("-transit-direct" in args, direct)
+                out = io.StringIO()
+                with contextlib.redirect_stdout(out):
+                    setup.show_status(self.root, saved)
+                self.assertIn("Rolling", out.getvalue())
+                self.assertIn(f"{budget:,} bytes", out.getvalue())
+                self.assertIn("skip CHECK" if direct else f"CHECK {checks}", out.getvalue())
+                with patch("builtins.input", return_value="n"), contextlib.redirect_stdout(io.StringIO()):
+                    setup.streaming_prompt(saved, FLAGS | STREAM)
+                self.assertNotIn("streaming", saved)
+
+    def test_invalid_saved_streaming_values(self):
+        cfg = self.rolling("y", "1", "131072", "1", "y")
+        with patch.object(setup, "help_text", return_value=help_output(FLAGS | STREAM)):
+            for key, bad in [("takes", 0), ("takes", True), ("takes", 131073),
+                             ("checks", -1), ("checks", 131073), ("checks", "1"),
+                             ("bytes", 0), ("bytes", 2**63), ("direct", "false")]:
+                with self.subTest(key=key, bad=bad), self.assertRaises(setup.SetupError):
+                    setup.commands(self.root, dict(cfg, streaming={**cfg["streaming"], key: bad}))
+            for bad in [None, {}, [], {"direct": True}]:
+                with self.subTest(saved=bad), self.assertRaises(setup.SetupError):
+                    setup.commands(self.root, dict(cfg, streaming=bad))
+
+    def test_streaming_isolated_and_requires_support(self):
+        cfg = self.rolling("y", "", "", "", "y")
+        for profile in ("reader", "transit"):
+            services, _ = setup.commands(self.root, dict(cfg, profile=profile))
+            self.assertFalse({a.split("=")[0] for a in services[-1][1]} & STREAM)
+        for flag in STREAM:
+            with (self.subTest(flag=flag),
+                  patch.object(setup, "help_text", return_value=help_output((FLAGS | STREAM) - {flag})),
+                  self.assertRaisesRegex(setup.SetupError, flag)):
+                setup.commands(self.root, cfg)
+
+    def test_legacy_launcher_cannot_replace_rolling_launcher(self):
+        cfg = self.rolling("y", "", "", "", "y")
+        setup.save_state(self.root, cfg)
+        raw = setup.json.loads((self.root / "install.json").read_bytes())
+        # v0.6.49 validates this field before it overwrites the launcher.
+        with self.assertRaises(setup.SetupError):
+            setup.version(raw["version"])
+        self.assertEqual(setup.read_state(self.root), cfg)
+        cfg.pop("streaming")
+        setup.save_state(self.root, cfg)
+        self.assertEqual(setup.json.loads((self.root / "install.json").read_bytes()), cfg)
+
+    def test_maintenance_is_not_running(self):
+        cfg = self.pure("y", "", "", "")
+        setup.save_state(self.root, cfg)
+        out = io.StringIO()
+        with (setup.lock(self.root / "install.lock"), setup.lock(self.root / "runtime.lock"),
+              contextlib.redirect_stdout(out)):
+            setup.service_request(self.root, start=False)
+            with self.assertRaisesRegex(setup.SetupError, "maintenance"):
+                setup.service_request(self.root, start=True)
+        self.assertIn("maintenance", out.getvalue())
+        self.assertNotIn("active", out.getvalue())
+
+    def test_reconfigure_only_stopped_pure_transit(self):
+        cfg = self.pure("y", "", "", "")
+        script = Path(__file__).resolve().parents[1] / "setup.sh"
+        with (patch.object(setup, "help_text", return_value=help_output(FLAGS | STREAM)),
+              patch("builtins.input", side_effect=["y", "10", "20", "30", "", "y", "n", "y"]),
+              contextlib.redirect_stdout(io.StringIO())):
+            for profile in ("reader", "transit"):
+                setup.save_state(self.root, dict(cfg, profile=profile))
+                with self.assertRaises(setup.SetupError):
+                    setup.configure_streaming(self.root, script)
+            setup.save_state(self.root, cfg)
+            with setup.lock(self.root / "runtime.lock"), self.assertRaises(setup.SetupError):
+                setup.configure_streaming(self.root, script)
+            self.assertEqual(setup.read_state(self.root), cfg)
+            setup.configure_streaming(self.root, script)
+            self.assertEqual(setup.read_state(self.root)["streaming"],
+                             dict(takes=10, checks=20, bytes=30, direct=False))
+            self.assertEqual((self.root / "setup.sh").read_bytes(), script.read_bytes())
+            setup.configure_streaming(self.root, script)
+            self.assertEqual(setup.read_state(self.root), cfg)
+
+    def test_unsupported_upgrade_does_not_stop_or_migrate(self):
+        self.assert_upgrade_blocked(self.pure("y", "", "", ""), {"-feed"})
+
+    def test_unsupported_rolling_upgrade_does_not_stop_or_migrate(self):
+        self.assert_upgrade_blocked(self.rolling("y", "", "", "", "y"), FLAGS)
+
+    def assert_upgrade_blocked(self, cfg, flags):
         args = types.SimpleNamespace(data_dir=None, nntp_port=None, web_port=None, nntps_port=None)
         with (patch.object(setup, "systemd_usable", return_value=True),
               patch.object(setup, "systemctl", return_value=types.SimpleNamespace(returncode=0)) as ctl,
               patch.object(setup, "stage_release", return_value=self.root),
-              patch.object(setup, "help_text", return_value=help_output({"-feed"})),
+              patch.object(setup, "help_text", return_value=help_output(flags)),
               patch.object(setup, "tls_prompt", return_value=([], "")),
               patch.object(setup, "yes", return_value=True),
               patch.object(setup, "snapshot") as snapshot, contextlib.redirect_stdout(io.StringIO())):

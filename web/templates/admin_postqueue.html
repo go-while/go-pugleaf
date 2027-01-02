@@ -98,7 +98,7 @@
                           <small><code><a href="/groups/{{.Newsgroup}}/threads">{{.Newsgroup}}</a></code></small>
                       </td>
                       <td>
-                          <small><code><a href="/groups/{{.Newsgroup}}/message/{{.MessageID}}">{{.MessageID}}</a></code></small>
+                          <small><code><a href="/groups/{{.Newsgroup}}/message/{{.MessageID | urlquery}}">{{.MessageID}}</a></code></small>
                       </td>
                       <td>
                           {{if eq .Status "pending"}}

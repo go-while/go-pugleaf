@@ -168,6 +168,9 @@ func NewSQLite3DB(opts *SQLite3Opts) (*SQLite3DB, error) {
 	if opts.params != "" {
 		connectionString += opts.params
 	}
+	if opts.dsn != "" {
+		connectionString = opts.dsn
+	}
 	mmapBytes := opts.mmapBytes
 	if mmapBytes <= 0 {
 		mmapBytes = historyDefaultMmapBytes

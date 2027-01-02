@@ -54,7 +54,9 @@ func fetcherBackendConfig(p *models.Provider, maxConns int) *nntp.BackendConfig 
 		//ReadTimeout:    60 * time.Second,
 		//WriteTimeout:   30 * time.Second,
 		Provider: configProvider, // Set the Provider field
-		Compress: p.Compress,     // COMPRESS DEFLATE (RFC 8054) when the provider asks for it
+		// a lost connection: wait and connect again before a group is given up for this run
+		ReconnectFor: 5 * time.Minute,
+		Compress:     p.Compress, // COMPRESS DEFLATE (RFC 8054) when the provider asks for it
 		// Copy proxy configuration from database provider
 		ProxyEnabled:  p.ProxyEnabled,
 		ProxyType:     p.ProxyType,

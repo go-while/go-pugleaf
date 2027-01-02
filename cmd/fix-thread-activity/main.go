@@ -157,7 +157,9 @@ func main() {
 			ftaExit(db, 1)
 		}
 		log.Printf("Fixing thread activity for group: %s", groupName)
-		if err := fixGroupThreadActivity(db, groupName); err != nil {
+		if err := fixGroupThreadActivity(db, groupName); errors.Is(err, errNoGroupDB) {
+			log.Printf("Group %s has no database file: nothing to fix", groupName)
+		} else if err != nil {
 			log.Printf("Failed to fix group %s: %v", groupName, err)
 			ftaExit(db, 1)
 		}
@@ -171,6 +173,7 @@ func main() {
 
 		fixed := 0
 		failed := 0
+		noFile := 0
 		for _, group := range groups {
 			if ftaStopReq.Load() {
 				log.Printf("Stopped by a signal: %d groups fixed, %d errors", fixed, failed)
@@ -180,30 +183,44 @@ func main() {
 				continue
 			}
 			log.Printf("Fixing group: %s", group.Name)
-			if err := fixGroupThreadActivity(db, group.Name); err != nil {
+			if err := fixGroupThreadActivity(db, group.Name); errors.Is(err, errNoGroupDB) {
+				noFile++
+			} else if err != nil {
 				log.Printf("Error fixing group %s: %v", group.Name, err)
 				failed++
 			} else {
 				fixed++
 			}
 		}
-		log.Printf("Completed: %d groups fixed, %d errors", fixed, failed)
+		log.Printf("Completed: %d groups fixed, %d errors, %d skipped without a database file", fixed, failed, noFile)
+		if failed > 0 {
+			ftaExit(db, 1)
+		}
 	}
 	ftaExit(db, 0)
 }
 
+// errNoGroupDB: the group has no database file, so it has no threads to fix.
+var errNoGroupDB = errors.New("no group database file")
+
 func fixGroupThreadActivity(db *database.Database, groupName string) error {
+	// GetGroupDB would create the file of a group that never got an article
+	if _, err := os.Stat(database.GroupDBFile(db.GetDataDir(), groupName)); errors.Is(err, os.ErrNotExist) {
+		return errNoGroupDB
+	}
 	groupDB, err := db.GetGroupDB(groupName)
 	if err != nil {
 		return fmt.Errorf("failed to get group DB: %w", err)
 	}
 	defer groupDB.Return()
 
-	// Get only thread cache entries that have future last_activity timestamps
+	// Keep the index lower bound, then compare in UTC. A T separator or an
+	// explicit offset can put a text comparison on the wrong side of the cutoff.
 	rows, err := database.RetryableQuery(groupDB.DB, `
-		SELECT thread_root, child_articles, last_activity
+		SELECT thread_root, COALESCE(child_articles, ''), last_activity
 		FROM thread_cache
-		WHERE last_activity > datetime('now', '+25 hour')
+		WHERE last_activity >= date('now')
+		  AND datetime(last_activity) > datetime('now', '+25 hour')
 		ORDER BY thread_root`)
 	if err != nil {
 		return fmt.Errorf("failed to query thread cache: %w", err)
@@ -267,19 +284,24 @@ func fixGroupThreadActivity(db *database.Database, groupName string) error {
 		var found bool
 
 		for _, articleNum := range articleNums {
-			var dateSent time.Time
+			// a time.Time, or NULL or text the driver could not parse as a date (skipped)
+			var dateValue any
 			var hide int
 			err := database.RetryableQueryRowScan(groupDB.DB, `
 				SELECT date_sent, hide
 				FROM articles
-				WHERE article_num = ?`, []interface{}{articleNum}, &dateSent, &hide)
+				WHERE article_num = ?`, []interface{}{articleNum}, &dateValue, &hide)
 
-			if err != nil {
-				continue // Article not found, skip
+			if errors.Is(err, sql.ErrNoRows) {
+				continue // Article not found (expired), skip
 			}
+			if err != nil {
+				return fmt.Errorf("read article %d of thread %d: %w", articleNum, thread.root, err)
+			}
+			dateSent, ok := dateValue.(time.Time)
 
-			// Skip hidden articles and obvious future posts
-			if hide != 0 || dateSent.UTC().After(time.Now().UTC().Add(25*time.Hour)) {
+			// Skip hidden articles, articles without a usable date and obvious future posts
+			if hide != 0 || !ok || dateSent.IsZero() || dateSent.UTC().After(time.Now().UTC().Add(25*time.Hour)) {
 				continue
 			}
 
@@ -300,8 +322,7 @@ func fixGroupThreadActivity(db *database.Database, groupName string) error {
 				WHERE thread_root = ?`, utcTimeStr, thread.root)
 
 			if err != nil {
-				log.Printf("Failed to update thread %d: %v", thread.root, err)
-				continue
+				return fmt.Errorf("update thread %d: %w", thread.root, err)
 			}
 
 			updatedCount++

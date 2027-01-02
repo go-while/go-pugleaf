@@ -191,9 +191,8 @@ func (db *Database) GetCachedThreads(groupDB *GroupDB, page int64, pageSize int6
 // sqlite_stat1 is absent. Same results, different plan.
 func threadChildrenQuery(placeholders string) string {
 	return fmt.Sprintf(`
-		SELECT article_num, subject, from_header, date_sent, date_string,
-			   message_id, "references", bytes, lines, reply_count, downloaded
-		FROM articles
+		SELECT `+overviewCols+`
+		FROM articles AS a
 		WHERE article_num IN (%s) AND +hide = 0
 		ORDER BY date_sent ASC
 	`, placeholders)
@@ -308,12 +307,8 @@ func (db *Database) GetCachedThreadReplies(groupDB *GroupDB, threadRoot int64, p
 	scanLogged := false
 	for rows.Next() {
 		reply := &models.Overview{}
-		err := rows.Scan(
-			&reply.ArticleNum, &reply.Subject, &reply.FromHeader,
-			&reply.DateSent, &reply.DateString, &reply.MessageID,
-			&reply.References, &reply.Bytes, &reply.Lines,
-			&reply.ReplyCount, &reply.Downloaded,
-		)
+		dest, finish := overviewDest(reply)
+		err := rows.Scan(dest...)
 		if err != nil {
 			// Skip the unreadable row; log only the first one per call.
 			if !scanLogged {
@@ -322,6 +317,7 @@ func (db *Database) GetCachedThreadReplies(groupDB *GroupDB, threadRoot int64, p
 			}
 			continue
 		}
+		finish()
 		replies = append(replies, reply)
 	}
 	if err := rows.Err(); err != nil {
@@ -333,24 +329,14 @@ func (db *Database) GetCachedThreadReplies(groupDB *GroupDB, threadRoot int64, p
 
 // GetOverviewByArticleNum gets a single overview from articles table by article number
 func (db *Database) GetOverviewByArticleNum(groupDB *GroupDB, articleNum int64) (*models.Overview, error) {
-	query := `
-		SELECT article_num, subject, from_header, date_sent, date_string,
-			   message_id, "references", bytes, lines, reply_count, downloaded, spam, hide
-		FROM articles
-		WHERE article_num = ? LIMIT 1
-	`
+	query := `SELECT ` + overviewCols + ` FROM articles AS a WHERE a.article_num = ? LIMIT 1`
 
 	overview := &models.Overview{}
-	err := RetryableQueryRowScan(groupDB.DB, query, []interface{}{articleNum},
-		&overview.ArticleNum, &overview.Subject, &overview.FromHeader,
-		&overview.DateSent, &overview.DateString, &overview.MessageID,
-		&overview.References, &overview.Bytes, &overview.Lines,
-		&overview.ReplyCount, &overview.Downloaded, &overview.Spam, &overview.Hide,
-	)
-
-	if err != nil {
+	dest, finish := overviewDest(overview)
+	if err := RetryableQueryRowScan(groupDB.DB, query, []interface{}{articleNum}, dest...); err != nil {
 		return nil, fmt.Errorf("failed to get overview for article %d: %w", articleNum, err)
 	}
+	finish()
 
 	return overview, nil
 }

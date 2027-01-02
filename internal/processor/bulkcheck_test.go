@@ -202,6 +202,54 @@ func TestBulkCheckPassingArticleStored(t *testing.T) {
 	}
 }
 
+// TestBulkCheckAcceptControl: with AcceptControl (nntp-fetcher -accept-control) the bulk path
+// stores a control message as an ordinary article in its group; without it the same article
+// is refused as before.
+func TestBulkCheckAcceptControl(t *testing.T) {
+	history.NewMsgIdItemCache()
+	db := flNntpdbOpenDB(t)
+	h := wiringTestHistory(t)
+	proc := &Processor{DB: db, History: h, MsgIdCache: history.MsgIdCache}
+	db.Batch.SetProcessor(proc)
+	group := fmt.Sprintf("bc.control.%d", time.Now().UnixNano())
+	if err := db.InsertNewsgroup(&models.Newsgroup{Name: group, Description: "bulk control", Active: true, Status: "y", LowWater: 1}); err != nil {
+		t.Fatalf("InsertNewsgroup: %v", err)
+	}
+	ctl := []string{"Control: cancel <victim@test.invalid>"}
+
+	refused := fmt.Sprintf("<bc-ctl-off-%d@test.invalid>", time.Now().UnixNano())
+	if err := proc.CheckBulkArticle(bcArticle(t, refused, bcLines(refused, group, nil, ctl, "cancel"))); !errors.Is(err, common.ErrIntakeRejected) {
+		t.Fatalf("without AcceptControl: CheckBulkArticle = %v, want ErrIntakeRejected", err)
+	}
+
+	AcceptControl.Store(true)
+	t.Cleanup(func() { AcceptControl.Store(false) })
+	msgid := fmt.Sprintf("<bc-ctl-on-%d@test.invalid>", time.Now().UnixNano())
+	lines := bcLines(msgid, group, nil, ctl, "cancel")
+	if err := proc.CheckBulkArticle(bcArticle(t, msgid, lines)); err != nil {
+		t.Fatalf("with AcceptControl: CheckBulkArticle = %v, want nil", err)
+	}
+	mark := db.Batch.CommitMark(group)
+	if code, err := proc.ProcessArticle(bcArticle(t, msgid, lines), group, true); code != history.CasePass || err != nil {
+		t.Fatalf("with AcceptControl: ProcessArticle = %d, %v; want CasePass, nil", code, err)
+	}
+	if err := db.Batch.WaitCommitted(mark, nil, testWait); err != nil {
+		t.Fatalf("WaitCommitted: %v", err)
+	}
+	g, err := db.GetGroupDB(group)
+	if err != nil {
+		t.Fatalf("GetGroupDB: %v", err)
+	}
+	defer g.Return()
+	var headers string
+	if err := g.DB.QueryRow(`SELECT COALESCE(headers_json, '') FROM articles WHERE message_id = ?`, msgid).Scan(&headers); err != nil {
+		t.Fatalf("read stored control article: %v", err)
+	}
+	if !strings.Contains(headers, "Control: cancel <victim@test.invalid>") {
+		t.Errorf("stored headers %q: want the Control header kept", headers)
+	}
+}
+
 // TestBulkCheckNoSideEffects: CheckBulkArticle leaves no message-id cache entry, no history
 // row, no log line about it and an unchanged article, for a refused and for a good article.
 func TestBulkCheckNoSideEffects(t *testing.T) {

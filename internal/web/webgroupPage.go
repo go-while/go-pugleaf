@@ -76,6 +76,16 @@ func (s *WebServer) incrementSpam(c *Context) {
 			c.Redirect(http.StatusSeeOther, "/groups")
 			return
 		}
+		// A hidden article is answered like one that does not exist.
+		if groupDB, err := s.DB.GetGroupDB(group); err == nil {
+			_, hide, err := s.DB.GetArticleFlags(groupDB, articleNum)
+			groupDB.Return()
+			if err == nil && hide > 0 {
+				session.SetError("Article not found")
+				c.Redirect(http.StatusSeeOther, spamHideReturnURL(c, group, articleNum))
+				return
+			}
+		}
 	}
 
 	// Record the flag and increment the spam counter once per user (atomic)
@@ -256,6 +266,7 @@ func (s *WebServer) incrementHide(c *Context) {
 	err = s.DB.IncrementArticleHide(group, articleNum)
 	if err != nil {
 		log.Printf("Error incrementing hide count: %v", err)
+		session.SetError("Failed to hide article: " + err.Error())
 	}
 
 	// Back to the admin spam tab or the reader page of the Referer (spamHideReturnURL).

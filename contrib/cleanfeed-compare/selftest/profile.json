@@ -1,0 +1,13 @@
+{
+  "Policy": {
+    "MaxFollowups": 8,
+    "RejectBinary": true,
+    "RejectAllBinary": true,
+    "RejectHTML": true,
+    "RejectRepeats": true,
+    "RepeatEntries": 8192,
+    "Thresholds": {"RawBase64Lines": 0, "RepeatBody": 0, "RepeatPoster": 0},
+    "Legacy": {"LowCrosspostGroups": "test|jobs|forsale", "LowCrosspostMax": 3, "MeowOtherMax": 4}
+  },
+  "Lists": {}
+}

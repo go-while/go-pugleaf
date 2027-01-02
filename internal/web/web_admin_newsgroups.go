@@ -260,36 +260,57 @@ func (s *WebServer) adminUpdateNewsgroup(c *Context) {
 		return
 	}
 
+	// /groups?q= shows the change at once, not after the snapshot TTL, also a partial one when a
+	// later write fails.
+	defer s.groupSearch.invalidate()
+
+	// The form sends the values the page showed as orig_*: only a field the admin changed is
+	// written, so an old page does not restore values changed meanwhile.
+	changed := func(field, value string) bool {
+		orig, sent := c.GetPostForm("orig_" + field)
+		return !sent || strings.TrimSpace(orig) != value
+	}
+
 	// Update newsgroup fields
-	err = s.DB.UpdateNewsgroupDescription(name, description)
+	if changed("description", description) {
+		err = s.DB.UpdateNewsgroupDescription(name, description)
+	}
 	if err != nil {
 		session.SetError("Failed to update newsgroup description")
 		c.Redirect(http.StatusSeeOther, "/admin?tab=newsgroups")
 		return
 	}
 
-	err = s.DB.UpdateNewsgroupExpiry(name, expiryDays)
+	if changed("expiry_days", expiryDaysStr) {
+		err = s.DB.UpdateNewsgroupExpiry(name, expiryDays)
+	}
 	if err != nil {
 		session.SetError("Failed to update newsgroup expiry")
 		c.Redirect(http.StatusSeeOther, "/admin?tab=newsgroups")
 		return
 	}
 
-	err = s.DB.UpdateNewsgroupMaxArticles(name, maxArticles)
+	if changed("max_articles", maxArticlesStr) {
+		err = s.DB.UpdateNewsgroupMaxArticles(name, maxArticles)
+	}
 	if err != nil {
 		session.SetError("Failed to update newsgroup max articles")
 		c.Redirect(http.StatusSeeOther, "/admin?tab=newsgroups")
 		return
 	}
 
-	err = s.DB.UpdateNewsgroupMaxArtSize(name, maxArtSize)
+	if changed("max_art_size", maxArtSizeStr) {
+		err = s.DB.UpdateNewsgroupMaxArtSize(name, maxArtSize)
+	}
 	if err != nil {
 		session.SetError("Failed to update newsgroup max article size")
 		c.Redirect(http.StatusSeeOther, "/admin?tab=newsgroups")
 		return
 	}
 
-	err = s.DB.UpdateNewsgroupActive(name, active)
+	if changed("active", strconv.FormatBool(active)) {
+		err = s.DB.UpdateNewsgroupActive(name, active)
+	}
 	if err != nil {
 		session.SetError("Failed to update newsgroup status")
 		c.Redirect(http.StatusSeeOther, "/admin?tab=newsgroups")
@@ -297,7 +318,7 @@ func (s *WebServer) adminUpdateNewsgroup(c *Context) {
 	}
 
 	// Update status if provided
-	if status != "" {
+	if status != "" && changed("status", status) {
 		err = s.DB.UpdateNewsgroupStatus(name, status)
 		if err != nil {
 			session.SetError("Failed to update newsgroup NNTP status")
@@ -306,9 +327,16 @@ func (s *WebServer) adminUpdateNewsgroup(c *Context) {
 		}
 	}
 
-	s.groupSearch.invalidate() // /groups?q= shows the change at once, not after the snapshot TTL
 	session.SetSuccess("Newsgroup updated successfully")
 	c.Redirect(http.StatusSeeOther, buildNewsgroupAdminRedirectURL(c))
+}
+
+// forgetDeletedGroups takes deleted groups out of the group search and the From search filters.
+func (s *WebServer) forgetDeletedGroups(names ...string) {
+	s.groupSearch.invalidate() // /groups?q= shows the change at once, not after the snapshot TTL
+	if b := s.authorBloom.Load(); b != nil {
+		b.Remove(names...)
+	}
 }
 
 // adminDeleteNewsgroup handles newsgroup deletion
@@ -330,8 +358,11 @@ func (s *WebServer) adminDeleteNewsgroup(c *Context) {
 	// Delete newsgroup. DeleteNewsgroup only deletes an inactive group, so a nil error does
 	// not mean a row went away - report success only when one did (B3).
 	deleted, err := s.DB.DeleteNewsgroup(name)
+	if deleted {
+		s.forgetDeletedGroups(name)
+	}
 	if err != nil {
-		session.SetError("Failed to delete newsgroup")
+		session.SetError("Failed to delete newsgroup: " + err.Error())
 		c.Redirect(http.StatusSeeOther, "/admin?tab=newsgroups")
 		return
 	}
@@ -353,10 +384,12 @@ func (s *WebServer) adminDeleteNewsgroup(c *Context) {
 		return
 	}
 
-	s.groupSearch.invalidate() // /groups?q= shows the change at once, not after the snapshot TTL
-	session.SetSuccess("Newsgroup deleted successfully")
+	session.SetSuccess("Newsgroup deleted successfully. " + recreateHint)
 	c.Redirect(http.StatusSeeOther, buildNewsgroupAdminRedirectURL(c))
 }
+
+// recreateHint follows every message about deleted groups.
+const recreateHint = "Wait 10 minutes before you create a deleted group again: a running NNTP server or fetcher may still have its old files open."
 
 // adminAssignNewsgroupSection handles section assignment for newsgroups
 func (s *WebServer) adminAssignNewsgroupSection(c *Context) {
@@ -384,73 +417,35 @@ func (s *WebServer) adminAssignNewsgroupSection(c *Context) {
 		return
 	}
 
-	// An assignment needs an existing group (no orphan section_groups rows). Unassigning
-	// (section 0) skips the check, so stale rows of a deleted group can still be removed.
-	var groupDescription string
-	if sectionID != 0 {
-		newsgroup, exists, err := s.adminNewsgroupExists(newsgroupName)
-		if err != nil {
-			log.Printf("[WEB]: adminAssignNewsgroupSection: MainDBGetNewsgroup(%s): %v", newsgroupName, err)
-			session.SetError("Failed to look up newsgroup '" + newsgroupName + "'")
-			c.Redirect(http.StatusSeeOther, buildNewsgroupAdminRedirectURL(c))
-			return
-		}
-		if !exists {
+	// Every earlier assignment is replaced in one transaction: a failed insert (a section
+	// deleted meanwhile, a stale form) keeps them. An assignment needs an existing group (no
+	// orphan section_groups rows); unassigning (section 0) does not, so stale rows of a
+	// deleted group can still be removed.
+	if err := s.DB.ReplaceNewsgroupSection(newsgroupName, sectionID); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
 			session.SetError("Newsgroup not found: " + newsgroupName)
-			c.Redirect(http.StatusSeeOther, buildNewsgroupAdminRedirectURL(c))
-			return
+		} else {
+			log.Printf("[WEB]: adminAssignNewsgroupSection(%s, section %d): %v", newsgroupName, sectionID, err)
+			session.SetError("Failed to assign newsgroup to section")
 		}
-		groupDescription = newsgroup.Description
-	}
-
-	// First, remove any existing assignment for this newsgroup
-	// Find existing section group assignment
-	sectionGroups, err := s.DB.GetAllSectionGroups()
-	if err != nil {
-		session.SetError("Failed to load section assignments")
-		c.Redirect(http.StatusSeeOther, "/admin?tab=newsgroups")
-		return
-	}
-
-	// Remove existing assignment if any
-	for _, sg := range sectionGroups {
-		if sg.NewsgroupName == newsgroupName {
-			err = s.DB.DeleteSectionGroup(sg.ID)
-			if err != nil {
-				session.SetError("Failed to remove existing section assignment")
-				c.Redirect(http.StatusSeeOther, "/admin?tab=newsgroups")
-				return
-			}
-			// No break: remove every existing assignment of this group.
-		}
-	}
-
-	// If sectionID is 0, we're unassigning (already done above)
-	if sectionID == 0 {
-		session.SetSuccess("Newsgroup unassigned from section")
 		c.Redirect(http.StatusSeeOther, buildNewsgroupAdminRedirectURL(c))
 		return
 	}
-
-	// Create new assignment
-	sectionGroup := &models.SectionGroup{
-		SectionID:        sectionID,
-		NewsgroupName:    newsgroupName,
-		GroupDescription: groupDescription,
-		SortOrder:        0,
-		IsCategoryHeader: false,
-		CreatedAt:        time.Now(),
+	if sectionID == 0 {
+		session.SetSuccess("Newsgroup unassigned from section")
+	} else {
+		session.SetSuccess("Newsgroup assigned to section successfully")
 	}
-
-	err = s.DB.CreateSectionGroup(sectionGroup)
-	if err != nil {
-		session.SetError("Failed to assign newsgroup to section")
-		c.Redirect(http.StatusSeeOther, "/admin?tab=newsgroups")
-		return
-	}
-
-	session.SetSuccess("Newsgroup assigned to section successfully")
 	c.Redirect(http.StatusSeeOther, buildNewsgroupAdminRedirectURL(c))
+}
+
+// wantedState returns the state a switch form asks for in its field "active": an old page cannot
+// undo a change made meanwhile. Without the field the stored state is flipped.
+func wantedState(c *Context, stored bool) bool {
+	if want := c.PostForm("active"); want != "" {
+		return want == "true"
+	}
+	return !stored
 }
 
 // adminToggleNewsgroup handles toggling the active status of a newsgroup
@@ -477,8 +472,7 @@ func (s *WebServer) adminToggleNewsgroup(c *Context) {
 		return
 	}
 
-	// Toggle the active status
-	newActiveStatus := !newsgroup.Active
+	newActiveStatus := wantedState(c, newsgroup.Active)
 
 	// Update the newsgroup active status
 	err = s.DB.UpdateNewsgroupActive(name, newActiveStatus)
@@ -526,6 +520,9 @@ func (s *WebServer) adminBulkDeleteNewsgroups(c *Context) {
 
 	// Bulk delete newsgroups (only inactive ones will be deleted)
 	rowsAffected, err := s.DB.BulkDeleteNewsgroups(newsgroups)
+	if rowsAffected > 0 {
+		s.forgetDeletedGroups(newsgroups...) // one that stays gets its filter back with the next update
+	}
 	if err != nil {
 		session.SetError("Failed to delete newsgroups: " + err.Error())
 		c.Redirect(http.StatusSeeOther, buildNewsgroupAdminRedirectURL(c))
@@ -536,8 +533,7 @@ func (s *WebServer) adminBulkDeleteNewsgroups(c *Context) {
 	if rowsAffected == 0 {
 		session.SetError("No newsgroups were deleted. Only inactive newsgroups can be deleted.")
 	} else {
-		s.groupSearch.invalidate()
-		session.SetSuccess(fmt.Sprintf("Successfully deleted %d newsgroups", rowsAffected))
+		session.SetSuccess(fmt.Sprintf("Successfully deleted %d newsgroups. %s", rowsAffected, recreateHint))
 	}
 	c.Redirect(http.StatusSeeOther, buildNewsgroupAdminRedirectURL(c))
 }
@@ -576,9 +572,9 @@ func (s *WebServer) handleBulkNewsgroupAction(c *Context, activeStatus bool, act
 	c.Redirect(http.StatusSeeOther, buildNewsgroupAdminRedirectURL(c))
 }
 
-// adminBulkSettingsMaxNames bounds the selection of one bulk settings POST. A page of the
-// newsgroups tab lists 50 groups, so the admin form never comes near it.
-const adminBulkSettingsMaxNames = 1000
+// adminBulkSettingsMaxNames bounds the selection of one bulk settings POST: the largest page
+// of the newsgroups tab (adminNewsgroupPageSizes), so "Select All" on any page fits.
+const adminBulkSettingsMaxNames = 5000
 
 // adminBulkSelectedNames trims the selected newsgroup names and drops empty ones and
 // duplicates, keeping the order of their first appearance.

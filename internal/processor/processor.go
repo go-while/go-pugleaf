@@ -56,6 +56,11 @@ type Processor struct {
 	// xrefMiss remembers group IDs of history tokens that the main DB does not know (a
 	// deleted group), so XrefLocations does not query and log them on every served article.
 	xrefMiss xrefMissCache
+
+	// capture hands the captures of ProcessArticle to the batch writer in call order
+	// (capture_order.go, plan artnum-intake-order).
+	capture          captureOrder
+	stopCacheCleanup func()
 }
 
 // xrefMissTTL is how long XrefLocations skips a group ID the main DB did not know.
@@ -116,6 +121,12 @@ var (
 	HistoryPageCacheMB int = 0
 	HistoryMmapMB      int = 0
 
+	// HistoryAllowInit is passed to the history index as HistoryConfig.AllowInit by
+	// NewProcessorE (-history-init, database.HistoryInitFlagUsage): an empty history directory
+	// becomes a new v3 index even when group databases with articles exist. Set it before
+	// NewProcessorE.
+	HistoryAllowInit bool = false
+
 	// Global Batch Queue (proc_DLArt.go)
 	Batch = NewBatchQueue()
 )
@@ -131,10 +142,18 @@ func NewBatchQueue() *BatchQueue {
 	}
 }
 
+// HistoryInteractive is set at startup by web and nntp-server.
+var HistoryInteractive bool
+
+// Importers with their own signal handlers provide their stop channel at startup.
+var HistoryStop <-chan struct{}
+
 // HistoryConfigFor returns the history configuration NewProcessorE opens the history index
-// with: <dataDir>/history, the hardcoded values, and HistoryPageCacheMB / HistoryMmapMB as
-// they are at the call. Tests that build their own processor (no DNS check) use it too.
-func HistoryConfigFor(dataDir string, useShortHashLen int) *history.HistoryConfig {
+// with: <dataDir>/history, the hardcoded values, HistoryPageCacheMB / HistoryMmapMB /
+// HistoryAllowInit as they are at the call, and groupDBs as the group database check of an
+// empty history directory (NewProcessorE passes its *database.Database; nil = unchecked, plan
+// history-v3 section 7). Tests that build their own processor (no DNS check) use it too.
+func HistoryConfigFor(dataDir string, useShortHashLen int, groupDBs history.GroupDBChecker) *history.HistoryConfig {
 	return &history.HistoryConfig{
 		HistoryDir:      filepath.Join(dataDir, "history"),
 		CacheExpires:    60,                   // HARDCODED
@@ -144,6 +163,8 @@ func HistoryConfigFor(dataDir string, useShortHashLen int) *history.HistoryConfi
 		UseShortHashLen: useShortHashLen,      // Use the configurable short hash length
 		PageCacheMB:     HistoryPageCacheMB,   // 0 = default
 		MmapMB:          HistoryMmapMB,        // 0 = default
+		AllowInit:       HistoryAllowInit,     // -history-init
+		GroupDBs:        groupDBs,             // an empty history directory beside group DBs with articles is refused
 	}
 }
 
@@ -175,7 +196,19 @@ func NewProcessorE(db *database.Database, nntpPool *nntp.Pool, useShortHashLen i
 	}
 
 	// Initialize history system with 16-DB sharding
-	hist, err := history.NewHistory(HistoryConfigFor(db.GetDataDir(), useShortHashLen), db.WG)
+	cfg := HistoryConfigFor(db.GetDataDir(), useShortHashLen, db)
+	if history.ENABLE_HISTORY {
+		cfg.Remote, err = db.HistoryRemote()
+		if err != nil {
+			return nil, fmt.Errorf("read history settings: %w", err)
+		}
+		cfg.Remote.Fast = HistoryInteractive
+		cfg.Remote.Stop = HistoryStop
+		if cfg.Remote.Stop == nil {
+			cfg.Remote.Stop = common.ShutdownChan
+		}
+	}
+	hist, err := history.NewHistory(cfg, db.WG)
 	if err != nil {
 		return nil, fmt.Errorf("history init: %w", err)
 	}
@@ -201,7 +234,7 @@ func NewProcessorE(db *database.Database, nntpPool *nntp.Pool, useShortHashLen i
 
 	// Start cache cleanup routine for automatic memory management
 	if proc.MsgIdCache != nil {
-		proc.MsgIdCache.StartCleanupRoutine()
+		proc.stopCacheCleanup = proc.MsgIdCache.StartCleanupRoutine()
 	}
 
 	// DISABLED: threading processor - now handled by SQ3CronProcessThreading in db_batch.go
@@ -260,8 +293,13 @@ func (proc *Processor) GetHistoryStats() history.HistoryStats {
 func (proc *Processor) Close() error {
 	log.Printf("Shutting down processor...")
 
+	proc.History.BeginShutdown()
 	// Wait for all batch processing to complete before closing
 	proc.WaitForBatchCompletion()
+
+	if proc.stopCacheCleanup != nil {
+		proc.stopCacheCleanup()
+	}
 
 	// Close history system
 	if proc.History != nil {
@@ -407,6 +445,9 @@ func (proc *Processor) XrefLocationsBatch(messageIDs []string) (map[string][]nnt
 	}
 	found, err := proc.History.LookupLocationsBatch(messageIDs)
 	if err != nil {
+		if proc.History.IsRemote() {
+			return map[string][]nntp.XrefLocation{}, nil
+		}
 		return nil, fmt.Errorf("history batch lookup for %d message-ids failed: %w", len(messageIDs), err)
 	}
 	if found == nil {

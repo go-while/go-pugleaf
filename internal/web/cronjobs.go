@@ -251,9 +251,16 @@ func parseStartTime(timeStr string) (hour, minute int, err error) {
 // (next run = now), with or without a start time, instead of dividing by zero.
 func calculateNextRun(job *models.CronJob, now time.Time) (time.Time, error) {
 	intervalDuration := time.Duration(job.IntervalMinutes) * time.Minute
-	// If no start time specified, just run based on interval from now
+	// If no start time specified, run one interval after the last run, or now when that has passed
+	// (a restart must not start the interval again). Never run yet: one interval from now.
 	if job.StartHourMinute == "" {
-		return now.Add(intervalDuration), nil
+		if job.LastRun == nil || job.LastRun.After(now) {
+			return now.Add(intervalDuration), nil
+		}
+		if next := job.LastRun.Add(intervalDuration); next.After(now) {
+			return next, nil
+		}
+		return now, nil
 	}
 
 	hour, minute, err := parseStartTime(job.StartHourMinute)
@@ -483,6 +490,11 @@ func (cm *CronJobManager) runJobScheduler(job *CronJob) {
 			logMessages = append(logMessages, fmt.Sprintf("[%s] Interval changed from %d minutes to %d minutes", time.Now().Format("2006-01-02 15:04:05"), job.IntervalMin, cronJob.IntervalMinutes))
 			job.IntervalMin = cronJob.IntervalMinutes
 		}
+		if !job.LastRun.IsZero() {
+			// It ran since this scheduler started: count from now. A run that failed to start is
+			// not in the database, and counting from there would start it again without a pause.
+			cronJob.LastRun = nil
+		}
 		job.mutex.Unlock()
 
 		// Add log messages after releasing lock to avoid holding lock during addLogLine
@@ -556,6 +568,9 @@ func (cm *CronJobManager) forgetJob(job *CronJob) {
 
 // executeJob executes a single job
 func (cm *CronJobManager) executeJob(job *CronJob, execWG *sync.WaitGroup) {
+	cm.mutex.Lock()
+	cm.TotalRunning++ // before any return: the deferred function counts down on every one
+	cm.mutex.Unlock()
 	defer func() {
 		job.mutex.Lock()
 		job.IsRunning = false
@@ -574,9 +589,6 @@ func (cm *CronJobManager) executeJob(job *CronJob, execWG *sync.WaitGroup) {
 	job.LastRun = time.Now()
 	startTime := job.LastRun
 	job.mutex.Unlock()
-	cm.mutex.Lock()
-	cm.TotalRunning++
-	cm.mutex.Unlock()
 
 	//job.addLogLine(fmt.Sprintf("[%s] Starting job execution: %s", startTime.Format("2006-01-02 15:04:05"), job.Command))
 

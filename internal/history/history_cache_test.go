@@ -100,7 +100,7 @@ func TestHistoryCacheDefaultsUnchanged(t *testing.T) {
 		t.Errorf("default mmap bytes = %d, want 16777216", got)
 	}
 
-	h := hcNewHistory(t, histTestConfig(filepath.Join(t.TempDir(), "history")))
+	h := hcNewHistory(t, histTestConfigV2(filepath.Join(t.TempDir(), "history")))
 	hcCheckPools(t, h.db, -8000, 16777216)
 }
 
@@ -118,7 +118,7 @@ func TestHistoryCacheCustomValues(t *testing.T) {
 		{"caps", MaxPageCacheMB, MaxMmapMB, -int64(MaxPageCacheMB) * 1024, int64(MaxMmapMB) << 20},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			cfg := histTestConfig(filepath.Join(t.TempDir(), "history"))
+			cfg := histTestConfigV2(filepath.Join(t.TempDir(), "history"))
 			cfg.PageCacheMB = tc.cacheMB
 			cfg.MmapMB = tc.mmapMB
 			h := hcNewHistory(t, cfg)

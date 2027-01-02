@@ -328,6 +328,10 @@ func (db *Database) GetCachedTree(groupDB *GroupDB, threadRoot int64) (*ThreadTr
 		}
 	}
 
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("read cached tree: %w", err)
+	}
+
 	// Build parent-child relationships in sort_order, so children keep their cached order
 	for _, node := range ordered {
 		if node.ParentArticle != nil && *node.ParentArticle != node.ArticleNum {

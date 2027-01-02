@@ -4,6 +4,7 @@ package main
 import (
 	"context"
 	"flag"
+	"fmt"
 	"log"
 	"net"
 	"net/http"
@@ -31,6 +32,7 @@ var (
 	nntphostname          string
 	webport               int
 	webhost               string
+	webPostMaxSize        int
 	webssl                bool
 	webcertFile           string
 	webkeyFile            string
@@ -60,6 +62,7 @@ var (
 	dataDir               string
 	webFeedOut            bool
 	useHistory            bool
+	historyInit           bool
 	//ignoreInitialTinyGroups int64 // code path disabled
 
 	// Migration flags
@@ -91,6 +94,17 @@ var (
 
 var appVersion = "-unset-"
 
+// storeWebPostMaxSize writes the -webpostmaxsize value into the database; 0 keeps the stored one.
+func storeWebPostMaxSize(db *database.Database, n int) error {
+	if n == 0 {
+		return nil
+	}
+	if n < 1024 || int64(n) > database.MaxArticleSizeLimit {
+		return fmt.Errorf("%d is not in 1024-%d", n, database.MaxArticleSizeLimit)
+	}
+	return db.SetConfigValue(config.CFG_KEY_WEBPOSTSIZE, strconv.Itoa(n))
+}
+
 func main() {
 	config.AppVersion = appVersion
 	models.DisableSanitizedCache = false
@@ -107,10 +121,12 @@ func main() {
 	flag.IntVar(&useShortHashLen, "useshorthashlen", 7, "short hash length (2-7, default: 7): legacy, no effect on the message-id history schema; the first stored value stays locked, a value outside 2-7 is stored as 7")
 	flag.IntVar(&webport, "webport", 0, "Web server port (default: 11980, also with -webssl)")
 	flag.StringVar(&webhost, "webhost", "", "Web server bind address (default: every interface; behind a reverse proxy use 127.0.0.1)")
+	flag.IntVar(&webPostMaxSize, "webpostmaxsize", 0, "store this \"Article Size Limit\" (bytes, 1024-16777216) in the database at every start, also above the 1048576 the admin page allows; 0 = keep the stored value")
 	flag.BoolVar(&webssl, "webssl", false, "Enable SSL")
 	//flag.Int64Var(&ignoreInitialTinyGroups, "ignore-initial-tiny-groups", 0, "If > 0: initial fetch ignores tiny groups with fewer articles than this (default: 0)")
 	flag.StringVar(&nntphostname, "nntphostname", "", "your hostname must be set")
 	flag.BoolVar(&useHistory, "history", true, "maintain and use the message-id history index (data/history)")
+	flag.BoolVar(&historyInit, "history-init", false, database.HistoryInitFlagUsage)
 	flag.StringVar(&webcertFile, "websslcert", "", "SSL certificate file (/path/to/fullchain.pem)")
 	flag.StringVar(&webkeyFile, "websslkey", "", "SSL key file (/path/to/privkey.pem)")
 	flag.IntVar(&nntptcpport, "nntptcpport", 0, "ignored (no embedded NNTP server): run cmd/nntp-server")
@@ -152,6 +168,8 @@ func main() {
 	*/
 	flag.Parse()
 	history.ENABLE_HISTORY = useHistory
+	processor.HistoryInteractive = true
+	processor.HistoryAllowInit = historyInit // read by processor.NewProcessorE
 	// One-shot maintenance modes (A-ops-12) need only the databases: no caches, no
 	// hostname, no processor, no progress DB, no history. They run right after
 	// OpenDatabase and exit there.
@@ -283,6 +301,10 @@ func main() {
 		fatalAfterDB(db, "[WEB]: Failed to set NNTP hostname: %v", err)
 	}
 
+	if err := storeWebPostMaxSize(db, webPostMaxSize); err != nil {
+		fatalAfterDB(db, "[WEB]: -webpostmaxsize: %v", err)
+	}
+
 	// Get or set history UseShortHashLen configuration (legacy setting, OPS-4b: never fatal for its value)
 	finalUseShortHashLen, err := resolveUseShortHashLen(db, useShortHashLen)
 	if err != nil {
@@ -345,6 +367,7 @@ func main() {
 			log.Printf("[WEB]: web posts are not queued for the peers: %v", err)
 		}
 	}
+	db.StartCleanfeed(config.CleanfeedWeb)
 	postQueueWorker := proc.NewPostQueueWorker()
 	postQueueWorker.Start()
 	log.Printf("[WEB]: PostQueueWorker started for web posting")
@@ -366,10 +389,12 @@ func main() {
 		log.Printf("[WEB]: %v", err)
 		exitAfterDB(db, 1)
 	}
+	server.HistoryState = proc.History.RemoteState
 	if !noCronjobs && server.CronManager != nil {
 		db.WG.Add(1)
 	}
 	server.StartSessionCleanup() // stops on server.Shutdown
+	server.StartAuthorSearch()   // From search: only with <data>/cfg/author-bloom.bin; stops on server.Shutdown
 
 	// The boot is over: from here on sigChan is read by the select below. A signal that
 	// came during the boot goes straight to the shutdown sequence (the server never binds).
@@ -418,6 +443,7 @@ func main() {
 		}
 	}
 
+	proc.History.BeginShutdown()
 	// Stop the cmd/web background loops (hierarchy updater, update file monitor)
 	closeWebStop()
 

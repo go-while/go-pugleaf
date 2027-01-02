@@ -348,6 +348,34 @@ func (db *Database) CreateSectionGroup(sg *models.SectionGroup) error {
 	return nil
 }
 
+// ReplaceNewsgroupSection replaces every section assignment of the newsgroup name with
+// sectionID (0: unassign, also for a newsgroup that no longer exists) in one transaction:
+// a failed insert (a section deleted meanwhile: foreign key) keeps the old assignments.
+// sql.ErrNoRows: sectionID is not 0 and there is no newsgroup name.
+func (db *Database) ReplaceNewsgroupSection(name string, sectionID int) error {
+	err := RetryableTransactionExec(db.mainDB, func(tx *sql.Tx) error {
+		if _, err := tx.Exec(`DELETE FROM section_groups WHERE newsgroup_name = ?`, name); err != nil {
+			return err
+		}
+		if sectionID == 0 {
+			return nil
+		}
+		res, err := tx.Exec(`INSERT INTO section_groups (section_id, newsgroup_name, group_description)
+			SELECT ?, name, description FROM newsgroups WHERE name = ?`, sectionID, name)
+		if err != nil {
+			return err
+		}
+		if n, err := res.RowsAffected(); err != nil {
+			return err
+		} else if n == 0 {
+			return sql.ErrNoRows
+		}
+		return nil
+	})
+	uiCacheHeaderSections.invalidate()
+	return err
+}
+
 // DeleteSectionGroup deletes a section group assignment
 func (db *Database) DeleteSectionGroup(id int) error {
 	defer uiCacheHeaderSections.invalidate()

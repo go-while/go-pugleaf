@@ -12,6 +12,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"log"
 	"math"
 	"net/url"
@@ -184,14 +185,21 @@ func backupNewsgroups(backupDir string) (groups [][3]string, err error) {
 	}()
 	src, dst := filepath.Join(backupDir, "cfg", "pugleaf.sq3"), filepath.Join(tmp, "pugleaf.sq3")
 	for _, suffix := range []string{"", "-wal", "-journal"} {
-		b, err := os.ReadFile(src + suffix)
+		in, err := os.Open(src + suffix)
 		if suffix != "" && errors.Is(err, os.ErrNotExist) {
 			continue
 		}
-		if err == nil {
-			err = os.WriteFile(dst+suffix, b, 0o600)
-		}
 		if err != nil {
+			return nil, err
+		}
+		out, err := os.OpenFile(dst+suffix, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+		if err != nil {
+			_ = in.Close()
+			return nil, err
+		}
+		// The catalog and its WAL can each be larger than available memory.
+		_, err = io.Copy(out, in)
+		if err = errors.Join(err, out.Close(), in.Close()); err != nil {
 			return nil, err
 		}
 	}
@@ -384,7 +392,7 @@ func readBatches(bdb *sql.DB, out chan<- [][]any, stop <-chan struct{}) error {
 // writeBatch copies one batch of backup rows in one transaction: rows whose message-id the group
 // does not have are numbered after the highest number the group ever handed out (article_num_seq,
 // as the batch writer does; its trigger follows); an installed overview-only row (no body;
-// downloaded=0 alone does not say so: recover-db -reorder-by-datesent writes complete rows with
+// downloaded=0 alone does not say so: older recover-db -reorder-by-datesent runs wrote complete rows with
 // it) gets the article of the backup row with its message-id if that has a body, and keeps its
 // number. It returns how many rows it inserted (c) and filled (f) and the highest number it gave (last).
 func writeBatch(ctx context.Context, conn *sql.Conn, batch [][]any) (c, f, last int64, err error) {

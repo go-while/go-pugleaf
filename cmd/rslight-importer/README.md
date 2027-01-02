@@ -70,6 +70,12 @@ folder manually.
   stored in the database; later runs use the stored value and warn if it differs. It has no effect
   on the history index, which stores full message-ids since Nov 2025
 - `-history`: Maintain and use the message-id history index in `<data>/history` (default: true)
+- `-history-init`: Allow creating a new empty v3 history index although group databases with
+  articles exist (default: false). Without it an empty history directory beside groups with
+  articles (most likely an unmounted history dataset) is refused at start. Use it for one run only,
+  then remove it. Only for a deliberately empty history: convert an existing v2 index with
+  `history-rebuild -v3-migrate`; without a v2 index, index the group databases with
+  `history-rebuild -v3-migrate -v3-migrate-from-groupdbs`
 - `-pprof`: Serve net/http/pprof on a loopback address with a port, e.g. `localhost:6060` (default: off)
 - `-YESresetallgroupsYES`: Reset all newsgroup data (see above)
 

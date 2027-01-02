@@ -21,6 +21,7 @@ func wiringTestHistory(t *testing.T) *history.History {
 	cfg.HistoryDir = filepath.Join(t.TempDir(), "history")
 	cfg.BatchTimeout = 50
 	cfg.MaxConnections = 4
+	cfg.AllowInit = true // a new v3 index in the fresh directory, no group database check
 	var wg sync.WaitGroup
 	h, err := history.NewHistory(cfg, &wg)
 	if err != nil {

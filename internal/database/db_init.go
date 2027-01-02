@@ -63,6 +63,10 @@ type Database struct {
 	ConfigCache    *ConfigCache    // Configuration values cache with 5-minute refresh
 	Batch          *SQ3batch       // sqlite3 Batch operations
 
+	committedPathHook atomic.Pointer[func(path, crosspostID string)]
+
+	cleanfeed atomic.Pointer[cleanfeedRuntime] // initialized by an intake executable before serving
+
 	WG       *sync.WaitGroup
 	StopChan chan struct{} // Channel to signal shutdown
 
@@ -109,8 +113,16 @@ type DBConfig struct {
 	// articles.reply_count): only the web view reads them. For a standalone NNTP server
 	// (nntp-server -disable-webserver-post-threads) and bulk imports (mbox-importer
 	// -no-threading). recover-db -rebuild-threads builds the threads later, reply_count
-	// included (RebuildThreadsFromScratch step 6).
+	// included (RebuildThreadsFromScratch step 6); recover-db -thread-pending threads only the
+	// articles without a thread (thread_lazy.go) and keeps the rest.
 	DisableThreading bool
+
+	// LazyThreadChunk > 0 makes the batch writer thread lazily (thread_lazy.go): a batch only
+	// inserts, and the group's unthreaded articles above its thread mark are threaded in chunks
+	// of this many articles, one transaction each, once the backlog reaches a chunk or the
+	// group's queue is empty. 0 threads every batch inline. DisableThreading wins. OpenDatabase
+	// sets it from the admin setting LazyThreading when it is 0 (applyLazyThreadSetting).
+	LazyThreadChunk int
 
 	// ConvertPageSize rewrites a group database whose page size differs from PageSize the first
 	// time this process opens it (VACUUM on a connection of its own, only when no other
@@ -255,6 +267,11 @@ func OpenDatabase(dbconfig *DBConfig) (*Database, error) {
 		if err := db.SetConfigValue(config.CFG_KEY_ABUSEMAIL, "abuse@invalid.invalid"); err != nil {
 			return closeOnErr(fmt.Errorf("failed to set AbuseMail config: %w", err))
 		}
+	}
+
+	// Before the batch writer starts: it reads LazyThreadChunk without a lock.
+	if err := db.applyLazyThreadSetting(); err != nil {
+		return closeOnErr(err)
 	}
 
 	// Nothing below can fail: start caches and background tasks

@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"syscall"
@@ -71,6 +72,20 @@ func recoverWriteModes(repair, rebuildThreads, rewriteDates, reorderByDateSent b
 		modes = append(modes, "-reorder-by-datesent")
 	}
 	return modes
+}
+
+// groupsWithFile returns the newsgroups that have a group database file, and how many have
+// none. The modes that open every group ask first: GetGroupDB creates the file of a group
+// that never got an article.
+func groupsWithFile(db *database.Database, newsgroups []*models.Newsgroup) (kept []*models.Newsgroup, missing int) {
+	for _, ng := range newsgroups {
+		if _, err := os.Stat(database.GroupDBFile(db.GetDataDir(), ng.Name)); errors.Is(err, os.ErrNotExist) {
+			missing++
+			continue
+		}
+		kept = append(kept, ng)
+	}
+	return kept, missing
 }
 
 // recoverExit tears the database down (close StopChan once, wait for the background
@@ -161,11 +176,13 @@ func main() {
 		parseDates          = flag.Bool("parsedates", false, "Check and log date parsing differences between date_string and date_sent")
 		rewriteDates        = flag.Bool("rewritedates", false, "Rewrite incorrect dates (requires -parsedates)")
 		rebuildThreads      = flag.Bool("rebuild-threads", false, "Rebuild all thread relationships from scratch (destructive)")
-		maxPar              = flag.Int("max-par", 1, "use with -rebuild-threads to process N newsgroups")
+		threadPending       = flag.Bool("thread-pending", false, "Thread only the articles that are in no thread yet (stored by a -no-threading fetch or import), in article-number order, -thread-chunk articles per transaction; resumable, keeps existing threads; may run while a -no-threading fetcher or importer writes the group, not while a writer that threads (fetcher or importer without -no-threading, a server storing posts with threads) does")
+		threadChunk         = flag.Int("thread-chunk", database.LazyThreadDefaultChunk, "use with -thread-pending: articles per transaction")
+		maxPar              = flag.Int("max-par", 1, "use with -rebuild-threads or -thread-pending to process N newsgroups")
 		dataDir             = flag.String("data", "./data", "Data directory to open (the write modes require it given explicitly)")
 		scanOutOfOrderCheck = flag.Bool("scan-out-of-order-overview", false, "Scan newsgroups for articles with out-of-order date_sent values")
 		reorderByDateSent   = flag.Bool("reorder-by-datesent", false, "Reorder all articles by date_sent and write to new database file with .new extension")
-		force               = flag.Bool("force", false, "Required, together with an explicit -data (or the deprecated -db), by the write modes -repair, -rebuild-threads, -rewritedates, -reorder-by-datesent, -convert-pagesize; turns the -merge-case-variants dry run into the merge")
+		force               = flag.Bool("force", false, "Required, together with an explicit -data (or the deprecated -db), by the write modes -repair, -rebuild-threads, -thread-pending, -rewritedates, -reorder-by-datesent, -convert-pagesize; turns the -merge-case-variants dry run into the merge")
 		convertPageSize     = flag.Bool("convert-pagesize", false, "Rewrite the group databases of -group with the page size -sqlite-page-size (VACUUM; needs up to about twice the file size in extra disk space while it runs) and exit; a database another process has open is skipped (stop the web, NNTP server, fetcher and importers first)")
 		pageSize            = flag.Int("sqlite-page-size", database.DefaultSQLitePageSize, "SQLite page size for -convert-pagesize and for group databases created by this run (a power of two, 4096-65536)")
 		convertMaxMB        = flag.Int("convert-pagesize-max-mb", 0, "With -convert-pagesize: leave group databases larger than this many MiB as they are (0 = no limit)")
@@ -204,10 +221,25 @@ func main() {
 		fmt.Fprintf(os.Stderr, "Error: -rewritedates requires -parsedates flag\n")
 		os.Exit(1)
 	}
+	// Every mode ends the run when it is done, so a second one would be skipped without a word.
+	modeCount := 0
+	for _, on := range []bool{*repair, *rebuildThreads, *threadPending, *parseDates, *scanOutOfOrderCheck, *reorderByDateSent, *convertPageSize, *mergeCaseVariants} {
+		if on {
+			modeCount++
+		}
+	}
+	if modeCount > 1 {
+		fmt.Fprintf(os.Stderr, "Error: one mode per run (-repair, -rebuild-threads, -thread-pending, -parsedates, -scan-out-of-order-overview, -reorder-by-datesent, -convert-pagesize, -merge-case-variants); nothing was opened or changed.\n")
+		os.Exit(2)
+	}
 	if *verbose {
 		log.SetFlags(log.LstdFlags | log.Lshortfile)
 	}
 
+	if *maxPar < 1 {
+		fmt.Fprintf(os.Stderr, "Error: -max-par %d must be at least 1\n", *maxPar)
+		os.Exit(2)
+	}
 	if !database.ValidSQLitePageSize(*pageSize) || *convertMaxMB < 0 || *convertMinMB < 0 {
 		fmt.Fprintf(os.Stderr, "Error: -sqlite-page-size %d must be a power of two in %d-%d, -convert-pagesize-min-mb %d / -max-mb %d must not be negative\n",
 			*pageSize, database.MinSQLitePageSize, database.MaxSQLitePageSize, *convertMinMB, *convertMaxMB)
@@ -218,6 +250,9 @@ func main() {
 	modes := recoverWriteModes(*repair, *rebuildThreads, *rewriteDates, *reorderByDateSent)
 	if *convertPageSize {
 		modes = append(modes, "-convert-pagesize")
+	}
+	if *threadPending {
+		modes = append(modes, "-thread-pending")
 	}
 	if *mergeCaseVariants {
 		if len(modes) > 0 || *parseDates || *scanOutOfOrderCheck {
@@ -246,10 +281,10 @@ func main() {
 	dbConfig := database.DefaultDBConfig()
 	dbConfig.DataDir = resolvedDataDir
 	dbConfig.PageSize = *pageSize
-	if *convertPageSize {
-		// SQLite's process-wide temp directory (the VACUUM copy), set before the first connection
+	if *convertPageSize || *reorderByDateSent {
+		// Keep VACUUM copies and reorder sorts on the database filesystem.
 		if err := database.SetSQLiteTempDir(filepath.Join(resolvedDataDir, "db")); err != nil {
-			log.Fatalf("-convert-pagesize: %v", err)
+			log.Fatalf("set SQLite temp directory: %v", err)
 		}
 	}
 
@@ -318,43 +353,18 @@ func main() {
 		recoverExit(db, code)
 	}
 
-	parChan := make(chan struct{}, *maxPar)
-	var parMux sync.Mutex
-	var wg sync.WaitGroup
 	// If only thread rebuilding is requested, run that and exit
 	if *rebuildThreads {
-		start := time.Now()
-		fmt.Printf("🧵 Starting thread rebuild process...\n")
-		fmt.Printf("=====================================\n")
-		var totalArticles, totalThreadsRebuilt int64
-		for i, newsgroup := range newsgroups {
-			parChan <- struct{}{} // get lock
-			wg.Add(1)
-			go func(newsgroup *models.Newsgroup, wg *sync.WaitGroup) {
-				defer func(wg *sync.WaitGroup) {
-					<-parChan // release lock
-					wg.Done()
-				}(wg)
-				fmt.Printf("🧵 [%d/%d] Rebuilding threads for newsgroup: %s\n", i+1, len(newsgroups), newsgroup.Name)
-				report, err := db.RebuildThreadsFromScratch(newsgroup.Name, *verbose, nil)
-				if err != nil {
-					fmt.Printf("❌ Failed to rebuild threads for '%s': %v\n", newsgroup.Name, err)
-					return
-				}
-				report.PrintReport()
-				parMux.Lock()
-				totalArticles += report.TotalArticles
-				totalThreadsRebuilt += report.ThreadsRebuilt
-				parMux.Unlock()
-			}(newsgroup, &wg)
+		if failed := rebuildThreadsOf(db, newsgroups, *maxPar, *verbose); failed > 0 {
+			fmt.Printf("❌ Thread rebuild failed for %d newsgroups\n", failed)
+			recoverExit(db, 1)
 		}
-		wg.Wait()
-		parMux.Lock()
-		fmt.Printf("\n🧵 Thread rebuild completed (%d newsgroups) took: %d ms\n", len(newsgroups), time.Since(start).Milliseconds())
-		fmt.Printf("   Total articles processed: %d\n", totalArticles)
-		fmt.Printf("   Total threads rebuilt: %d\n", totalThreadsRebuilt)
-		parMux.Unlock()
 		recoverExit(db, 0)
+	}
+
+	// -thread-pending: thread what a -no-threading run left unthreaded and exit
+	if *threadPending {
+		recoverExit(db, runThreadPending(db, newsgroups, *threadChunk, *maxPar))
 	}
 
 	// If only date parsing is requested, run that and exit
@@ -362,16 +372,16 @@ func main() {
 		fmt.Printf("📅 Starting date parsing analysis...\n")
 		fmt.Printf("=====================================\n")
 		totals, err := checkAndFixDates(db, newsgroups, *rewriteDates, *verbose)
-		if err != nil {
-			log.Printf("Date parsing analysis failed: %v", err)
-			recoverExit(db, 1)
-		}
 		fmt.Printf("\n📅 Date parsing analysis completed:\n")
 		fmt.Printf("   Articles checked: %d\n", totals.Checked)
 		fmt.Printf("   Date mismatches found: %d\n", totals.Mismatches)
 		fmt.Printf("   Unparseable date strings: %d\n", totals.ParseFailures)
 		if *rewriteDates {
 			fmt.Printf("   Dates corrected: %d\n", totals.Fixed)
+		}
+		if err != nil {
+			log.Printf("Date parsing analysis failed: %v", err)
+			recoverExit(db, 1)
 		}
 		recoverExit(db, 0)
 	}
@@ -484,11 +494,17 @@ func main() {
 				fmt.Printf("🧵 Rebuilding thread relationships after repair...\n")
 				threadReport, err := db.RebuildThreadsFromScratch(newsgroup.Name, *verbose, nil)
 				if err != nil {
+					// the rebuild clears the thread tables first: a re-check would call the
+					// group consistent although its threads are gone
 					fmt.Printf("❌ Failed to rebuild threads: %v\n", err)
-				} else {
-					fmt.Printf("✅ Thread rebuild completed: %d threads rebuilt from %d articles\n",
-						threadReport.ThreadsRebuilt, threadReport.TotalArticles)
+					result.Status = "FAILED"
+					result.ErrorMessage = "thread rebuild after repair: " + err.Error()
+					results = append(results, result)
+					failedGroups++
+					continue
 				}
+				fmt.Printf("✅ Thread rebuild completed: %d threads rebuilt from %d articles\n",
+					threadReport.ThreadsRebuilt, threadReport.TotalArticles)
 			}
 
 			// Re-run consistency check after repair
@@ -559,6 +575,53 @@ func main() {
 	recoverExit(db, code)
 }
 
+// rebuildThreadsOf rebuilds the threads of newsgroups, maxPar at once, and returns how
+// many newsgroups failed.
+func rebuildThreadsOf(db *database.Database, newsgroups []*models.Newsgroup, maxPar int, verbose bool) (failed int) {
+	start := time.Now()
+	fmt.Printf("🧵 Starting thread rebuild process...\n")
+	fmt.Printf("=====================================\n")
+	parChan := make(chan struct{}, maxPar)
+	var parMux sync.Mutex
+	var wg sync.WaitGroup
+	var totalArticles, totalThreadsRebuilt int64
+	newsgroups, missing := groupsWithFile(db, newsgroups)
+	for i, newsgroup := range newsgroups {
+		parChan <- struct{}{} // get lock
+		wg.Add(1)
+		go func(newsgroup *models.Newsgroup, wg *sync.WaitGroup) {
+			defer func(wg *sync.WaitGroup) {
+				<-parChan // release lock
+				wg.Done()
+			}(wg)
+			fmt.Printf("🧵 [%d/%d] Rebuilding threads for newsgroup: %s\n", i+1, len(newsgroups), newsgroup.Name)
+			report, err := db.RebuildThreadsFromScratch(newsgroup.Name, verbose, nil)
+			if err != nil {
+				fmt.Printf("❌ Failed to rebuild threads for '%s': %v\n", newsgroup.Name, err)
+				parMux.Lock()
+				failed++
+				parMux.Unlock()
+				return
+			}
+			report.PrintReport()
+			parMux.Lock()
+			totalArticles += report.TotalArticles
+			totalThreadsRebuilt += report.ThreadsRebuilt
+			parMux.Unlock()
+		}(newsgroup, &wg)
+	}
+	wg.Wait()
+	parMux.Lock()
+	defer parMux.Unlock()
+	fmt.Printf("\n🧵 Thread rebuild completed (%d newsgroups) took: %d ms\n", len(newsgroups), time.Since(start).Milliseconds())
+	fmt.Printf("   Total articles processed: %d\n", totalArticles)
+	fmt.Printf("   Total threads rebuilt: %d\n", totalThreadsRebuilt)
+	if missing > 0 {
+		fmt.Printf("   Skipped %d newsgroups without a database file\n", missing)
+	}
+	return failed
+}
+
 // repairDatabase attempts to repair detected inconsistencies
 func repairDatabase(db *database.Database, newsgroup string, report *database.ConsistencyReport) error {
 	fmt.Printf("Starting repair process for %s...\n", newsgroup)
@@ -582,7 +645,7 @@ func repairDatabase(db *database.Database, newsgroup string, report *database.Co
 	if report.ArticlesMaxNum != report.OverviewMaxNum {
 		totalIssues++
 	}
-	if report.MainDBLastArticle != report.ArticlesMaxNum {
+	if report.MainDBLastArticle < report.ArticlesMaxNum {
 		totalIssues++
 	}
 
@@ -633,8 +696,9 @@ func repairDatabase(db *database.Database, newsgroup string, report *database.Co
 		fmt.Printf("📝 Skipping missing overview creation (unified schema)...\n\n")
 	}
 
-	// Repair 4: Fix main database last_article mismatch
-	if report.MainDBLastArticle != report.ArticlesMaxNum && report.ArticlesMaxNum > 0 {
+	// Repair 4: raise a main database last_article below the highest article; never lower
+	// it (expiry keeps the high mark when it deletes the newest articles)
+	if report.MainDBLastArticle < report.ArticlesMaxNum {
 		fmt.Printf("🔧 Fixing main DB last_article mismatch (%d → %d)...\n", report.MainDBLastArticle, report.ArticlesMaxNum)
 		_, err := db.GetMainDB().Exec("UPDATE newsgroups SET last_article = ? WHERE name = ?", report.ArticlesMaxNum, newsgroup)
 		if err != nil {
@@ -936,6 +1000,7 @@ type dateCheckResult struct {
 	Mismatches    int64 // re-parsed date differs from the stored one
 	Fixed         int64 // mismatches rewritten by a successful UPDATE (-rewritedates only)
 	ParseFailures int64 // date strings the strict parser rejects (listed or not)
+	Failed        int64 // rows that could not be scanned and rewrites whose UPDATE failed
 	Problems      []DateProblem
 }
 
@@ -953,6 +1018,8 @@ func (r *dateCheckResult) omittedParseFailures() int64 {
 // checkAndFixDates analyzes date_string vs date_sent mismatches and optionally fixes them
 func checkAndFixDates(db *database.Database, newsgroups []*models.Newsgroup, rewriteDates, verbose bool) (dateCheckResult, error) {
 	var totals dateCheckResult
+	failed := 0
+	newsgroups, missing := groupsWithFile(db, newsgroups)
 
 	for i, newsgroup := range newsgroups {
 		fmt.Printf("📅 [%d/%d] Checking dates in newsgroup: %s\n", i+1, len(newsgroups), newsgroup.Name)
@@ -960,6 +1027,7 @@ func checkAndFixDates(db *database.Database, newsgroups []*models.Newsgroup, rew
 		groupDB, err := db.GetGroupDB(newsgroup.Name)
 		if err != nil {
 			fmt.Printf("   ❌ Failed to get group database: %v\n", err)
+			failed++
 			continue
 		}
 
@@ -967,6 +1035,7 @@ func checkAndFixDates(db *database.Database, newsgroups []*models.Newsgroup, rew
 		if err != nil {
 			fmt.Printf("   ❌ Failed to check dates: %v\n", err)
 			groupDB.Return()
+			failed++
 			continue
 		}
 
@@ -974,8 +1043,14 @@ func checkAndFixDates(db *database.Database, newsgroups []*models.Newsgroup, rew
 		totals.Mismatches += res.Mismatches
 		totals.Fixed += res.Fixed
 		totals.ParseFailures += res.ParseFailures
+		totals.Failed += res.Failed
 		totals.Problems = append(totals.Problems, res.Problems...)
 		groupDB.Return()
+
+		if res.Failed > 0 {
+			fmt.Printf("   ❌ %d articles could not be read or rewritten\n", res.Failed)
+			failed++
+		}
 
 		if res.ParseFailures > 0 {
 			fmt.Printf("   ⚠️  %d unparseable date strings", res.ParseFailures)
@@ -1004,7 +1079,13 @@ func checkAndFixDates(db *database.Database, newsgroups []*models.Newsgroup, rew
 	if len(totals.Problems) > 0 {
 		printDateProblemsSummary(totals.Problems, totals.omittedParseFailures(), rewriteDates)
 	}
+	if missing > 0 {
+		fmt.Printf("Skipped %d newsgroups without a database file\n", missing)
+	}
 
+	if failed > 0 {
+		return totals, fmt.Errorf("%d of %d newsgroups could not be checked", failed, len(newsgroups))
+	}
 	return totals, nil
 }
 
@@ -1035,15 +1116,24 @@ func checkGroupDates(groupDB *database.GroupDB, newsgroupName string, rewriteDat
 
 	for rows.Next() {
 		var articleNum int64
-		var messageID, dateString, dateSentStr string
+		var messageID, dateString string
+		var storedDate sql.NullString // NULL in legacy rows
 
-		err := rows.Scan(&articleNum, &messageID, &dateString, &dateSentStr)
+		err := rows.Scan(&articleNum, &messageID, &dateString, &storedDate)
 		if err != nil {
+			res.Failed++
 			if verbose {
 				fmt.Printf("   ⚠️  Error scanning article %d: %v\n", articleNum, err)
 			}
 			continue
 		}
+		if !storedDate.Valid {
+			if verbose {
+				fmt.Printf("   ⚠️  Article %d has no stored date_sent, skipped\n", articleNum)
+			}
+			continue
+		}
+		dateSentStr := storedDate.String
 
 		res.Checked++
 
@@ -1092,7 +1182,9 @@ func checkGroupDates(groupDB *database.GroupDB, newsgroupName string, rewriteDat
 
 		// Compare the re-parsed date with the stored date (both in UTC)
 		// Allow for small differences (within 1 second) due to precision issues
-		if shouldRewrite(ok, reparsedDate, dateSent) {
+		// A Date header outside the Usenet era (2099, 1969) is no mismatch: the import stored
+		// another date instead of it on purpose.
+		if shouldRewrite(ok, reparsedDate, dateSent) && processor.ArchiveDateUsable(reparsedDate) {
 			diff := reparsedDate.UTC().Sub(dateSent.UTC())
 			if diff < 0 {
 				diff = -diff
@@ -1119,6 +1211,7 @@ func checkGroupDates(groupDB *database.GroupDB, newsgroupName string, rewriteDat
 				reparsedDateStr := reparsedDate.UTC().Format("2006-01-02 15:04:05")
 				_, err := tx.Exec(query_rewriteDateSent, reparsedDateStr, articleNum)
 				if err != nil {
+					res.Failed++
 					if verbose {
 						fmt.Printf("   ❌ Failed to update article %d: %v\n", articleNum, err)
 					}
@@ -1221,14 +1314,9 @@ func printDateProblemsSummary(problems []DateProblem, omittedParseFailures int64
 		sortedMismatches := make([]DateProblem, len(dateMismatches))
 		copy(sortedMismatches, dateMismatches)
 
-		// Simple bubble sort by difference (descending)
-		for i := 0; i < len(sortedMismatches)-1; i++ {
-			for j := 0; j < len(sortedMismatches)-i-1; j++ {
-				if sortedMismatches[j].Difference < sortedMismatches[j+1].Difference {
-					sortedMismatches[j], sortedMismatches[j+1] = sortedMismatches[j+1], sortedMismatches[j]
-				}
-			}
-		}
+		sort.SliceStable(sortedMismatches, func(i, j int) bool {
+			return sortedMismatches[i].Difference > sortedMismatches[j].Difference
+		})
 
 		for i, problem := range sortedMismatches {
 			fmt.Printf("   %d. %s article %d (%s)\n", i+1, *problem.Newsgroup, problem.ArticleNum, *problem.MessageID)
@@ -1266,7 +1354,6 @@ func printDateProblemsSummary(problems []DateProblem, omittedParseFailures int64
 
 // OutOfOrderArticle represents an article that has an out-of-order date_sent
 type OutOfOrderArticle struct {
-	Newsgroup      string
 	ArticleNum     int64
 	DateSent       time.Time
 	PreviousArtNum int64
@@ -1278,7 +1365,8 @@ func scanOutOfOrderOverview(db *database.Database, newsgroups []*models.Newsgrou
 	const batchSize = 10000
 	var totalArticles int64
 	var totalOutOfOrder int64
-	var allProblems []OutOfOrderArticle
+	failed := 0
+	newsgroups, missing := groupsWithFile(db, newsgroups)
 
 	for _, newsgroup := range newsgroups {
 		fmt.Printf("\n📊 Scanning newsgroup: %s\n", newsgroup.Name)
@@ -1287,6 +1375,7 @@ func scanOutOfOrderOverview(db *database.Database, newsgroups []*models.Newsgrou
 		groupDB, err := db.GetGroupDB(newsgroup.Name)
 		if err != nil {
 			fmt.Printf("❌ Failed to get database for '%s': %v\n", newsgroup.Name, err)
+			failed++
 			continue
 		}
 		if groupDB == nil || groupDB.DB == nil {
@@ -1299,18 +1388,22 @@ func scanOutOfOrderOverview(db *database.Database, newsgroups []*models.Newsgrou
 		err = groupDB.DB.QueryRow("SELECT COUNT(*) FROM articles").Scan(&count)
 		if err != nil {
 			fmt.Printf("❌ Failed to count articles: %v\n", err)
+			groupDB.Return()
+			failed++
 			continue
 		}
 
 		if count == 0 {
 			fmt.Printf("📭 Empty newsgroup, skipping...\n")
+			groupDB.Return()
 			continue
 		}
 
 		fmt.Printf("   Total articles: %d\n", count)
 		totalArticles += count
 
-		var groupProblems []OutOfOrderArticle
+		var groupProblems []OutOfOrderArticle // the first ones, for the report
+		var outOfOrder int64
 		var lastArticleNum int64
 		var lastDateSent time.Time
 		offset := int64(0)
@@ -1325,38 +1418,38 @@ func scanOutOfOrderOverview(db *database.Database, newsgroups []*models.Newsgrou
 
 			rows, err := groupDB.DB.Query(query, batchSize, offset)
 			if err != nil {
+				groupDB.Return()
 				return fmt.Errorf("failed to query articles at offset %d: %v", offset, err)
 			}
 
 			articlesInBatch := 0
 			for rows.Next() {
 				var articleNum int64
-				var dateSentStr string
+				var stored sql.NullTime // the driver reads the DATETIME column as a time; NULL in legacy rows
 
-				if err := rows.Scan(&articleNum, &dateSentStr); err != nil {
+				if err := rows.Scan(&articleNum, &stored); err != nil {
 					rows.Close()
+					groupDB.Return()
 					return fmt.Errorf("failed to scan article: %v", err)
 				}
-
-				// Parse date_sent
-				dateSent, err := time.Parse("2006-01-02 15:04:05", dateSentStr)
-				if err != nil {
-					rows.Close()
-					return fmt.Errorf("failed to parse date_sent '%s': %v", dateSentStr, err)
+				if !stored.Valid {
+					articlesInBatch++ // no date to compare, but the row counts for the paging
+					continue
 				}
+				dateSent := stored.Time
 
 				// Check if this article's date is before the previous one
 				if offset > 0 || articlesInBatch > 0 {
 					if dateSent.Before(lastDateSent) {
-						problem := OutOfOrderArticle{
-							Newsgroup:      newsgroup.Name,
-							ArticleNum:     articleNum,
-							DateSent:       dateSent,
-							PreviousArtNum: lastArticleNum,
-							PreviousDate:   lastDateSent,
+						outOfOrder++
+						if len(groupProblems) < 10 {
+							groupProblems = append(groupProblems, OutOfOrderArticle{
+								ArticleNum:     articleNum,
+								DateSent:       dateSent,
+								PreviousArtNum: lastArticleNum,
+								PreviousDate:   lastDateSent,
+							})
 						}
-						groupProblems = append(groupProblems, problem)
-						allProblems = append(allProblems, problem)
 					}
 				}
 
@@ -1364,7 +1457,12 @@ func scanOutOfOrderOverview(db *database.Database, newsgroups []*models.Newsgrou
 				lastDateSent = dateSent
 				articlesInBatch++
 			}
+			err = rows.Err()
 			rows.Close()
+			if err != nil {
+				groupDB.Return()
+				return fmt.Errorf("failed to read articles at offset %d: %w", offset, err)
+			}
 
 			if articlesInBatch == 0 {
 				break
@@ -1377,27 +1475,22 @@ func scanOutOfOrderOverview(db *database.Database, newsgroups []*models.Newsgrou
 			}
 		}
 
-		if len(groupProblems) > 0 {
-			fmt.Printf("⚠️  Found %d out-of-order articles in %s\n", len(groupProblems), newsgroup.Name)
-			totalOutOfOrder += int64(len(groupProblems))
+		if outOfOrder > 0 {
+			fmt.Printf("⚠️  Found %d out-of-order articles in %s\n", outOfOrder, newsgroup.Name)
+			totalOutOfOrder += outOfOrder
 
-			// Show first few problems
-			showCount := len(groupProblems)
-			if showCount > 10 {
-				showCount = 10
-			}
-			for i := 0; i < showCount; i++ {
-				p := groupProblems[i]
+			for _, p := range groupProblems {
 				fmt.Printf("   • Article %d (%s) comes AFTER article %d (%s)\n",
 					p.ArticleNum, p.DateSent.Format("2006-01-02 15:04:05"),
 					p.PreviousArtNum, p.PreviousDate.Format("2006-01-02 15:04:05"))
 			}
-			if len(groupProblems) > 10 {
-				fmt.Printf("   ... and %d more out-of-order articles\n", len(groupProblems)-10)
+			if more := outOfOrder - int64(len(groupProblems)); more > 0 {
+				fmt.Printf("   ... and %d more out-of-order articles\n", more)
 			}
 		} else {
 			fmt.Printf("✅ All articles are in chronological order by date_sent\n")
 		}
+		groupDB.Return()
 	}
 
 	// Print summary
@@ -1416,8 +1509,14 @@ func scanOutOfOrderOverview(db *database.Database, newsgroups []*models.Newsgrou
 	} else {
 		fmt.Printf("\n✅ All articles are properly ordered by date_sent across all newsgroups!\n")
 	}
+	if missing > 0 {
+		fmt.Printf("Skipped %d newsgroups without a database file\n", missing)
+	}
 	fmt.Printf("=====================================\n")
 
+	if failed > 0 {
+		return fmt.Errorf("%d of %d newsgroups could not be scanned", failed, len(newsgroups))
+	}
 	return nil
 }
 
@@ -1428,7 +1527,9 @@ func reorderArticlesByDateSent(db *database.Database, newsgroups []*models.Newsg
 	parChan := make(chan struct{}, maxPar)
 	var wg sync.WaitGroup
 	var totalArticles, totalNewsgroups int64
+	var failed int // a failed group's .new copy is incomplete: never swap it in
 	var mu sync.Mutex
+	newsgroups, missing := groupsWithFile(db, newsgroups)
 
 	for i, ng := range newsgroups {
 		parChan <- struct{}{} // acquire lock
@@ -1445,6 +1546,9 @@ func reorderArticlesByDateSent(db *database.Database, newsgroups []*models.Newsg
 			articleCount, err := reorderSingleNewsgroup(db, ng.Name, verbose)
 			if err != nil {
 				fmt.Printf("❌ [%d/%d] Failed to reorder %s: %v\n", index+1, len(newsgroups), ng.Name, err)
+				mu.Lock()
+				failed++
+				mu.Unlock()
 				return
 			}
 
@@ -1470,14 +1574,25 @@ func reorderArticlesByDateSent(db *database.Database, newsgroups []*models.Newsg
 	fmt.Printf("=====================================\n")
 	fmt.Printf("Newsgroups processed: %d\n", totalNewsgroups)
 	fmt.Printf("Total articles reordered: %d\n", totalArticles)
+	if missing > 0 {
+		fmt.Printf("Skipped %d newsgroups without a database file\n", missing)
+	}
+	if totalNewsgroups > 0 {
+		fmt.Printf("The copies have new article numbers: after swapping one in, %s\n", reorderHistorySteps)
+	}
 	fmt.Printf("=====================================\n")
 
+	if failed > 0 {
+		return fmt.Errorf("%d newsgroups failed: do not use their db.new files", failed)
+	}
 	return nil
 }
 
-// reorderSingleNewsgroup reorders articles in a single newsgroup by date_sent
-const query_reorderSingleNewsgroup_insertSQL = `INSERT INTO articles (message_id, subject, from_header, date_sent, date_string, "references", bytes, lines, reply_count, path, headers_json, body_text, imported_at, spam, hide) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+// reorderHistorySteps is what has to run after a reordered copy was swapped in: the history
+// index still holds the old article numbers of the group (the same steps as after author-convert).
+const reorderHistorySteps = "run `history-rebuild -restart` and then `history-rebuild -trim` before the NNTP server serves the group again"
 
+// reorderSingleNewsgroup reorders articles in a single newsgroup by date_sent
 func reorderSingleNewsgroup(db *database.Database, newsgroupName string, verbose bool) (int64, error) {
 	// spam and user_spam_flags (main DB) are keyed by article number: once the renumbered
 	// copy is swapped in, they would mark other articles. Write no copy for such a group.
@@ -1492,6 +1607,14 @@ func reorderSingleNewsgroup(db *database.Database, newsgroupName string, verbose
 		return 0, fmt.Errorf("refused: %d spam / user spam flag rows refer to its article numbers and would mark other articles after the renumbering; remove them first", flags)
 	}
 
+	// The history trims expire-news scheduled are keyed by article number too, and the copy
+	// would not have them.
+	if pending, err := pendingHistoryTrims(db, db.GetDataDir(), newsgroupName); err != nil {
+		return 0, fmt.Errorf("failed to check pending history trims: %w", err)
+	} else if pending > 0 {
+		return 0, fmt.Errorf("refused: %d pending history trims of expire-news (expire_history_pending) refer to its article numbers; let expire-news -trim-history finish them first", pending)
+	}
+
 	// Open source database
 	sourceDB, err := db.GetGroupDB(newsgroupName)
 	if err != nil {
@@ -1499,153 +1622,13 @@ func reorderSingleNewsgroup(db *database.Database, newsgroupName string, verbose
 	}
 	defer db.ForceCloseGroupDB(sourceDB)
 
-	// Count articles in source database
-	var totalArticles int64
-	err = sourceDB.DB.QueryRow("SELECT COUNT(*) FROM articles WHERE date_sent IS NOT NULL").Scan(&totalArticles)
-	if err != nil {
-		return 0, fmt.Errorf("failed to count articles: %w", err)
+	// The copy is a plain new group database: it would lose the author_key column, and the
+	// From search fails in a group without it.
+	if hasKey, err := database.HasAuthorKey(context.Background(), sourceDB.DB); err != nil {
+		return 0, fmt.Errorf("failed to check author_key: %w", err)
+	} else if hasKey {
+		return 0, fmt.Errorf("refused: the group has the author_key column of the From search and the copy would lose it; author-convert is the tool that renumbers a group by date and gives it that column")
 	}
 
-	if totalArticles == 0 {
-		return 0, nil // No articles to process
-	}
-
-	// Open destination database with db.new suffix in db folder path
-	destDB, destPath, err := db.GetGroupDBWithSuffix(newsgroupName, "new")
-	if err != nil {
-		return 0, fmt.Errorf("failed to create destination database: %w", err)
-	}
-	defer database.CloseGroupDBDirectly(destDB)
-
-	if verbose {
-		fmt.Printf("   Source: %s\n", sourceDB.Newsgroup)
-		fmt.Printf("   Dest:   %s\n", destPath)
-		fmt.Printf("   Articles to reorder: %d\n", totalArticles)
-	}
-
-	// Process articles in batches to avoid memory issues with large newsgroups
-	const batchSize = 1000
-	var processed int64
-	var offset int64 = 0
-
-	// Create a temporary newsgroup model for GetArticlesBatchWithDateFilter
-	tempNG := &models.Newsgroup{
-		Name: newsgroupName,
-	}
-
-	for offset < totalArticles {
-		// Use existing GetArticlesBatchWithDateFilter function to fetch articles
-		// Pass nil for startTime/endTime to get all articles, ordered by date_sent
-		articles, err := db.GetArticlesBatchWithDateFilter(tempNG, offset, nil, nil, batchSize)
-		if err != nil {
-			return processed, fmt.Errorf("failed to query source database at offset %d: %w", offset, err)
-		}
-
-		// Break if no articles returned
-		if len(articles) == 0 {
-			break
-		}
-
-		// Begin transaction for this batch
-		tx, err := destDB.Begin()
-		if err != nil {
-			return processed, fmt.Errorf("failed to begin transaction at offset %d: %w", offset, err)
-		}
-
-		stmt, err := tx.Prepare(query_reorderSingleNewsgroup_insertSQL)
-		if err != nil {
-			tx.Rollback()
-			return processed, fmt.Errorf("failed to prepare insert statement: %w", err)
-		}
-
-		// Process batch
-		batchCount := 0
-		for _, article := range articles {
-			if article == nil {
-				continue
-			}
-
-			// Insert with new sequential article_num
-			_, err = stmt.Exec(
-				article.MessageID,
-				article.Subject,
-				article.FromHeader,
-				article.DateSent,
-				article.DateString,
-				article.References,
-				article.Bytes,
-				article.Lines,
-				article.ReplyCount,
-				article.Path,
-				article.HeadersJSON,
-				article.BodyText,
-				article.ImportedAt,
-				article.Spam,
-				article.Hide,
-			)
-			if err != nil {
-				stmt.Close()
-				tx.Rollback()
-				return processed, fmt.Errorf("failed to insert article %w", err)
-			}
-
-			processed++
-			batchCount++
-		}
-
-		stmt.Close()
-
-		// Commit batch transaction
-		if err = tx.Commit(); err != nil {
-			return processed, fmt.Errorf("failed to commit transaction at offset %d: %w", offset, err)
-		}
-
-		if verbose {
-			fmt.Printf("   Progress: %d/%d articles (batch: %d)\n", processed, totalArticles, batchCount)
-		}
-
-		// Break if we got fewer articles than batch size (end of data)
-		if batchCount < int(batchSize) {
-			break
-		}
-
-		offset += int64(batchCount)
-	}
-
-	// Close destination database before rebuilding threads
-	if err := database.CloseGroupDBDirectly(destDB); err != nil {
-		log.Printf("Warning: failed to close destination database: %v", err)
-	}
-
-	// Rebuild threads in the new database
-	if verbose {
-		fmt.Printf("   Rebuilding thread relationships...\n")
-	}
-
-	// Reopen the destination database for thread rebuild
-	destDB, err = sql.Open("sqlite3", destPath)
-	if err != nil {
-		return processed, fmt.Errorf("failed to reopen destination database for thread rebuild: %w", err)
-	}
-	defer destDB.Close()
-
-	// Create a temporary GroupDB wrapper for the new database
-	tempGroupDB := &database.GroupDB{
-		Newsgroup: newsgroupName,
-		DB:        destDB,
-	}
-
-	// Rebuild threads using the existing RebuildThreadsFromScratch function
-	var report *database.ThreadRebuildReport
-	report, err = db.RebuildThreadsFromScratch(newsgroupName, verbose, tempGroupDB)
-	if err != nil {
-		return processed, fmt.Errorf("failed to rebuild threads: %w", err)
-	}
-
-	if verbose {
-		fmt.Printf("   Thread rebuild complete: %d threads from %d articles\n",
-			report.ThreadsRebuilt, report.TotalArticles)
-	}
-
-	return processed, nil
+	return db.WriteReorderedGroup(context.Background(), sourceDB, verbose)
 }

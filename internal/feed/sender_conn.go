@@ -420,13 +420,21 @@ func failResults(res []Result, idx []int, reason error) {
 
 // readResult pairs the next command of rrChan with the next answer of respChan (the demuxer
 // keeps both in command order) and returns the answer. Both pooled structs are recycled.
+// After errChan an answer the demuxer read before the connection broke is still paired:
+// the peer acknowledged that article, so it must not come back as deferred. A reload's
+// Close can signal errChan between the demuxer's read and its queueing of an answer, so the
+// reader is joined (joinReader) before the queue is looked at (issues.md 12).
 func (t *streamTransport) readResult(rrChan chan *nntp.ReadRequest, respChan chan *nntp.ResponseData) (msgID string, code int, line string, err error) {
 	var rr *nntp.ReadRequest
 	select {
 	case rr = <-rrChan:
 	case <-t.errChan:
 		common.SignalErrChan(t.errChan)
-		return "", 0, "", errConnLost
+		select {
+		case rr = <-rrChan:
+		default:
+			return "", 0, "", errConnLost
+		}
 	}
 	if rr == nil || rr.MsgID == nil {
 		return "", 0, "", fmt.Errorf("feed: peer %s: empty read request", t.peerName)
@@ -438,10 +446,27 @@ func (t *streamTransport) readResult(rrChan chan *nntp.ReadRequest, respChan cha
 	case rd = <-respChan:
 	case <-t.errChan:
 		common.SignalErrChan(t.errChan)
-		rr.ClearReadRequest(nil)
-		return msgID, 0, "", errConnLost
+		t.joinReader()
+		select {
+		case rd = <-respChan:
+		default:
+			rr.ClearReadRequest(nil)
+			return msgID, 0, "", errConnLost
+		}
 	}
 	return t.pairResult(rr, rd)
+}
+
+// joinReader closes the connection and waits until the demuxer's reader has ended, so every
+// answer it read is queued (as transit_pipeline.go does before it defers). The connection is
+// lost anyway once errChan fired; Close is idempotent. A transport built without a demuxer
+// (unit tests) has no reader to join.
+func (t *streamTransport) joinReader() {
+	if t.demux == nil {
+		return
+	}
+	t.Close()
+	t.demux.WaitFeedReader()
 }
 
 func (t *streamTransport) pairResult(rr *nntp.ReadRequest, rd *nntp.ResponseData) (msgID string, code int, line string, err error) {

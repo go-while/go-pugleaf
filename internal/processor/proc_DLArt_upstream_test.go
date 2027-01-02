@@ -65,9 +65,11 @@ type upFake struct {
 	articleBody func(n int64, body []string) []string
 
 	// articleDropID: ARTICLE for this message-id writes its status line and one header line
-	// and then closes the connection (the kit's Faults.DropInMultiline for one article).
+	// and then closes the connection, articleDrops times (the kit's Faults.DropInMultiline for
+	// one article).
 	articleDropID   string
-	articleDropped  atomic.Bool
+	articleDrops    int64
+	articleDropped  atomic.Int64
 	emptyXHDRStatus int
 
 	xhdrs    atomic.Int64 // XHDR commands over all connections
@@ -194,7 +196,7 @@ func (f *upFake) article(c *fakeserver.Conn, group string, args []string) bool {
 		_ = c.WriteLines("501 ARTICLE by number not served")
 		return true
 	}
-	if args[0] == f.articleDropID && f.articleDropped.CompareAndSwap(false, true) {
+	if args[0] == f.articleDropID && f.articleDropped.Add(1) <= f.articleDrops {
 		// the status line and one header line, then the connection goes away
 		_ = c.WriteLines("220 0 "+args[0], "Path: fake.provider.invalid!not-for-mail")
 		return false
@@ -313,16 +315,33 @@ func TestDLArtUpXHdrCutOff(t *testing.T) {
 	}
 }
 
-// G14: the upstream closes the connection in the middle of an ARTICLE reply. Nothing
-// partial may be stored, the rest of the range is fetched on a fresh connection and the
-// article is asked for once (no retry loop).
-//
-// The retry is saved with the forward cursor and handled by the next run.
+// G14: the upstream closes the connection in the middle of an ARTICLE reply. The article is
+// asked for again on a fresh connection.
+func TestDLArtUpArticleCutOffOnce(t *testing.T) {
+	const high = 30
+	group := dlFakeNewGroup()
+	f := &upFake{high: high, articleDropID: dlFakeMsgID(group, 7), articleDrops: 1}
+	e := upFakeSetup(t, group, f)
+	if err := e.run(1, high); err != nil {
+		t.Fatalf("DownloadArticles: %v", err)
+	}
+	e.wantStoredRange(1, high)
+	e.wantProgress(high)
+	if rows := e.dueRows(); len(rows) != 0 {
+		t.Errorf("fetch_retries = %v, want none", rows)
+	}
+	if n := f.articles.Load(); n != high+1 {
+		t.Errorf("%d ARTICLE commands, want %d", n, high+1)
+	}
+}
+
+// As above, but it happens articleTries times at the same article: that one is a retry of the
+// next run, nothing partial is stored and the rest of the range is fetched.
 func TestDLArtUpArticleCutOff(t *testing.T) {
 	const high = 30
 	const cut = 7
 	group := dlFakeNewGroup()
-	f := &upFake{high: high, articleDropID: dlFakeMsgID(group, cut)}
+	f := &upFake{high: high, articleDropID: dlFakeMsgID(group, cut), articleDrops: articleTries}
 	e := upFakeSetup(t, group, f)
 
 	if err := e.run(1, high); err != nil {
@@ -343,8 +362,9 @@ func TestDLArtUpArticleCutOff(t *testing.T) {
 			t.Fatalf("article %d (%s) stored %d times, want 1", n, id, got[id])
 		}
 	}
-	if n := f.articles.Load(); n != high {
-		t.Errorf("%d ARTICLE commands, want %d (the cut-off article is asked for once)", n, high)
+	const asked = high - 1 + articleTries
+	if n := f.articles.Load(); n != asked {
+		t.Errorf("%d ARTICLE commands, want %d", n, asked)
 	}
 	e.wantProgress(high)
 	if err := e.proc.RetryFetchArticles(group, e.pdb, e.stop); err != nil {
@@ -352,8 +372,8 @@ func TestDLArtUpArticleCutOff(t *testing.T) {
 	}
 	e.wantStoredRange(1, high)
 	e.wantProgress(high)
-	if n := f.articles.Load(); n != high+1 {
-		t.Fatalf("ARTICLE calls = %d, want %d", n, high+1)
+	if n := f.articles.Load(); n != asked+1 {
+		t.Fatalf("ARTICLE calls = %d, want %d", n, asked+1)
 	}
 }
 
@@ -674,5 +694,40 @@ func TestDLArtUpXHdrContinuationLimitResumesAtCoveredArticle(t *testing.T) {
 	e.wantStoredRange(1, high)
 	if offered := f.articles.Load(); offered != high {
 		t.Fatalf("ARTICLE commands = %d, want %d", offered, high)
+	}
+}
+
+func TestDLArtUpCleanfeedAllFilteredAndRetry(t *testing.T) {
+	const high = 3
+	group := dlFakeNewGroup()
+	f := &upFake{high: high, articleHeaders: func(_ int64, headers []string) []string {
+		return append(headers, "Content-Type: application/octet-stream")
+	}}
+	e := upFakeSetup(t, group, f)
+	if err := e.proc.DB.SetConfigBool(config.CleanfeedFetcher, true); err != nil {
+		t.Fatal(err)
+	}
+	e.proc.DB.StartCleanfeed(config.CleanfeedFetcher)
+	if err := e.run(1, high); err != nil {
+		t.Fatal(err)
+	}
+	if got := e.stored(); len(got) != 0 {
+		t.Fatalf("Cleanfeed stored articles: %v", got)
+	}
+	if got := e.progress(); got != high {
+		t.Fatalf("cursor = %d, want %d", got, high)
+	}
+	if err := e.pdb.UpdateFetchProgress(dlFakeProvider, group, high, map[string]string{dlFakeMsgID(group, 2): "test retry"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.proc.RetryFetchArticles(group, e.pdb, e.stop); err != nil {
+		t.Fatal(err)
+	}
+	due, err := e.pdb.DueFetchRetries(dlFakeProvider, group, time.Now().Add(time.Hour), 16)
+	if err != nil || len(due) != 0 {
+		t.Fatalf("retry row after a Cleanfeed refusal: %v, %v", due, err)
+	}
+	if got := e.stored(); len(got) != 0 {
+		t.Fatalf("Cleanfeed retry stored articles: %v", got)
 	}
 }

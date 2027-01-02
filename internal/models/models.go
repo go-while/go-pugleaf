@@ -42,7 +42,7 @@ type Provider struct {
 	Routing string `json:"routing" db:"routing"`
 	// Proxy configuration fields
 	ProxyEnabled  bool      `json:"proxy_enabled" db:"proxy_enabled"`   // Whether to use proxy for this provider
-	ProxyType     string    `json:"proxy_type" db:"proxy_type"`         // Proxy type: socks4, socks5
+	ProxyType     string    `json:"proxy_type" db:"proxy_type"`         // Proxy type: socks5
 	ProxyHost     string    `json:"proxy_host" db:"proxy_host"`         // Proxy server hostname/IP
 	ProxyPort     int       `json:"proxy_port" db:"proxy_port"`         // Proxy server port
 	ProxyUsername string    `json:"proxy_username" db:"proxy_username"` // Proxy authentication username
@@ -185,6 +185,13 @@ type Article struct {
 	IntakeWireSize int  `json:"-" db:"-"`
 	FeedOut        bool `json:"-" db:"-"` // plan nntp-peering: queue this article for the peers once it is committed (set by Processor.ProcessArticle for a non-bulk intake: IHAVE/TAKETHIS/POST, and for web posts (Posted); never for fetched or imported articles)
 	FeedStored     bool `json:"-" db:"-"` // plan nntp-peering: some group's batch really inserted this article's row (db_batch.go); an article every group ignored as a stored duplicate is new to none of them and is not fed
+	// PathFromLocalCopy marks fetcher crossposts copied from another local group.
+	PathFromLocalCopy bool `json:"-" db:"-"`
+	// PathCrossposted marks bulk intake with multiple groups in the source header.
+	PathCrossposted bool `json:"-" db:"-"`
+
+	IntakePath string `json:"-" db:"-"` // peer Path before this server prepends its identity
+
 	// HistoryReservation belongs to the single group batch of an mbox import.
 	HistoryReservation *history.ArticleReservation `json:"-" db:"-"`
 }
@@ -241,8 +248,11 @@ func RecycleArticle(art *Article) {
 	art.Posted = false
 	art.IntakeHeaderCheck = ""
 	art.IntakeWireSize = 0
+	art.IntakePath = ""
 	art.FeedOut = false
 	art.FeedStored = false
+	art.PathFromLocalCopy = false
+	art.PathCrossposted = false
 	art.HistoryReservation = nil
 
 	select {
@@ -439,6 +449,7 @@ type PaginationInfo struct {
 	HasPrev       bool
 	NextPage      int
 	PrevPage      int
+	Sort          string // ?sort= of the page links; empty for the listing's default order
 }
 
 // LastLinkablePage returns the highest page number a template may link to.

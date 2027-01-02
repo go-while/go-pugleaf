@@ -1,0 +1,15 @@
+# Synthetic site config for ct100-selftest.sh (no site lists): the crosspost, binary and EMP
+# switches of the web-* nodes' cleanfeed.local as of 2026-12-15, nothing private.
+sub local_config {
+    %config_local = (
+        maxgroups           => 8,
+        low_xpost_maxgroups => 3,
+        low_xpost_groups    => 'test|jobs|forsale',
+        meow_ext_maxgroups  => 4,
+        block_all_binaries  => 1,
+        do_phn => 0, do_md5 => 0, do_phl => 0, do_phr => 0, do_fsl => 0, do_scoring_filter => 0,
+        policy_include_message_id => 1,
+        policy_include_groups     => 1,
+    );
+}
+1;

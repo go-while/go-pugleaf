@@ -17,6 +17,7 @@ import (
 	"github.com/go-while/go-pugleaf/internal/database"
 	"github.com/go-while/go-pugleaf/internal/feed"
 	"github.com/go-while/go-pugleaf/internal/history"
+	"github.com/go-while/go-pugleaf/internal/inpaths"
 	"github.com/go-while/go-pugleaf/internal/nntp"
 	"github.com/go-while/go-pugleaf/internal/peerstats"
 	"github.com/go-while/go-pugleaf/internal/processor"
@@ -33,11 +34,13 @@ var (
 	maxConnections  int
 	dataDir         string
 	feedOut         bool
+	countPaths      bool
 	innLogPath      string
 	innArtLogPath   string
 	peerStatsDays   int
 	noPostThreads   bool
 	useHistory      bool
+	historyInit     bool
 	laxMsgID        bool
 
 	idleTimeout         time.Duration
@@ -62,6 +65,7 @@ func main() {
 
 	flag.StringVar(&nntphostname, "nntphostname", "", "Your hostname must be set!")
 	flag.BoolVar(&useHistory, "history", true, "maintain and use the message-id history index (data/history)")
+	flag.BoolVar(&historyInit, "history-init", false, database.HistoryInitFlagUsage)
 	flag.StringVar(&nntpbind, "nntpbind", "", "IP address to bind the NNTP listeners to (default: all interfaces; e.g. 127.0.0.1 or ::1)")
 	flag.IntVar(&nntptcpport, "nntptcpport", 0, "NNTP TCP port")
 	flag.IntVar(&nntptlsport, "nntptlsport", 0, "NNTP TLS port")
@@ -77,12 +81,13 @@ func main() {
 	flag.StringVar(&plaintextAuth, "plaintextauth", "accept", "AUTHINFO on connections without TLS: accept (not advertised), advertise or refuse (483)")
 	flag.BoolVar(&readAuth, "readauth", false, "require AUTHINFO before reader commands (GROUP, ARTICLE, XOVER, ...)")
 	flag.BoolVar(&enforceUserMaxConns, "enforce-user-maxconns", false, "limit authenticated connections per NNTP user to its maxconns value")
-	flag.IntVar(&maxArtSize, "maxartsize", 0, "maximum article size in bytes; 0 = the admin setting \"Article Size Limit\" (web CFG, read live), else 262144; a peer's own limit (in_max_size) wins for its feed")
+	flag.IntVar(&maxArtSize, "maxartsize", 0, "maximum article size in bytes; 0 = 262144, or the admin setting \"Article Size Limit\" (web CFG, read live) when that is larger; a peer's own limit (in_max_size) wins for its feed")
 	flag.DurationVar(&local430TTL, "local430ttl", nntp.DefaultLocal430TTL, "how long a message-id that answered 430 is answered from the negative cache without a new lookup")
 	flag.StringVar(&xrefMode, "xref", "partial", "Xref: header: off (none), partial (serving group only, no lookups) or full (all groups from the history index, one lookup per served article or per range chunk, see -xref-batched-lookup)")
 	flag.BoolVar(&xrefBatchedLookup, "xref-batched-lookup", true, "in -xref full, look up the Xref locations of each OVER/XOVER/HDR/XHDR range chunk (up to 1000 lines) with one history statement per shard database instead of one lookup per line")
 	flag.BoolVar(&noPostThreads, "disable-webserver-post-threads", false, "do not build the threads of stored articles (threads, thread_cache, reply_count): only the web view needs them; for a standalone NNTP server (recover-db -rebuild-threads builds them later)")
 	flag.BoolVar(&feedOut, "feed", true, "outgoing transit feed: queue accepted feed and POST articles for the peers with an outgoing feed (out_enabled) and send them (data/cfg/feed-queue.sq3)")
+	flag.BoolVar(&countPaths, "inpaths", false, "collect committed Path statistics under <data>/logs/path (docs/inpaths.md; -pure-transit stores no articles and records none); also on when the admin setting \"Record inpaths\" is on")
 	flag.StringVar(&innLogPath, "inn-log", "", "write peer statistics lines in INN's innd/innfeed log format to this file (for innreport); empty = off")
 	flag.StringVar(&innArtLogPath, "inn-artlog", "", "write one line per rejected incoming feed article (437/439, with the reason) in the format of INN's news log to this file; empty = off")
 	flag.IntVar(&peerStatsDays, "peer-stats-days", 90, "keep the hourly peer statistics (data/cfg/peer-stats.sq3, web /admin/peers/stats) this many days")
@@ -98,6 +103,8 @@ func main() {
 		useHistory = false
 	}
 	history.ENABLE_HISTORY = useHistory
+	processor.HistoryInteractive = true
+	processor.HistoryAllowInit = historyInit // read by processor.NewProcessorE
 	common.SetLaxMessageID(laxMsgID)
 	if laxMsgID {
 		log.Printf("[NNTP]: -laxmid: message-ids without '@' are accepted (RFC 3977 syntax)")
@@ -185,6 +192,14 @@ func main() {
 	if err != nil {
 		log.Fatalf("Failed to initialize database: %v", err)
 	}
+	var pathRecorder *inpaths.Recorder
+	if inpaths.Enabled(countPaths, db.GetConfigValue) {
+		pathRecorder, err = inpaths.Open(dataDir, "server")
+		if err != nil {
+			log.Fatalf("[INPATHS] %v", err)
+		}
+		db.SetCommittedPathHook(pathRecorder.Add)
+	}
 
 	// Add waitgroup coordination for proper shutdown
 	wg := &sync.WaitGroup{}
@@ -226,6 +241,10 @@ func main() {
 		log.Fatalf("Failed to create processor: %v", err)
 	}
 
+	if !transit.enabled { // pure transit relays articles unfiltered
+		db.StartCleanfeed(config.CleanfeedNNTP)
+	}
+
 	// Create and start NNTP server with processor support
 	processorAdapter := NewProcessorAdapter(proc)
 	nntpServer, err := nntp.NewNNTPServer(db, &mainConfig.Server, wg, processorAdapter)
@@ -245,7 +264,7 @@ func main() {
 	nntpServer.SetXrefBatchedLookup(xrefBatchedLookup)
 	nntpServer.SetPostCommitWait(postCommitWait)
 	if maxArtSize <= 0 {
-		// No -maxartsize: follow the admin setting "Article Size Limit" (config cache).
+		// No -maxartsize: follow the admin setting "Article Size Limit" above 256 KiB (config cache).
 		nntpServer.SetArticleSizeSource(db.ArticleSizeLimit)
 	}
 	log.Printf("[NNTP]: idletimeout=%s articledelay=%s groupdelay=%s errordelay=%s plaintextauth=%s readauth=%v enforce-user-maxconns=%v maxartsize=%d local430ttl=%s xref=%s xref-batched-lookup=%v bind=%q post-commit-wait=%s",
@@ -344,6 +363,7 @@ func main() {
 	sigChan := make(chan os.Signal, 1)
 	signal.Notify(sigChan, syscall.SIGINT, syscall.SIGTERM)
 	<-sigChan
+	proc.History.BeginShutdown()
 
 	log.Println("Shutting down NNTP server...")
 	if memory != nil {
@@ -383,6 +403,11 @@ func main() {
 	log.Printf("[NNTP]: Database: waiting for background tasks to finish...")
 	db.WG.Wait()
 	log.Printf("[NNTP]: Database: all background tasks completed")
+	if pathRecorder != nil {
+		if err := pathRecorder.Close(); err != nil {
+			log.Printf("[INPATHS] closing recorder: %v", err)
+		}
+	}
 	// The last batches are committed now (they may still have queued articles): stop the
 	// enqueuer after them, then close the queue file.
 	if feedEnq != nil {

@@ -104,18 +104,53 @@ func TestToolsTestToNullTime(t *testing.T) {
 	}
 }
 
-func TestToolsTestDeleteArticlesTrimHistory(t *testing.T) {
-	g := toolsTestGroupDB(t)
+// toolsTestModes are the history index formats the trim and prune tests run against
+var toolsTestModes = []struct {
+	name string
+	v3   bool
+}{{"v2", false}, {"v3", true}}
 
+// toolsTestHistory opens an enabled history index in a temp dir: the v2 files, or a new v3
+// index (as with -history-init); closed via t.Cleanup.
+func toolsTestHistory(t *testing.T, v3 bool) *history.History {
+	t.Helper()
+	old := history.ENABLE_HISTORY
 	history.ENABLE_HISTORY = true
+	t.Cleanup(func() { history.ENABLE_HISTORY = old })
 	cfg := history.DefaultConfig()
 	cfg.HistoryDir = t.TempDir()
 	cfg.BatchTimeout = 50
+	cfg.MaxConnections = 4
+	if v3 {
+		cfg.AllowInit = true
+	} else {
+		cfg.Format = history.HistoryFormatV2
+	}
 	h, err := history.NewHistory(cfg, nil)
 	if err != nil {
 		t.Fatalf("NewHistory: %v", err)
 	}
-	defer h.Close()
+	t.Cleanup(func() {
+		if err := h.Close(); err != nil {
+			t.Errorf("history close: %v", err)
+		}
+	})
+	if h.IsV3() != v3 {
+		t.Fatalf("history IsV3 = %v, want %v", h.IsV3(), v3)
+	}
+	return h
+}
+
+// TestToolsTestDeleteArticlesTrimHistory runs the -trim-history path against a v2 and a v3 index.
+func TestToolsTestDeleteArticlesTrimHistory(t *testing.T) {
+	for _, m := range toolsTestModes {
+		t.Run(m.name, func(t *testing.T) { toolsTestDeleteArticlesTrimHistory(t, m.v3) })
+	}
+}
+
+func toolsTestDeleteArticlesTrimHistory(t *testing.T, v3 bool) {
+	g := toolsTestGroupDB(t)
+	h := toolsTestHistory(t, v3)
 
 	const groupID, otherGroupID = 7, 9
 	for i, mid := range []string{"<1@test>", "<2@test>", "<3@test>", "<4@test>", "<5@test>"} {
@@ -125,11 +160,11 @@ func TestToolsTestDeleteArticlesTrimHistory(t *testing.T) {
 	toolsTestWaitPending(t, h)
 
 	// without trim: history is kept
-	if _, err := deleteArticles(g, []int64{4}, 0); err != nil {
+	if _, err := deleteArticles(g, []int64{4}, 0, new(replySpan)); err != nil {
 		t.Fatalf("deleteArticles (keep): %v", err)
 	}
 	// Trim on a later pass. A pass before the deadline must leave the IDs alone.
-	if _, err := deleteArticles(g, []int64{1, 2}, groupID); err != nil {
+	if _, err := deleteArticles(g, []int64{1, 2}, groupID, new(replySpan)); err != nil {
 		t.Fatalf("deleteArticles (trim): %v", err)
 	}
 	var trimAt int64
@@ -198,7 +233,7 @@ func TestToolsTestDeleteArticlesNoOverviewWarning(t *testing.T) {
 	prev := log.Writer()
 	log.SetOutput(&buf)
 	t.Cleanup(func() { log.SetOutput(prev) })
-	_, err := deleteArticles(g, []int64{1, 2, 3}, 0)
+	_, err := deleteArticles(g, []int64{1, 2, 3}, 0, new(replySpan))
 	log.SetOutput(prev)
 	if err != nil {
 		t.Fatalf("deleteArticles: %v", err)
@@ -232,7 +267,7 @@ func TestToolsTestDeleteArticlesKeepsSurvivingReplyRows(t *testing.T) {
 		(4, NULL, 4), (4, 4, 5), (4, 5, 2)`); err != nil {
 		t.Fatalf("insert threads: %v", err)
 	}
-	if _, err := deleteArticles(g, []int64{5}, 0); err != nil {
+	if _, err := deleteArticles(g, []int64{5}, 0, new(replySpan)); err != nil {
 		t.Fatalf("deleteArticles: %v", err)
 	}
 	var left int
@@ -271,7 +306,7 @@ func toolsTestDeleteAndCount(t *testing.T, db *database.Database, name string, n
 		t.Fatalf("GetGroupDB %s: %v", name, err)
 	}
 	defer g.Return()
-	if deleted, err := expireBatch(db, g, name, nums, 0); deleted != wantDeleted || err != nil {
+	if deleted, err := expireBatch(db, g, name, nums, 0, new(replySpan)); deleted != wantDeleted || err != nil {
 		t.Fatalf("expireBatch: deleted=%d err=%v, want %d", deleted, err, wantDeleted)
 	}
 	ng, err := db.MainDBGetNewsgroup(name)

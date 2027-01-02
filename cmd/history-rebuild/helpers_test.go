@@ -83,6 +83,7 @@ func TestToolsTestAnalyzeHistoryDir(t *testing.T) {
 	history.ENABLE_HISTORY = true
 	cfg := history.DefaultConfig()
 	cfg.HistoryDir = dir
+	cfg.Format = history.HistoryFormatV2 // the v2 analysis
 	cfg.BatchTimeout = 50
 	h, err := history.NewHistory(cfg, nil)
 	if err != nil {

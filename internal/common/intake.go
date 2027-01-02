@@ -19,6 +19,9 @@ import (
 // "invalid header block", "missing mandatory header", "invalid message-id", "invalid newsgroups".
 var ErrIntakeRejected = errors.New("article rejected")
 
+// ErrCleanfeed identifies a deliberate Cleanfeed policy refusal.
+var ErrCleanfeed = errors.New("Cleanfeed")
+
 // ErrIntakeTemporary marks a temporary intake failure (history or database error); the
 // sender may retry the article later. Producers wrap it like ErrIntakeRejected.
 var ErrIntakeTemporary = errors.New("temporary intake failure")

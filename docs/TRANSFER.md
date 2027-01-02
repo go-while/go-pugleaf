@@ -5,6 +5,10 @@ modes: **streaming** (CHECK/TAKETHIS, RFC 4644) and **IHAVE** (RFC 3977 §6.3.2)
 for peers without streaming. The mode is decided once per run, logged once, and named in the
 end-of-run summary (`Summary: mode=streaming|ihave | total: ... `).
 
+Stored control messages (articles with a `Control:` header field, kept by `nntp-fetcher -accept-control`)
+are never sent, in either mode: the peer would carry them out. They are counted as `skipped`, the group
+logs `END Newsgroup: '<group>' | <n> stored control message(s) not sent` and still counts as done.
+
 ## The target has to know us as a peer
 
 The receiving server decides whether we may feed at all. Since plan `nntp-peering` a go-pugleaf
@@ -28,6 +32,7 @@ wanted ones; the responses are routed back by the demuxer.
 | 238 | CHECK | wanted: the article is sent with TAKETHIS |
 | 431 | CHECK | try again later: counted as `retry`, not sent in this run |
 | 438 | CHECK | not wanted: counted as `unwanted`, cached in Redis |
+| any other code | CHECK | not offered: counted as `TX_Errors`, the group fails (exit code 1) and the next run offers it again |
 | 239 | TAKETHIS | transferred: counted as `transferred`, cached in Redis |
 | 439 | TAKETHIS | rejected: counted as `rejected`, cached in Redis (never offered again) |
 
@@ -85,6 +90,8 @@ the run has to be stopped by hand. It is kept for peers that must never be fed w
   configuration error, logged as `peer has neither streaming nor IHAVE (or refuses it): stopping`.
   It calls `common.ForceShutdown()`, so the job in flight is aborted and requeued and the database
   is shut down; nothing is drained. The usual startup and database failures also exit 1.
+- `1`: also when SIGINT or SIGTERM stops the run before the transfer finished, so a script that loops
+  over date ranges (`scripts/nntp-transfer-loop.sh`) stops instead of going on to the next range.
 
 ## Example
 

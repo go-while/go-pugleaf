@@ -20,6 +20,19 @@
                     </tr>
                 </thead>
                 <tbody>
+                    <tr>
+                        <td><strong>History server</strong> <span class="pl-badge">{{.HistoryState}}</span>
+                            <div class="adm-help">Leave the address empty for local storage. Restart all programs after changing this setting.</div>
+                        </td>
+                        <td>
+                            <form action="/admin/settings" method="post">
+                                <input type="hidden" name="setting" value="history_server">
+                                <label>Server URL <input type="url" name="history_server" value="{{.HistoryServer}}" placeholder="http://127.0.0.1:49119"></label>
+                                <label>Password <input type="password" name="history_password" autocomplete="new-password"></label>
+                                <button type="submit" class="pl-btn pl-btn-sm">Save history settings</button>
+                            </form>
+                        </td>
+                    </tr>
                     <!-- User Registration Setting -->
                     <tr>
                         <td>
@@ -34,7 +47,7 @@
                         <td>
                             <form action="/admin/settings" method="post" class="d-inline">
                                 <input type="hidden" name="setting" value="{{.FormFieldRegistration}}">
-                                <input type="hidden" name="{{.FormFieldRegistration}}" value="toggle">
+                                <input type="hidden" name="{{.FormFieldRegistration}}" value="{{if .RegistrationEnabled}}false{{else}}true{{end}}">
                                 <button type="submit" class="pl-btn pl-btn-sm">
                                     {{if .RegistrationEnabled}}
                                     <i class="bi bi-person-slash" aria-hidden="true"></i>Disable
@@ -127,14 +140,14 @@
                             <small class="pl-muted">
                                 ({{if eq .WebPostMaxArticleSize "32768"}}32KB{{else if eq .WebPostMaxArticleSize "65536"}}64KB{{else if eq .WebPostMaxArticleSize "262144"}}256KB{{else}}{{.WebPostMaxArticleSize}} bytes{{end}})
                             </small>
-                            <div class="adm-help">Largest article for web posts and for nntp-server (POST, and peers without their own limit); nntp-server follows it live unless it runs with -maxartsize</div>
+                            <div class="adm-help">Largest web post. nntp-server accepts 262144 (256KB) from readers and from peers without their own limit, or this value when it is larger, unless it runs with -maxartsize. At most 1048576 (1MB) here; the webserver flag -webpostmaxsize sets up to 16777216 (16MB)</div>
                         </td>
                         <td>
                             <form action="/admin/settings" method="post" class="adm-inline">
                                 <input type="hidden" name="setting" value="{{.FormFieldWebPostSize}}">
                                 <input type="number" class="form-control form-control-sm" name="{{.FormFieldWebPostSize}}"
-                                        placeholder="262144"
-                                        value="{{.WebPostMaxArticleSize}}" min="1024" max="16777216" aria-label="Article Size Limit in bytes">
+                                        placeholder="32768"
+                                        value="{{.WebPostMaxArticleSize}}" min="1024" max="1048576" aria-label="Article Size Limit in bytes">
                                 <button type="submit" class="pl-btn pl-btn-sm" title="Save" aria-label="Save Article Size Limit">
                                     <i class="bi bi-check-lg" aria-hidden="true"></i>
                                 </button>
@@ -156,6 +169,45 @@
                                         placeholder="9"
                                         value="{{.MaxCrossPosts}}" min="1" max="{{.MaxCrossPostsLimit}}" aria-label="Maximum Crossposts">
                                 <button type="submit" class="pl-btn pl-btn-sm" title="Save" aria-label="Save Maximum Crossposts">
+                                    <i class="bi bi-check-lg" aria-hidden="true"></i>
+                                </button>
+                            </form>
+                        </td>
+                    </tr>
+
+                    <!-- Group search result cache (/groups?q=); bounds: config.GroupSearchCacheSizeLimit, GroupSearchCacheTTL*Limit -->
+                    <tr>
+                        <td>
+                            <strong><i class="bi bi-lightning-charge me-1" aria-hidden="true"></i>Group search cache:</strong>
+                            <code>{{if .GroupSearchCacheSize}}last {{.GroupSearchCacheSize}} searches{{else}}off{{end}}</code>
+                            <div class="adm-help">How many recent newsgroup searches (/groups?q=) keep their result (default 50, 0 = off, at most 1000); applies at once, a smaller value drops the oldest. Admin newsgroup changes clear the cache. Now: {{.GroupSearchCacheStats.Entries}} cached, {{.GroupSearchCacheStats.Hits}} hits, {{.GroupSearchCacheStats.Misses}} misses since the start.</div>
+                        </td>
+                        <td>
+                            <form action="/admin/settings" method="post" class="adm-inline">
+                                <input type="hidden" name="setting" value="{{.FormFieldGroupSearchCacheSize}}">
+                                <input type="number" class="form-control form-control-sm" name="{{.FormFieldGroupSearchCacheSize}}"
+                                        placeholder="50"
+                                        value="{{.GroupSearchCacheSize}}" min="0" max="1000" aria-label="Group search cache size in searches">
+                                <button type="submit" class="pl-btn pl-btn-sm" title="Save" aria-label="Save Group search cache size">
+                                    <i class="bi bi-check-lg" aria-hidden="true"></i>
+                                </button>
+                            </form>
+                        </td>
+                    </tr>
+
+                    <tr>
+                        <td>
+                            <strong><i class="bi bi-clock-history me-1" aria-hidden="true"></i>Group search cache time:</strong>
+                            <code>{{.GroupSearchCacheTTLMinutes}} minutes</code>
+                            <div class="adm-help">A cached search result older than this is searched again (default 60, 1-1440 minutes); groups added outside the admin page (fetcher) show up in the search within this time plus up to 5 minutes</div>
+                        </td>
+                        <td>
+                            <form action="/admin/settings" method="post" class="adm-inline">
+                                <input type="hidden" name="setting" value="{{.FormFieldGroupSearchCacheTTL}}">
+                                <input type="number" class="form-control form-control-sm" name="{{.FormFieldGroupSearchCacheTTL}}"
+                                        placeholder="60"
+                                        value="{{.GroupSearchCacheTTLMinutes}}" min="1" max="1440" aria-label="Group search cache time in minutes">
+                                <button type="submit" class="pl-btn pl-btn-sm" title="Save" aria-label="Save Group search cache time">
                                     <i class="bi bi-check-lg" aria-hidden="true"></i>
                                 </button>
                             </form>
@@ -250,9 +302,9 @@
                             {{if .ReverseProxyAddr}}
                             <code>{{.ReverseProxyAddr}}</code>
                             {{else}}
-                            <span class="pl-muted">Not configured</span>
+                            <span class="pl-muted">Default: loopback and private networks</span>
                             {{end}}
-                            <div class="adm-help">Set the reverse proxy address for proper client IP detection and forwarding</div>
+                            <div class="adm-help">Addresses (IPs or CIDRs) whose forwarded client IP is believed. Empty: loopback and private networks. <code>off</code>: none. Restart the web server after a change.</div>
                         </td>
                         <td>
                             <form action="/admin/settings" method="post" class="adm-inline">
@@ -302,7 +354,7 @@
                         <td>
                             <form action="/admin/settings" method="post" class="d-inline">
                                 <input type="hidden" name="setting" value="{{.FormFieldBlockBadBots}}">
-                                <input type="hidden" name="{{.FormFieldBlockBadBots}}" value="toggle">
+                                <input type="hidden" name="{{.FormFieldBlockBadBots}}" value="{{if .BlockBadBots}}false{{else}}true{{end}}">
                                 <button type="submit" class="pl-btn pl-btn-sm">
                                     {{if .BlockBadBots}}
                                     <i class="bi bi-shield-slash" aria-hidden="true"></i>Disable
@@ -352,7 +404,7 @@
                         <td>
                             <form action="/admin/settings" method="post" class="d-inline">
                                 <input type="hidden" name="setting" value="{{.FormFieldBlockBadIPs}}">
-                                <input type="hidden" name="{{.FormFieldBlockBadIPs}}" value="toggle">
+                                <input type="hidden" name="{{.FormFieldBlockBadIPs}}" value="{{if .BlockBadIPs}}false{{else}}true{{end}}">
                                 <button type="submit" class="pl-btn pl-btn-sm">
                                     {{if .BlockBadIPs}}
                                     <i class="bi bi-shield-slash" aria-hidden="true"></i>Disable
@@ -402,13 +454,82 @@
                         <td>
                             <form action="/admin/settings" method="post" class="d-inline">
                                 <input type="hidden" name="setting" value="{{.FormFieldAPIEnabled}}">
-                                <input type="hidden" name="{{.FormFieldAPIEnabled}}" value="toggle">
+                                <input type="hidden" name="{{.FormFieldAPIEnabled}}" value="{{if .APIEnabled}}false{{else}}true{{end}}">
                                 <button type="submit" class="pl-btn pl-btn-sm">
                                     {{if .APIEnabled}}
                                     <i class="bi bi-plug" aria-hidden="true"></i>Disable
                                     {{else}}
                                     <i class="bi bi-plug-fill" aria-hidden="true"></i>Enable
                                     {{end}}
+                                </button>
+                            </form>
+                        </td>
+                    </tr>
+
+                    <!-- From search access -->
+                    <tr>
+                        <td>
+                            <strong><i class="bi bi-person-lines-fill me-1" aria-hidden="true"></i>From Search</strong>
+                            {{if .FromSearchPublic}}
+                            <span class="pl-badge pl-badge-accent">Public</span>
+                            {{else}}
+                            <span class="pl-badge">Logged-in users only</span>
+                            {{end}}
+                            <div class="adm-help">Who may use /search?from=&lt;address&gt;.
+                                {{if lt .FromSearchGroups 0}}Off on this server: no author bloom file (made by author-convert).{{else}}On: author filters for {{.FromSearchGroups}} groups.{{end}}</div>
+                        </td>
+                        <td>
+                            <form action="/admin/settings" method="post" class="d-inline">
+                                <input type="hidden" name="setting" value="{{.FormFieldFromSearchPublic}}">
+                                <input type="hidden" name="{{.FormFieldFromSearchPublic}}" value="{{if .FromSearchPublic}}false{{else}}true{{end}}">
+                                <button type="submit" class="pl-btn pl-btn-sm">
+                                    {{if .FromSearchPublic}}Logged-in only{{else}}Make public{{end}}
+                                </button>
+                            </form>
+                        </td>
+                    </tr>
+
+                    <!-- Lazy threading -->
+                    <tr>
+                        <td>
+                            <strong><i class="bi bi-diagram-3 me-1" aria-hidden="true"></i>Lazy Threading</strong>
+                            {{if .LazyThreading}}
+                            <span class="pl-badge pl-badge-accent">On</span>
+                            {{else}}
+                            <span class="pl-badge adm-badge-off">Off</span>
+                            {{end}}
+                            <div class="adm-help">On: new articles are stored first and threaded later in chunks, when a group's backlog reaches a chunk or its queue is empty.
+                                Every program that writes articles reads this at start. Stop all of them (nntp-server, fetchers, importers, cron jobs) before the switch, then restart this web server and start them again: while some thread at once and others later, articles can stay unthreaded.
+                                Articles that were left out, also by switching off, are threaded by recover-db -data DIR -force -thread-pending; run it once while the writers are stopped.</div>
+                        </td>
+                        <td>
+                            <form action="/admin/settings" method="post" class="d-inline">
+                                <input type="hidden" name="setting" value="{{.FormFieldLazyThreading}}">
+                                <input type="hidden" name="{{.FormFieldLazyThreading}}" value="{{if .LazyThreading}}false{{else}}true{{end}}">
+                                <button type="submit" class="pl-btn pl-btn-sm">
+                                    {{if .LazyThreading}}Switch off{{else}}Switch on{{end}}
+                                </button>
+                            </form>
+                        </td>
+                    </tr>
+                    <!-- Inpaths recording -->
+                    <tr>
+                        <td>
+                            <strong><i class="bi bi-diagram-3 me-1" aria-hidden="true"></i>Record inpaths (Path statistics)</strong>
+                            {{if .RecordInpaths}}
+                            <span class="pl-badge pl-badge-accent">On</span>
+                            {{else}}
+                            <span class="pl-badge adm-badge-off">Off</span>
+                            {{end}}
+                            <div class="adm-help">nntp-server and nntp-fetcher count the Path of stored articles and write daily dumps to &lt;data&gt;/logs/path (docs/inpaths.md).
+                                Read at process start: restart them to apply a change. The -inpaths flag turns it on too.</div>
+                        </td>
+                        <td>
+                            <form action="/admin/settings" method="post" class="d-inline">
+                                <input type="hidden" name="setting" value="{{.FormFieldInpaths}}">
+                                <input type="hidden" name="{{.FormFieldInpaths}}" value="{{if .RecordInpaths}}false{{else}}true{{end}}">
+                                <button type="submit" class="pl-btn pl-btn-sm">
+                                    {{if .RecordInpaths}}Turn off{{else}}Turn on{{end}}
                                 </button>
                             </form>
                         </td>

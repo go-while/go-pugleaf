@@ -71,8 +71,10 @@ func (s *WebServer) groupsPage(c *Context) {
 }
 
 // groupSearchPage is /groups?q=: the active groups whose names match q (groupGlob: a plain term
-// anywhere in the name, '*'/'%' wildcards anchored at both ends), from the in-memory snapshot.
+// anywhere in the name, '*'/'%' wildcards anchored at both ends), from the result cache or the
+// in-memory snapshot. The cache settings are read at every search, so a change applies at once.
 func (s *WebServer) groupSearchPage(c *Context, query string, page, pageSize int) {
+	s.applyGroupSearchCacheSettings()
 	groups, totalCount, err := s.groupSearch.search(query, page, pageSize)
 	switch {
 	case errors.Is(err, database.ErrTooManyWildcards):

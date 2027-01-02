@@ -5,6 +5,7 @@ import (
 	"bufio"
 	"flag"
 	"fmt"
+	"io"
 	"log"
 	"os"
 	"path/filepath"
@@ -438,11 +439,17 @@ func analyzeAllGroups(group *string, host *string, port *int, username *string, 
 		for msgID, date := range processor.InvalidDates {
 			fmt.Printf("Message ID: %s, Date: %s\n", msgID, date)
 		}
+		if more := processor.InvalidDateCount - len(processor.InvalidDates); more > 0 {
+			fmt.Printf("… and %d more\n", more)
+		}
 	} else {
 		fmt.Println("No invalid dates found in analyzed groups.")
 	}
 
 	fmt.Println("\n✓ Shared NNTP pool will now be closed")
+	if errorCount > 0 {
+		return fmt.Errorf("%d of %d groups failed", errorCount, len(scanGroups))
+	}
 	return nil
 }
 
@@ -530,10 +537,9 @@ func analyzeGroupsFromFile(filePath string, host *string, port *int, username *s
 
 	// Write summary to file
 	summaryFile := summaryFileName(outDir, filePath)
-	if err := writeSummaryToFile(summaryFile, groupNames, successCount, errorCount, totalArticles, totalBytes,
-		overallSizeStats, allGroupsResults, errorDetails); err != nil {
-		fmt.Printf("Warning: Failed to write summary to file '%s': %v\n", summaryFile, err)
-	} else {
+	summaryErr := writeSummaryToFile(summaryFile, groupNames, successCount, errorCount, totalArticles, totalBytes,
+		overallSizeStats, allGroupsResults, errorDetails)
+	if summaryErr == nil {
 		fmt.Printf("\n✓ Summary written to: %s\n", summaryFile)
 	}
 
@@ -575,7 +581,7 @@ func analyzeGroupsFromFile(filePath string, host *string, port *int, username *s
 		for _, errorDetail := range errorDetails {
 			fmt.Printf("  - %s\n", errorDetail)
 		}
-	} else {
+	} else if summaryErr == nil {
 		fmt.Println("✓ All groups analyzed successfully!")
 	}
 
@@ -584,11 +590,20 @@ func analyzeGroupsFromFile(filePath string, host *string, port *int, username *s
 		for msgID, date := range processor.InvalidDates {
 			fmt.Printf("Message ID: %s, Date: %s\n", msgID, date)
 		}
+		if more := processor.InvalidDateCount - len(processor.InvalidDates); more > 0 {
+			fmt.Printf("… and %d more\n", more)
+		}
 	} else {
 		fmt.Println("No invalid dates found in analyzed groups.")
 	}
 
 	fmt.Println("\n✓ Shared NNTP pool will now be closed")
+	if summaryErr != nil {
+		return fmt.Errorf("write summary %s (%d groups failed): %w", summaryFile, errorCount, summaryErr)
+	}
+	if errorCount > 0 {
+		return fmt.Errorf("%d of %d groups failed", errorCount, len(groupNames))
+	}
 	return nil
 }
 
@@ -603,16 +618,12 @@ func writeSummaryToFile(filename string, groupNames []string, successCount, erro
 	}
 
 	// Create the summary file
-	file, err := os.Create(filename)
+	out, err := os.Create(filename)
 	if err != nil {
 		return fmt.Errorf("failed to create summary file: %w", err)
 	}
-	closed := false
-	defer func() {
-		if !closed {
-			_ = file.Close()
-		}
-	}()
+	// The buffered writer keeps the first write error, including one in a helper.
+	file := bufio.NewWriter(out)
 
 	// Write summary content to file
 	fmt.Fprintf(file, "=== Analysis Summary ===\n")
@@ -661,12 +672,18 @@ func writeSummaryToFile(filename string, groupNames []string, successCount, erro
 		for msgID, date := range processor.InvalidDates {
 			fmt.Fprintf(file, "Message ID: %s, Date: %s\n", msgID, date)
 		}
+		if more := processor.InvalidDateCount - len(processor.InvalidDates); more > 0 {
+			fmt.Fprintf(file, "… and %d more\n", more)
+		}
 	} else {
 		fmt.Fprintf(file, "\nNo invalid dates found in analyzed groups.\n")
 	}
 
-	closed = true
-	if err := file.Close(); err != nil {
+	if err := file.Flush(); err != nil {
+		_ = out.Close()
+		return fmt.Errorf("failed to write summary file: %w", err)
+	}
+	if err := out.Close(); err != nil {
 		return fmt.Errorf("failed to close summary file: %w", err)
 	}
 	return nil
@@ -674,7 +691,7 @@ func writeSummaryToFile(filename string, groupNames []string, successCount, erro
 
 // writeSizeDistributionToFile writes article size distribution to file: the count and
 // the percentage of all articles per size range, as PrintSizeDistribution does.
-func writeSizeDistributionToFile(file *os.File, stats *processor.ArticleSizeStats) {
+func writeSizeDistributionToFile(file io.Writer, stats *processor.ArticleSizeStats) {
 	row := func(label string, n int64) {
 		pct := 0.0
 		if stats.TotalCount > 0 {
@@ -693,7 +710,7 @@ func writeSizeDistributionToFile(file *os.File, stats *processor.ArticleSizeStat
 }
 
 // writeTopGroupsByArticlesToFile writes top groups by article count to file
-func writeTopGroupsByArticlesToFile(file *os.File, results []*processor.GroupAnalysis, topN int) {
+func writeTopGroupsByArticlesToFile(file io.Writer, results []*processor.GroupAnalysis, topN int) {
 	// Sort by cached articles descending
 	sorted := make([]*processor.GroupAnalysis, len(results))
 	copy(sorted, results)
@@ -720,7 +737,7 @@ func writeTopGroupsByArticlesToFile(file *os.File, results []*processor.GroupAna
 }
 
 // writeTopGroupsBySizeToFile writes top groups by total size to file
-func writeTopGroupsBySizeToFile(file *os.File, results []*processor.GroupAnalysis, topN int) {
+func writeTopGroupsBySizeToFile(file io.Writer, results []*processor.GroupAnalysis, topN int) {
 	// Sort by total bytes descending
 	sorted := make([]*processor.GroupAnalysis, len(results))
 	copy(sorted, results)

@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/go-while/go-pugleaf/internal/common"
+	"github.com/go-while/go-pugleaf/internal/config"
 	"github.com/go-while/go-pugleaf/internal/database"
 	"github.com/go-while/go-pugleaf/internal/history"
 	"github.com/go-while/go-pugleaf/internal/models"
@@ -110,7 +111,8 @@ func (proc *Processor) processArticle(article *models.Article, legacyNewsgroup s
 	if !bulkmode && !transit { // rslight legacy importer runs in bulkmode! so we skip history checks here!!!
 
 		// claim the message-id first, then check history: only one goroutine can hold the claim
-		msgIdItem.Mux.Lock()
+		// (LockLive: never an entry the cache sweep dropped meanwhile)
+		msgIdItem = history.MsgIdCache.LockLive(article.MessageID)
 		switch msgIdItem.Response {
 		case history.CaseLock, history.CaseWrite:
 			// being processed by another goroutine: the sender may retry later (INT-2)
@@ -139,6 +141,7 @@ func (proc *Processor) processArticle(article *models.Article, legacyNewsgroup s
 	// Read once per article, at the first check that needs it (the header checks before it
 	// need no database): the same value bounds the accepted groups and sizes ProcessQueue.
 	var maxCross int
+	article.PathCrossposted = false
 
 	if bulkmode {
 		msgIdItem.Mux.Lock()
@@ -159,6 +162,7 @@ func (proc *Processor) processArticle(article *models.Article, legacyNewsgroup s
 		lines = checked.lines
 		maxCross = checked.maxCross
 		article.DateSent = checked.dateSent
+		article.PathCrossposted = checked.crossposted
 		newsgroups = append(newsgroups, legacyNewsgroup)
 
 	} else if !RunRSLIGHTImport {
@@ -278,6 +282,15 @@ func (proc *Processor) processArticle(article *models.Article, legacyNewsgroup s
 	}
 
 	// part of parsing data moved to nntp-client-commands.go:L~850 (func ParseLegacyArticleLines)
+	// Mbox and web posts check once at their earlier admission boundary.
+	key := config.CleanfeedNNTP
+	if bulkmode {
+		key = config.CleanfeedFetcher
+	}
+	if err := proc.DB.CheckCleanfeed(key, article, lines, intakeGroups...); err != nil {
+		releaseClaim(msgIdItem)
+		return history.CaseError, err
+	}
 	// the history index is written by the batch system after the article was committed (db_batch.go)
 	article.MsgIdItem = msgIdItem
 
@@ -413,14 +426,20 @@ func (proc *Processor) processArticle(article *models.Article, legacyNewsgroup s
 		// Commit barrier (A-tools-5b): counted here, synchronously, before the capture
 		// goroutine can reach the batch writer, so a WaitCommitted that starts after this
 		// call returned always sees the article.
-		proc.DB.Batch.NoteCaptured(capture)
+		proc.DB.Batch.NoteCapturedArticle(article, capture)
+		// Intake order (plan artnum-intake-order): the turn is taken here, in call order, and
+		// the goroutine captures only after the capture before it finished, so the batch
+		// writer numbers the articles in the order they were handed over.
+		prev, done := proc.capture.next()
 		go func(ptrs []*string, acquired bool) {
 			if acquired {
 				defer captureLimit().release()
 			}
+			defer close(done) // runs before the release: the next capture may go on
 			if hook := testBeforeCapture.Load(); hook != nil {
 				(*hook)() // tests only: hold the capture before it is handed over
 			}
+			waitCaptureTurn(prev)
 			for _, ptr := range ptrs {
 				proc.DB.Batch.BatchCaptureOverviewForLater(ptr, article)
 			}

@@ -401,10 +401,11 @@ func TestLo1DBChildQueryPlan(t *testing.T) {
 	}
 
 	numQ := func(q string) string {
-		return strings.Replace(q,
-			`SELECT article_num, subject, from_header, date_sent, date_string,
-			   message_id, "references", bytes, lines, reply_count, downloaded`,
-			"SELECT article_num", 1)
+		_, from, ok := strings.Cut(q, "FROM articles")
+		if !ok {
+			t.Fatalf("no FROM articles in %q", q)
+		}
+		return "SELECT article_num FROM articles" + from
 	}
 	got := lo1DBArticleNums(t, gdb.DB, numQ(newQ), args...)
 	want := lo1DBArticleNums(t, gdb.DB, numQ(oldQ), args...)

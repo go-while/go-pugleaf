@@ -209,7 +209,7 @@
                                             <label class="form-label" for="p{{.ID}}-proxytype">Proxy Type</label>
                                             <select class="form-select form-select-sm" id="p{{.ID}}-proxytype" name="proxy_type">
                                                 <option value="socks5" {{if or (eq .ProxyType "socks5") (eq .ProxyType "tor") (eq .ProxyType "direct")}}selected{{end}}>SOCKS5 (including Tor)</option>
-                                                <option value="socks4" {{if eq .ProxyType "socks4"}}selected{{end}}>SOCKS4</option>
+                                                {{if eq .ProxyType "socks4"}}<option value="socks4" selected>SOCKS4 (not supported, choose SOCKS5)</option>{{end}}
                                             </select>
                                         </div>
                                         <div>
@@ -363,7 +363,8 @@
                   </div>
                   <div>
                       <label for="provider_max_art_size" class="form-label">Max Article Size (Bytes)</label>
-                      <input type="number" class="form-control form-control-sm" id="provider_max_art_size" name="max_art_size" value="262144" min="1" max="16777216">
+                      <input type="number" class="form-control form-control-sm" id="provider_max_art_size" name="max_art_size" value="0" min="0" max="16777216">
+                      <div class="form-text">bytes (0 = no limit)</div>
                   </div>
                   <div class="adm-span">
                       <label for="provider_routing" class="form-label">Fetcher routing</label>
@@ -389,7 +390,6 @@
                       <label for="provider_proxy_type" class="form-label">Proxy Type</label>
                       <select class="form-select form-select-sm" id="provider_proxy_type" name="proxy_type">
                           <option value="socks5">SOCKS5 (including Tor)</option>
-                          <option value="socks4">SOCKS4</option>
                       </select>
                   </div>
                   <div>

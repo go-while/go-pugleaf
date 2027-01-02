@@ -138,7 +138,27 @@ func (c *BackendConn) GetArticle(messageID *string, bulkmode bool) (*models.Arti
 	}
 	c.mux.Lock()
 	defer c.mux.Unlock()
+	return c.articleLocked(*messageID, messageID, bulkmode)
+}
 
+// articleByNumber retrieves article num of group, which the server listed there as messageID.
+// ErrArticleNotFound: it has no such number either. The caller compares the Message-ID header.
+func (c *BackendConn) articleByNumber(messageID *string, group string, num int64, bulkmode bool) (article *models.Article, err error) {
+	if _, _, err = c.selectGroupFor(group, num); err != nil {
+		return nil, err
+	}
+	defer c.settleGroup(&err)
+	c.mux.Lock()
+	defer c.mux.Unlock()
+	if !c.selectedIs(group) {
+		return nil, fmt.Errorf("%w: GROUP %s answered for %q, ARTICLE %d not sent", ErrWrongGroup, group, c.selectedAs, num)
+	}
+	return c.articleLocked(strconv.FormatInt(num, 10), messageID, bulkmode)
+}
+
+// articleLocked sends ARTICLE arg (the message-id, or its number in the selected group) and
+// reads the article. The caller holds c.mux.
+func (c *BackendConn) articleLocked(arg string, messageID *string, bulkmode bool) (*models.Article, error) {
 	if !c.IsConnected() {
 		return nil, fmt.Errorf("not connected")
 	}
@@ -149,7 +169,7 @@ func (c *BackendConn) GetArticle(messageID *string, bulkmode bool) (*models.Arti
 		dc.setHardDeadline(time.Now().Add(d))
 		defer dc.setHardDeadline(time.Time{})
 	}
-	id, err := c.sendCmd("ARTICLE %s", *messageID)
+	id, err := c.sendCmd("ARTICLE %s", arg)
 	if err != nil {
 		return nil, fmt.Errorf("failed to send ARTICLE '%s' command: %w", *messageID, err)
 	}
@@ -163,6 +183,9 @@ func (c *BackendConn) GetArticle(messageID *string, bulkmode bool) (*models.Arti
 		return nil, fmt.Errorf("failed to read ARTICLE '%s' code=%d message='%s' err: %w", *messageID, code, message, err)
 	}
 
+	if code == 423 && arg != *messageID {
+		return nil, ErrArticleNotFound // no article with that number
+	}
 	if code != ArticleFollows {
 		switch code {
 		case NoSuchArticle:
@@ -174,6 +197,10 @@ func (c *BackendConn) GetArticle(messageID *string, bulkmode bool) (*models.Arti
 			return nil, ErrArticleRemoved
 		case AuthRequired:
 			return nil, authRequiredErr("ARTICLE "+*messageID, code, message)
+		case 400: // the server goes away and closes the connection (RFC 3977, 3.2.1)
+			return nil, fmt.Errorf("ARTICLE '%s' code=%d message='%s': %w", *messageID, code, message, io.EOF)
+		case 501:
+			return nil, fmt.Errorf("unexpected ARTICLE '%s' code=%d message='%s': %w", *messageID, code, message, errIDRefused)
 		default:
 			return nil, fmt.Errorf("unexpected ARTICLE '%s' code=%d message='%s' err='%v'", *messageID, code, message, err)
 		}
@@ -308,6 +335,20 @@ func (c *BackendConn) GetBody(messageID string) ([]byte, error) {
 	return []byte(body), nil
 }
 
+// boundExchange sets the total deadline of one GROUP, LIST, XOVER or XHDR exchange, the one
+// ARTICLE has (BackendConfig.ArticleDeadline): the idle timeout is re-armed on every Read, so
+// a reply that drips a byte now and then would hold the connection, and the fetcher, for as
+// long as the server likes. The caller defers the returned func, which removes the deadline.
+// Exchanges must not nest: the end of the inner one would remove the outer deadline.
+func (c *BackendConn) boundExchange() func() {
+	d, dc := c.Backend.ArticleDeadline(), c.dconn
+	if d <= 0 || dc == nil {
+		return func() {}
+	}
+	dc.setHardDeadline(time.Now().Add(d))
+	return func() { dc.setHardDeadline(time.Time{}) }
+}
+
 // ListGroups retrieves a list of available newsgroups
 func (c *BackendConn) ListGroups() ([]GroupInfo, error) {
 	c.mux.Lock()
@@ -318,6 +359,7 @@ func (c *BackendConn) ListGroups() ([]GroupInfo, error) {
 	}
 
 	c.lastUsed = time.Now()
+	defer c.boundExchange()()
 
 	id, err := c.sendCmd("LIST")
 	if err != nil {
@@ -472,6 +514,7 @@ func (c *BackendConn) selectGroupLocked(groupName string) (gi *GroupInfo, code i
 	}()
 
 	c.lastUsed = time.Now()
+	defer c.boundExchange()()
 
 	id, err := c.sendCmd("GROUP %s", groupName)
 	if err != nil {
@@ -603,6 +646,7 @@ func (c *BackendConn) XOver(groupName string, start, end int64, enforceLimit boo
 	}
 	defer c.settleGroup(&err)
 	c.lastUsed = time.Now()
+	defer c.boundExchange()() // after the GROUP above, which has its own
 
 	// The server may not return more lines than numbers requested (as XHdrStreamed checks): a broken or
 	// hostile server answering "XOVER 5-5" with endless rows would otherwise fill up to the list
@@ -700,10 +744,16 @@ func (c *BackendConn) XHdr(groupName, field string, start, end int64) (_ []Heade
 	_ = groupInfo // groupInfo is not used further, but we keep it for clarity
 	defer c.settleGroup(&err)
 	c.lastUsed = time.Now()
+	defer c.boundExchange()() // after the GROUP above, which has its own
 	log.Printf("XHdr group '%s' field '%s' start=%d end=%d", groupName, field, start, end)
+	// No more rows than numbers asked for, as in XOver.
 	var id uint
+	var maxRows int64 = 1
 	if end > 0 {
 		id, err = c.sendCmd("XHDR %s %d-%d", field, start, end)
+		if end >= start {
+			maxRows = end - start + 1
+		}
 	} else {
 		id, err = c.sendCmd("XHDR %s %d", field, start)
 	}
@@ -727,7 +777,7 @@ func (c *BackendConn) XHdr(groupName, field string, start, end int64) (_ []Heade
 	}
 
 	// Use your existing readMultilineResponse function!
-	lines, err := c.readMultilineResponse("xhdr")
+	lines, err := c.readMultilineResponseMax("xhdr", maxRows)
 	if err != nil {
 		return nil, fmt.Errorf("failed to read XHDR data: %w", err)
 	}
@@ -788,6 +838,10 @@ type XHdrRangeStats struct {
 	// it in its own window, so a partial checkpoint must stay below it. A record outside the
 	// whole range names a number the checkpoint never passes and only counts in Dropped.
 	MisplacedMin int64
+	// OutsideMin is the lowest article number (0: none) of any dropped record outside the
+	// request that named it, also outside the whole listed range (a record a reply to this
+	// listing names below it, which an earlier listing may have missed).
+	OutsideMin int64
 
 	rangeStart, rangeEnd int64 // the whole listed range, set by xhdrStreamed
 }
@@ -810,6 +864,9 @@ func (s *XHdrRangeStats) dropOutside(n int64) {
 		return
 	}
 	s.Dropped++
+	if s.OutsideMin == 0 || n < s.OutsideMin {
+		s.OutsideMin = n
+	}
 	if n >= s.rangeStart && n <= s.rangeEnd && (s.MisplacedMin == 0 || n < s.MisplacedMin) {
 		s.MisplacedMin = n
 	}
@@ -1068,6 +1125,10 @@ func (c *BackendConn) xhdrStreamedBatch(groupName, field string, start, end int6
 		}()
 	}
 	c.lastUsed = time.Now()
+	// One window of at most 1000 lines is one exchange (after the GROUP above, which has its
+	// own). The time its lines wait for the reader of xhdrChan counts; the wait for that
+	// reader between two windows (xhdrStreamed) does not.
+	defer c.boundExchange()()
 	//log.Printf("XHdrStreamed group '%s' field '%s' start=%d end=%d", groupName, field, start, end)
 
 	// The server may not return more lines than articles requested (A-nntp-client-1).
@@ -1947,7 +2008,15 @@ func (c *BackendConn) SendTakeThisArticleStreaming(article *models.Article, nntp
 	//log.Printf("Newsgroup: '%s' | TAKETHIS flushed CmdID=%d '%s' (flushing took: %v) total time: %v readTAKETHISResponsesChan=%d/%d", newsgroup, cmdID, article.MessageID, time.Since(startFlush), time.Since(start), len(readTAKETHISResponsesChan), cap(readTAKETHISResponsesChan))
 	// Queue ReadRequest IMMEDIATELY after command (like SendCheckMultiple does at line 1608)
 	//readTAKETHISResponsesChan <- &ReadRequest{CmdID: cmdID, Job: job, MsgID: &article.MessageID, N: 1, Reqs: 1}
-	readTAKETHISResponsesChan <- GetReadRequest(cmdID, job, &article.MessageID, n+1, reqs) // reuse global struct to reduce GC pressure
+	rr := GetReadRequest(cmdID, job, &article.MessageID, n+1, reqs) // reuse global struct to reduce GC pressure
+	select {
+	case readTAKETHISResponsesChan <- rr:
+	case <-demuxer.errChan:
+		// the connection ended: the reply reader is gone and its full queue stays full
+		common.SignalErrChan(demuxer.errChan)
+		rr.ClearReadRequest(nil)
+		return cmdID, txBytes, fmt.Errorf("connection ended before the reply of TAKETHIS '%s' was queued", article.MessageID), false
+	}
 	//log.Printf("Newsgroup: '%s' | TAKETHIS notified response reader CmdID=%d '%s' waited %v readTAKETHISResponsesChan=%d/%d", newsgroup, cmdID, article.MessageID, time.Since(chanStart), len(readTAKETHISResponsesChan), cap(readTAKETHISResponsesChan))
 	// Return command ID without reading response (streaming mode)
 	return cmdID, txBytes, nil, true
@@ -2120,7 +2189,7 @@ func (dc *deadlineConn) writeTransit(tcp *net.TCPConn, head []byte, headers []st
 	// WriteTo consumes the vector, including on partial writes. Retain the
 	// original slice to clear all references before the body is recycled.
 	dc.writeVec = vec
-	n, err := vec.WriteTo(tcp)
+	n, err := body.WriteTransit(tcp, vec)
 	clear(dc.writeVec)
 	if dc.ctr != nil {
 		dc.count(&dc.ctr.txRaw, &dc.ctr.txWire, int(n))

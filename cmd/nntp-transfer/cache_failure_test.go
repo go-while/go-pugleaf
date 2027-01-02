@@ -22,7 +22,7 @@ func TestCheckBatchOffersIDsWhenRedisFails(t *testing.T) {
 	offset := &nntp.OffsetQueue{Newsgroup: &group}
 	offset.Add(1)
 	mode := &nntp.TakeThisMode{Newsgroup: &group}
-	if _, err := processBatch(mode, []*string{&id}, cache, 0, offset, &nntp.NewsgroupTransferProgress{}); err != nil {
+	if _, err := processBatch(mode, []*string{&id}, cache, 0, offset, &nntp.NewsgroupTransferProgress{}, false); err != nil {
 		t.Fatal(err)
 	}
 	select {

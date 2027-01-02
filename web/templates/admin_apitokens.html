@@ -34,7 +34,7 @@
                       <label for="token_expires_at" class="form-label">Expires At</label>
                       <input type="datetime-local" class="form-control form-control-sm" id="token_expires_at" name="expires_at"
                              placeholder="Optional expiry date">
-                      <div class="form-text">Optional; empty = never expires.</div>
+                      <div class="form-text">Optional, in UTC; empty = never expires.</div>
                   </div>
                   <div class="form-check adm-check-cell">
                       <input class="form-check-input" type="checkbox" id="token_enabled" name="enabled" checked>
@@ -136,13 +136,6 @@
                   {{end}}
               </tbody>
           </table>
-      </div>
-      <div class="pl-panel-body adm-panel-sep">
-          <form method="POST" action="/admin/apitokens/cleanup?tab=apitokens" style="display: inline;">
-              <button type="submit" class="pl-btn pl-btn-sm">
-                  <i class="bi bi-trash3" aria-hidden="true"></i>Cleanup Expired Tokens
-              </button>
-          </form>
       </div>
       {{else}}
       <div class="pl-panel-body">

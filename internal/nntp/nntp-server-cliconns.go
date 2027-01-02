@@ -36,7 +36,8 @@ type ClientConnection struct {
 
 	// Hint only. Each body owns its buffer until all senders let it go.
 	transitHint   int
-	transitTail   []byte // unread suffix of a direct read, at most one body chunk
+	transitRead   *models.TransitBody // only during a direct read
+	transitTail   []byte              // unread suffix of a direct read, at most one body chunk
 	transitOffset int
 	transitErr    error
 	drainingReply bool // the close drain owns the read deadline
@@ -144,10 +145,14 @@ func (c *ClientConnection) sendWelcome() error {
 	if c.postingAllowed() {
 		code = 200
 	}
+	text := hostname + " NNTP server ready"
 	if c.isTLS {
-		return c.sendResponse(code, fmt.Sprintf("%s NNTP server ready (TLS)", hostname))
+		text += " (TLS)"
 	}
-	return c.sendResponse(code, fmt.Sprintf("%s NNTP server ready", hostname))
+	if c.server != nil && c.server.DB.CleanfeedEnabled(config.CleanfeedNNTP) {
+		text += " +CF"
+	}
+	return c.sendResponse(code, text)
 }
 
 // handleCommand parses and dispatches a command

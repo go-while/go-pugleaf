@@ -17,6 +17,9 @@ commas). When it is empty the defaults are used:
 127.0.0.0/8   ::1   10.0.0.0/8   172.16.0.0/12   192.168.0.0/16   fc00::/7
 ```
 
+The single value `off` trusts no peer. It is for a server without a proxy in front: behind a proxy that
+ends TLS, the server would take every request as plain HTTP from the proxy's own address.
+
 A proxy that is not covered makes every visitor appear to come from the proxy's own address. An
 entry that is not an IP or CIDR is never skipped: the admin form refuses to save the list, and a bad
 value already in the config table makes the webserver refuse to start, with a log line naming the
@@ -54,7 +57,8 @@ admin form. This is the single most common way to break a working install with a
 
 **Request body size.** The web server caps every request body at 1 MiB. Only the site-post form
 (`POST /SitePostSubmit`) may be larger: six times the configured `WebPostMaxArticleSize` plus 64 KiB when
-that exceeds 1 MiB (the admin settings page moves the cap with the size). A form past the cap gets `413`,
+that exceeds 1 MiB (the admin settings page moves the cap with the size, 32 KiB by default and at most 1 MiB;
+`-webpostmaxsize` stores up to 16 MiB). Without a login nothing of its body is read. A form past the cap gets `413`,
 a multipart body `415`: there is no upload feature. A proxy's own limit (`client_max_body_size`) only
 needs to allow that much.
 
@@ -183,7 +187,7 @@ article or thread exists, or is hidden, is decided at the target, so a redirect 
 
 | Old URL | Redirects to |
 |---|---|
-| `/groups/{g}/threads[?page=N]` | `/groups/{g}?view=threads[&page=N]` (only the page is kept) |
+| `/groups/{g}/threads[?page=N]` | `/groups/{g}[?page=N]` (only the page is kept; the group opens in its default view) |
 | `/groups/{g}/tree/{root}` | `/groups/{g}/threads/{root}` |
 | `/{section}/{g}/` | `/groups/{g}` |
 | `/{section}/{g}/articles/{n}` | `/groups/{g}/articles/{n}` |

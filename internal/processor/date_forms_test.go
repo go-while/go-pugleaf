@@ -129,6 +129,11 @@ func TestDateFormsObsYear(t *testing.T) {
 		{"99", "Fri, 28 May 99 11:01:32 +0000", true, dfUnix(1999, time.May, 28, 11, 1, 32), "-", ""},
 		{"104", "Fri, 28 May 104 11:01:32 +0000", true, dfUnix(2004, time.May, 28, 11, 1, 32), "-", ""},
 		{"004", "28 May 004 11:01:32 +0000", true, dfUnix(1904, time.May, 28, 11, 1, 32), "-", ""},
+		// one digit, from real articles: the weekday fits 2001, 2000 and 2001
+		{"1", "Thu,  1 Mar  1 11:19:23 +0300", true, dfUnix(2001, time.March, 1, 8, 19, 23), "-", ""},
+		{"0", "Mon, 20 Nov  0 13:00:31 +0300", true, dfUnix(2000, time.November, 20, 10, 0, 31), "-", ""},
+		{"1-gmt", "Sat, 16 Jun 1 02:16:20 GMT", true, dfUnix(2001, time.June, 16, 2, 16, 20), "-", ""},
+		{"day-without-year", "Thu Mar 1 11:19:23", false, 0, "-", ""},
 		// a three-digit year beyond next year is not expanded and stays unreadable, so the
 		// archive path keeps using the article's fallback date headers
 		{"199", "28 May 199 11:01:32 +0000", false, 0, "-", ""},
@@ -196,7 +201,7 @@ func TestDateFormsRejected(t *testing.T) {
 
 // TestDateFormsArchiveFutureFallback: a Date a bulk (archive) article cannot be filed with
 // must yield to its B-news fallback headers, for a far-future year exactly as for a
-// pre-Usenet one. Without the upper bound of archiveDateUsable the article would be filed
+// pre-Usenet one. Without the upper bound of ArchiveDateUsable the article would be filed
 // with the future date, and threading.go would then refuse it as "date in the future" and
 // remember the reject (setCaseDupes), so an import that worked before would drop it.
 //
@@ -239,10 +244,46 @@ func TestDateFormsArchiveFutureFallback(t *testing.T) {
 	if MaxFutureDate != 24*time.Hour {
 		t.Errorf("MaxFutureDate = %v, want 24h (RFC 5537 §3.7)", MaxFutureDate)
 	}
-	if archiveDateUsable(time.Now().UTC().Add(MaxFutureDate + time.Hour)) {
-		t.Error("archiveDateUsable accepted a date beyond MaxFutureDate")
+	if ArchiveDateUsable(time.Now().UTC().Add(MaxFutureDate + time.Hour)) {
+		t.Error("ArchiveDateUsable accepted a date beyond MaxFutureDate")
 	}
-	if !archiveDateUsable(time.Now().UTC()) {
-		t.Error("archiveDateUsable refused the present")
+	if !ArchiveDateUsable(time.Now().UTC()) {
+		t.Error("ArchiveDateUsable refused the present")
+	}
+}
+
+// A missing year must leave the archive importer free to try Date-Received.
+// Clock fields and the separately parsed day can have the same digits as a year.
+func TestDateYearFields(t *testing.T) {
+	const received = "Sat, 8 Aug 1987 15:47:19 +0000"
+	want := time.Date(1987, time.August, 8, 15, 47, 19, 0, time.UTC)
+	headers := map[string][]string{"date-received": {received}}
+	for _, in := range []string{
+		"Fri, 28 May 11:01:02 +0100",
+		"May 12, 08:15 PM",
+		"Fri, 28 May 11:59: 05 +0100",
+		"Fri, 28 May 11:59:(comment)05 +0100",
+		"Fri, 28 May 11:59:02.05 +0100",
+		"28 May 9:17:24 +02:00",
+		"28 May 999 11:01:02 +0000",
+	} {
+		if got, ok := ParseNNTPDateStrict(in); ok || !got.IsZero() {
+			t.Errorf("%q supplied no usable year, got %v, ok=%t", in, got, ok)
+		}
+		if got, name := bulkArticleDate(in, headers); name != "date-received" || !got.Equal(want) {
+			t.Errorf("%q got %v via %q, want %v via Date-Received", in, got, name, want)
+		}
+	}
+	for _, tc := range []struct{ in, want string }{
+		{"on 11 May 11 at 09:11:12", "2011-05-11 09:11:12"},
+		{"on May 10, 05 at 09:11:12", "2005-05-10 09:11:12"},
+		{"on 19 Jun 07 at 13:47:07", "2007-06-19 13:47:07"},
+		{"on 13 Jun 05 at 11:59:02.05", "2005-06-13 11:59:02"},
+		{"on 13 Jun 97 at 09:14:00", "1997-06-13 09:14:00"},
+	} {
+		got, ok := ParseNNTPDateStrict(tc.in)
+		if !ok || got.UTC().Format(time.DateTime) != tc.want {
+			t.Errorf("%q got %v, ok=%t, want %s UTC", tc.in, got, ok, tc.want)
+		}
 	}
 }

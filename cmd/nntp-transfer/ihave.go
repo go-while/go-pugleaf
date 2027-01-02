@@ -189,9 +189,7 @@ func IHaveWorker(db *database.Database, workerID int, conn *nntp.BackendConn, rs
 			log.Printf("IHaveWorker (%d): got nil job, skipping", workerID)
 			continue
 		}
-		if job.OffsetQ != nil {
-			job.OffsetQ.OffsetBatchDone()
-		}
+		job.ReleaseOffset()
 		if len(job.MessageIDs) == 0 {
 			log.Printf("IHaveWorker (%d): job #%d has no message ids, skipping", workerID, job.JobID)
 			job.Response(true, fmt.Errorf("got job without message ids"))
@@ -239,6 +237,7 @@ func ihaveJob(db *database.Database, workerID int, conn *nntp.BackendConn, rs *R
 		log.Printf("Newsgroup: '%s' | IHaveWorker (%d): error fetching articles for job #%d: %v", newsgroup, workerID, job.JobID, err)
 		return false, err
 	}
+	articles = dropOverviewOnly(articles, job)
 	articles = copyXrefFilter(db, articles, job)
 	if len(articles) == 0 {
 		log.Printf("Newsgroup: '%s' | IHaveWorker (%d): no articles found for job #%d", newsgroup, workerID, job.JobID)

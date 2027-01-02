@@ -96,6 +96,36 @@ Budget extra memory for IDs, connections and delivery metadata.
 On shutdown the relay allows 30 seconds for queued deliveries. Choose custom limits
 to change the drain time in whole seconds (0 skips the wait). Upgrades keep these settings.
 
+**Optional rolling delivery.** Pure Transit uses batches by default. With a supporting
+server such as v0.6.49, setup asks
+whether to enable rolling delivery on primary MODE STREAM connections. Press Enter to
+keep batches. Existing installs and upgrades keep their previous delivery mode.
+
+To change it later, stop the relay and run these commands using the updated installer.
+Answer **no** to rolling delivery and confirm to return to batches.
+
+```bash
+./setup.sh --configure-streaming
+~/.local/share/go-pugleaf/setup.sh --start
+```
+While rolling delivery is enabled, install.json adds `+setup.rolling1` to the stored
+version. This makes older installers reject the manifest before replacing the launcher.
+Use the installed setup.sh or a newer streaming-capable copy. The release tag and
+binary directory stay unchanged. Switching back to batches removes the suffix.
+
+
+| Setting | Suggested after opting in | Meaning |
+|---|---:|---|
+| `-transit-takethis-window` | 500 | Outstanding article transfers per connection, 1–131072 |
+| `-transit-check-window` | 500 | CHECK slots per connection, 1–131072 |
+| `-transit-window-bytes` | 8388608 | Estimated bytes shared by both stages per connection (8 MiB) |
+| `-transit-direct` | off | Skip CHECK on every primary rolling connection |
+
+Use direct mode only when **all** primary streaming peers accept unsolicited TAKETHIS.
+Even duplicate articles are transmitted in full. One article larger than the connection
+budget can travel alone. The relay's global and per-peer queue limits still apply.
+See [Pure Transit sizing and delivery](docs/pure-transit.md) for examples.
+
 NNTP uses port 1119 and Reader web uses port 11980. Reader asks about public access separately for
 each listener. The on-demand Transit peer console also uses port 11980 by default. A
 loopback listener is the default for both. Setup searches next to the script and in `keys/`,
@@ -411,7 +441,7 @@ new URLs. Notes for operators (reverse proxy, caching, robots, the favorites mig
 # -maxconnections int   maximum concurrent client connections (default: 500)
 # -readauth             require AUTHINFO before reader commands
 # -plaintextauth string AUTHINFO without TLS: accept (default), advertise or refuse
-# -maxartsize int       maximum article size in bytes (0 = config default 262144)
+# -maxartsize int       maximum article size in bytes (0 = 262144, or the admin setting Article Size Limit when larger)
 # -xref string          Xref: header: off, partial (default) or full
 # -post-commit-wait d   wait for the commit of a POSTed article before 240 (default 5s, 0 = no wait)
 # -laxmid               accept and feed RFC 3977 message-ids without '@' (IHAVE/CHECK/TAKETHIS; POST stays strict; default: off)
@@ -437,6 +467,10 @@ included) in the format of innd's `news` log, e.g.
 reason of a reject can be looked up by message-id. Both files are appended to and reopened after
 logrotate moves them; they must be two different files. The logging is best effort: a failed write
 (missing directory, full disk) drops that batch of lines and logs a `[PEERSTATS]` error.
+
+`-inpaths` (nntp-server and nntp-fetcher, default off; or the admin setting "Record inpaths", read at start) counts the Path of the articles the process
+stores, like INN's ninpaths, and writes daily dumps to `<data>/logs/path`; `sendinpaths -n`
+previews the top1000 report from them. See [docs/inpaths.md](docs/inpaths.md).
 
 ### Available Tools
 
@@ -491,7 +525,7 @@ sha256sum -c checksums.sha256
 
 ## 📄 License
 
-GPL v2 - see [LICENSE](LICENSE)
+GPL v2 - see [LICENSE](LICENSE), with an exception for combining it with go-cleanfeed-ng - see [LICENSE-EXCEPTION](LICENSE-EXCEPTION)
 
 ## 🙏 Acknowledgements
 
@@ -499,3 +533,68 @@ This project is inspired by the work of Thomas "Retro Guy" Miller and the origin
 
 -- the pugleaf.net development team --
 
+
+### Numbered history index (v4)
+
+Stop all users of the index and back up the history directory before running
+`history-rebuild -data DATA -v4-build` on a v3 index. Run it again to grow
+a full v4 index. The default 16 KiB buckets target less than 65% occupancy.
+Format 2 stores a 32-bit article number per location (zero means unknown)
+and supports group IDs through 4194303. A format 1 prototype requires a
+fresh build from v3. Check `-validate-only` for missing or incorrect numbers,
+then run the default rebuild to fill them in. Inspect stale entries with
+`-validate-only` before removing them.
+
+### Network history (v5)
+
+One history server exclusively owns one installation's numbered v4 directory.
+Group IDs belong to the client's main database. Keep the index on a local
+filesystem on the server. With an empty HistoryServer setting the programs
+continue to use their local history.
+
+1. Back up the data and work on a consistent, offline copy. For a v2 source,
+   [migrate to v3](cmd/history-rebuild/README.md) first. On the history host,
+   put VERSION and all 16 closed v3 files in DATA/history. Run
+   `history-rebuild -data DATA -v4-build`, then
+   `history-rebuild -data DATA -analyze-only`. Check the result before continuing.
+2. Build with `./build_history-server.sh`. Give the service user write access to
+   DATA/history. Put a long, unique, single-line password in a private file it
+   can read. The [example service](configs/history-server.service) listens on
+   loopback. A remote deployment can use the following command.
+
+   ```sh
+   history-server -data /var/lib/pugleaf -listen 10.1.2.3:49119 \
+     -password-file /etc/pugleaf/history.password \
+     -tls-cert /etc/pugleaf/server.crt -tls-key /etc/pugleaf/server.key
+   ```
+
+3. Restrict access to the clients. Use an HTTPS URL matching the certificate.
+   Without TLS, both endpoints check the connected peer for loopback, RFC 1918,
+   IPv6 unique local or 100.64.0.0/10 space. Use plaintext only on a trusted
+   network. Protect the main database and its backups as they contain the shared
+   password. The info response contains the index salt and should stay private.
+4. Stop intake, expiry, maintenance and import jobs. In Admin → Settings set
+   **History server** to the full URL and enter the password. Restart all programs
+   together. These settings and reject retention are read at startup. The status
+   shows the web process's last contact. Changing the index requires restarting
+   the clients. An unavailable server never selects a local index.
+5. Run `history-rebuild -data CLIENT -restart` to catch up, then
+   `history-rebuild -data CLIENT -validate-only -tmp SCRATCH`. Check missing,
+   stale and wrong-number counts. The scratch directory must be outside the
+   client data tree. Validation streams 24 bytes per entry. A failed stream
+   aborts the scan before any removals. For `-trim`, stop all other clients
+   and leave the server running. Stop the server for local builds or checks.
+
+Web and NNTP lookups fail promptly during an outage. Other clients retry
+transport failures. One writer batch per process waits for a durable reply.
+Once the queue fills, producers wait. During shutdown each successful request
+renews the one-minute retry window. After a minute without progress, each
+new batch or lookup gets one attempt. A healthy server can keep accepting
+work until the queue drains. Inspect reported losses and run top-up after reconnecting. Top-up
+recovers stored locations only. A lost rejection can be learned again on the
+next offer. Expiry keeps failed removals pending for the next run.
+
+For rollback stop clients and server, copy the **current** complete v4
+directory back to the client (including VERSION and the journal), clear the
+address, then restart all clients. Verify again. The old v2 or v3 copy has
+missed intervening writes and removals.

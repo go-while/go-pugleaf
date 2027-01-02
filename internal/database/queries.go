@@ -8,7 +8,9 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"time"
 
@@ -130,7 +132,7 @@ func (db *Database) GetProviders() ([]*models.Provider, error) {
 		}
 		out = append(out, &p)
 	}
-	return out, nil
+	return out, rows.Err()
 }
 
 // InsertNewsgroup inserts a new newsgroup
@@ -187,7 +189,9 @@ func (db *Database) InsertNewsgroup(g *models.Newsgroup) error {
 
 // recountHierarchies sets the hierarchies rows of the given group names to their real
 // active group counts (one statement per distinct top level) and refreshes the cached
-// top-level list. Errors are logged: the groups' own change already succeeded.
+// top-level list. The cached tree below each top level is marked for a rebuild, once per top
+// level however many groups changed: it lists active groups only.
+// Errors are logged: the groups' own change already succeeded.
 func (db *Database) recountHierarchies(names ...string) {
 	done := make(map[string]bool, len(names))
 	for _, name := range names {
@@ -196,6 +200,9 @@ func (db *Database) recountHierarchies(names ...string) {
 			continue
 		}
 		done[top] = true
+		if db.HierarchyCache != nil {
+			db.HierarchyCache.InvalidateHierarchy(top)
+		}
 		if _, err := RetryableExec(db.mainDB, query_HierarchyRecount, top, top); err != nil {
 			log.Printf("[DB] recountHierarchies: hierarchy '%s': %v", top, err)
 			continue
@@ -391,12 +398,27 @@ func (db *Database) UpdateNewsgroup(g *models.Newsgroup) error {
 	return err
 }
 
+// A single-group edit must not report success when the name matched no row.
+func (db *Database) updateNamedGroup(query string, value any, name string) error {
+	result, err := RetryableExec(db.mainDB, query, value, name)
+	if err != nil {
+		return err
+	}
+	n, err := result.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n == 0 {
+		return fmt.Errorf("newsgroup %q: %w", name, sql.ErrNoRows)
+	}
+	return nil
+}
+
 // UpdateNewsgroupExpiry updates the expiry_days for a newsgroup
 const query_UpdateNewsgroupExpiry = `UPDATE newsgroups SET expiry_days = ? WHERE name = ?`
 
 func (db *Database) UpdateNewsgroupExpiry(name string, expiryDays int) error {
-	_, err := RetryableExec(db.mainDB, query_UpdateNewsgroupExpiry, expiryDays, name)
-	return err
+	return db.updateNamedGroup(query_UpdateNewsgroupExpiry, expiryDays, name)
 }
 
 // UpdateNewsgroupExpiryPrefix updates the expiry_days for a newsgroup
@@ -585,7 +607,7 @@ const (
 	query_BulkDeleteUserSpamFlags  = `DELETE FROM user_spam_flags WHERE newsgroup_id IN (SELECT id FROM newsgroups WHERE name IN (%s) AND active = 0)`
 	query_BulkDeleteSectionGroups  = `DELETE FROM section_groups WHERE newsgroup_name IN (SELECT name FROM newsgroups WHERE name IN (%s) AND active = 0)`
 	query_BulkDeleteSpamRows       = `DELETE FROM spam WHERE newsgroup_id IN (SELECT id FROM newsgroups WHERE name IN (%s) AND active = 0)`
-	query_BulkDeleteNewsgroupsRows = `DELETE FROM newsgroups WHERE name IN (%s) AND active = 0`
+	query_BulkDeleteNewsgroupsRows = `DELETE FROM newsgroups WHERE name IN (%s) AND active = 0 RETURNING name`
 )
 
 // BulkDeleteNewsgroups deletes multiple inactive newsgroups and the rows keyed on them.
@@ -594,6 +616,8 @@ const (
 // where it 404s, plus user_spam_flags rows that nothing would ever clean up (E9), and the
 // spam rows of the group (FU:E15). The statements run in one RetryableTransactionExec, so
 // an admin bulk delete waits out SQLITE_BUSY instead of failing outright (FU:E13).
+// The database files of the deleted groups go last. An error next to a count above 0 means
+// that those groups are deleted, but files of some of them could not be removed.
 func (db *Database) BulkDeleteNewsgroups(names []string) (int, error) {
 	if len(names) == 0 {
 		return 0, nil
@@ -609,11 +633,11 @@ func (db *Database) BulkDeleteNewsgroups(names []string) (int, error) {
 	}
 	in := strings.Join(placeholders, ",")
 
-	var rowsAffected int64
+	var gone []string // the groups really deleted
 	err := RetryableTransactionExec(db.mainDB, func(tx *sql.Tx) error {
 		// RetryableTransactionExec re-runs this body after a retryable error, including one
-		// from the commit, so the count of an earlier attempt must not leak out.
-		rowsAffected = 0
+		// from the commit, so the names of an earlier attempt must not leak out.
+		gone = nil
 		// Dependent rows first, while the newsgroups rows they are resolved from still exist.
 		if _, err := tx.Exec(fmt.Sprintf(query_BulkDeleteUserSpamFlags, in), args...); err != nil {
 			return fmt.Errorf("failed to delete user spam flags of %d newsgroups: %w", len(names), err)
@@ -624,15 +648,21 @@ func (db *Database) BulkDeleteNewsgroups(names []string) (int, error) {
 		if _, err := tx.Exec(fmt.Sprintf(query_BulkDeleteSpamRows, in), args...); err != nil {
 			return fmt.Errorf("failed to delete spam rows of %d newsgroups: %w", len(names), err)
 		}
-		result, err := tx.Exec(fmt.Sprintf(query_BulkDeleteNewsgroupsRows, in), args...)
+		rows, err := tx.Query(fmt.Sprintf(query_BulkDeleteNewsgroupsRows, in), args...)
 		if err != nil {
 			return fmt.Errorf("failed to delete %d newsgroups: %w", len(names), err)
 		}
-		n, err := result.RowsAffected()
-		if err != nil {
-			return fmt.Errorf("failed to get rows affected for %d newsgroups: %w", len(names), err)
+		defer rows.Close()
+		for rows.Next() {
+			var name string
+			if err := rows.Scan(&name); err != nil {
+				return fmt.Errorf("failed to read the names of %d deleted newsgroups: %w", len(names), err)
+			}
+			gone = append(gone, name)
 		}
-		rowsAffected = n
+		if err := rows.Err(); err != nil {
+			return fmt.Errorf("failed to delete %d newsgroups: %w", len(names), err)
+		}
 		return nil
 	})
 	if err != nil {
@@ -647,15 +677,85 @@ func (db *Database) BulkDeleteNewsgroups(names []string) (int, error) {
 		}
 	}
 
-	return int(rowsAffected), nil
+	var errs []error
+	for _, name := range gone {
+		errs = append(errs, db.removeDeletedGroupDB(name))
+	}
+	return len(gone), errors.Join(errs...)
+}
+
+// removeDeletedGroupDB closes the database of a group whose newsgroups row is gone and removes
+// its files, so that a group created later with the same name starts empty. The handle is
+// closed even while somebody still works with it: kept open, it would serve the old articles
+// under the new group. Missing files are no error; any other error is logged and returned.
+func (db *Database) removeDeletedGroupDB(name string) error {
+	// A bulk delete gets here some time after the rows went: a group that an importer or a
+	// fetcher created again meanwhile may hold new articles. The UPDATE that looks for its row
+	// changes nothing, but holds the write lock of the main database, in every process, until
+	// the files are gone: nobody creates the group between the check and the removal.
+	var again int64
+	var rmErr error
+	err := RetryableTransactionExec(db.mainDB, func(tx *sql.Tx) error {
+		res, err := tx.Exec(`UPDATE newsgroups SET name = name WHERE name = ?`, name)
+		if err != nil {
+			return err
+		}
+		if again, err = res.RowsAffected(); err == nil && again == 0 {
+			rmErr = db.removeGroupDBFiles(name)
+		}
+		return err
+	})
+	if err == nil && again > 0 {
+		return fmt.Errorf("newsgroup '%s' was created again meanwhile: its database files stay, with the old articles", name)
+	}
+	if err = errors.Join(err, rmErr); err != nil {
+		err = fmt.Errorf("newsgroup '%s' is deleted, but its database files are not all removed: %w", name, err)
+		log.Printf("[DATABASE] %v", err)
+	}
+	return err
+}
+
+// removeGroupDBFiles is removeDeletedGroupDB after its check.
+func (db *Database) removeGroupDBFiles(name string) error {
+	var open *sql.DB
+	db.MainMutex.Lock()
+	if g := db.groupDB[name]; g != nil {
+		g.mux.Lock()
+		if g.state == stateCREATED {
+			open = g.DB
+			db.openDBsNum--
+		}
+		g.state = stateCLOSED // still opening: whoever opens it sees this and closes it
+		g.mux.Unlock()
+		delete(db.groupDB, name)
+	}
+	db.MainMutex.Unlock()
+
+	var err error
+	if open != nil {
+		err = open.Close()
+	}
+	if db.ArticleCache != nil {
+		db.ArticleCache.ClearGroup(name)
+	}
+	if db.MemThreadCache != nil {
+		db.MemThreadCache.InvalidateGroup(name)
+	}
+	file := GroupDBFile(db.dbconfig.DataDir, name)
+	for _, suffix := range []string{"", "-wal", "-shm"} {
+		if rmErr := os.Remove(file + suffix); rmErr != nil && !os.IsNotExist(rmErr) {
+			err = errors.Join(err, rmErr)
+		}
+	}
+	_ = os.Remove(filepath.Dir(file)) // the group's own directory, when it is empty now
+	return err
 }
 
 // UpdateNewsgroupDescription updates the description for a newsgroup
 const query_UpdateNewsgroupDescription = `UPDATE newsgroups SET description = ? WHERE name = ?`
 
 func (db *Database) UpdateNewsgroupDescription(name string, description string) error {
-	_, err := RetryableExec(db.mainDB, query_UpdateNewsgroupDescription, description, name)
-	return err
+	return db.updateNamedGroup(query_UpdateNewsgroupDescription, description, name)
 }
 
 // DeleteNewsgroup deletes a newsgroup from the main database
@@ -683,6 +783,8 @@ const query_DeleteSpamRowsByNewsgroup = `DELETE FROM spam WHERE newsgroup_id IN 
 // DeleteNewsgroup removes an inactive newsgroup and the rows keyed on it. It reports
 // whether a row was really deleted: query_DeleteNewsgroup only matches `active = 0`, so
 // deleting an active group is a no-op and the caller must not claim it happened (B3).
+// The database files of the group go last: true with an error means that the group is
+// deleted, but not all of its files could be removed.
 func (db *Database) DeleteNewsgroup(name string) (bool, error) {
 	// Get hierarchy before deletion for cache invalidation
 	newsgroup, err := db.MainDBGetNewsgroup(name)
@@ -741,7 +843,10 @@ func (db *Database) DeleteNewsgroup(name string) (bool, error) {
 	// section_groups rows cannot change. Invalidating it would be dead work and would
 	// make every concurrent in-flight load discard its result.
 
-	return deleted, nil
+	if deleted {
+		return true, db.removeDeletedGroupDB(name)
+	}
+	return false, nil
 }
 
 // query_GetThreadsCount counts the group's threads, that is its thread ROOTS: the threads
@@ -1103,11 +1208,12 @@ func (db *Database) GetUserPermissions(userID int64) ([]*models.UserPermission, 
 		}
 		out = append(out, &up)
 	}
-	return out, nil
+	return out, rows.Err()
 }
 
-// GetArticleByNum retrieves an article by its article number
-const query_GetArticleByNum = `SELECT article_num, message_id, subject, from_header, date_sent, date_string, "references", bytes, lines, reply_count, path, headers_json, body_text, imported_at FROM articles WHERE article_num = ?`
+// GetArticleByNum retrieves an article by its article number. NULL columns (old imports) read
+// as empty, like in the lists, so that every listed article can be opened.
+const query_GetArticleByNum = `SELECT article_num, message_id, COALESCE(subject, ''), COALESCE(from_header, ''), date_sent, COALESCE(date_string, ''), COALESCE("references", ''), COALESCE(bytes, 0), COALESCE(lines, 0), COALESCE(reply_count, 0), COALESCE(path, ''), COALESCE(headers_json, ''), COALESCE(body_text, ''), imported_at FROM articles WHERE article_num = ?`
 
 func (db *Database) GetArticleByNum(groupDB *GroupDB, articleNum int64) (*models.Article, error) {
 	// Try cache first
@@ -1119,9 +1225,11 @@ func (db *Database) GetArticleByNum(groupDB *GroupDB, articleNum int64) (*models
 	row := groupDB.DB.QueryRow(query_GetArticleByNum, articleNum)
 	var a models.Article
 	var artnum int64
-	if err := row.Scan(&artnum, &a.MessageID, &a.Subject, &a.FromHeader, &a.DateSent, &a.DateString, &a.References, &a.Bytes, &a.Lines, &a.ReplyCount, &a.Path, &a.HeadersJSON, &a.BodyText, &a.ImportedAt); err != nil {
+	var dateSent, importedAt sql.NullTime
+	if err := row.Scan(&artnum, &a.MessageID, &a.Subject, &a.FromHeader, &dateSent, &a.DateString, &a.References, &a.Bytes, &a.Lines, &a.ReplyCount, &a.Path, &a.HeadersJSON, &a.BodyText, &importedAt); err != nil {
 		return nil, err
 	}
+	a.DateSent, a.ImportedAt = dateSent.Time, importedAt.Time
 	a.ArticleNums = make(map[*string]int64)
 	a.ArticleNums[groupDB.NewsgroupPtr] = artnum
 	a.DBArtNum = artnum
@@ -1134,8 +1242,10 @@ func (db *Database) GetArticleByNum(groupDB *GroupDB, articleNum int64) (*models
 	return &a, nil
 }
 
-// GetArticleByMessageID retrieves an article by its message ID
-const query_GetArticleByMessageID = `SELECT article_num, message_id, subject, from_header, date_sent, date_string, "references", bytes, lines, reply_count, path, headers_json, body_text, imported_at FROM articles WHERE message_id = ?`
+// GetArticleByMessageID retrieves an article by its message ID. NULL columns read as empty, but
+// a row with a NULL body stays an error: callers copy the article to other groups or send it on,
+// and there is no article to copy yet.
+const query_GetArticleByMessageID = `SELECT article_num, message_id, COALESCE(subject, ''), COALESCE(from_header, ''), date_sent, COALESCE(date_string, ''), COALESCE("references", ''), COALESCE(bytes, 0), COALESCE(lines, 0), COALESCE(reply_count, 0), COALESCE(path, ''), COALESCE(headers_json, ''), body_text, imported_at FROM articles WHERE message_id = ?`
 
 func (db *Database) GetArticleByMessageID(groupDB *GroupDB, messageID string) (*models.Article, error) {
 	//log.Printf("GetArticleByMessageID: group '%s' fetching article with message ID '%s'", groupDB.Newsgroup, messageID)
@@ -1143,9 +1253,11 @@ func (db *Database) GetArticleByMessageID(groupDB *GroupDB, messageID string) (*
 	row := groupDB.DB.QueryRow(query_GetArticleByMessageID, messageID)
 	var a models.Article
 	var artnum int64
-	if err := row.Scan(&artnum, &a.MessageID, &a.Subject, &a.FromHeader, &a.DateSent, &a.DateString, &a.References, &a.Bytes, &a.Lines, &a.ReplyCount, &a.Path, &a.HeadersJSON, &a.BodyText, &a.ImportedAt); err != nil {
+	var dateSent, importedAt sql.NullTime
+	if err := row.Scan(&artnum, &a.MessageID, &a.Subject, &a.FromHeader, &dateSent, &a.DateString, &a.References, &a.Bytes, &a.Lines, &a.ReplyCount, &a.Path, &a.HeadersJSON, &a.BodyText, &importedAt); err != nil {
 		return nil, err
 	}
+	a.DateSent, a.ImportedAt = dateSent.Time, importedAt.Time
 	a.ArticleNums = make(map[*string]int64)
 	a.ArticleNums[groupDB.NewsgroupPtr] = artnum
 	a.DBArtNum = artnum
@@ -1372,13 +1484,13 @@ func (db *Database) GetNewsgroupsPaginatedAdmin(page, pageSize int) ([]*models.N
 
 // GetOverviewsPaginated returns overview entries from articles table with cursor-based pagination
 // Uses article_num as cursor for better performance with large datasets
-const query_GetOverviewsPaginated1 = `SELECT article_num, subject, from_header, date_sent, date_string, message_id, "references", bytes, lines, reply_count, downloaded, spam, hide
-		         FROM articles
+const query_GetOverviewsPaginated1 = `SELECT ` + overviewCols + `
+		         FROM articles AS a
 		         WHERE hide = 0 AND article_num < ?
 		         ORDER BY article_num DESC
 		         LIMIT ?`
-const query_GetOverviewsPaginated2 = `SELECT article_num, subject, from_header, date_sent, date_string, message_id, "references", bytes, lines, reply_count, downloaded, spam, hide
-		         FROM articles
+const query_GetOverviewsPaginated2 = `SELECT ` + overviewCols + `
+		         FROM articles AS a
 		         WHERE hide = 0
 		         ORDER BY article_num DESC
 		         LIMIT ?`
@@ -1388,6 +1500,10 @@ const query_GetOverviewsPaginated3 = `SELECT article_num FROM articles
 			 LIMIT 1`
 
 func (db *Database) GetOverviewsPaginated(groupDB *GroupDB, lastArticleNum int64, pageSize int) ([]*models.Overview, int, bool, error) {
+
+	if pageSize <= 0 {
+		return nil, 0, false, fmt.Errorf("invalid overview page size %d", pageSize)
+	}
 
 	// Get total count from newsgroups table in main database (much faster than COUNT(*) on articles)
 	var totalCount int
@@ -1421,10 +1537,15 @@ func (db *Database) GetOverviewsPaginated(groupDB *GroupDB, lastArticleNum int64
 	var out []*models.Overview
 	for rows.Next() {
 		var o models.Overview
-		if err := rows.Scan(&o.ArticleNum, &o.Subject, &o.FromHeader, &o.DateSent, &o.DateString, &o.MessageID, &o.References, &o.Bytes, &o.Lines, &o.ReplyCount, &o.Downloaded, &o.Spam, &o.Hide); err != nil {
+		dest, finish := overviewDest(&o)
+		if err := rows.Scan(dest...); err != nil {
 			return nil, 0, false, err
 		}
+		finish()
 		out = append(out, &o)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, 0, false, err
 	}
 
 	// Check if there are more pages by trying to get one more record
@@ -1435,6 +1556,8 @@ func (db *Database) GetOverviewsPaginated(groupDB *GroupDB, lastArticleNum int64
 			out[len(out)-1].ArticleNum).Scan(&nextArticleNum)
 		if err == nil {
 			hasMore = true
+		} else if !errors.Is(err, sql.ErrNoRows) {
+			return nil, 0, false, err
 		}
 	}
 
@@ -1472,7 +1595,7 @@ func (db *Database) GetSections() ([]*models.Section, error) {
 		}
 		out = append(out, &s)
 	}
-	return out, nil
+	return out, rows.Err()
 }
 
 // GetSectionByName returns a section by its name
@@ -1667,7 +1790,7 @@ func (db *Database) GetSectionGroupsByName(newsgroupName string) ([]*models.Sect
 		}
 		out = append(out, &sg)
 	}
-	return out, nil
+	return out, rows.Err()
 }
 
 const query_GetProviderByName = `SELECT id, COALESCE(name,''), COALESCE(grp,''), COALESCE(host,''), port, ssl, COALESCE(username,''), COALESCE(password,''), max_conns, enabled, priority, max_art_size, posting, compress, COALESCE(routing,''), proxy_enabled, COALESCE(proxy_type,''), COALESCE(proxy_host,''), proxy_port, COALESCE(proxy_username,''), COALESCE(proxy_password,'')
@@ -1727,10 +1850,11 @@ func (db *Database) IsNewsGroupInSections(name string) bool {
 	return result
 }
 
-// GetTopGroupsByMessageCount returns the top N groups ordered by message count
+// GetTopGroupsByMessageCount returns the top N active groups ordered by message count
 const query_GetTopGroupsByMessageCount = `
 		SELECT name, description, message_count, last_article, created_at, updated_at
 		FROM newsgroups
+		WHERE active = 1
 		ORDER BY message_count DESC
 		LIMIT ?`
 
@@ -2025,7 +2149,7 @@ func (db *Database) GetAllUsers() ([]*models.User, error) {
 		}
 		users = append(users, &user)
 	}
-	return users, nil
+	return users, rows.Err()
 }
 
 // SearchUsers searches for users by username, email, or display name with a limit
@@ -2051,7 +2175,7 @@ func (db *Database) SearchUsers(searchTerm string, limit int) ([]*models.User, e
 		}
 		users = append(users, &user)
 	}
-	return users, nil
+	return users, rows.Err()
 }
 
 // GetOverviewsRange returns at most limit visible (hide = 0) overview entries with
@@ -2240,7 +2364,7 @@ func (db *Database) GetNewsgroupsByPattern(pattern string) ([]*models.Newsgroup,
 		}
 		out = append(out, &g)
 	}
-	return out, nil
+	return out, rows.Err()
 }
 
 // GetNewsgroupsByPrefix gets newsgroups with names starting with the given prefix
@@ -2328,7 +2452,7 @@ func (db *Database) getHierarchySubLevelsDirect(prefix string, page int, pageSiz
 		result[subHierarchy] = count
 	}
 
-	return result, totalCount, nil
+	return result, totalCount, rows.Err()
 }
 
 var empty []*models.Newsgroup
@@ -2391,7 +2515,7 @@ func (db *Database) getDirectGroupsAtLevelDirect(prefix string, sortBy string, p
 		}
 		out = append(out, &g)
 	}
-	return out, totalCount, nil
+	return out, totalCount, rows.Err()
 }
 
 // HIERARCHY FUNCTIONS
@@ -3484,7 +3608,7 @@ func (db *Database) GetAllSiteNews() ([]*models.SiteNews, error) {
 		news = append(news, &item)
 	}
 
-	return news, nil
+	return news, rows.Err()
 }
 
 // GetVisibleSiteNews returns only visible site news entries ordered by date_published DESC
@@ -3804,12 +3928,17 @@ func (db *Database) SearchUserByComputedHash(targetHash string, nonce string) (*
 
 const query_getMessageIDsBatchWithDateFilter_selectPart = `SELECT message_id FROM articles`
 const query_getMessageIDsBatchWithDateFilter_orderby = " ORDER BY date_sent ASC"
-const query_getArticlesBatchWithDateFilter_selectPart = `SELECT article_num, message_id, subject, from_header,
-date_sent, date_string, "references", bytes, lines, headers_json, body_text,
-path, imported_at, spam, hide FROM articles`
+const query_getArticlesBatchWithDateFilter_selectPart = `SELECT article_num, message_id, COALESCE(subject, ''), COALESCE(from_header, ''),
+date_sent, COALESCE(date_string, ''), COALESCE("references", ''), COALESCE(bytes, 0), COALESCE(lines, 0), headers_json, body_text,
+COALESCE(path, ''), imported_at, spam, hide FROM articles`
 const query_getArticlesBatchWithDateFilter_orderby = " ORDER BY date_sent ASC LIMIT ? OFFSET ?"
 
-// GetArticlesByIDs retrieves articles by their message IDs, ordered by date_sent
+// getArticlesByIDsChunk is the most message-ids GetArticlesByIDs binds in one query:
+// SQLite's bound on host parameters (nntp-transfer's -batch-check goes up to 100000).
+const getArticlesByIDsChunk = sqliteMaxVariables
+
+// GetArticlesByIDs retrieves articles by their message IDs, ordered by date_sent.
+// An overview-only row (NULL body_text, no article stored yet) comes back with BodyMissing set.
 func (db *Database) GetArticlesByIDs(newsgroup *string, wantedIDs []*string) ([]*models.Article, error) {
 	if len(wantedIDs) == 0 {
 		return nil, nil
@@ -3821,6 +3950,23 @@ func (db *Database) GetArticlesByIDs(newsgroup *string, wantedIDs []*string) ([]
 	}
 	defer groupDB.Return()
 
+	var articles []*models.Article
+	for start := 0; start < len(wantedIDs); start += getArticlesByIDsChunk {
+		chunk := wantedIDs[start:min(start+getArticlesByIDsChunk, len(wantedIDs))]
+		if articles, err = queryArticlesByIDs(groupDB, chunk, articles); err != nil {
+			return nil, err
+		}
+	}
+	if len(wantedIDs) > getArticlesByIDsChunk {
+		// each chunk came in date order: restore it over all of them
+		sort.SliceStable(articles, func(i, j int) bool { return articles[i].DateSent.Before(articles[j].DateSent) })
+	}
+	return articles, nil
+}
+
+// queryArticlesByIDs appends the articles of wantedIDs (at most getArticlesByIDsChunk) to
+// articles, ordered by date_sent.
+func queryArticlesByIDs(groupDB *GroupDB, wantedIDs []*string, articles []*models.Article) ([]*models.Article, error) {
 	// Build the IN clause with placeholders
 	placeholders := make([]string, len(wantedIDs))
 	args := make([]interface{}, len(wantedIDs))
@@ -3840,9 +3986,9 @@ func (db *Database) GetArticlesByIDs(newsgroup *string, wantedIDs []*string) ([]
 	}
 	defer rows.Close()
 
-	var articles []*models.Article
 	for rows.Next() {
 		article := &models.Article{}
+		var headers, body sql.NullString
 		if err := rows.Scan(
 			&article.DBArtNum,
 			&article.MessageID,
@@ -3853,8 +3999,8 @@ func (db *Database) GetArticlesByIDs(newsgroup *string, wantedIDs []*string) ([]
 			&article.References,
 			&article.Bytes,
 			&article.Lines,
-			&article.HeadersJSON,
-			&article.BodyText,
+			&headers,
+			&body,
 			&article.Path,
 			&article.ImportedAt,
 			&article.Spam,
@@ -3862,6 +4008,9 @@ func (db *Database) GetArticlesByIDs(newsgroup *string, wantedIDs []*string) ([]
 		); err != nil {
 			return nil, fmt.Errorf("failed to scan article: %w", err)
 		}
+		article.HeadersJSON = headers.String
+		article.BodyText = body.String
+		article.BodyMissing = !body.Valid
 		articles = append(articles, article)
 	}
 
@@ -3960,13 +4109,15 @@ func (db *Database) GetMessageIDsWithDateFilter(ctx context.Context, ng *models.
 	return nil
 }
 
-// GetArticlesBatchWithDateFilter retrieves articles from a group database with optional date filtering
+// GetArticlesBatchWithDateFilter retrieves articles from a group database with optional date filtering.
+// NULL columns read as empty and a NULL body_text sets BodyMissing. A NULL date_sent stays an error.
 func (db *Database) GetArticlesBatchWithDateFilter(ng *models.Newsgroup, offset int64, startTime, endTime *time.Time, dbBatchSize int64) ([]*models.Article, error) {
 	// Get group database
 	groupDB, err := db.GetGroupDB(ng.Name)
 	if err != nil {
 		return nil, fmt.Errorf("failed to get group DBs for newsgroup '%s': %v", ng.Name, err)
 	}
+	defer groupDB.Return()
 
 	var query string
 	var args []interface{}
@@ -4004,7 +4155,6 @@ func (db *Database) GetArticlesBatchWithDateFilter(ng *models.Newsgroup, offset 
 
 	rows, err := groupDB.DB.Query(query, args...)
 	if err != nil {
-		db.ForceCloseGroupDB(groupDB)
 		return nil, err
 	}
 	defer rows.Close()
@@ -4012,16 +4162,18 @@ func (db *Database) GetArticlesBatchWithDateFilter(ng *models.Newsgroup, offset 
 	var out []*models.Article
 	for rows.Next() {
 		a := models.NewArticle()
-		if err := rows.Scan(&a.DBArtNum, &a.MessageID, &a.Subject, &a.FromHeader, &a.DateSent, &a.DateString, &a.References, &a.Bytes, &a.Lines, &a.HeadersJSON, &a.BodyText, &a.Path, &a.ImportedAt, &a.Spam, &a.Hide); err != nil {
+		var headers, body sql.NullString
+		var importedAt sql.NullTime
+		if err := rows.Scan(&a.DBArtNum, &a.MessageID, &a.Subject, &a.FromHeader, &a.DateSent, &a.DateString, &a.References, &a.Bytes, &a.Lines, &headers, &body, &a.Path, &importedAt, &a.Spam, &a.Hide); err != nil {
 			return nil, err
 		}
+		a.HeadersJSON, a.BodyText, a.BodyMissing = headers.String, body.String, !body.Valid
+		a.ImportedAt = importedAt.Time
 		out = append(out, a)
 	}
-
-	if int64(len(out)) < dbBatchSize {
-		db.ForceCloseGroupDB(groupDB)
-	} else {
-		groupDB.Return()
+	// a read error must not pass for the end of the data
+	if err := rows.Err(); err != nil {
+		return nil, err
 	}
 	return out, nil
 }

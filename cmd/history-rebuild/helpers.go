@@ -4,6 +4,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"log"
 	"os"
 	"path/filepath"
 	"strings"
@@ -14,7 +15,12 @@ import (
 )
 
 // rebuildProgressFileName is written into the history directory after each fully processed group
-const rebuildProgressFileName = "rebuild.progress"
+// whose history adds are committed; a group that failed stops it
+const rebuildProgressFileName = "rebuild.committed"
+
+// legacyProgressFileName is the marker of older versions, which moved it past a group that
+// failed: a resuming run removes it unread
+const legacyProgressFileName = "rebuild.progress"
 
 // historyFilePath returns the path of history database file dbIndex (0-15)
 func historyFilePath(historyDir string, dbIndex int) string {
@@ -32,8 +38,14 @@ func groupDBFilePath(dataDir, groupName string) string {
 	return filepath.Join(dataDir, "db", database.MD5Hash(groupName), database.SanitizeGroupName(groupName)+".db")
 }
 
-// readRebuildProgress returns the last fully processed group name ("" if there is no progress file)
+// readRebuildProgress returns the last fully processed group name ("" if there is no progress
+// file). The marker of an older version is removed unread.
 func readRebuildProgress(historyDir string) (string, error) {
+	if err := os.Remove(filepath.Join(historyDir, legacyProgressFileName)); err == nil {
+		log.Printf("[REBUILD] removed %s of an older version unread (it can name a group after one that failed)", legacyProgressFileName)
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return "", err
+	}
 	data, err := os.ReadFile(filepath.Join(historyDir, rebuildProgressFileName))
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
@@ -142,9 +154,17 @@ type HistoryAnalysis struct {
 	MaxGroups       int
 }
 
-// analyzeHistoryDir scans all history database files read-only: rows per table / file and a histogram
+// analyzeHistoryDir scans all v2 history database files read-only: rows per table / file and a histogram
 // of the number of groups stored per message-id. Missing files are reported, not treated as errors.
 func analyzeHistoryDir(historyDir string) (*HistoryAnalysis, error) {
+	// a v3 directory holds no v2 files (their names are placeholder directories after a migration)
+	ver, err := v3ReadVersion(historyDir)
+	switch {
+	case err != nil:
+		return nil, fmt.Errorf("%s: VERSION unreadable, refusing the v2 analysis: %w", historyDir, err)
+	case ver != nil:
+		return nil, fmt.Errorf("%s holds a v3 index (VERSION): the v2 analysis does not apply", historyDir)
+	}
 	numDBs, tablesPerDB, _ := history.GetShardConfig(history.SHARD_16_256)
 	res := &HistoryAnalysis{
 		HistoryDir:      historyDir,

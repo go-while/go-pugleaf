@@ -4,8 +4,8 @@
     'use strict';
 
     var THEME_KEY = 'pugleaf.theme';
-    var THEMES = ['auto', 'light', 'dark'];
-    var THEME_ICON = { auto: 'bi-circle-half', light: 'bi-sun', dark: 'bi-moon-stars' };
+    var THEMES = ['auto', 'light', 'dark', '386'];
+    var THEME_ICON = { auto: 'bi-circle-half', light: 'bi-sun', dark: 'bi-moon-stars', '386': 'bi-terminal' };
     var root = document.documentElement;
     var media = window.matchMedia ? window.matchMedia('(prefers-color-scheme: dark)') : null;
 

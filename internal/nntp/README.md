@@ -51,7 +51,7 @@ matching `cmd/nntp-server` flags:
 | `Config.NNTP.Port` | `-nntptcpport` | 0 | plain TCP port |
 | `Config.NNTP.TLSPort`, `TLSCert`, `TLSKey` | `-nntptlsport`, `-nntpcertfile`, `-nntpkeyfile` | 0 | implicit TLS port (TLS 1.2 minimum) |
 | `Config.NNTP.MaxConns` | `-maxconnections` | 500 | concurrent client connections, all clients together |
-| `Config.NNTP.MaxArtSize` | `-maxartsize` | 0 = config default 32768 | article byte limit (`MaxArticleBytes`; 1 MiB when the config value is <= 0) |
+| `Config.NNTP.MaxArtSize` | `-maxartsize` | 0 = 262144, or the admin setting "Article Size Limit" when larger | article byte limit (`MaxArticleBytes`; 1 MiB when the config value is <= 0) |
 | `Config.Hostname` | `-nntphostname` | database fallback | hostname in the greeting and the Xref: header (`go-pugleaf` when empty) |
 | `IdleTimeout` | `-idletimeout` | 3m | idle timeout per command and write timeout per flush |
 | `ArticleCmdDelay` | `-articledelay` | 25ms | sleep before ARTICLE/HEAD/BODY/STAT |

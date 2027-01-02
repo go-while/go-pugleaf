@@ -36,7 +36,7 @@ func benchXrefHistory(b *testing.B) (*History, []string) {
 		log.SetOutput(oldLog)
 	})
 
-	h, err := NewHistory(histTestConfig(filepath.Join(b.TempDir(), "history")), nil)
+	h, err := NewHistory(histTestConfigV2(filepath.Join(b.TempDir(), "history")), nil)
 	if err != nil {
 		b.Fatalf("NewHistory: %v", err)
 	}

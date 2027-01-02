@@ -69,7 +69,7 @@ func xrefHistoryStoresNumbers(t *testing.T, h *history.History) bool {
 func TestXrefExpireTrimPassesArticleNumbers(t *testing.T) {
 	g := toolsTestGroupDB(t)
 	rec := &xrefRecordingRemover{}
-	if _, err := deleteArticles(g, []int64{2, 5, 99}, 7); err != nil {
+	if _, err := deleteArticles(g, []int64{2, 5, 99}, 7, new(replySpan)); err != nil {
 		t.Fatalf("deleteArticles: %v", err)
 	}
 	if err := trimDueHistory(g, rec, time.Now().Add(historyRetentionAfterExpiry), nil); err != nil {
@@ -82,7 +82,7 @@ func TestXrefExpireTrimPassesArticleNumbers(t *testing.T) {
 	}
 
 	// no trim: nothing is selected or removed
-	if _, err := deleteArticles(g, []int64{1}, 0); err != nil {
+	if _, err := deleteArticles(g, []int64{1}, 0, new(replySpan)); err != nil {
 		t.Fatalf("deleteArticles without trim: %v", err)
 	}
 	if err := trimDueHistory(g, rec, time.Now().Add(historyRetentionAfterExpiry), nil); err != nil {
@@ -95,7 +95,7 @@ func TestXrefExpireTrimPassesArticleNumbers(t *testing.T) {
 
 func TestExpiryHistoryTrimRetriesFailedFlush(t *testing.T) {
 	g := toolsTestGroupDB(t)
-	if _, err := deleteArticles(g, []int64{1, 2}, 7); err != nil {
+	if _, err := deleteArticles(g, []int64{1, 2}, 7, new(replySpan)); err != nil {
 		t.Fatal(err)
 	}
 	// A bulk import may restore a Message-ID before expiry revisits history.
@@ -123,7 +123,7 @@ func TestExpiryHistoryTrimRetriesFailedFlush(t *testing.T) {
 
 func TestExpiryHistoryTrimRestartsDelayForRestoredArticle(t *testing.T) {
 	g := toolsTestGroupDB(t)
-	if _, err := deleteArticles(g, []int64{1}, 7); err != nil {
+	if _, err := deleteArticles(g, []int64{1}, 7, new(replySpan)); err != nil {
 		t.Fatal(err)
 	}
 	now := time.Now()
@@ -133,7 +133,7 @@ func TestExpiryHistoryTrimRestartsDelayForRestoredArticle(t *testing.T) {
 	if _, err := g.DB.Exec("INSERT INTO articles (article_num, message_id) VALUES (6, '<1@test>')"); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := deleteArticles(g, []int64{6}, 7); err != nil {
+	if _, err := deleteArticles(g, []int64{6}, 7, new(replySpan)); err != nil {
 		t.Fatal(err)
 	}
 
@@ -155,13 +155,13 @@ func TestExpiryHistoryTrimRestartsDelayForRestoredArticle(t *testing.T) {
 
 func TestExpiryWithoutTrimCancelsPreviousSchedule(t *testing.T) {
 	g := toolsTestGroupDB(t)
-	if _, err := deleteArticles(g, []int64{1, 2}, 7); err != nil {
+	if _, err := deleteArticles(g, []int64{1, 2}, 7, new(replySpan)); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := g.DB.Exec("INSERT INTO articles (article_num, message_id) VALUES (6, '<1@test>')"); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := deleteArticles(g, []int64{6}, 0); err != nil {
+	if _, err := deleteArticles(g, []int64{6}, 0, new(replySpan)); err != nil {
 		t.Fatal(err)
 	}
 
@@ -179,17 +179,14 @@ func TestExpiryWithoutTrimCancelsPreviousSchedule(t *testing.T) {
 // goes and the crosspost's token of the other group stays (with its number once the writer
 // stores numbers).
 func TestXrefExpireTrimKeepsOtherGroupToken(t *testing.T) {
-	g := toolsTestGroupDB(t)
-
-	history.ENABLE_HISTORY = true
-	cfg := history.DefaultConfig()
-	cfg.HistoryDir = t.TempDir()
-	cfg.BatchTimeout = 50
-	h, err := history.NewHistory(cfg, nil)
-	if err != nil {
-		t.Fatalf("NewHistory: %v", err)
+	for _, m := range toolsTestModes {
+		t.Run(m.name, func(t *testing.T) { xrefExpireTrimKeepsOtherGroupToken(t, m.v3) })
 	}
-	defer h.Close()
+}
+
+func xrefExpireTrimKeepsOtherGroupToken(t *testing.T, v3 bool) {
+	g := toolsTestGroupDB(t)
+	h := toolsTestHistory(t, v3)
 	numbers := xrefHistoryStoresNumbers(t, h)
 	if !numbers {
 		t.Logf("history writer stores no article numbers yet: number checks skipped (needs xref-history writer)")
@@ -201,7 +198,7 @@ func TestXrefExpireTrimKeepsOtherGroupToken(t *testing.T) {
 	h.AddArticleAt("<4@test>", groupID, 4)
 	toolsTestWaitPending(t, h)
 
-	if _, err := deleteArticles(g, []int64{3}, groupID); err != nil {
+	if _, err := deleteArticles(g, []int64{3}, groupID, new(replySpan)); err != nil {
 		t.Fatalf("deleteArticles: %v", err)
 	}
 	if err := trimDueHistory(g, h, time.Now().Add(historyRetentionAfterExpiry), nil); err != nil {

@@ -46,6 +46,8 @@
     {{template "admin_statistics" .}}
   {{else if eq .ActiveTab "settings"}}
     {{template "admin_settings" .}}
+  {{else if eq .ActiveTab "cleanfeed"}}
+    {{template "admin_cleanfeed" .Cleanfeed}}
   {{else if eq .ActiveTab "spam"}}
     {{template "admin_spam" .}}
   {{else if eq .ActiveTab "crons"}}

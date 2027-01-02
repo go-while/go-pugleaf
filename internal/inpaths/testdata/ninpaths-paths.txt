@@ -1,0 +1,19 @@
+# Path lines for TestNinpathsGolden: "<count> <path>" stands for <count> identical lines.
+# ninpaths-golden.dump is `ninpaths -p -d` of the expanded lines and ninpaths-golden.report
+# is `ninpaths -u ninpaths-golden.dump -r own.example`, both from INN's backends/ninpaths.c.
+2000 own.example!news.peer-a.example!relay.big.example!news.origin.example!not-for-mail
+1500 own.example!news.peer-a.example!relay.big.example!.POSTED!not-for-mail
+800 own.example!news.peer-b.example!news.peer-b.example!feed.other.example!not-for-mail
+600 own.example!fetch.provider.example!news.peer-b.example.MISMATCH!hub.example!not-for-mail
+400 own.example!news.peer-a.example!!hub.example!injector.example!not-for-mail
+5 own.example!news.peer-b.example!own.example!.POSTED!not-for-mail
+50 own.example!hub.example!leaf-number-one.long-name.example!not-for-mail
+40 own.example!hub.example!leaf-number-two.long-name.example!not-for-mail
+30 own.example!hub.example!leaf-number-three.long-name.example!not-for-mail
+20 own.example!hub.example!leaf-number-four.long-name.example!not-for-mail
+10 own.example!hub.example!leaf-number-five.long-name.example!not-for-mail
+5 own.example!hub.example!leaf-number-six.long-name.example!not-for-mail
+3 own.example!hub.example!leaf-number-seven.long-name.example!not-for-mail
+2 own.example!hub.example!leaf-number-eight.long-name.example!not-for-mail
+1 own.example!hub.example!lonely-below-threshold.example!not-for-mail
+1 own.example!not-for-mail

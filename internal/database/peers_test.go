@@ -323,7 +323,8 @@ func TestPeersMaxConnsIn(t *testing.T) {
 	}
 }
 
-// TestArticleSizeLimit: the admin setting "Article Size Limit" is read with its bounds.
+// TestArticleSizeLimit: the admin setting "Article Size Limit" is read with its bounds;
+// for nntp-server it counts only above 256 KiB.
 func TestArticleSizeLimit(t *testing.T) {
 	db := w0DB(t)
 	old, _ := db.GetConfigValue(config.CFG_KEY_WEBPOSTSIZE)
@@ -332,7 +333,7 @@ func TestArticleSizeLimit(t *testing.T) {
 		v    string
 		want int64
 		ok   bool
-	}{{"262144", 262144, true}, {"999", 0, false}, {"x", 0, false}, {"", 0, false}, {"16777217", 0, false}} {
+	}{{"262144", 262144, true}, {"32768", 262144, true}, {"1048576", 1048576, true}, {"999", 0, false}, {"x", 0, false}, {"", 0, false}, {"16777217", 0, false}} {
 		if err := db.SetConfigValue(config.CFG_KEY_WEBPOSTSIZE, tc.v); err != nil {
 			t.Fatalf("SetConfigValue: %v", err)
 		}
@@ -391,5 +392,15 @@ func TestPathClusterSetting(t *testing.T) {
 	}
 	if got := (*Database)(nil).PathCluster(); got != "" {
 		t.Errorf("nil database: %q", got)
+	}
+}
+
+// TestValidHost: an IP address or a host name, nothing else.
+func TestValidHost(t *testing.T) {
+	for h, want := range map[string]bool{"news.example.org": true, "localhost": true, "192.0.2.1": true, "2001:db8::1": true, "abc.onion": true,
+		"": false, "..": false, "../x": false, `a\b`: false, "192.0.2.0/24": false, "nntp://news.example.org": false, "news.example.org:119": false, "[::1]": false, "a b": false} {
+		if got := ValidHost(h); got != want {
+			t.Errorf("ValidHost(%q) = %t, want %t", h, got, want)
+		}
 	}
 }

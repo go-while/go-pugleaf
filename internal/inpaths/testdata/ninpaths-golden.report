@@ -1,0 +1,20 @@
+ZCZC begin inhosts 3.1.1 own.example 2 5467 0.0
+600	fetch.provider.example
+3500	relay.big.example
+1605	news.peer-b.example
+600	news.peer-b.example.MISMATCH
+3900	news.peer-a.example
+1161	hub.example
+ZCZC end inhosts own.example
+ZCZC begin inpaths 3.1.1 own.example 2 5467 0.0
+fetch.provider.example H 600 Z news.peer-b.example.MISMATCH U 
+relay.big.example H 2000 Z news.origin.example U 1500 Z .POSTED U 
+news.peer-b.example H 800 Z feed.other.example U 
+news.peer-b.example.MISMATCH H 600 Z hub.example U 
+news.peer-a.example H 3500 Z relay.big.example U 400 Z hub.example U 
+hub.example H 400 Z injector.example U 50 Z leaf-number-one.long-name.example U 
+hub.example H 40 Z leaf-number-two.long-name.example U 30 Z leaf-number-three.long-name.example U 
+hub.example H 20 Z leaf-number-four.long-name.example U 10 Z leaf-number-five.long-name.example U 
+hub.example H 5 Z leaf-number-six.long-name.example U 3 Z leaf-number-seven.long-name.example U 
+hub.example H 2 Z leaf-number-eight.long-name.example U 
+ZCZC end inpaths own.example

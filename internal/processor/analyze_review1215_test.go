@@ -163,7 +163,7 @@ func TestAnalyzeSparseGroupUsesServerCount(t *testing.T) {
 			t.Fatalf("analysis total=%d cached=%d range %d-%d, want 2, 2, 1-100",
 				a.TotalArticles, a.CachedArticles, a.FirstArticle, a.LastArticle)
 		}
-		if !strings.Contains(text, "Group Size: 2 articles (range 1 - 100)\n") || strings.Contains(text, "missing") {
+		if !strings.Contains(text, "Group Size (server estimate): 2 articles (range 1 - 100)\n") || strings.Contains(text, "missing") {
 			t.Fatalf("text output:\n%s", text)
 		}
 		analyzeCheckExport(t, format, outDir, group, 2, 1, 100)

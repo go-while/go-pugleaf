@@ -329,6 +329,7 @@ func (s *WebServer) sitePostSubmit(c *Context) {
 		errors = append(errors, fmt.Sprintf("You can post to a maximum of %d newsgroups at once", maxCross))
 	}
 
+	var sizeLimited []*models.Newsgroup // the groups with a max_art_size
 	if len(errors) == 0 {
 		// Validate that all newsgroups exist and are active
 		var validNewsgroups []string
@@ -350,13 +351,13 @@ func (s *WebServer) sitePostSubmit(c *Context) {
 				errors = append(errors, fmt.Sprintf("Newsgroup '%s' is moderated.", newsgroup))
 				continue
 			}
-			if ng.Status == "n" || ng.Status == "x" {
+			// The same rule as intakeGroupDecision for a posted article: only 'y' takes it.
+			if ng.Status != "y" {
 				errors = append(errors, fmt.Sprintf("Newsgroup '%s' does not allow posting.", newsgroup))
 				continue
 			}
-			if ng.MaxArtSize > 0 && len(body) > ng.MaxArtSize {
-				errors = append(errors, fmt.Sprintf("Newsgroup '%s' takes messages of at most %d bytes.", newsgroup, ng.MaxArtSize))
-				continue
+			if ng.MaxArtSize > 0 {
+				sizeLimited = append(sizeLimited, ng)
 			}
 			validNewsgroups = append(validNewsgroups, newsgroup)
 		}
@@ -380,6 +381,47 @@ func (s *WebServer) sitePostSubmit(c *Context) {
 	if err != nil {
 		log.Printf("[WEB]: SitePost: %v", err)
 		errors = append(errors, "Failed to generate a message-id")
+	}
+	displayName := sanitizePostDisplayName(session.User.DisplayName)
+	if displayName != "" {
+		displayName = displayName + " <noreply@pugleaf.net.invalid>"
+	} else {
+		// Fallback if display name is empty
+		displayName = fmt.Sprintf("Lorem Ipsum <oops@%s.invalid>", processor.LocalNNTPHostname)
+	}
+	linesCount := strings.Count(body, "\n") + 1
+	// If this is a reply, build the References header: original References + original
+	// Message-ID. The value is re-joined from its fields, so no stored whitespace (CR/LF,
+	// folding) of the original References reaches the header block.
+	var references string
+	refSlice := []string{}
+	if isReply && len(errors) == 0 { // the lookup opens the group databases: only of checked names
+		log.Printf("Setting up References header for reply to message ID: %s", messageID)
+		// Try to find the original article to get its References
+		originalRefs := s.lookupReplyReferences(c, newsgroups, messageID)
+		refSlice = utils.ParseReferences(originalRefs + " " + messageID)
+		references = strings.Join(refSlice, " ")
+	}
+	headers, dateString, bytesCount := buildWebPostHeaders(webPostHeaderInput{
+		Host:       processor.LocalNNTPHostname,
+		From:       displayName,
+		Subject:    subject,
+		MessageID:  newMessageID,
+		References: references,
+		AbuseMail:  abuseMail,
+		HashedUser: hashedUser,
+		Nonce:      nonce,
+		Newsgroups: newsgroups,
+		Now:        nowTime,
+		Body:       body,
+	})
+
+	// The group's limit counts the whole article, as on NNTP. Checked before the post is reserved,
+	// so a refusal does not charge the user's back-off.
+	for _, ng := range sizeLimited {
+		if bytesCount > ng.MaxArtSize {
+			errors = append(errors, fmt.Sprintf("Newsgroup '%s' takes messages of at most %d bytes, headers included (this one has %d).", ng.Name, ng.MaxArtSize, bytesCount))
+		}
 	}
 	if len(errors) == 0 {
 		// Atomic back-off check + post count update (concurrent submits can't bypass the back-off)
@@ -409,39 +451,6 @@ func (s *WebServer) sitePostSubmit(c *Context) {
 		s.renderPage(c, http.StatusOK, data, "sitepost.html")
 		return
 	}
-	displayName := sanitizePostDisplayName(session.User.DisplayName)
-	if displayName != "" {
-		displayName = displayName + " <noreply@pugleaf.net.invalid>"
-	} else {
-		// Fallback if display name is empty
-		displayName = fmt.Sprintf("Lorem Ipsum <oops@%s.invalid>", processor.LocalNNTPHostname)
-	}
-	linesCount := strings.Count(body, "\n") + 1
-	// If this is a reply, build the References header: original References + original
-	// Message-ID. The value is re-joined from its fields, so no stored whitespace (CR/LF,
-	// folding) of the original References reaches the header block.
-	var references string
-	refSlice := []string{}
-	if isReply {
-		log.Printf("Setting up References header for reply to message ID: %s", messageID)
-		// Try to find the original article to get its References
-		originalRefs := s.lookupReplyReferences(c, newsgroups, messageID)
-		refSlice = utils.ParseReferences(originalRefs + " " + messageID)
-		references = strings.Join(refSlice, " ")
-	}
-	headers, dateString, bytesCount := buildWebPostHeaders(webPostHeaderInput{
-		Host:       processor.LocalNNTPHostname,
-		From:       displayName,
-		Subject:    subject,
-		MessageID:  newMessageID,
-		References: references,
-		AbuseMail:  abuseMail,
-		HashedUser: hashedUser,
-		Nonce:      nonce,
-		Newsgroups: newsgroups,
-		Now:        nowTime,
-		Body:       body,
-	})
 
 	// Create article similar to threading.go
 	article := &models.Article{
@@ -470,12 +479,18 @@ func (s *WebServer) sitePostSubmit(c *Context) {
 
 	// Put article into the queue channel
 	// This channel will be processed by the PostQueueWorker in the processor package
-	if models.TryEnqueueWebPost(article) {
+	filterErr := s.DB.CheckCleanfeed(config.CleanfeedWeb, article, headers)
+	if filterErr == nil && models.TryEnqueueWebPost(article) {
 		log.Printf("Article queued successfully for user '%s', message-id: '%s'", session.User.Username, article.MessageID)
 
 	} else {
-		log.Printf("[WEB]: Post queue is full or shutting down")
-		// The reservation above already charged a post and started the back-off: give the post
+		postError := "Server is busy, please try again later"
+		if filterErr == nil {
+			log.Printf("[WEB]: Post queue is full or shutting down")
+		} else {
+			postError = strings.TrimPrefix(filterErr.Error(), common.ErrIntakeRejected.Error()+": ")
+		}
+		// A failed admission still charged a post and started the back-off: give the post
 		// back, but leave a short retry window instead of the user's previous last post time.
 		// WebPostingBackOff is the only per-user throttle on this route, so restoring it fully
 		// would let a client hammer submits while the queue is full; ~5 seconds is enough to
@@ -491,7 +506,7 @@ func (s *WebServer) sitePostSubmit(c *Context) {
 			PrefilledNewsgroup:    newsgroupsStr,
 			PrefilledSubject:      subject,
 			PrefilledBody:         body,
-			Error:                 "Server is busy, please try again later",
+			Error:                 postError,
 			WebPostMaxArticleSize: strconv.Itoa(maxArticleSize),
 			IsReply:               isReply,
 			ReplyToArticleNum:     replyTo,

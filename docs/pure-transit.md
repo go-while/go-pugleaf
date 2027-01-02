@@ -45,7 +45,7 @@ batch. When another read is needed and the current chunk has room, intake
 can read straight into that chunk. Only complete, normalized lines count
 toward the body. The connection saves any remaining bytes, including
 pipelined commands, before the chunk can be sent or reused. This can use
-up to 256 KiB of scratch per active input connection in addition to its
+up to one chunk (normally 256 KiB, up to 800 KiB on Linux) per active input connection in addition to its
 16 KiB reader, outside the queue limits.
 
 Intake handles partial lines, unusual line endings, unescaped leading dots
@@ -58,9 +58,30 @@ Queue byte limits charge the stored headers and the full capacity of every
 body chunk, including unused space in the last one. A cold stream starts with
 an 8 KiB buffer. A cold 9 KiB body without a hint needs that block plus
 a 256 KiB chunk, so a 64 KiB per-peer queue refuses it even before headers.
-Warm binary streams allocate 256, 256, 224 and 64 KiB blocks
+By default, warm binary streams allocate 256, 256, 224 and 64 KiB blocks
 as needed, then repeat 256 KiB for larger articles.
 For example, a 769 KiB body on a warmed binary stream occupies 800 KiB.
+
+**Experimental:** the pipe path described here is used automatically in this mode
+where it applies. A short measurement between two hosts over a real network
+showed no saving in CPU time: with 1,448-byte segments the pipe was full after
+about 370 KB, and the rest of each article was copied as usual.
+
+On Linux/amd64 with AVX2, a plain TCP input whose previous body and current
+size limit are both at least 384 KiB can use an 800 KiB first block and a
+1 MiB pipe. The relay peeks into memory for the same validation as usual,
+then consumes bytes into the pipe. One plain TCP sender can splice a checked
+range from that pipe. Other peers and retries use the complete memory copy.
+TLS and compression use ordinary I/O. If pipe allocation or resizing fails,
+or all 32 pipe slots are occupied, intake uses the usual chunks.
+
+A retained pipe adds 1 MiB to both global and per-peer article charges.
+For example, the same 769 KiB body with a pipe costs 1,824 KiB before
+headers. A small queue can therefore refuse it. Each pipe uses two file
+descriptors. The first sender to claim it closes both after its write,
+even on failure. Settlement or shutdown closes an unclaimed pipe. The
+queue charge stays fixed until the last delivery settles.
+
 The relay checks capacity for every selected peer before it accepts an article.
 Each peer has its own queue lock. Workers take new deliveries in arrival order
 without scanning articles already in flight. Due retries go first, ordered by
@@ -69,7 +90,7 @@ respects an explicit deferral from a peer.
 
 Each acceptance, refusal or rejection settles one peer's reference to the
 shared article. The last settlement releases the payload.
-The idle buffer cache holds at most 20 MiB per process outside the queue
+The idle buffer cache holds at most 20 MiB plus twelve 800 KiB blocks per process outside the queue
 byte limits. Intake also returns rejected bodies and bodies without a
 destination to this cache. It resets buffers to length zero without wiping
 the allocation. Prior payload bytes can remain in RAM until overwritten or

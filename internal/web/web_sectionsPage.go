@@ -127,6 +127,9 @@ func (s *WebServer) sectionPage(c *Context) {
 
 	groups := allGroups[start:end]
 	pagination := models.NewPaginationInfo(page, size, totalCount)
+	if sortBy != "activity" {
+		pagination.Sort = sortBy
+	}
 
 	data := SectionPageData{
 		TemplateData: s.getBaseTemplateData(c, section.DisplayName+" Groups"),

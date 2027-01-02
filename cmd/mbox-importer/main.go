@@ -61,10 +61,11 @@ func runWith(args []string, stopChan <-chan struct{}) (code int) {
 		nntpHostname    = fs.String("nntphostname", "", "your NNTP hostname: required on the first run, later runs use the value stored in the database (must resolve in DNS)")
 		useShortHashLen = fs.Int("useshorthashlen", 7, "legacy short hash length (2-7); fixed after the first run, later runs use the stored value")
 		useHistory      = fs.Bool("history", true, "maintain and use the message-id history index (<data>/history)")
+		historyInit     = fs.Bool("history-init", false, database.HistoryInitFlagUsage)
 		histCacheMB     = fs.Int("history-cache-mb", 0, fmt.Sprintf("SQLite page cache of the history index, private to each connection, in MiB (0 = default 8000 KiB; sensible: a few tens; the total can reach 128 x the value: 8 connections per file, 16 files; at most %d, larger values are clamped)", history.MaxPageCacheMB))
 		histMmapMB      = fs.Int("history-mmap-mb", 0, fmt.Sprintf("SQLite mmap size of the history index per connection in MiB, the setting that shares memory: mapped pages are the kernel page cache (0 = default 16; at most %d, SQLite's own limit, larger values are clamped). On ZFS the mapped pages are held on top of the ARC, so the ARC size matters more there; a disk I/O error on a mapped page ends the process with SIGBUS", history.MaxMmapMB))
 		pageSize        = fs.Int("sqlite-page-size", database.DefaultSQLitePageSize, "SQLite page size of group databases created by this run (a power of two, 4096-65536; best equal to the ZFS recordsize of the dataset) and the target of -convert-pagesize; existing files keep theirs (a new main database always gets 4096)")
-		histPageSize    = fs.Int("history-page-size", history.DefaultShardPageSize, "SQLite page size of history index files created by this run (a power of two, 4096-65536); existing files keep theirs (history-rebuild -convert-pagesize)")
+		histPageSize    = fs.Int("history-page-size", history.DefaultShardPageSize, "SQLite page size of v2 history index files created by this run (a power of two, 4096-65536); a new v3 index always uses 16 KiB pages; existing files keep theirs (history-rebuild -convert-pagesize)")
 		convertPS       = fs.Bool("convert-pagesize", false, "rewrite a group database whose page size differs from -sqlite-page-size when the run first opens it (VACUUM, needs up to about twice its size in extra disk space while it runs; only when no other process has the file open, else it is skipped, logged once and tried again on a later open; a failure leaves the database as it was and the import goes on)")
 		convertPSMinMB  = fs.Int("convert-pagesize-min-mb", database.DefaultConvertPageSizeMinMB, "with -convert-pagesize: leave group databases smaller than this many MiB as they are, only counted in the log (0 = no minimum): every table and index takes at least one page, so a small database grows (an empty one from about 151 KB to 2.2 MB with 64 KiB pages)")
 		convertPSMaxMB  = fs.Int("convert-pagesize-max-mb", database.DefaultConvertPageSizeMaxMB, "with -convert-pagesize: leave group databases larger than this many MiB as they are (0 = no limit); the writer of a group waits while its file is converted, convert larger ones offline with recover-db")
@@ -88,7 +89,7 @@ func runWith(args []string, stopChan <-chan struct{}) (code int) {
 		maxBatch        = fs.Int("max-batch", 1000, fmt.Sprintf("articles the batch writer commits per group database transaction (%d-%d)", database.MinDBbatch, database.MaxDBbatchCap))
 		maxArtSize      = fs.Int("max-article-size", defaultMaxArticleSize, "skip articles larger than this many bytes, header and body, counted as too-big (0 = no limit)")
 		maxQueue        = fs.Int("max-queue", 0, "articles the batch writer may hold queued over all groups (16-100000; 0 = 2 x parallel x max-batch, at least 1280)")
-		noThreading     = fs.Bool("no-threading", false, "store articles without threading them (no threads, thread_cache or reply_count updates): faster bulk imports; the web view shows the new articles in threads only after recover-db -rebuild-threads (or -reorder-by-datesent) for each imported group")
+		noThreading     = fs.Bool("no-threading", false, "store articles without threading them (no threads, thread_cache or reply_count updates): faster bulk imports; the web view shows the new articles in threads only after recover-db -rebuild-threads (or -reorder-by-datesent) for each imported group, or recover-db -data DIR -force -thread-pending, which threads only the unthreaded articles")
 		trackDBFlag     = fs.String("trackdb", "", "import tracking database (\"\" = <data>/cfg/"+trackDBName+", \"off\" = no tracking); never opened in a dry run")
 		reimport        = fs.Bool("reimport", false, "import an input the tracking database knows as done again")
 		logDB           = fs.Bool("log-db", true, "write the log output of the run into the tracking database as well")
@@ -99,7 +100,7 @@ func runWith(args []string, stopChan <-chan struct{}) (code int) {
 		fromIAFetchBase = fs.String("from-iafetch-base", "", "iafetch's working directory: a relative path in its database is resolved against it (needs -from-iafetch)")
 		verifyMD5       = fs.Bool("verify-md5", false, "check the md5 iafetch recorded before an input is imported (needs -from-iafetch)")
 		follow          = fs.Duration("follow", 0, "after the inputs of a scan are done, wait this long and scan again, until a signal stops the run (0 = one scan; needs -from-iafetch)")
-		pprofAddr       = fs.String("pprof", "", "debug: serve net/http/pprof on this address (e.g. 127.0.0.1:6061), with block and mutex profiling on")
+		pprofAddr       = fs.String("pprof", "", "debug: serve net/http/pprof on this loopback address (e.g. 127.0.0.1:6061), with block and mutex profiling on")
 		dropEmpty       = fs.String("drop-empty-groups", "", "cleanup instead of an import: delete the groups named in this file (one per line) that have no articles (newsgroups row with message_count 0 and no article in the group database): their row, the dependent rows and the group database files; any other listed group is skipped and reported. Honours -dry-run (lists only). Needs an explicit -data. Never while an importer or another go-pugleaf process writes to the same -data: an unfinished run in the tracking database refuses it (see -force-stale-runs), an importer with -trackdb off is not seen")
 		forceStale      = fs.Bool("force-stale-runs", false, "with -drop-empty-groups: take the unfinished runs of the tracking database that are not alive on this host (another host, a killed or crashed process) as dead instead of refusing; a run still alive on this host is always refused")
 	)
@@ -128,7 +129,12 @@ func runWith(args []string, stopChan <-chan struct{}) (code int) {
 		return 2
 	}
 	if *pprofAddr != "" {
-		stopPprof := startPprof(*pprofAddr)
+		addr, err := loopbackPprofAddr(*pprofAddr)
+		if err != nil {
+			fmt.Fprintf(fs.Output(), "mbox-importer: %v\n", err)
+			return 2
+		}
+		stopPprof := startPprof(addr)
 		defer stopPprof()
 	}
 	trackPath := trackDBPath(*trackDBFlag, *dataDir)
@@ -267,6 +273,8 @@ func runWith(args []string, stopChan <-chan struct{}) (code int) {
 	// SQLite memory of the history index, read by processor.NewProcessorE (0 = default)
 	processor.HistoryPageCacheMB = *histCacheMB
 	processor.HistoryMmapMB = *histMmapMB
+	// -history-init, read by processor.NewProcessorE
+	processor.HistoryAllowInit = *historyInit
 	history.NewShardPageSize = *histPageSize // page size of history files this run creates
 	database.GlobalDateParser = processor.ParseNNTPDate
 
@@ -402,6 +410,8 @@ func runWith(args []string, stopChan <-chan struct{}) (code int) {
 		log.Printf("[MBOX-IMPORT] %v", err)
 		return 1
 	}
+	processor.HistoryStop = stop
+	defer func() { processor.HistoryStop = nil }()
 	proc, err = newProcessor(db, hashLen)
 	if err != nil {
 		log.Printf("[MBOX-IMPORT] failed to create the processor: %v", err)
@@ -410,6 +420,7 @@ func runWith(args []string, stopChan <-chan struct{}) (code int) {
 	}
 	opts.keepXref = proc.CopyXrefMode // read once by NewProcessorE
 
+	db.StartCleanfeed(config.CleanfeedImporter)
 	res := importScans(planned, scan, opts, newProcessorSink(db, proc, stop), stop, track)
 	res.InputErrors += len(expandErrs)
 	res.Inputs += len(expandErrs)

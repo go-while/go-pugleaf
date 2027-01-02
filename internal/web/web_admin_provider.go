@@ -133,8 +133,8 @@ func (s *WebServer) adminCreateProvider(c *Context) {
 	// Validate proxy configuration if enabled
 	if proxyEnabled {
 		// Validate proxy type
-		if proxyType != "socks4" && proxyType != "socks5" {
-			session.SetError("Invalid proxy type. Must be socks4 or socks5")
+		if proxyType != "socks5" {
+			session.SetError("Invalid proxy type. Must be socks5")
 			c.Redirect(http.StatusSeeOther, "/admin?tab=providers")
 			return
 		}
@@ -150,6 +150,12 @@ func (s *WebServer) adminCreateProvider(c *Context) {
 			c.Redirect(http.StatusSeeOther, "/admin?tab=providers")
 			return
 		}
+	}
+
+	if !database.ValidHost(host) || proxyEnabled && !database.ValidHost(proxyHost) {
+		session.SetError("Invalid host or proxy host: an IP address or a host name is needed, without scheme, port or path")
+		c.Redirect(http.StatusSeeOther, "/admin?tab=providers")
+		return
 	}
 
 	// Check if provider already exists
@@ -358,6 +364,12 @@ func (s *WebServer) adminUpdateProvider(c *Context) {
 		}
 	}
 
+	if !database.ValidHost(host) || proxyEnabled && !database.ValidHost(proxyHost) {
+		session.SetError("Invalid host or proxy host: an IP address or a host name is needed, without scheme, port or path")
+		c.Redirect(http.StatusSeeOther, "/admin?tab=providers")
+		return
+	}
+
 	// Handle username and password clearing/preservation
 	clearUsername := clearUsernameStr == "on" || clearUsernameStr == "true"
 	clearPassword := clearPasswordStr == "on" || clearPasswordStr == "true"
@@ -450,8 +462,8 @@ func (s *WebServer) adminUpdateProvider(c *Context) {
 	// Validate proxy configuration if enabled
 	if provider.ProxyEnabled {
 		// Validate proxy type
-		if proxyType != "socks4" && proxyType != "socks5" {
-			session.SetError("Invalid proxy type. Must be socks4 or socks5")
+		if proxyType != "socks5" {
+			session.SetError("Invalid proxy type. Must be socks5")
 			c.Redirect(http.StatusSeeOther, "/admin?tab=providers")
 			return
 		}

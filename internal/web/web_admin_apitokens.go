@@ -51,12 +51,15 @@ func (s *WebServer) adminCreateAPIToken(c *Context) {
 		}
 	}
 
-	// Parse expiration date (optional)
+	// Parse expiration date (optional): the form sends date and time, a date alone is midnight; UTC
 	var expiresAt *time.Time
 	if expiresAtStr != "" {
-		parsedTime, err := time.Parse("2006-01-02", expiresAtStr)
+		parsedTime, err := time.Parse("2006-01-02T15:04", expiresAtStr)
 		if err != nil {
-			session.SetError("Invalid expiration date format (use YYYY-MM-DD)")
+			parsedTime, err = time.Parse("2006-01-02", expiresAtStr)
+		}
+		if err != nil {
+			session.SetError("Invalid expiration date format (use YYYY-MM-DD or YYYY-MM-DDTHH:MM)")
 			c.Redirect(http.StatusSeeOther, "/admin?tab=apitokens")
 			return
 		}
@@ -64,11 +67,20 @@ func (s *WebServer) adminCreateAPIToken(c *Context) {
 	}
 
 	// Create API token
-	_, plainToken, err := s.DB.CreateAPIToken(ownerName, ownerID, expiresAt)
+	token, plainToken, err := s.DB.CreateAPIToken(ownerName, ownerID, expiresAt)
 	if err != nil {
 		session.SetError("Failed to create API token")
 		c.Redirect(http.StatusSeeOther, "/admin?tab=apitokens")
 		return
+	}
+
+	// A new token is stored enabled; nobody has seen it yet, so switching it off here is in time
+	if c.PostForm("enabled") != "on" {
+		if err := s.DB.DisableAPIToken(int(token.ID)); err != nil {
+			session.SetError("API token created, but it could not be disabled")
+			c.Redirect(http.StatusSeeOther, "/admin?tab=apitokens")
+			return
+		}
 	}
 
 	// Store the plain token in session flash for one-time display

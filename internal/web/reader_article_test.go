@@ -152,8 +152,7 @@ func TestReaderArticleDeepLinkFlat(t *testing.T) {
 		t.Errorf("deep link 1: want only row 1, selected")
 	}
 
-	// NULL-dated rows: the list pane alone (GetArticleByNum cannot scan a NULL date_sent, so the
-	// full page of such an article is 404 as before this slice; the list does not load it).
+	// NULL-dated rows: the list pane alone (TestRRNullRowsOpen opens the full page).
 	legacy := rlGroup(t, "radeepnull", []rlArt{{num: 1, nullDate: true}, {num: 2, nullDate: true}, {num: 3}}, false)
 	gl := "/groups/" + legacy
 	body = raGetOK(t, gl+"/articles/2?pane=list")

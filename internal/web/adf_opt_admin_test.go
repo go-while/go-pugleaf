@@ -271,6 +271,25 @@ func TestAdfOptProviderUpdate(t *testing.T) {
 	if got.Compress {
 		t.Errorf("after an update without the compress field: compress=%v, want false", got.Compress)
 	}
+
+	// SOCKS4 is not supported: refused, nothing changed.
+	_, success, failure = adfOptPost(t, cookie, "/admin/providers/update",
+		url.Values{"id": {id}, "host": {"new.test.invalid"}, "proxy_enabled": {"on"}, "proxy_type": {"socks4"}, "proxy_host": {"127.0.0.1"}, "proxy_port": {"1080"}})
+	if success != "" || !strings.Contains(failure, "Must be socks5") {
+		t.Errorf("update with a socks4 proxy: success=%q error=%q, want 'Must be socks5'", success, failure)
+	}
+	if got, err := db.GetProviderByID(p.ID); err != nil || got == nil || got.ProxyEnabled {
+		t.Errorf("after the refused socks4 update: %+v, %v; want no proxy", got, err)
+	}
+	// A provider saved as socks4 by an older version: its form says so, instead of showing SOCKS5.
+	got.ProxyType = "socks4"
+	if err := db.SetProvider(got); err != nil {
+		t.Fatal(err)
+	}
+	rec := w0Do(t, w0Req{Path: "/admin?tab=providers", Cookies: []*http.Cookie{cookie}})
+	if n := strings.Count(rec.Body.String(), `<option value="socks4" selected>`); n != 1 {
+		t.Errorf("GET /admin?tab=providers = %d, stored socks4 shown %d times, want once", rec.Code, n)
+	}
 }
 
 // TestAdfOptNewsgroupCreateValidation (A-web-16): invalid names are refused, an existing
@@ -379,6 +398,27 @@ func TestAdfOptNewsgroupAssignSection(t *testing.T) {
 	}
 	if ids := adfOptAssignments(t, group); len(ids) != 0 {
 		t.Errorf("assignments of %s after unassign = %v, want none", group, ids)
+	}
+}
+
+// TestAdminAssignSectionKeepsOldOnFailure: a move to a section that does not exist (a stale
+// form after the section was deleted) fails and leaves the group in its old section.
+func TestAdminAssignSectionKeepsOldOnFailure(t *testing.T) {
+	db := w0DB(t)
+	_, cookie := w0NewUser(t, true)
+	s1 := adfOptSection(t)
+	group := w0NewGroup(t, true)
+	if err := db.CreateSectionGroup(&models.SectionGroup{SectionID: s1, NewsgroupName: group, CreatedAt: time.Now()}); err != nil {
+		t.Fatalf("CreateSectionGroup(%d, %s): %v", s1, group, err)
+	}
+	gone := s1 + 100000
+	_, success, failure := adfOptPost(t, cookie, "/admin/newsgroups/assign-section",
+		url.Values{"newsgroup_name": {group}, "section_id": {fmt.Sprint(gone)}})
+	if success != "" || failure == "" {
+		t.Errorf("move to missing section %d: success=%q error=%q, want an error", gone, success, failure)
+	}
+	if ids := adfOptAssignments(t, group); len(ids) != 1 || ids[0] != s1 {
+		t.Errorf("assignments of %s after the failed move = %v, want [%d]", group, ids, s1)
 	}
 }
 

@@ -24,24 +24,6 @@ func rejTestCaptureLog(t *testing.T) *bytes.Buffer {
 	return &buf
 }
 
-// rejTestHistory opens an enabled history index in a temp dir; closed via t.Cleanup
-func rejTestHistory(t *testing.T) *history.History {
-	t.Helper()
-	old := history.ENABLE_HISTORY
-	history.ENABLE_HISTORY = true
-	t.Cleanup(func() { history.ENABLE_HISTORY = old })
-	cfg := history.DefaultConfig()
-	cfg.HistoryDir = t.TempDir()
-	cfg.BatchTimeout = 50
-	cfg.MaxConnections = 4
-	h, err := history.NewHistory(cfg, nil)
-	if err != nil {
-		t.Fatalf("NewHistory: %v", err)
-	}
-	t.Cleanup(func() { h.Close() })
-	return h
-}
-
 // rejPrunerFake records the calls of pruneExpiredRejects
 type rejPrunerFake struct {
 	days int
@@ -97,10 +79,16 @@ func TestRejectsPruneWiring(t *testing.T) {
 	}
 }
 
-// TestRejectsPruneRemovesExpired runs the real prune over a real index: an expired reject is
-// gone, a fresh one and an accepted article stay.
+// TestRejectsPruneRemovesExpired runs the real prune over a real index, v2 and v3: an expired
+// reject is gone, a fresh one and an accepted article stay.
 func TestRejectsPruneRemovesExpired(t *testing.T) {
-	h := rejTestHistory(t)
+	for _, m := range toolsTestModes {
+		t.Run(m.name, func(t *testing.T) { rejTestPruneRemovesExpired(t, m.v3) })
+	}
+}
+
+func rejTestPruneRemovesExpired(t *testing.T, v3 bool) {
+	h := toolsTestHistory(t, v3)
 	const (
 		expired = "<expire-reject-old@test.invalid>"
 		fresh   = "<expire-reject-fresh@test.invalid>"

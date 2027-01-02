@@ -134,13 +134,14 @@ func xrefTestGroup(t *testing.T, db *database.Database, name string, articles ma
 	return ng.ID
 }
 
-// xrefTestHistory opens a real history index in historyDir; Close is registered as cleanup
+// xrefTestHistory opens a real v2 history index in historyDir; Close is registered as cleanup
 // (a second Close by the test is harmless)
 func xrefTestHistory(t *testing.T, historyDir string) *history.History {
 	t.Helper()
 	history.ENABLE_HISTORY = true
 	cfg := history.DefaultConfig()
 	cfg.HistoryDir = historyDir
+	cfg.Format = history.HistoryFormatV2 // these tests write v2 rows directly
 	cfg.BatchTimeout = 50
 	h, err := history.NewHistory(cfg, nil)
 	if err != nil {

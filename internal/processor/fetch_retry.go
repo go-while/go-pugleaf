@@ -12,6 +12,7 @@ import (
 	"github.com/go-while/go-pugleaf/internal/nntp"
 )
 
+// fetchRetryBatch is how many retries are fetched and then stored together (retryFetchBatch).
 const fetchRetryBatch = 16
 
 // retryOutcome is what one due retry came to before its row is finished.
@@ -19,6 +20,7 @@ type retryOutcome struct {
 	retry   database.FetchRetry
 	reason  string          // failure text (attempt+1); "" and not queued: the row is done
 	article *models.Article // fetched, not yet handed to intake
+	id      string          // the message-id it is stored under (fetchListed)
 	queued  bool            // handed to the batch writer: settled by the barrier, then looked up
 	local   bool            // a local failure (lookup, commit barrier): the row stays as it is
 }
@@ -27,10 +29,25 @@ type retryOutcome struct {
 // it counts no attempt.
 var errRetryLocal = errors.New("local failure")
 
-// RetryFetchArticles services a small batch of due Message-IDs even when the
-// group's forward cursor is already caught up.
+// RetryFetchArticles tries every due Message-ID of the group once, even when the group's
+// forward cursor is already caught up, fetchRetryBatch at a time (retryFetchBatch). A row that was
+// tried is gone or due later than now. One that stays due comes with an error, which ends the pass.
+func (proc *Processor) RetryFetchArticles(group string, progress *database.ProgressDB, stop <-chan struct{}) error {
+	now := time.Now()
+	for {
+		due, err := progress.DueFetchRetries(proc.Pool.Backend.Provider.Name, group, now, fetchRetryBatch)
+		if err != nil || len(due) == 0 {
+			return err
+		}
+		if err := proc.retryFetchBatch(group, due, progress, stop); err != nil {
+			return err
+		}
+	}
+}
+
+// retryFetchBatch tries the retries due once.
 //
-// The due articles (at most fetchRetryBatch) are fetched first, then handed to the batch
+// The due articles are fetched first, then handed to the batch
 // writer together and settled by one commit barrier, so the batch writer writes them in one
 // batch instead of one batch per article. Only then is each row finished: a stored article
 // deletes its row (never before it is committed), a failed one counts an attempt and waits
@@ -47,14 +64,10 @@ var errRetryLocal = errors.New("local failure")
 // everything every pass moves up to 3 rows one backoff step further; the untried rows stay
 // as they are. A local failure (a message-id lookup, a temporary intake or database failure,
 // common.ErrIntakeTemporary, or the commit barrier) counts no attempt either: the row stays
-// due. stop (closed on shutdown) also closes the connection of a running ARTICLE or of one
-// being set up, so the pass returns at once.
-func (proc *Processor) RetryFetchArticles(group string, progress *database.ProgressDB, stop <-chan struct{}) error {
+// due and errRetryLocal is returned once the others are finished. stop (closed on shutdown) also
+// closes the connection of a running ARTICLE or of one being set up, so the pass returns at once.
+func (proc *Processor) retryFetchBatch(group string, due []database.FetchRetry, progress *database.ProgressDB, stop <-chan struct{}) error {
 	provider := proc.Pool.Backend.Provider.Name
-	due, err := progress.DueFetchRetries(provider, group, time.Now(), fetchRetryBatch)
-	if err != nil || len(due) == 0 {
-		return err
-	}
 	groupDB, err := proc.DB.GetGroupDB(group)
 	if err != nil {
 		return err
@@ -69,7 +82,7 @@ func (proc *Processor) RetryFetchArticles(group string, progress *database.Progr
 		if fetchRetryStopped(stop) {
 			return fmt.Errorf("fetch retry interrupted")
 		}
-		article, answered, err := proc.fetchRetryArticle(groupDB, retry.MessageID, stop)
+		article, answered, err := proc.fetchRetryArticle(groupDB, group, retry, stop)
 		if fetchRetryStopped(stop) || errors.Is(err, nntp.ErrArticleStopped) {
 			return fmt.Errorf("fetch retry interrupted")
 		}
@@ -106,6 +119,7 @@ func (proc *Processor) RetryFetchArticles(group string, progress *database.Progr
 		if o.article == nil {
 			continue
 		}
+		o.id = o.article.MessageID
 		_, err := proc.ProcessArticle(o.article, group, true)
 		o.article = nil
 		switch {
@@ -140,7 +154,7 @@ func (proc *Processor) RetryFetchArticles(group string, progress *database.Progr
 				log.Printf("[FETCHER] %s/%s retry of %s not committed, tried again next run: %v", provider, group, o.retry.MessageID, werr)
 				continue
 			}
-			stored, err := groupDB.LookupMsgIdInArticlesDB(o.retry.MessageID)
+			stored, err := groupDB.LookupMsgIdInArticlesDB(o.id)
 			switch {
 			case err != nil:
 				o.local = true
@@ -153,8 +167,11 @@ func (proc *Processor) RetryFetchArticles(group string, progress *database.Progr
 
 	// 4. finish every row that was tried
 	for _, o := range outcomes {
-		if o.local {
-			continue // a local failure: the row stays as it is, still due
+		if o.local { // the row stays as it is, still due
+			if stopErr == nil {
+				stopErr = errRetryLocal
+			}
+			continue
 		}
 		if o.reason != "" {
 			log.Printf("[FETCHER] %s/%s retry of %s failed (attempt %d), tried again in %v: %s", provider, group, o.retry.MessageID, o.retry.Attempts+1, database.FetchRetryBackoff(o.retry.Attempts+1), o.reason)
@@ -186,7 +203,8 @@ func fetchRetryStopped(stop <-chan struct{}) bool {
 // when it must go to intake. answered reports a real upstream ARTICLE answer (an article, or
 // 430/451), not an already stored row. A failed lookup wraps errRetryLocal; stop closes a
 // running ARTICLE's connection.
-func (proc *Processor) fetchRetryArticle(groupDB *database.GroupDB, id string, stop <-chan struct{}) (article *models.Article, answered bool, err error) {
+func (proc *Processor) fetchRetryArticle(groupDB *database.GroupDB, group string, retry database.FetchRetry, stop <-chan struct{}) (article *models.Article, answered bool, err error) {
+	id := retry.MessageID
 	stored, err := groupDB.LookupMsgIdInArticlesDB(id)
 	if err != nil {
 		return nil, false, fmt.Errorf("%w: message-id lookup of %s: %v", errRetryLocal, id, err)
@@ -194,17 +212,17 @@ func (proc *Processor) fetchRetryArticle(groupDB *database.GroupDB, id string, s
 	if stored {
 		return nil, false, nil // no upstream contact
 	}
-	article, err = proc.Pool.GetArticleStop(&id, true, stop)
+	article, err = fetchListed(proc.Pool, &id, group, retry.Num, stop)
 	if errors.Is(err, nntp.ErrArticleNotFound) || errors.Is(err, nntp.ErrArticleRemoved) {
 		return nil, true, nil
 	}
 	if err != nil {
 		return nil, false, err
 	}
-	if article == nil || article.MessageID != id {
+	if article == nil {
 		return nil, true, fmt.Errorf("upstream did not return article %s", id)
 	}
-	if mid := fetchedMsgIDHeader(article.HeadersJSON); mid != "" && mid != id {
+	if mid := fetchedMsgIDHeader(article.HeadersJSON); mid != "" && !sameMessageID(mid, article.MessageID) {
 		return nil, true, fmt.Errorf("upstream returned Message-ID %s for %s", mid, id)
 	}
 	return article, true, nil

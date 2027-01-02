@@ -247,21 +247,34 @@ func applyMigration(db *sql.DB, migration *MigrationFile, dbType string) error {
 	if err != nil {
 		return fmt.Errorf("failed to begin migration %s for %s: %w", migration.FileName, dbType, err)
 	}
+	// Record the migration first: the insert takes the write lock, so a process that read the
+	// ledger before another one applied this migration (two tools starting after an upgrade,
+	// two of them opening the same group database) finds its row here and skips the DDL
+	// instead of failing on it.
+	res, err := tx.ExecContext(ctx, `INSERT INTO schema_migrations (filename, db_type) VALUES (?, ?) ON CONFLICT(filename) DO NOTHING`, migration.FileName, dbType)
+	var claimed int64
+	if err == nil {
+		claimed, err = res.RowsAffected()
+	}
+	if err != nil {
+		if rerr := tx.Rollback(); rerr != nil {
+			log.Printf("[DATABASE] Failed to roll back migration %s for %s: %v", migration.FileName, dbType, rerr)
+		}
+		log.Printf("Failed to record migration %s for %s: %v", migration.FileName, dbType, err)
+		return fmt.Errorf("failed to record migration %s for %s: %w", migration.FileName, dbType, err)
+	}
+	if claimed == 0 {
+		if rerr := tx.Rollback(); rerr != nil {
+			log.Printf("[DATABASE] Failed to roll back migration %s for %s: %v", migration.FileName, dbType, rerr)
+		}
+		return nil // applied by another process meanwhile
+	}
 	if _, err := tx.ExecContext(ctx, stripMigrationPragmas(content)); err != nil {
 		if rerr := tx.Rollback(); rerr != nil {
 			log.Printf("[DATABASE] Failed to roll back migration %s for %s: %v", migration.FileName, dbType, rerr)
 		}
 		log.Printf("Failed to execute migration %s for %s: %v", migration.FileName, dbType, err)
 		return fmt.Errorf("failed to execute migration %s for %s: %w", migration.FileName, dbType, err)
-	}
-
-	// Record the migration as applied
-	if _, err := tx.ExecContext(ctx, `INSERT INTO schema_migrations (filename, db_type) VALUES (?, ?)`, migration.FileName, dbType); err != nil {
-		if rerr := tx.Rollback(); rerr != nil {
-			log.Printf("[DATABASE] Failed to roll back migration %s for %s: %v", migration.FileName, dbType, rerr)
-		}
-		log.Printf("Failed to record migration %s for %s: %v", migration.FileName, dbType, err)
-		return fmt.Errorf("failed to record migration %s for %s: %w", migration.FileName, dbType, err)
 	}
 
 	if err := tx.Commit(); err != nil {

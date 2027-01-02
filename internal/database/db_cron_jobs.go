@@ -37,7 +37,7 @@ func (db *Database) GetAllCronJobs() ([]*models.CronJob, error) {
 
 		cronJobs = append(cronJobs, &cronJob)
 	}
-	return cronJobs, nil
+	return cronJobs, rows.Err()
 }
 
 const query_GetCronJobByID = `SELECT id, name, command, interval_minutes, start_hour_minute, enabled, last_run, run_count, created_at, updated_at FROM cron_jobs WHERE id = ?`

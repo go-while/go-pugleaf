@@ -8,6 +8,7 @@ package nntp
 
 import (
 	"errors"
+	"net"
 	"strings"
 	"testing"
 	"time"
@@ -592,6 +593,38 @@ func TestCliCmdSOCKSTimeout(t *testing.T) {
 	// config.DefaultConnectTimeout (30 s) instead of the configured value
 	if elapsed >= config.DefaultConnectTimeout/2 {
 		t.Fatalf("Connect took %v: ConnectTimeout 300ms ignored (default %v?)", elapsed, config.DefaultConnectTimeout)
+	}
+}
+
+// A SOCKS4 proxy is refused by name before any connection to it (it was spoken to as SOCKS5).
+func TestCliCmdSOCKS4Refused(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	c := NewConn(&BackendConfig{
+		Host:               "127.0.0.1",
+		Port:               119,
+		MaxConns:           1,
+		ConnectTimeout:     300 * time.Millisecond,
+		AuthFailureBackoff: -1,
+		ProxyEnabled:       true,
+		ProxyType:          "socks4",
+		ProxyHost:          "127.0.0.1",
+		ProxyPort:          ln.Addr().(*net.TCPAddr).Port,
+	})
+	if _, err := cliCmdRun(t, c.Connect); err == nil || !strings.Contains(err.Error(), "unsupported proxy type: socks4") {
+		t.Errorf("Connect error = %v, want unsupported proxy type: socks4", err)
+	}
+	// A connection made by Connect is already in the listener's backlog: the deadline only
+	// ends the wait when there is none.
+	if err := ln.(*net.TCPListener).SetDeadline(time.Now().Add(100 * time.Millisecond)); err != nil {
+		t.Fatal(err)
+	}
+	if conn, err := ln.Accept(); err == nil {
+		_ = conn.Close()
+		t.Error("the proxy saw a connection, want none")
 	}
 }
 

@@ -324,6 +324,39 @@ func TestW1SQLiteMigrationAtomic(t *testing.T) {
 	}
 }
 
+// A migration another process applied after this one read the ledger (two processes
+// starting at once) is skipped, not applied a second time and failed on its DDL.
+func TestMigrationAppliedMeanwhileIsSkipped(t *testing.T) {
+	dir := t.TempDir()
+	tdb, err := sql.Open("sqlite3", filepath.Join(dir, "twice.sq3"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tdb.Close()
+	if err := ensureMigrationsTable(tdb, "group"); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, "9998_single_twice.sql")
+	if err := os.WriteFile(path, []byte("CREATE TABLE twice(x);\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	m := &MigrationFile{FileName: "9998_single_twice.sql", Version: 9998, Type: MigrationTypeGroup, FilePath: path}
+	if err := applyMigration(tdb, m, "group"); err != nil {
+		t.Fatalf("first apply: %v", err)
+	}
+	// the second process read the ledger before the first committed: it applies again
+	if err := applyMigration(tdb, m, "group"); err != nil {
+		t.Fatalf("second apply of a migration already in the ledger: %v", err)
+	}
+	var n int
+	if err := tdb.QueryRow("SELECT count(*) FROM schema_migrations WHERE filename = ?", m.FileName).Scan(&n); err != nil {
+		t.Fatal(err)
+	}
+	if n != 1 {
+		t.Errorf("schema_migrations rows for %s = %d, want 1", m.FileName, n)
+	}
+}
+
 // All embedded migrations apply to empty main and group databases.
 func TestW1SQLiteFreshInstallAllMigrations(t *testing.T) {
 	shared := w0DB(t)
