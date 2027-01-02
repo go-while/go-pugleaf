@@ -425,6 +425,10 @@ func (db *Database) IncrementArticleSpam(groupName string, articleNum int64) err
 
 // IncrementArticleHide increments the hide counter for a specific article
 func (db *Database) IncrementArticleHide(groupName string, articleNum int64) error {
+	// GetGroupDB creates a missing database: only for a known newsgroup
+	if _, err := db.GetNewsgroupID(groupName); err != nil {
+		return fmt.Errorf("failed to get newsgroup ID: %w", err)
+	}
 	groupDB, err := db.GetGroupDB(groupName)
 	if err != nil {
 		return fmt.Errorf("failed to get group databases: %w", err)
@@ -441,6 +445,10 @@ func (db *Database) IncrementArticleHide(groupName string, articleNum int64) err
 
 // UnHideArticle sets the hide counter to zero for a specific article
 func (db *Database) UnHideArticle(groupName string, articleNum int64) error {
+	// GetGroupDB creates a missing database: only for a known newsgroup
+	if _, err := db.GetNewsgroupID(groupName); err != nil {
+		return fmt.Errorf("failed to get newsgroup ID: %w", err)
+	}
 	groupDB, err := db.GetGroupDB(groupName)
 	if err != nil {
 		return fmt.Errorf("failed to get group databases: %w", err)
