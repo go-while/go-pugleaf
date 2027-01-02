@@ -266,6 +266,7 @@ func (s *WebServer) incrementHide(c *Context) {
 	err = s.DB.IncrementArticleHide(group, articleNum)
 	if err != nil {
 		log.Printf("Error incrementing hide count: %v", err)
+		session.SetError("Failed to hide article: " + err.Error())
 	}
 
 	// Back to the admin spam tab or the reader page of the Referer (spamHideReturnURL).

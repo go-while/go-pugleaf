@@ -23,7 +23,7 @@ func (s *WebServer) decrementSpam(c *Context) {
 
 	articleNum, err := strconv.ParseInt(articleNumStr, 10, 64)
 	if err != nil {
-		c.Redirect(http.StatusSeeOther, "/groups/"+group)
+		c.Redirect(http.StatusSeeOther, "/groups/"+url.PathEscape(group))
 		return
 	}
 
@@ -39,7 +39,7 @@ func (s *WebServer) decrementSpam(c *Context) {
 
 	// Check referer to determine redirect location and preserve pagination
 	referer := c.GetHeader("Referer")
-	redirectURL := "/groups/" + group // Default fallback
+	redirectURL := "/groups/" + url.PathEscape(group) // Default fallback
 
 	if referer != "" {
 		// Parse referer to preserve query parameters (like page number)
@@ -78,7 +78,7 @@ func (s *WebServer) unhideArticle(c *Context) {
 
 	articleNum, err := strconv.ParseInt(articleNumStr, 10, 64)
 	if err != nil {
-		c.Redirect(http.StatusSeeOther, "/groups/"+group)
+		c.Redirect(http.StatusSeeOther, "/groups/"+url.PathEscape(group))
 		return
 	}
 
@@ -94,7 +94,7 @@ func (s *WebServer) unhideArticle(c *Context) {
 
 	// Check referer to determine redirect location and preserve pagination
 	referer := c.GetHeader("Referer")
-	redirectURL := "/groups/" + group // Default fallback
+	redirectURL := "/groups/" + url.PathEscape(group) // Default fallback
 
 	if referer != "" {
 		// Parse referer to preserve query parameters (like page number)
