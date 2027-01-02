@@ -100,7 +100,7 @@ func runWith(args []string, stopChan <-chan struct{}) (code int) {
 		fromIAFetchBase = fs.String("from-iafetch-base", "", "iafetch's working directory: a relative path in its database is resolved against it (needs -from-iafetch)")
 		verifyMD5       = fs.Bool("verify-md5", false, "check the md5 iafetch recorded before an input is imported (needs -from-iafetch)")
 		follow          = fs.Duration("follow", 0, "after the inputs of a scan are done, wait this long and scan again, until a signal stops the run (0 = one scan; needs -from-iafetch)")
-		pprofAddr       = fs.String("pprof", "", "debug: serve net/http/pprof on this address (e.g. 127.0.0.1:6061), with block and mutex profiling on")
+		pprofAddr       = fs.String("pprof", "", "debug: serve net/http/pprof on this loopback address (e.g. 127.0.0.1:6061), with block and mutex profiling on")
 		dropEmpty       = fs.String("drop-empty-groups", "", "cleanup instead of an import: delete the groups named in this file (one per line) that have no articles (newsgroups row with message_count 0 and no article in the group database): their row, the dependent rows and the group database files; any other listed group is skipped and reported. Honours -dry-run (lists only). Needs an explicit -data. Never while an importer or another go-pugleaf process writes to the same -data: an unfinished run in the tracking database refuses it (see -force-stale-runs), an importer with -trackdb off is not seen")
 		forceStale      = fs.Bool("force-stale-runs", false, "with -drop-empty-groups: take the unfinished runs of the tracking database that are not alive on this host (another host, a killed or crashed process) as dead instead of refusing; a run still alive on this host is always refused")
 	)
@@ -129,7 +129,12 @@ func runWith(args []string, stopChan <-chan struct{}) (code int) {
 		return 2
 	}
 	if *pprofAddr != "" {
-		stopPprof := startPprof(*pprofAddr)
+		addr, err := loopbackPprofAddr(*pprofAddr)
+		if err != nil {
+			fmt.Fprintf(fs.Output(), "mbox-importer: %v\n", err)
+			return 2
+		}
+		stopPprof := startPprof(addr)
 		defer stopPprof()
 	}
 	trackPath := trackDBPath(*trackDBFlag, *dataDir)
