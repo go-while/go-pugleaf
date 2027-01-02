@@ -273,13 +273,14 @@ func v4DecodeRecord(seq uint64, p []byte) (batch uint64, entries []v4Entry, n in
 		return 0, nil, 0
 	}
 	size := int(binary.LittleEndian.Uint32(p[4:]))
+	batch = binary.LittleEndian.Uint64(p[8:])
 	n = v4RecordHeaderLen + size
-	if size > v4MaxRecord || size%v4EntryLen != 0 || len(p) < n || v4RecordSum(seq, p[:n]) != binary.LittleEndian.Uint32(p) {
+	if batch == 0 || size > v4MaxRecord || size%v4EntryLen != 0 || len(p) < n || v4RecordSum(seq, p[:n]) != binary.LittleEndian.Uint32(p) {
 		return 0, nil, 0
 	}
 	entries = make([]v4Entry, 0, size/v4EntryLen)
 	for q := p[v4RecordHeaderLen:n]; len(q) > 0; q = q[v4EntryLen:] {
 		entries = append(entries, v4Entry{binary.LittleEndian.Uint64(q), binary.LittleEndian.Uint64(q[8:])})
 	}
-	return binary.LittleEndian.Uint64(p[8:]), entries, n
+	return batch, entries, n
 }

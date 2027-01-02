@@ -118,7 +118,10 @@ and expired in it, are lost. To stay with v4, delete `hist3_*` and `VERSION.v3`.
 `-analyze-only` exits 1. Build a new index: go back to v3 as above, then `-v4-build`; without the v3 files
 move the history directory's files away and build from the group databases.
 
-After a crash or a power loss the next program that opens the index repairs it from the journal.
+After a crash or power loss the next program that opens the index runs journal recovery.
+This includes `-analyze-only`. Recovery discards an unfinished tail. If a valid journal
+record follows a damaged one, opening fails before replay or truncation. Stop all users
+of the index, preserve the entire directory and rebuild as described above.
 
 ## Modes
 
