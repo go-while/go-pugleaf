@@ -201,10 +201,15 @@ func ParsePeerHosts(hosts string) []string {
 }
 
 func validPeerHost(h string) bool {
-	if net.ParseIP(h) != nil {
+	if _, _, err := net.ParseCIDR(h); err == nil {
 		return true
 	}
-	if _, _, err := net.ParseCIDR(h); err == nil {
+	return ValidHost(h)
+}
+
+// ValidHost reports whether h is an IP address or a host name, without scheme, port or path.
+func ValidHost(h string) bool {
+	if net.ParseIP(h) != nil {
 		return true
 	}
 	if len(h) > 253 {

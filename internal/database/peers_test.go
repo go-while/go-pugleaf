@@ -393,3 +393,13 @@ func TestPathClusterSetting(t *testing.T) {
 		t.Errorf("nil database: %q", got)
 	}
 }
+
+// TestValidHost: an IP address or a host name, nothing else.
+func TestValidHost(t *testing.T) {
+	for h, want := range map[string]bool{"news.example.org": true, "localhost": true, "192.0.2.1": true, "2001:db8::1": true, "abc.onion": true,
+		"": false, "..": false, "../x": false, `a\b`: false, "192.0.2.0/24": false, "nntp://news.example.org": false, "news.example.org:119": false, "[::1]": false, "a b": false} {
+		if got := ValidHost(h); got != want {
+			t.Errorf("ValidHost(%q) = %t, want %t", h, got, want)
+		}
+	}
+}
