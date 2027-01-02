@@ -292,40 +292,63 @@ func (x *v4Index) recover(seq uint64, from, size int64, all bool) error {
 	return nil
 }
 
+func v4AllZero(b []byte) bool {
+	for _, c := range b {
+		if c != 0 {
+			return false
+		}
+	}
+	return true
+}
+
 // findLaterRecord reports whether a checksum-valid record follows an unreadable record at the start of rem.
 // Both record headers and entries are 16 bytes, so later records stay 16-byte aligned even if a damaged length
 // is wrong. To avoid O(N^2) CRC hashing over a large unfinished tail (e.g. file=1 entries whose upper pos bytes
 // decode as 16 MiB), completion markers (size 0) are checked everywhere in O(N), while non-empty records are
-// checked at the declared next boundary, at the exact end of rem, or for small records within a linear budget.
+// checked at the declared next boundary, at the exact end of rem, or for small records (<= 4 KiB) within a
+// linear budget; records over 4 KiB in the middle are not scanned when the damaged length is also wrong.
+//
+// Because markWritten does not fsync, an ordinary power loss during the next batch's fsync can leave one or
+// more 16-byte marker slots all zero while the unacknowledged final batch record behind them is complete.
+// An all-zero gap before a non-empty record ending at the exact end of rem is therefore treated as an
+// unfinished tail (returns false) so recovery cuts it off as before.
 func (x *v4Index) findLaterRecord(seq uint64, rem []byte) (int64, bool) {
 	if len(rem) < 2*v4RecordHeaderLen {
 		return 0, false
+	}
+	isLostMarkerTail := func(off, sz int) bool {
+		return sz > 0 && off+v4RecordHeaderLen+sz == len(rem) && v4AllZero(rem[:off])
 	}
 	validEntry := func(p []byte) bool {
 		e := v4Entry{pos: binary.LittleEndian.Uint64(p[v4RecordHeaderLen:])}
 		file, bucket, word := e.at()
 		return file < len(x.tables) && bucket < x.tables[file].buckets() && word < x.bsize/8
 	}
-	validAt := func(off int) bool {
+	validAt := func(off int) (int, bool) {
 		p := rem[off:]
 		if len(p) < v4RecordHeaderLen {
-			return false
+			return 0, false
 		}
 		sz := int(binary.LittleEndian.Uint32(p[4:]))
 		batch := binary.LittleEndian.Uint64(p[8:])
 		n := v4RecordHeaderLen + sz
 		if batch == 0 || sz > v4MaxRecord || sz%v4EntryLen != 0 || len(p) < n {
-			return false
+			return 0, false
 		}
 		if sz > 0 && !validEntry(p) {
-			return false
+			return 0, false
 		}
-		return v4RecordSum(seq, p[:n]) == binary.LittleEndian.Uint32(p)
+		return sz, v4RecordSum(seq, p[:n]) == binary.LittleEndian.Uint32(p)
 	}
 	// Check the declared next record boundary first (handles a damaged payload or CRC with intact length).
 	if decl := int(binary.LittleEndian.Uint32(rem[4:])); decl <= v4MaxRecord && decl%v4EntryLen == 0 {
-		if next := v4RecordHeaderLen + decl; next+v4RecordHeaderLen <= len(rem) && validAt(next) {
-			return int64(next), true
+		if next := v4RecordHeaderLen + decl; next+v4RecordHeaderLen <= len(rem) {
+			if sz, ok := validAt(next); ok {
+				if isLostMarkerTail(next, sz) {
+					return 0, false
+				}
+				return int64(next), true
+			}
 		}
 	}
 	budget := max(int64(4<<20), int64(len(rem))*4)
@@ -351,6 +374,9 @@ func (x *v4Index) findLaterRecord(seq uint64, rem []byte) (int64, bool) {
 		}
 		budget -= int64(n)
 		if v4RecordSum(seq, p[:n]) == binary.LittleEndian.Uint32(p) {
+			if isLostMarkerTail(off, sz) {
+				return 0, false
+			}
 			return int64(off), true
 		}
 	}

@@ -127,3 +127,56 @@ func TestV4JournalLargeTornTail(t *testing.T) {
 		t.Fatalf("v4DecodeRecord accepted batch 0 (n=%d)", n)
 	}
 }
+
+// TestV4LostMarkerPowerLoss: markWritten does not sync, so a completion marker
+// reaches the disk together with the next batch. Power lost during that sync
+// can leave one or more 16-byte marker slots all zero while the unacknowledged
+// final batch behind them is complete: recovery must cut off that tail and keep
+// the committed first batch.
+func TestV4LostMarkerPowerLoss(t *testing.T) {
+	for _, lostMarkers := range []int{1, 2} {
+		t.Run(fmt.Sprintf("markers=%d", lostMarkers), func(t *testing.T) {
+			dir := v4TestDir(t, 1)
+			x := v4TestIndex(t, dir)
+			k1, k2 := v4TestKey(1, 0, 9), v4TestKey(1, 1, 11)
+			v4TestWrite(t, x, v4Op{kind: opAdd, k: k1, value: 7, num: 41})
+			marker := x.jEnd - v4RecordHeaderLen
+			if lostMarkers > 1 {
+				// Simulate recover() writing a second un-synced completion marker in a row.
+				if err := x.markWritten(x.jSeq, x.batch, &x.jEnd); err != nil {
+					t.Fatal(err)
+				}
+			}
+			x.testStop = func(step string) error {
+				if step == "journal written" { // before the sync
+					return errors.New("power lost")
+				}
+				return nil
+			}
+			if _, err := x.write([]v4Op{{kind: opAdd, k: k2, value: 8, num: 42}}); err == nil {
+				t.Fatal("expected injected stop")
+			}
+			if _, err := x.jnl.WriteAt(make([]byte, lostMarkers*v4RecordHeaderLen), marker); err != nil {
+				t.Fatal(err)
+			}
+			x.closeFiles()
+			v4TestReboot(t, dir)
+			rep, err := V4Verify(dir)
+			if err != nil {
+				t.Fatalf("the index does not open after a power loss: %v", err)
+			}
+			if rep.Damaged() {
+				t.Fatalf("damaged index after power loss: %+v", rep)
+			}
+			x2 := v4TestIndex(t, dir)
+			defer x2.closeFiles()
+			locs1, found1, err := x2.lookupLocs(k1)
+			if err != nil || !found1 || len(locs1) != 1 || locs1[0] != (Location{GroupID: 7, ArticleNum: 41}) {
+				t.Fatalf("first entry lost or wrong: locs=%v found=%v err=%v", locs1, found1, err)
+			}
+			if locs2, found2, err := x2.lookupLocs(k2); err != nil || found2 || len(locs2) != 0 {
+				t.Fatalf("unacknowledged second entry survived: locs=%v found=%v err=%v", locs2, found2, err)
+			}
+		})
+	}
+}
