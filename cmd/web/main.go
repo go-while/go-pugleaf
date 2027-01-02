@@ -4,6 +4,7 @@ package main
 import (
 	"context"
 	"flag"
+	"fmt"
 	"log"
 	"net"
 	"net/http"
@@ -31,6 +32,7 @@ var (
 	nntphostname          string
 	webport               int
 	webhost               string
+	webPostMaxSize        int
 	webssl                bool
 	webcertFile           string
 	webkeyFile            string
@@ -92,6 +94,17 @@ var (
 
 var appVersion = "-unset-"
 
+// storeWebPostMaxSize writes the -webpostmaxsize value into the database; 0 keeps the stored one.
+func storeWebPostMaxSize(db *database.Database, n int) error {
+	if n == 0 {
+		return nil
+	}
+	if n < 1024 || int64(n) > database.MaxArticleSizeLimit {
+		return fmt.Errorf("%d is not in 1024-%d", n, database.MaxArticleSizeLimit)
+	}
+	return db.SetConfigValue(config.CFG_KEY_WEBPOSTSIZE, strconv.Itoa(n))
+}
+
 func main() {
 	config.AppVersion = appVersion
 	models.DisableSanitizedCache = false
@@ -108,6 +121,7 @@ func main() {
 	flag.IntVar(&useShortHashLen, "useshorthashlen", 7, "short hash length (2-7, default: 7): legacy, no effect on the message-id history schema; the first stored value stays locked, a value outside 2-7 is stored as 7")
 	flag.IntVar(&webport, "webport", 0, "Web server port (default: 11980, also with -webssl)")
 	flag.StringVar(&webhost, "webhost", "", "Web server bind address (default: every interface; behind a reverse proxy use 127.0.0.1)")
+	flag.IntVar(&webPostMaxSize, "webpostmaxsize", 0, "store this \"Article Size Limit\" (bytes, 1024-16777216) in the database at every start, also above the 1048576 the admin page allows; 0 = keep the stored value")
 	flag.BoolVar(&webssl, "webssl", false, "Enable SSL")
 	//flag.Int64Var(&ignoreInitialTinyGroups, "ignore-initial-tiny-groups", 0, "If > 0: initial fetch ignores tiny groups with fewer articles than this (default: 0)")
 	flag.StringVar(&nntphostname, "nntphostname", "", "your hostname must be set")
@@ -285,6 +299,10 @@ func main() {
 	// Set hostname in processor with database fallback support
 	if err := processor.SetHostname(nntphostname, db); err != nil {
 		fatalAfterDB(db, "[WEB]: Failed to set NNTP hostname: %v", err)
+	}
+
+	if err := storeWebPostMaxSize(db, webPostMaxSize); err != nil {
+		fatalAfterDB(db, "[WEB]: -webpostmaxsize: %v", err)
 	}
 
 	// Get or set history UseShortHashLen configuration (legacy setting, OPS-4b: never fatal for its value)

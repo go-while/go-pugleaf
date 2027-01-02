@@ -140,14 +140,14 @@
                             <small class="pl-muted">
                                 ({{if eq .WebPostMaxArticleSize "32768"}}32KB{{else if eq .WebPostMaxArticleSize "65536"}}64KB{{else if eq .WebPostMaxArticleSize "262144"}}256KB{{else}}{{.WebPostMaxArticleSize}} bytes{{end}})
                             </small>
-                            <div class="adm-help">Largest article for web posts and for nntp-server (POST, and peers without their own limit); nntp-server follows it live unless it runs with -maxartsize</div>
+                            <div class="adm-help">Largest article for web posts and for nntp-server (POST, and peers without their own limit); nntp-server follows it live unless it runs with -maxartsize. At most 1048576 (1MB) here; the webserver flag -webpostmaxsize sets up to 16777216 (16MB)</div>
                         </td>
                         <td>
                             <form action="/admin/settings" method="post" class="adm-inline">
                                 <input type="hidden" name="setting" value="{{.FormFieldWebPostSize}}">
                                 <input type="number" class="form-control form-control-sm" name="{{.FormFieldWebPostSize}}"
-                                        placeholder="262144"
-                                        value="{{.WebPostMaxArticleSize}}" min="1024" max="16777216" aria-label="Article Size Limit in bytes">
+                                        placeholder="32768"
+                                        value="{{.WebPostMaxArticleSize}}" min="1024" max="1048576" aria-label="Article Size Limit in bytes">
                                 <button type="submit" class="pl-btn pl-btn-sm" title="Save" aria-label="Save Article Size Limit">
                                     <i class="bi bi-check-lg" aria-hidden="true"></i>
                                 </button>
