@@ -441,7 +441,7 @@ new URLs. Notes for operators (reverse proxy, caching, robots, the favorites mig
 # -maxconnections int   maximum concurrent client connections (default: 500)
 # -readauth             require AUTHINFO before reader commands
 # -plaintextauth string AUTHINFO without TLS: accept (default), advertise or refuse
-# -maxartsize int       maximum article size in bytes (0 = config default 262144)
+# -maxartsize int       maximum article size in bytes (0 = the admin setting Article Size Limit, 32768 on a new install)
 # -xref string          Xref: header: off, partial (default) or full
 # -post-commit-wait d   wait for the commit of a POSTed article before 240 (default 5s, 0 = no wait)
 # -laxmid               accept and feed RFC 3977 message-ids without '@' (IHAVE/CHECK/TAKETHIS; POST stays strict; default: off)

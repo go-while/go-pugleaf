@@ -393,7 +393,7 @@ func (s *WebServer) adminUpdateSettings(c *Context) {
 			return
 		}
 		if settingType == config.FORM_FIELD_WEBPOSTSIZE {
-			s.setPostBodyCap(value) // validated above: 1 KiB..16 MiB
+			s.setPostBodyCap(value) // validated above: 1 KiB..1 MiB
 		}
 		if settingType == config.FORM_FIELD_GROUPSEARCH_CACHE_SIZE || settingType == config.FORM_FIELD_GROUPSEARCH_CACHE_TTL {
 			s.applyGroupSearchCacheSettings() // a smaller size drops the oldest entries now
@@ -458,8 +458,8 @@ func (s *WebServer) validateWebPostSize(sizeStr string) error {
 		return fmt.Errorf("Size must be at least 1024 bytes (1KB)")
 	}
 
-	if size > 16*1024*1024 {
-		return fmt.Errorf("Size must not exceed 16777216 bytes (16MB)")
+	if size > 1<<20 {
+		return fmt.Errorf("Size must not exceed 1048576 bytes (1MB): a larger limit needs the webserver flag -webpostmaxsize")
 	}
 
 	return nil

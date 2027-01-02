@@ -222,8 +222,8 @@ func (db *Database) PathCluster() string {
 	return v
 }
 
-// Bounds of the admin setting "Article Size Limit" (config WebPostMaxArticleSize), the range
-// the settings form and the web post page accept.
+// Bounds of the setting "Article Size Limit" (config WebPostMaxArticleSize). The admin page
+// stores at most 1 MiB; more needs the webserver flag -webpostmaxsize.
 const (
 	MinArticleSizeLimit int64 = 1000
 	MaxArticleSizeLimit int64 = 16 << 20

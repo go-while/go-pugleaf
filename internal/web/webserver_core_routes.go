@@ -321,10 +321,20 @@ func (s *WebServer) setPostBodyCap(sizeStr string) {
 	log.Printf("[WEB]: Request body cap: %d bytes (%s: %d bytes)", s.Router.MaxBodyBytes(), routeSitePostSubmit, httpxBodyLimitForPost(size))
 }
 
+// authorizeSitePostSubmit runs before the router reads the body: without a login nothing of it is read.
+func (s *WebServer) authorizeSitePostSubmit(c *Context) {
+	if c.Request.Method == http.MethodPost && c.Request.URL.Path == routeSitePostSubmit && s.getWebSession(c) == nil {
+		c.Redirect(http.StatusFound, "/login")
+		c.Abort()
+		return
+	}
+	c.Next()
+}
+
 // setupRoutes configures all HTTP routes
 func (s *WebServer) setupRoutes() {
 	// Static files first (highest priority)
-	s.Router.Use(s.BotDetectionMiddleware(), s.authorizeCleanfeedForm)
+	s.Router.Use(s.BotDetectionMiddleware(), s.authorizeCleanfeedForm, s.authorizeSitePostSubmit)
 
 	// Static files come from the FS embedded at build time
 	s.Router.GET("/static/{filepath...}", EmbeddedStaticHandler("/static"))
