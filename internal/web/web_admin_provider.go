@@ -152,6 +152,12 @@ func (s *WebServer) adminCreateProvider(c *Context) {
 		}
 	}
 
+	if !database.ValidHost(host) || proxyEnabled && !database.ValidHost(proxyHost) {
+		session.SetError("Invalid host or proxy host: an IP address or a host name is needed, without scheme, port or path")
+		c.Redirect(http.StatusSeeOther, "/admin?tab=providers")
+		return
+	}
+
 	// Check if provider already exists
 	// GetProviderByName returns (nil, nil) when the name is free.
 	res, err := s.DB.GetProviderByName(name)
@@ -356,6 +362,12 @@ func (s *WebServer) adminUpdateProvider(c *Context) {
 			c.Redirect(http.StatusSeeOther, "/admin?tab=providers")
 			return
 		}
+	}
+
+	if !database.ValidHost(host) || proxyEnabled && !database.ValidHost(proxyHost) {
+		session.SetError("Invalid host or proxy host: an IP address or a host name is needed, without scheme, port or path")
+		c.Redirect(http.StatusSeeOther, "/admin?tab=providers")
+		return
 	}
 
 	// Handle username and password clearing/preservation

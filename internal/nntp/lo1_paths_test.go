@@ -101,3 +101,17 @@ func TestNewsgroupListRefreshKeepsOpenSnapshot(t *testing.T) {
 		t.Errorf("reopening got %v, %v", groups, err)
 	}
 }
+
+// TestFileCachedListNewsgroupsHost: a provider host with a path in it reads no file outside cacheDir.
+func TestFileCachedListNewsgroupsHost(t *testing.T) {
+	root := t.TempDir()
+	if err := os.WriteFile(filepath.Join(root, "outside.list"), []byte("alt.outside\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	pool := NewPool(&BackendConfig{Host: "127.0.0.1", Port: 1, MaxConns: 1,
+		Provider: &config.Provider{Name: "pathhost", Host: "../outside", Port: 1, MaxConns: 1}})
+	t.Cleanup(func() { _ = pool.ClosePool() })
+	if got, err := pool.FileCachedListNewsgroups(filepath.Join(root, "cache")); err == nil || len(got) != 0 {
+		t.Errorf("FileCachedListNewsgroups = %v, %v, want an error", got, err)
+	}
+}

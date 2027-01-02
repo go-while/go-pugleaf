@@ -1317,7 +1317,11 @@ func (pool *Pool) startCleanupWorker() {
 // cacheDir/<provider host>.list. cacheDir comes from the caller's -data root
 // (e.g. filepath.Join(dataDir, "cache")); WriteNewsgroupListToFile creates it.
 func (pool *Pool) FileCachedListNewsgroups(cacheDir string) ([]string, error) {
-	cacheFile := filepath.Join(cacheDir, fmt.Sprintf("%s.list", pool.Backend.cacheHost()))
+	host := pool.Backend.cacheHost()
+	if host != filepath.Base(host) {
+		return nil, fmt.Errorf("provider host %q is not a host name", host) // the file must stay in cacheDir
+	}
+	cacheFile := filepath.Join(cacheDir, fmt.Sprintf("%s.list", host))
 	groups, err := LoadNewsgroupListFromFile(cacheFile)
 	if len(groups) > 0 && err == nil {
 		return groups, nil
