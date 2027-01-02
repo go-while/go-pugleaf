@@ -53,3 +53,77 @@ func TestV4JournalInteriorDamage(t *testing.T) {
 		})
 	}
 }
+
+// A damaged data record whose length is also corrupted must still be refused
+// when a valid final batch follows it, even without a completion marker.
+func TestV4JournalInteriorDamageCorruptLength(t *testing.T) {
+	dir := v4TestDir(t, 1)
+	x := v4TestIndex(t, dir)
+	k1 := v4TestKey(1, 0, 9)
+	k2 := v4TestKey(1, 1, 11)
+	v4TestWrite(t, x, v4Op{kind: opAdd, k: k1, value: 7, num: 41})
+	afterFirst := x.jEnd
+	x.testStop = func(step string) error {
+		if step == "journal synced" {
+			return errors.New("stop before table write and marker")
+		}
+		return nil
+	}
+	if _, err := x.write([]v4Op{{kind: opAdd, k: k2, value: 8, num: 42}}); err == nil {
+		t.Fatal("expected injected stop")
+	}
+	x.closeFiles()
+
+	jpath := filepath.Join(dir, V4JournalFile)
+	journal, err := os.ReadFile(jpath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if int64(len(journal)) <= afterFirst {
+		t.Fatalf("journal did not keep second batch: len=%d afterFirst=%d", len(journal), afterFirst)
+	}
+	// Corrupt both the CRC and payload length of the first record.
+	journal[v4JournalHeaderLen] ^= 0xff
+	journal[v4JournalHeaderLen+4] ^= 0x10
+	if err := os.WriteFile(jpath, journal, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := V4Verify(dir); err == nil || !strings.Contains(err.Error(), "damaged journal") {
+		t.Fatalf("verify accepted damaged record with corrupted length before valid final batch: %v", err)
+	}
+}
+
+// An unfinished >16 MiB tail containing file=1 entries (whose upper pos bytes
+// match a 16 MiB payload length) must be truncated cleanly in linear time.
+func TestV4JournalLargeTornTail(t *testing.T) {
+	dir := v4TestDir(t, 1)
+	x := v4TestIndex(t, dir)
+	seq := x.jSeq
+	const nEntries = (17 << 20) / v4EntryLen
+	entries := make([]v4Entry, nEntries)
+	for i := range entries {
+		entries[i] = v4Entry{
+			pos:   v4Pos(1, uint64(i%2), i%100),
+			value: uint64(i + 1),
+		}
+	}
+	rec := v4EncodeRecord(seq, 1, entries)
+	torn := rec[:len(rec)-v4EntryLen]
+	if _, err := x.jnl.WriteAt(torn, x.jEnd); err != nil {
+		t.Fatal(err)
+	}
+	x.closeFiles()
+
+	x2 := v4TestIndex(t, dir)
+	defer x2.closeFiles()
+	st, err := os.Stat(filepath.Join(dir, V4JournalFile))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.Size() != v4JournalHeaderLen {
+		t.Fatalf("journal size after truncating torn tail = %d, want %d", st.Size(), v4JournalHeaderLen)
+	}
+	if _, _, n := v4DecodeRecord(seq, v4EncodeRecord(seq, 0, nil)); n != 0 {
+		t.Fatalf("v4DecodeRecord accepted batch 0 (n=%d)", n)
+	}
+}

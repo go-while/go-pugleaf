@@ -26,6 +26,7 @@ package history
 import (
 	"bytes"
 	"cmp"
+	"encoding/binary"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -244,12 +245,8 @@ func (x *v4Index) recover(seq uint64, from, size int64, all bool) error {
 	for {
 		n, entries, length := v4DecodeRecord(seq, buf[end-from:])
 		if length == 0 {
-			// Both a record header and an entry occupy 16 bytes. Even if
-			// the damaged length is wrong, later records remain aligned.
-			for off := end + v4RecordHeaderLen; off+v4RecordHeaderLen <= size; off += v4EntryLen {
-				if _, _, n := v4DecodeRecord(seq, buf[off-from:]); n != 0 {
-					return fmt.Errorf("%s: damaged journal at offset %d before valid record at %d (rebuild the index with history-rebuild)", x.jnl.Name(), end, off)
-				}
+			if off, ok := x.findLaterRecord(seq, buf[end-from:]); ok {
+				return fmt.Errorf("%s: damaged journal at offset %d before valid record at %d (rebuild the index with history-rebuild)", x.jnl.Name(), end, end+off)
 			}
 			break
 		}
@@ -293,6 +290,71 @@ func (x *v4Index) recover(seq uint64, from, size int64, all bool) error {
 	}
 	x.jSeq, x.jEnd = seq, end // together, and only now: an end belongs to its sequence
 	return nil
+}
+
+// findLaterRecord reports whether a checksum-valid record follows an unreadable record at the start of rem.
+// Both record headers and entries are 16 bytes, so later records stay 16-byte aligned even if a damaged length
+// is wrong. To avoid O(N^2) CRC hashing over a large unfinished tail (e.g. file=1 entries whose upper pos bytes
+// decode as 16 MiB), completion markers (size 0) are checked everywhere in O(N), while non-empty records are
+// checked at the declared next boundary, at the exact end of rem, or for small records within a linear budget.
+func (x *v4Index) findLaterRecord(seq uint64, rem []byte) (int64, bool) {
+	if len(rem) < 2*v4RecordHeaderLen {
+		return 0, false
+	}
+	validEntry := func(p []byte) bool {
+		e := v4Entry{pos: binary.LittleEndian.Uint64(p[v4RecordHeaderLen:])}
+		file, bucket, word := e.at()
+		return file < len(x.tables) && bucket < x.tables[file].buckets() && word < x.bsize/8
+	}
+	validAt := func(off int) bool {
+		p := rem[off:]
+		if len(p) < v4RecordHeaderLen {
+			return false
+		}
+		sz := int(binary.LittleEndian.Uint32(p[4:]))
+		batch := binary.LittleEndian.Uint64(p[8:])
+		n := v4RecordHeaderLen + sz
+		if batch == 0 || sz > v4MaxRecord || sz%v4EntryLen != 0 || len(p) < n {
+			return false
+		}
+		if sz > 0 && !validEntry(p) {
+			return false
+		}
+		return v4RecordSum(seq, p[:n]) == binary.LittleEndian.Uint32(p)
+	}
+	// Check the declared next record boundary first (handles a damaged payload or CRC with intact length).
+	if decl := int(binary.LittleEndian.Uint32(rem[4:])); decl <= v4MaxRecord && decl%v4EntryLen == 0 {
+		if next := v4RecordHeaderLen + decl; next+v4RecordHeaderLen <= len(rem) && validAt(next) {
+			return int64(next), true
+		}
+	}
+	budget := max(int64(4<<20), int64(len(rem))*4)
+	for off := v4RecordHeaderLen; off+v4RecordHeaderLen <= len(rem); off += v4EntryLen {
+		p := rem[off:]
+		sz := int(binary.LittleEndian.Uint32(p[4:]))
+		batch := binary.LittleEndian.Uint64(p[8:])
+		n := v4RecordHeaderLen + sz
+		if batch == 0 || sz > v4MaxRecord || sz%v4EntryLen != 0 || len(p) < n {
+			continue
+		}
+		if sz == 0 {
+			if v4RecordSum(seq, p[:v4RecordHeaderLen]) == binary.LittleEndian.Uint32(p) {
+				return int64(off), true
+			}
+			continue
+		}
+		if off+n != len(rem) && sz > 4096 {
+			continue
+		}
+		if !validEntry(p) || budget < int64(n) {
+			continue
+		}
+		budget -= int64(n)
+		if v4RecordSum(seq, p[:n]) == binary.LittleEndian.Uint32(p) {
+			return int64(off), true
+		}
+	}
+	return 0, false
 }
 
 // markWritten appends the record "batch n is in the tables" at *end
