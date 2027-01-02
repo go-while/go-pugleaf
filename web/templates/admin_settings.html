@@ -140,7 +140,7 @@
                             <small class="pl-muted">
                                 ({{if eq .WebPostMaxArticleSize "32768"}}32KB{{else if eq .WebPostMaxArticleSize "65536"}}64KB{{else if eq .WebPostMaxArticleSize "262144"}}256KB{{else}}{{.WebPostMaxArticleSize}} bytes{{end}})
                             </small>
-                            <div class="adm-help">Largest article for web posts and for nntp-server (POST, and peers without their own limit); nntp-server follows it live unless it runs with -maxartsize. At most 1048576 (1MB) here; the webserver flag -webpostmaxsize sets up to 16777216 (16MB)</div>
+                            <div class="adm-help">Largest web post. nntp-server accepts 262144 (256KB) from readers and from peers without their own limit, or this value when it is larger, unless it runs with -maxartsize. At most 1048576 (1MB) here; the webserver flag -webpostmaxsize sets up to 16777216 (16MB)</div>
                         </td>
                         <td>
                             <form action="/admin/settings" method="post" class="adm-inline">

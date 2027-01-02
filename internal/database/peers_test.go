@@ -323,7 +323,8 @@ func TestPeersMaxConnsIn(t *testing.T) {
 	}
 }
 
-// TestArticleSizeLimit: the admin setting "Article Size Limit" is read with its bounds.
+// TestArticleSizeLimit: the admin setting "Article Size Limit" is read with its bounds;
+// for nntp-server it counts only above 256 KiB.
 func TestArticleSizeLimit(t *testing.T) {
 	db := w0DB(t)
 	old, _ := db.GetConfigValue(config.CFG_KEY_WEBPOSTSIZE)
@@ -332,7 +333,7 @@ func TestArticleSizeLimit(t *testing.T) {
 		v    string
 		want int64
 		ok   bool
-	}{{"262144", 262144, true}, {"999", 0, false}, {"x", 0, false}, {"", 0, false}, {"16777217", 0, false}} {
+	}{{"262144", 262144, true}, {"32768", 262144, true}, {"1048576", 1048576, true}, {"999", 0, false}, {"x", 0, false}, {"", 0, false}, {"16777217", 0, false}} {
 		if err := db.SetConfigValue(config.CFG_KEY_WEBPOSTSIZE, tc.v); err != nil {
 			t.Fatalf("SetConfigValue: %v", err)
 		}
